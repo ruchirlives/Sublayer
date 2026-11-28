@@ -28,6 +28,14 @@ USD-curious 3D artists, technical artists and small studios working across appli
 
 Built with Tauri 2, React/TypeScript (React Flow), Rust and upstream OpenUSD. Licensed GPL-3.0-or-later, with separately installed optional proprietary render runtimes as described below.
 
+## Screenshots
+
+![Sublayer screenshot 1](Screenshot%202026-11-28%20141208.jpg)
+
+![Sublayer screenshot 2](Screenshot%202026-11-28%20141645.jpg)
+
+![Sublayer screenshot 3](Screenshot%202026-11-28%20141847.jpg)
+
 ## Features
 
 - **Non-Destructive USD Node Graph**: Compose scenes with `Source`, `Transform`, `Group`, `Delete`, `Scatter`, `Asset Override`, and `Output` nodes. Projects save to a single `.sublayer` / `.orchflow` JSON file that links external USD, texture, and DCC files in place without copying or mutating originals.
