@@ -118,6 +118,8 @@ aside{border-top:1px solid #2b383c;border-left:0;width:100%}
 .viewport-caption{z-index:5;pointer-events:none;color:#a2b6ad;flex-direction:column;gap:8px;font-size:10px;display:flex;position:absolute;bottom:14px;left:64px;right:16px}
 .viewport-caption span{background:#101b20dd;border-radius:4px;align-self:flex-start;padding:5px 9px}
 .viewport-busy-hud{position:absolute;top:66px;right:22px;z-index:10;align-items:center;gap:8px;background:#0e181ceb;border:1px solid #3d6056;box-shadow:0 4px 16px #0006;border-radius:20px;padding:6px 14px;color:#a4e6bd;font-size:11px;font-weight:500;pointer-events:none;backdrop-filter:blur(4px);display:flex}
+.viewport-busy-cancel{pointer-events:auto;background:#1e3035;border:1px solid #486e66;border-radius:12px;color:#d6f2e2;padding:2px 8px;font-size:10px;font-weight:600;cursor:pointer;margin-left:4px;line-height:1.4}
+.viewport-busy-cancel:hover{background:#2c474c;border-color:#74ad9e;color:#fff}
 .viewport-busy-dot{width:8px;height:8px;border-radius:50%;background:#4ade80;box-shadow:0 0 8px #4ade80;animation:busyPulse 1.2s infinite ease-in-out;flex-shrink:0}
 @keyframes busyPulse{0%{opacity:.3;transform:scale(.85)}50%{opacity:1;transform:scale(1.2)}100%{opacity:.3;transform:scale(.85)}}
 .viewport-busy-text{letter-spacing:.3px;white-space:nowrap}

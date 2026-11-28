@@ -4,7 +4,8 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
+        atomic::{AtomicU64, Ordering},
         mpsc::{self, Receiver},
     },
     time::{Duration, Instant},
@@ -196,7 +197,7 @@ struct Worker {
     child: Child,
     _scratch: Option<tempfile::TempDir>,
     #[cfg(windows)]
-    job: WorkerJob,
+    job: Arc<WorkerJob>,
     input: ChildStdin,
     responses: Receiver<WorkerResponse>,
 }
@@ -265,7 +266,7 @@ impl Worker {
             child,
             _scratch: None,
             #[cfg(windows)]
-            job,
+            job: Arc::new(job),
             input,
             responses,
         })
@@ -319,7 +320,7 @@ impl Worker {
             child,
             _scratch: Some(scratch),
             #[cfg(windows)]
-            job,
+            job: Arc::new(job),
             input,
             responses,
         })
@@ -391,8 +392,43 @@ pub struct UsdService {
     worker: Mutex<Option<Worker>>,
     ovrtx_worker: Mutex<Option<RtxWorker>>,
     status_listener: Mutex<Option<StatusListener>>,
+    #[cfg(windows)]
+    active_jobs: Mutex<Vec<Weak<WorkerJob>>>,
+    cancel_epoch: AtomicU64,
 }
 impl UsdService {
+    #[cfg(windows)]
+    fn register_job(&self, worker: &Worker) {
+        if let Ok(mut jobs) = self.active_jobs.lock() {
+            jobs.retain(|w| w.strong_count() > 0);
+            jobs.push(Arc::downgrade(&worker.job));
+        }
+    }
+    #[cfg(not(windows))]
+    fn register_job(&self, _worker: &Worker) {}
+
+    /// Immediately terminates any active USD/RTX worker (and child Blender processes)
+    /// without waiting on the in-flight worker Mutex.
+    pub fn cancel_active(&self) -> usize {
+        self.cancel_epoch.fetch_add(1, Ordering::SeqCst);
+        let mut terminated = 0usize;
+        #[cfg(windows)]
+        if let Ok(mut jobs) = self.active_jobs.lock() {
+            for weak in jobs.drain(..) {
+                if let Some(job) = weak.upgrade() {
+                    job.terminate();
+                    terminated += 1;
+                }
+            }
+        }
+        if let Ok(slot) = self.status_listener.lock() {
+            if let Some(listener) = slot.as_ref() {
+                listener(serde_json::json!({ "phase": "" }));
+            }
+        }
+        terminated
+    }
+
     pub fn set_status_listener<F>(&self, listener: F)
     where
         F: Fn(Value) + Send + Sync + 'static,
@@ -421,6 +457,7 @@ impl UsdService {
         Ok((value, bin.unwrap_or_default()))
     }
     fn send_to_slot(
+        &self,
         slot: &Mutex<Option<Worker>>,
         status_listener: &Mutex<Option<StatusListener>>,
         request: &Value,
@@ -431,6 +468,8 @@ impl UsdService {
             let listener = status_listener.lock().ok().and_then(|s| s.clone());
             *guard = Some(Worker::start(listener)?);
         }
+        let epoch_before = self.cancel_epoch.load(Ordering::SeqCst);
+        self.register_job(guard.as_ref().unwrap());
         let started = Instant::now();
         let response = guard.as_mut().unwrap().request(request);
         match response {
@@ -468,7 +507,11 @@ impl UsdService {
             }
             Err(e) => {
                 *guard = None;
-                Err(e)
+                if self.cancel_epoch.load(Ordering::SeqCst) != epoch_before {
+                    Err("Operation cancelled".to_string())
+                } else {
+                    Err(e)
+                }
             }
         }
     }
@@ -479,6 +522,7 @@ impl UsdService {
             Some("inspect"),
             Some("scene_children"),
             Some("render"),
+            Some("render_output"),
             Some("clear_scene"),
             Some("dependencies"),
             Some("coordinate_preflight"),
@@ -500,6 +544,8 @@ impl UsdService {
             Some("export_character_body"),
             Some("export_md_bridge_handoff"),
             Some("reset_hair"),
+            Some("fur_mask_save"),
+            Some("fur_mask_action"),
             Some("convert_source_to_usd"),
             Some("sp_build_materials"),
             Some("sp_extract_normal_maps"),
@@ -527,6 +573,21 @@ impl UsdService {
                 }
             }
             return Ok((serde_json::json!({"reset": true}), None));
+        }
+
+        if op == Some("fur_mask_save") || op == Some("fur_mask_action") {
+            if let Ok(mut rtx) = self.ovrtx_worker.lock() {
+                if let Some(w) = rtx.as_mut() {
+                    let (resp, _) = w.worker.request(&request)?;
+                    return Ok((resp, None));
+                }
+            }
+            let mut hydra = self.worker.lock().map_err(|e| e.to_string())?;
+            if let Some(w) = hydra.as_mut() {
+                let (resp, _) = w.request(&request)?;
+                return Ok((resp, None));
+            }
+            return Err("No active viewport worker available for fur mask operation".into());
         }
 
         let is_clear = op == Some("clear_scene");
@@ -558,6 +619,8 @@ impl UsdService {
         if is_scene_children {
             let mut rtx = self.ovrtx_worker.lock().map_err(|e| e.to_string())?;
             if let Some(active) = rtx.as_mut() {
+                let epoch_before = self.cancel_epoch.load(Ordering::SeqCst);
+                self.register_job(&active.worker);
                 let started = Instant::now();
                 return match active.worker.request(&request) {
                     Ok((mut value, bin)) => {
@@ -574,14 +637,18 @@ impl UsdService {
                     }
                     Err(e) => {
                         *rtx = None;
-                        Err(e)
+                        if self.cancel_epoch.load(Ordering::SeqCst) != epoch_before {
+                            Err("Operation cancelled".to_string())
+                        } else {
+                            Err(e)
+                        }
                     }
                 };
             }
         }
 
-        let is_ovrtx =
-            is_render && request.get("renderer").and_then(Value::as_str) == Some("OmniverseRTX");
+        let is_ovrtx = (is_render || op == Some("render_output"))
+            && request.get("renderer").and_then(Value::as_str) == Some("OmniverseRTX");
 
         if is_ovrtx {
             // Release the isolated Hydra/Storm renderer before starting Omniverse RTX.
@@ -618,6 +685,8 @@ impl UsdService {
             } else if let Some(active) = slot.as_mut() {
                 active.scene_key = scene_key;
             }
+            let epoch_before = self.cancel_epoch.load(Ordering::SeqCst);
+            self.register_job(&slot.as_ref().unwrap().worker);
             let response = slot.as_mut().unwrap().worker.request(&request);
             return match response {
                 Ok((mut value, bin)) => {
@@ -640,9 +709,13 @@ impl UsdService {
                     Ok((value, bin))
                 }
                 Err(e) => {
-                    eprintln!("OVRTX worker IPC error (restarting): {e}");
                     *slot = None;
-                    Err(e)
+                    if self.cancel_epoch.load(Ordering::SeqCst) != epoch_before {
+                        Err("Operation cancelled".to_string())
+                    } else {
+                        eprintln!("OVRTX worker IPC error (restarting): {e}");
+                        Err(e)
+                    }
                 }
             };
         }
@@ -652,7 +725,7 @@ impl UsdService {
         // or get killed when switching to Omniverse RTX.
         let is_inspection_op = !matches!(op, Some("render" | "capabilities"));
         if is_inspection_op {
-            return Self::send_to_slot(
+            return self.send_to_slot(
                 &self.inspection_worker,
                 &self.status_listener,
                 &request,
@@ -666,7 +739,7 @@ impl UsdService {
             let mut rtx = self.ovrtx_worker.lock().map_err(|e| e.to_string())?;
             *rtx = None;
         }
-        Self::send_to_slot(
+        self.send_to_slot(
             &self.worker,
             &self.status_listener,
             &request,

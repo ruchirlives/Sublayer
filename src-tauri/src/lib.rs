@@ -213,6 +213,66 @@ async fn export_live_output(
     tauri::async_runtime::spawn_blocking(move || service.request(serde_json::json!({"operation":"export_live_output","graph":graph,"destination":destination}))).await.map_err(|e|e.to_string())?
 }
 #[tauri::command]
+async fn render_output(
+    project: Project,
+    node_id: String,
+    renderer: String,
+    camera: Option<serde_json::Value>,
+    frame: Option<f64>,
+    output_settings: project::OutputSettings,
+    service: tauri::State<'_, std::sync::Arc<usd::UsdService>>,
+) -> Result<serde_json::Value, String> {
+    if output_settings.name.trim().is_empty() {
+        return Err("Output name cannot be empty".into());
+    }
+    if output_settings.directory.trim().is_empty() {
+        return Err("Output directory cannot be empty".into());
+    }
+    if !["png", "jpg", "exr"].contains(&output_settings.format.as_str()) {
+        return Err(format!(
+            "Unsupported output format: {}",
+            output_settings.format
+        ));
+    }
+    if !["single", "sequence"].contains(&output_settings.mode.as_str()) {
+        return Err(format!("Unsupported output mode: {}", output_settings.mode));
+    }
+    if output_settings.width <= 0 || output_settings.height <= 0 {
+        return Err("Output resolution must be positive".into());
+    }
+    if output_settings.mode == "sequence" {
+        if output_settings.frame_step < 1 {
+            return Err("Frame step must be at least 1".into());
+        }
+        if output_settings.frame_end < output_settings.frame_start {
+            return Err("End frame must be >= start frame".into());
+        }
+    }
+    let graph = application::evaluation_graph(&project, &node_id, false)?;
+    let service = service.inner().clone();
+    let mut payload = serde_json::json!({
+        "operation": "render_output",
+        "graph": graph,
+        "renderer": renderer,
+        "width": output_settings.width,
+        "height": output_settings.height,
+        "samples": output_settings.samples.max(1),
+        "frame": frame.unwrap_or(1.0),
+        "outputSettings": output_settings,
+    });
+    if let (Some(obj), Some(serde_json::Value::Object(cam_map))) = (payload.as_object_mut(), camera)
+    {
+        for (k, v) in cam_map {
+            if !obj.contains_key(&k) {
+                obj.insert(k, v);
+            }
+        }
+    }
+    tauri::async_runtime::spawn_blocking(move || service.request(payload))
+        .await
+        .map_err(|e| e.to_string())?
+}
+#[tauri::command]
 async fn review_application_publication(
     project: Project,
     node_id: String,
@@ -836,6 +896,13 @@ async fn usd_request(
     tauri::async_runtime::spawn_blocking(move || service.request(request))
         .await
         .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+fn cancel_usd_operation(
+    service: tauri::State<'_, std::sync::Arc<usd::UsdService>>,
+) -> serde_json::Value {
+    let terminated = service.cancel_active();
+    serde_json::json!({ "cancelled": true, "terminated": terminated })
 }
 #[tauri::command]
 async fn render_viewport_frame(
@@ -1577,6 +1644,7 @@ pub fn run() {
             review_application_publication,
             apply_live_adjustment,
             export_live_output,
+            render_output,
             validate_manual_baseline,
             load_application_profiles,
             save_application_profiles,
@@ -1603,6 +1671,7 @@ pub fn run() {
             dependency_statuses,
             find_missing_dependencies,
             usd_request,
+            cancel_usd_operation,
             render_viewport_frame,
             mcp_bridge_reply,
             open_hair_groom_window,

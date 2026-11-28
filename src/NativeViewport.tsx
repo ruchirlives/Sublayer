@@ -15,7 +15,7 @@ import { TransformGizmo } from "./TransformGizmo";
 type Delegate = { id: string; name: string; support: string };
 type OvrtxMode = "realtime" | "pathTracing";
 type CameraAnchor = { session: string; fit: number; center: [number, number, number]; radius: number; unitScale?: number; translation?: [number, number, number]; transformTarget?: string | null; gizmoOffset?: [number, number, number] | null };
-type PickResult = { sourcePrim?: string; origin?: [number, number, number]; error?: string; prim: string; material?: string | null; point: Frame["pickedPoint"] };
+type PickResult = { sourcePrim?: string; origin?: [number, number, number]; error?: string; prim: string; material?: string | null; point: Frame["pickedPoint"]; distance?: number | null };
 type Capabilities = {
   version: string;
   viewport: boolean;
@@ -59,6 +59,7 @@ type Frame = {
   pickedPrim?: string | null;
   pickedMaterial?: string | null;
   pickedPoint?: [number, number, number] | null;
+  pickedDistance?: number | null;
   encoding?: string;
   projection?: "perspective" | "orthographic";
   upAxis: string;
@@ -149,7 +150,14 @@ export function NativeViewport({
   onCommitCacheEdit,
   onTimeChange,
   onCameraTransformChange,
+  onRenderCameraChange,
+  framingOverlay,
+  dofPickActive,
+  onPickFocusDistance,
+  onCancelDofPick,
   seekFrameRequest,
+  furPaint,
+  furRefreshSeq,
 }: {
   path: string;
   graph?: string;
@@ -188,16 +196,44 @@ export function NativeViewport({
     masks: Record<string, CacheEditMask>,
   ) => void;
   onCameraTransformChange?: (transform: { translate: [number, number, number]; rotate: [number, number, number] }) => void;
+  onRenderCameraChange?: (camera: unknown) => void;
+  framingOverlay?: React.ReactNode;
+  dofPickActive?: boolean;
+  onPickFocusDistance?: (distance: number | null) => void;
+  onCancelDofPick?: () => void;
   onTimeChange?: (frame: number) => void;
   seekFrameRequest?: { frame: number; seq: number } | null;
+  furPaint?: {
+    nodeId: string;
+    assignmentId: string;
+    parameter: string;
+    tool: "paint" | "erase" | "smooth" | "fill";
+    radius: number;
+    strength: number;
+    falloff: number;
+    value: number;
+    hideFurWhilePainting: boolean;
+  } | null;
+  furRefreshSeq?: number;
 }) {
   const [instancerPreview, setInstancerPreview] = useState<InstancerSettings | null>(null);
   const graph = useMemo(() => {
-    if (!sourceGraph || !instancerPreview || !instancerEditor) return sourceGraph;
+    if (!sourceGraph) return sourceGraph;
+    const hideFur = Boolean(furPaint?.hideFurWhilePainting);
+    if ((!instancerPreview || !instancerEditor) && !hideFur) return sourceGraph;
     const parsed = JSON.parse(sourceGraph);
-    parsed.nodes = parsed.nodes.map((n: {id: string}) => n.id === instancerEditor.nodeId ? {...n, instancer: instancerPreview} : n);
+    parsed.nodes = parsed.nodes.map((n: Record<string, unknown> & { id: string; fur?: Record<string, unknown> }) => {
+      let out = n;
+      if (instancerPreview && instancerEditor && out.id === instancerEditor.nodeId) {
+        out = { ...out, instancer: instancerPreview };
+      }
+      if (hideFur && furPaint && out.id === furPaint.nodeId && out.fur) {
+        out = { ...out, fur: { ...out.fur, _paintingActive: true } };
+      }
+      return out;
+    });
     return JSON.stringify(parsed);
-  }, [sourceGraph, instancerPreview, instancerEditor?.nodeId]);
+  }, [sourceGraph, instancerPreview, instancerEditor?.nodeId, furPaint?.nodeId, furPaint?.hideFurWhilePainting]);
   const host = useRef<HTMLDivElement>(null);
   const onCommitHairGroomRef = useRef(onCommitHairGroom);
   onCommitHairGroomRef.current = onCommitHairGroom;
@@ -227,6 +263,13 @@ export function NativeViewport({
   } | null>(null);
   const [isolatedPrimState, setIsolatedPrimState] = useState<string | null>(null);
   const [hiddenPrimsState, setHiddenPrimsState] = useState<string[]>([]);
+  const furDragRef = useRef(false);
+  const lastFurPaintMsRef = useRef(0);
+  useEffect(() => {
+    if (furRefreshSeq && furRefreshSeq > 0) {
+      setRevision((r) => r + 1);
+    }
+  }, [furRefreshSeq]);
   const isolatedPrim = isolatedPrimProp !== undefined ? isolatedPrimProp : isolatedPrimState;
   const hiddenPrims = hiddenPrimsProp !== undefined ? hiddenPrimsProp : hiddenPrimsState;
   const setIsolatedPrim = useCallback((next: string | null | ((cur: string | null) => string | null)) => {
@@ -256,6 +299,7 @@ export function NativeViewport({
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
   const [activeStatus, setActiveStatus] = useState<string | null>(null);
+  const [cancelledContext, setCancelledContext] = useState<string | null>(null);
   const [presentedContext, setPresentedContext] = useState("");
   const latestContextKeyRef = useRef("");
   const [sceneMode, setSceneMode] = useState(false);
@@ -813,6 +857,22 @@ export function NativeViewport({
           panY: result.cameraSync?.panY ?? result.sentCamera.panY,
           zoom: result.cameraSync?.zoom ?? result.sentCamera.zoom,
         };
+        onRenderCameraChange?.({
+          yaw: Number(request.yaw ?? 35),
+          pitch: Number(request.pitch ?? 20),
+          zoom: result.cameraSync?.zoom ?? Number(request.zoom ?? 1),
+          panX: result.cameraSync?.panX ?? Number(request.panX ?? 0),
+          panY: result.cameraSync?.panY ?? Number(request.panY ?? 0),
+          projection: request.projection === "orthographic" ? "orthographic" : "perspective",
+          fov: typeof request.fov === "number" ? request.fov : 45,
+          dofEnabled: Boolean(request.dofEnabled),
+          focusDistance: typeof request.focusDistance === "number" ? request.focusDistance : 5,
+          fStop: typeof request.fStop === "number" ? request.fStop : 5.6,
+          upAxis: request.upAxis ?? "Y",
+          cameraSession: request.cameraSession,
+          frameFit: Number(request.frameFit ?? 0),
+          cameraAnchor: result.cameraAnchor ?? request.cameraAnchor ?? undefined,
+        });
         result.pickId = pick?.id;
         return result;
       },
@@ -857,7 +917,7 @@ export function NativeViewport({
         const pick = pendingPick.current;
         if (pick && pick.id === result.pickId) {
           pendingPick.current = null;
-          pick.resolve(result.pickedPrim ? { ...result.pickedObject, prim: result.pickedPrim, material: result.pickedMaterial, point: result.pickedPoint } : null);
+          pick.resolve(result.pickedPrim ? { ...result.pickedObject, prim: result.pickedPrim, material: result.pickedMaterial, point: result.pickedPoint, distance: result.pickedDistance ?? null } : null);
         }
         setPresentedContext(latestContextKeyRef.current);
         setActiveStatus(null);
@@ -870,7 +930,10 @@ export function NativeViewport({
         }
       },
       error: (error) => {
-        setError(String(error));
+        const msg = String(error);
+        if (!msg.includes("Operation cancelled")) {
+          setError(msg);
+        }
         setActiveStatus(null);
       },
       busy: (b) => {
@@ -1657,10 +1720,14 @@ export function NativeViewport({
       if (!path) setPresentedContext("");
       return;
     }
+    if (cancelledContext) {
+      if (cancelledContext === currentContextKey) return;
+      setCancelledContext(null);
+    }
     const next = changedHairOwner ? { ...request, hairBrush: undefined } : request;
     previousViewportRequest.current = { context, request: next };
     queue.current?.enqueue(context, next);
-  }, [request, context, capabilities, path, renderer]);
+  }, [request, context, currentContextKey, cancelledContext, capabilities, path, renderer]);
   useEffect(() => {
     setFrame(null);
   }, [renderer, request.ovrtxMode, isolatedPrim, hiddenPrims]);
@@ -1682,10 +1749,24 @@ export function NativeViewport({
     };
   }, [contextMenu]);
   useEffect(()=>{
-    if(renderer !== "OmniverseRTX"||interacting||busy||error||!frame||frame.renderer!==renderer||frame.converged)return;
+    if(renderer !== "OmniverseRTX"||interacting||busy||error||cancelledContext===currentContextKey||!frame||frame.renderer!==renderer||frame.converged)return;
     const timer=setTimeout(()=>queue.current?.enqueue(context,request),40);
     return ()=>clearTimeout(timer);
-  },[renderer,interacting,busy,error,frame,context,request]);
+  },[renderer,interacting,busy,error,cancelledContext,currentContextKey,frame,context,request]);
+
+  const cancelCompilation = useCallback(async () => {
+    setCancelledContext(currentContextKey);
+    queue.current?.abortAll();
+    setActiveStatus(null);
+    setError("");
+    if (isTauri()) {
+      try {
+        await invoke("cancel_usd_operation");
+      } catch {
+        // Ignore IPC termination error
+      }
+    }
+  }, [currentContextKey]);
 
   const clickStart = useRef<{ x: number; y: number; ctrl: boolean; button: number; dolly?: boolean } | null>(null);
   const pickPrimAtClientPoint = useCallback(
@@ -1719,6 +1800,18 @@ export function NativeViewport({
     setSceneMode(true);
     onMode(true);
   }, [onMode]);
+  useEffect(() => {
+    if (!dofPickActive) return;
+    if (!sceneMode) switchToSceneMode();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onCancelDofPick?.();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [dofPickActive, sceneMode, switchToSceneMode, onCancelDofPick]);
   const graphPickRef = useRef({ sceneMode, pickPrimAtClientPoint, switchToSceneMode });
   graphPickRef.current = { sceneMode, pickPrimAtClientPoint, switchToSceneMode };
   useEffect(() => {
@@ -1841,9 +1934,41 @@ export function NativeViewport({
       button: event.button,
       dolly: isDolly,
     };
+    if (dofPickActive && event.button === 0 && !isDolly) {
+      // Don't start orbit/pan drag when picking DoF focus distance
+      return;
+    }
     if (isCtrl && !isDolly) {
       // Don't start orbit/pan drag when Ctrl-clicking for selection
       return;
+    }
+    if (furPaint && event.button === 0 && !event.altKey && !isDolly) {
+      const rect = host.current?.getBoundingClientRect();
+      if (rect && rect.width > 0 && rect.height > 0) {
+        const nx = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
+        const ny = Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height));
+        furDragRef.current = true;
+        lastFurPaintMsRef.current = performance.now();
+        setInteracting(true);
+        void invoke("usd_request", {
+          request: {
+            operation: "fur_mask_action",
+            nodeId: furPaint.nodeId,
+            assignmentId: furPaint.assignmentId,
+            action: furPaint.tool,
+            nx,
+            ny,
+            radius: furPaint.radius,
+            strength: furPaint.strength,
+            falloff: furPaint.falloff,
+            value: furPaint.value,
+            newStroke: true,
+            frame,
+          },
+        }).then(() => setRevision((r) => r + 1)).catch(() => {});
+        event.currentTarget.setPointerCapture(event.pointerId);
+        return;
+      }
     }
     if (cacheSculptMode && hasCacheEdit && event.button === 0 && !event.altKey && !isDolly) {
       const rect = host.current?.getBoundingClientRect();
@@ -1963,6 +2088,12 @@ export function NativeViewport({
     const cs = clickStart.current;
     clickStart.current = null;
     const dist = cs ? Math.hypot(event.clientX - cs.x, event.clientY - cs.y) : Infinity;
+    if (furDragRef.current) {
+      furDragRef.current = false;
+      setInteracting(false);
+      setRevision((r) => r + 1);
+      return;
+    }
     if (drawCurveRef.current) {
       const pts = drawCurveRef.current;
       drawCurveRef.current = null;
@@ -2096,6 +2227,14 @@ export function NativeViewport({
       return;
     }
     endInteraction();
+    if (dofPickActive && cs && cs.button === 0 && !cs.dolly) {
+      if (dist < 6) {
+        const picked = await pickPrimAtClientPoint(event.clientX, event.clientY, false);
+        const d = picked?.distance;
+        onPickFocusDistance?.(typeof d === "number" && Number.isFinite(d) && d > 0 ? d : null);
+      }
+      return;
+    }
     if (cs && cs.ctrl) {
       if (dist < 6) {
         await pickPrimAtClientPoint(event.clientX, event.clientY);
@@ -2108,6 +2247,32 @@ export function NativeViewport({
       if (rect && rect.width > 0 && rect.height > 0) {
         setBrushCursor({ x: event.clientX - rect.left, y: event.clientY - rect.top });
       }
+    }
+    if (furDragRef.current && furPaint) {
+      const now = performance.now();
+      if (now - lastFurPaintMsRef.current < 45) return;
+      lastFurPaintMsRef.current = now;
+      const rect = host.current?.getBoundingClientRect();
+      if (!rect || rect.width <= 0 || rect.height <= 0) return;
+      const nx = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
+      const ny = Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height));
+      void invoke("usd_request", {
+        request: {
+          operation: "fur_mask_action",
+          nodeId: furPaint.nodeId,
+          assignmentId: furPaint.assignmentId,
+          action: furPaint.tool,
+          nx,
+          ny,
+          radius: furPaint.radius,
+          strength: furPaint.strength,
+          falloff: furPaint.falloff,
+          value: furPaint.value,
+          newStroke: false,
+          frame,
+        },
+      }).catch(() => {});
+      return;
     }
     if (cacheDragRef.current) {
       const rect = host.current?.getBoundingClientRect();
@@ -2248,6 +2413,45 @@ export function NativeViewport({
           className="hydra-frame"
           style={{ display: frame ? "block" : "none" }}
         />
+        {framingOverlay}
+        {dofPickActive && (
+          <div
+            style={{
+              position: "absolute",
+              top: 12,
+              left: "50%",
+              transform: "translateX(-50%)",
+              zIndex: 25,
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 8,
+              padding: "6px 12px",
+              borderRadius: 999,
+              background: "rgba(15, 23, 42, 0.88)",
+              border: "1px solid rgba(96, 165, 250, 0.65)",
+              color: "#e2e8f0",
+              fontSize: 12,
+              boxShadow: "0 4px 16px rgba(0,0,0,0.4)",
+            }}
+          >
+            <span>◎ Click a surface in the viewport to set Focus Distance</span>
+            <button
+              type="button"
+              onClick={() => onCancelDofPick?.()}
+              style={{
+                padding: "2px 8px",
+                fontSize: 11,
+                borderRadius: 4,
+                border: "1px solid rgba(255,255,255,0.2)",
+                background: "rgba(255,255,255,0.08)",
+                color: "inherit",
+                cursor: "pointer",
+              }}
+            >
+              Cancel (Esc)
+            </button>
+          </div>
+        )}
         {!frame && (
           <div className="placeholder">
             <div>◈</div>
@@ -2266,6 +2470,7 @@ export function NativeViewport({
         )}
         <div
           className={"scene-input " + (sceneMode ? "enabled" : "")}
+          style={dofPickActive ? { cursor: "crosshair" } : undefined}
           onContextMenu={(e) => e.preventDefault()}
           onMouseDown={(e) => {
             if (e.detail > 1) e.preventDefault();
@@ -2277,6 +2482,7 @@ export function NativeViewport({
           onPointerCancel={endInteraction}
           onLostPointerCapture={endInteraction}
           onDoubleClick={(e) => {
+            if (dofPickActive) return;
             if (!sceneMode || e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
             e.preventDefault();
             window.getSelection()?.removeAllRanges();
@@ -2641,6 +2847,17 @@ export function NativeViewport({
                 {activeStatus || "Preparing scene…"}
                 {busyElapsedSec >= 2 ? ` (${busyElapsedSec}s)` : ""}
               </span>
+              <button
+                type="button"
+                className="viewport-busy-cancel"
+                title="Cancel graph compilation / scene preparation"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void cancelCompilation();
+                }}
+              >
+                Cancel
+              </button>
             </div>
             <div
               style={{
@@ -2661,6 +2878,22 @@ export function NativeViewport({
                 }}
               />
             </div>
+          </div>
+        )}
+        {!showBusyStatus && cancelledContext === currentContextKey && (
+          <div className="viewport-busy-hud" role="status" aria-live="polite">
+            <span className="viewport-busy-text">Compilation cancelled</span>
+            <button
+              type="button"
+              className="viewport-busy-cancel"
+              title="Resume compiling and rendering this view"
+              onClick={(e) => {
+                e.stopPropagation();
+                setCancelledContext(null);
+              }}
+            >
+              Resume
+            </button>
           </div>
         )}
       </div>

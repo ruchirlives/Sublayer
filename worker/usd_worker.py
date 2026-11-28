@@ -427,6 +427,131 @@ class Viewport:
         self.camera_anchor_translation = None
         self._last_orbit_pivot_seq = 0
 
+    def render_output(self, request):
+        import numpy as np
+        import os
+        import tempfile
+        from pathlib import Path
+        from output_writer import (
+            compute_sequence_upsert_plan,
+            normals_from_depth,
+            write_exr,
+        )
+
+        settings = request.get('outputSettings') or {}
+        name = str(settings.get('name') or 'render').strip() or 'render'
+        directory = str(settings.get('directory') or '').strip()
+        if not directory:
+            raise ValueError('Output directory cannot be empty')
+        fmt = str(settings.get('format') or 'png').lower()
+        if fmt not in ('png', 'jpg', 'exr'):
+            raise ValueError(f'Unsupported output format: {fmt}')
+        mode = str(settings.get('mode') or 'single').lower()
+        if mode not in ('single', 'sequence'):
+            raise ValueError(f'Unsupported output mode: {mode}')
+        width = int(settings.get('width') or request.get('width') or 1920)
+        height = int(settings.get('height') or request.get('height') or 1080)
+        jpg_quality = max(1, min(100, int(settings.get('jpgQuality') or 92)))
+        exr_passes = list(settings.get('exrPasses') or ['color'])
+        upsert_sequence = bool(settings.get('upsertSequence', True))
+
+        out_dir = Path(directory)
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        if mode == 'single':
+            fnum = float(request.get('frame') or 1.0)
+            target_path = str(out_dir / f'{name}.{fmt}')
+            is_update = os.path.exists(target_path)
+            tasks = [(fnum, target_path, is_update)]
+            frames_preserved = []
+        else:
+            frame_start = int(settings.get('frameStart') if settings.get('frameStart') is not None else 1)
+            frame_end = int(settings.get('frameEnd') if settings.get('frameEnd') is not None else 100)
+            frame_step = max(1, int(settings.get('frameStep') or 1))
+            padding = max(1, min(8, int(settings.get('framePadding') or 4)))
+            tasks, frames_preserved = compute_sequence_upsert_plan(
+                out_dir, name, fmt, frame_start, frame_end, frame_step, padding, upsert_sequence
+            )
+
+        files_written = []
+        frames_created = []
+        frames_updated = []
+
+        for fnum, target_path, is_update in tasks:
+            frame_req = dict(request)
+            if isinstance(request.get('camera'), dict):
+                for ck, cv in request['camera'].items():
+                    if ck not in frame_req:
+                        frame_req[ck] = cv
+            frame_req['frame'] = float(fnum)
+            frame_req['width'] = width
+            frame_req['height'] = height
+            frame_req['interactive'] = False
+            frame_req['pick'] = None
+            samples = max(1, int(settings.get('samples') or request.get('samples') or 64))
+            frame_req['samples'] = samples
+            self.render(frame_req)
+
+            if fmt in ('png', 'jpg'):
+                image = self.fbo.toImage()
+                target = Path(target_path)
+                fd, tmp_path = tempfile.mkstemp(prefix=f'.{target.stem}_', suffix=f'.{fmt}', dir=str(target.parent))
+                os.close(fd)
+                try:
+                    qt_fmt = 'PNG' if fmt == 'png' else 'JPG'
+                    quality = -1 if fmt == 'png' else jpg_quality
+                    if not image.save(tmp_path, qt_fmt, quality):
+                        raise RuntimeError(f'Failed to encode {qt_fmt} output')
+                    os.replace(tmp_path, target)
+                except Exception:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+                    raise
+            else:
+                # EXR multi-pass output
+                channels = {}
+                if 'color' in exr_passes or not exr_passes:
+                    image = self.fbo.toImage().convertToFormat(self.QtGui.QImage.Format.Format_RGBA8888)
+                    ptr = image.constBits()
+                    rgba = np.frombuffer(ptr, dtype=np.uint8, count=width * height * 4).reshape((height, width, 4))
+                    rgba_f = rgba.astype(np.float32) / 255.0
+                    channels['R'] = rgba_f[:, :, 0]
+                    channels['G'] = rgba_f[:, :, 1]
+                    channels['B'] = rgba_f[:, :, 2]
+                    channels['A'] = rgba_f[:, :, 3]
+                if 'depth' in exr_passes or 'normal' in exr_passes:
+                    from OpenGL import GL
+                    self.fbo.bind()
+                    depth_buf = GL.glReadPixels(0, 0, width, height, GL.GL_DEPTH_COMPONENT, GL.GL_FLOAT)
+                    self.fbo.release()
+                    depth_arr = np.frombuffer(depth_buf, dtype=np.float32).reshape((height, width))
+                    depth_arr = np.flipud(depth_arr).copy()
+                    if 'depth' in exr_passes:
+                        channels['depth.Z'] = depth_arr
+                    if 'normal' in exr_passes:
+                        nx, ny, nz = normals_from_depth(depth_arr)
+                        channels['normal.X'] = nx
+                        channels['normal.Y'] = ny
+                        channels['normal.Z'] = nz
+                write_exr(target_path, width, height, channels)
+
+            files_written.append(target_path)
+            if is_update:
+                frames_updated.append(fnum)
+            else:
+                frames_created.append(fnum)
+
+        return {
+            'filesWritten': files_written,
+            'framesCreated': frames_created,
+            'framesUpdated': frames_updated,
+            'framesPreserved': frames_preserved,
+            'format': fmt,
+            'passes': exr_passes if fmt == 'exr' else ['color'],
+        }
+
     def render(self, request):
         from pxr import Usd, UsdGeom, UsdImagingGL, Gf, Glf, CameraUtil, UsdLux, Sdf
         started = time.perf_counter()
@@ -1283,6 +1408,7 @@ class Viewport:
         picked_prim = None
         picked_material = None
         picked_point = None
+        picked_distance = None
         pick = request.get('pick')
         if isinstance(pick, (list, tuple)) and len(pick) == 2:
             picked_prim = self._pick(engine, stage, view, frustum, params, pick, width, height)
@@ -1318,6 +1444,22 @@ class Viewport:
                     picked_point = [float(hit_v[0]), float(hit_v[1]), float(hit_v[2])]
                     hit_mesh_path = hit.get("meshPath")
                     hit_face_index = hit.get("faceIndex")
+                    delta_v = hit_v - eye
+                    fwd_v = (-forward).GetNormalized()
+                    plane_dist = float(Gf.Dot(delta_v, fwd_v))
+                    euclid_dist = float(delta_v.GetLength())
+                    picked_distance = float(plane_dist if plane_dist > 1e-4 else euclid_dist)
+                else:
+                    prim_obj = stage.GetPrimAtPath(picked_prim)
+                    if prim_obj and prim_obj.IsValid():
+                        bbox = UsdGeom.BBoxCache(Usd.TimeCode(frame), [UsdGeom.Tokens.default_, UsdGeom.Tokens.render]).ComputeWorldBound(prim_obj).ComputeAlignedBox()
+                        if not bbox.IsEmpty():
+                            mid_v = view_conversion.Transform(bbox.GetMidpoint())
+                            delta_v = mid_v - eye
+                            fwd_v = (-forward).GetNormalized()
+                            plane_dist = float(Gf.Dot(delta_v, fwd_v))
+                            euclid_dist = float(delta_v.GetLength())
+                            picked_distance = float(plane_dist if plane_dist > 1e-4 else euclid_dist)
                 picked_material = resolve_prim_material(
                     stage,
                     picked_prim,
@@ -1340,6 +1482,7 @@ class Viewport:
                 'pickedPrim': picked_prim,
                 'pickedMaterial': picked_material,
                 'pickedPoint': picked_point,
+                'pickedDistance': picked_distance,
                 'cameraSync': camera_sync,
                 'cameraTransform': camera_transform,
                 'materialMode': material_mode,
@@ -1484,9 +1627,45 @@ def dispatch(request):
             hair_sim.reset_hair_sessions()
             import cache_edit as _ce
             _ce.reset_cache_sessions()
+            import fur_node as _fn
+            _fn.reset_fur_mask_cache()
         except Exception:
             pass
         return {'cleared': True, 'cachedScenes': 0}
+    if operation == 'fur_mask_save':
+        import fur_node
+        return fur_node.save_fur_mask_png(
+            str(request.get('nodeId') or ''),
+            str(request.get('assignmentId') or ''),
+            str(request.get('destPath') or ''),
+            int(request.get('resolution') or 1024),
+        )
+    if operation == 'fur_mask_action':
+        import fur_node
+        graph = (getattr(_viewport, 'current_graph', None) if _viewport is not None else None) or request.get('graph') or {}
+        nid = str(request.get('nodeId') or '')
+        fur_cfg = None
+        for n in (graph.get('nodes') or []):
+            if n.get('id') == nid and n.get('operation') == 'fur':
+                fur_cfg = n.get('fur')
+                break
+        if fur_cfg is None:
+            fur_cfg = request.get('fur') or {}
+        dep_paths = {d['id']: d['path'] for d in (graph.get('dependencies') or []) if d.get('id') and d.get('path')}
+        stage_cur = getattr(_viewport, 'stage', None) if _viewport is not None else None
+        cam_cur = getattr(_viewport, 'last_camera_basis', None) if _viewport is not None else None
+        res = fur_node.step_fur_mask_brush(
+            stage_cur,
+            fur_cfg,
+            dep_paths,
+            nid,
+            request,
+            cam_cur or {'origin': (0, 0, 1), 'forward': (0, 0, -1), 'right': (1, 0, 0), 'up': (0, 1, 0)},
+            frame=float(request.get('frame') or 0.0),
+        )
+        if res.get('changed') and _viewport is not None:
+            _viewport.path = None
+        return res
     if operation == 'reset_hair':
         try:
             _here = globals().get('__file__')
@@ -1591,6 +1770,8 @@ def dispatch(request):
         return result
     if operation == 'render':
         return viewport().render(request)
+    if operation == 'render_output':
+        return viewport().render_output(request)
     if operation == 'sp_build_materials':
         from sp_materials import build_sp_material_layer
         graph = request.get('graph')

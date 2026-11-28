@@ -2559,7 +2559,7 @@ def compile_graph(graph, reload=False, *, live_transforms=None, live_poses=None,
         and not live_hair_nodes
         and all(lookup[nid].get('loadPayloads', True) is not False for nid in needed)
         and not any(lookup[nid].get('useAsPayload') for nid in needed)
-        and not any(lookup[nid].get('operation') in ('blender', 'metahuman', 'instancer', 'fog') for nid in needed)
+        and not any(lookup[nid].get('operation') in ('blender', 'metahuman', 'instancer', 'fog', 'fur') for nid in needed)
         and not any(lookup[nid].get('operation') == 'application' and lookup[nid].get('liveAdjustment') for nid in needed)
     )
     graph_cache_paths = _compiled_graph_cache_paths(graph, needed, lookup, files, target) if can_disk_cache else None
@@ -2944,7 +2944,7 @@ def compile_graph(graph, reload=False, *, live_transforms=None, live_poses=None,
                 inputs.insert(0, ('own-source', source_stage(usd_dep, instanced=instanced, node_scale=node.get('scale', 1.0))))
             elif not inputs:
                 raise ValueError(f'Blender node "{node.get("label", id)}" needs a linked .blend file.')
-        elif operation not in ('source', 'blender', 'transform', 'group', 'output', 'assetOverride', 'materialx', 'material_bind', 'light', 'hdri', 'fog', 'postfx', 'hair', 'cache_edit', 'camera', 'delete', 'scatter', 'instancer', 'character', 'pose'):
+        elif operation not in ('source', 'blender', 'transform', 'group', 'output', 'assetOverride', 'materialx', 'material_bind', 'light', 'hdri', 'fog', 'postfx', 'hair', 'fur', 'cache_edit', 'camera', 'delete', 'scatter', 'instancer', 'character', 'pose'):
             raise ValueError(f'Unsupported USD graph operation: {operation}')
         if not inputs:
             raise ValueError(f'{operation.title()} node needs a linked USD file or incoming USD connection')
@@ -3022,6 +3022,19 @@ def compile_graph(graph, reload=False, *, live_transforms=None, live_poses=None,
             inherit_stage_metrics(stage, upstream)
             stage.SetDefaultPrim(stage.GetPrimAtPath(upstream.GetDefaultPrim().GetPath()))
             apply_hair(stage, node.get('hair'))
+            keepalive.extend([upstream, overlay, stage])
+            results[id] = stage
+            return
+        if operation == 'fur' and len(inputs) == 1:
+            upstream = inputs[0][1]
+            overlay = Sdf.Layer.CreateAnonymous('fur.usda')
+            overlay.subLayerPaths = [upstream.GetRootLayer().identifier]
+            stage = Usd.Stage.Open(overlay)
+            inherit_stage_metrics(stage, upstream)
+            stage.SetDefaultPrim(stage.GetPrimAtPath(upstream.GetDefaultPrim().GetPath()))
+            if not globals().get('_SKIP_SIMULATION', False):
+                from fur_node import apply_fur
+                apply_fur(stage, node.get('fur'), dep_paths=files, node_id=str(node.get('id') or ''))
             keepalive.extend([upstream, overlay, stage])
             results[id] = stage
             return
@@ -3165,6 +3178,10 @@ def compile_graph(graph, reload=False, *, live_transforms=None, live_poses=None,
             apply_volumes(stage, node)
         if operation == 'hdri':apply_hdri(stage,node.get('hdri'),files)
         if operation == 'hair':apply_hair(stage,node.get('hair'))
+        if operation == 'fur':
+            if not globals().get('_SKIP_SIMULATION', False):
+                from fur_node import apply_fur
+                apply_fur(stage, node.get('fur'), dep_paths=files, node_id=str(node.get('id') or ''))
         if operation == 'cache_edit':apply_cache_edit(stage,node.get('cacheEdit'))
         if operation == 'pose':
             from pose_node import apply_pose
@@ -3180,7 +3197,7 @@ def compile_graph(graph, reload=False, *, live_transforms=None, live_poses=None,
         can_node_cache = (
             id != live_node_id
             and id not in live_hair_nodes
-            and op not in ('application', 'assetOverride', 'light', 'hdri')
+            and op not in ('application', 'assetOverride', 'light', 'hdri', 'fur')
             and not (live_poses is not None and op == 'pose')
             and not (live_grooms is not None and op == 'character')
             and not skip_sim_active
@@ -5338,7 +5355,12 @@ def apply_light_overrides(stage, overrides, spatial_scale=1.0, intensity_scale=1
 def inspect_stage_materials(request):
     from pxr import Usd, UsdShade
     graph = request['graph']
-    stage, alive, _ = compile_graph(graph, reload=bool(request.get('reload', False)))
+    prev_skip = globals().get('_SKIP_SIMULATION', False)
+    globals()['_SKIP_SIMULATION'] = True
+    try:
+        stage, alive, _ = compile_graph(graph, reload=bool(request.get('reload', False)))
+    finally:
+        globals()['_SKIP_SIMULATION'] = prev_skip
     materials = []
     for prim in stage.Traverse(Usd.TraverseInstanceProxies()):
         if prim.IsA(UsdShade.Material):
@@ -5352,7 +5374,12 @@ def inspect_stage_materials(request):
 def inspect_stage_lights(request):
     from pxr import Usd, UsdGeom, UsdLux
     graph = request['graph']
-    stage, alive, _ = compile_graph(graph, reload=bool(request.get('reload', False)))
+    prev_skip = globals().get('_SKIP_SIMULATION', False)
+    globals()['_SKIP_SIMULATION'] = True
+    try:
+        stage, alive, _ = compile_graph(graph, reload=bool(request.get('reload', False)))
+    finally:
+        globals()['_SKIP_SIMULATION'] = prev_skip
     lights = []
     for prim in stage.Traverse(Usd.TraverseInstanceProxies()):
         type_name = prim.GetTypeName()
@@ -5911,11 +5938,21 @@ def _find_head_mesh_prim(stage, wanted_path):
 
 def _triangulate_mesh_indices(mesh_prim):
     import numpy as np
-    from pxr import UsdGeom
+    from pxr import Usd, UsdGeom
 
     mesh = UsdGeom.Mesh(mesh_prim)
-    counts = mesh.GetFaceVertexCountsAttr().Get()
-    indices = mesh.GetFaceVertexIndicesAttr().Get()
+    fvc_attr = mesh.GetFaceVertexCountsAttr()
+    fvi_attr = mesh.GetFaceVertexIndicesAttr()
+    counts = fvc_attr.Get() if fvc_attr else None
+    if not counts and fvc_attr:
+        ts = fvc_attr.GetTimeSamples()
+        if ts:
+            counts = fvc_attr.Get(Usd.TimeCode(ts[0]))
+    indices = fvi_attr.Get() if fvi_attr else None
+    if not indices and fvi_attr:
+        ts = fvi_attr.GetTimeSamples()
+        if ts:
+            indices = fvi_attr.Get(Usd.TimeCode(ts[0]))
     if not counts or not indices:
         return np.zeros((0, 3), dtype=np.int32)
     counts_np = np.asarray(counts, dtype=np.int32)
@@ -7373,7 +7410,12 @@ def inspect_stage_curves(request):
     from pxr import Usd, UsdGeom
 
     graph = request['graph']
-    stage, alive, _ = compile_graph(graph, reload=bool(request.get('reload', False)))
+    prev_skip = globals().get('_SKIP_SIMULATION', False)
+    globals()['_SKIP_SIMULATION'] = True
+    try:
+        stage, alive, _ = compile_graph(graph, reload=bool(request.get('reload', False)))
+    finally:
+        globals()['_SKIP_SIMULATION'] = prev_skip
     curves = []
     meshes = []
     for prim in stage.Traverse(Usd.TraverseInstanceProxies()):
@@ -7396,6 +7438,14 @@ def inspect_stage_curves(request):
                 'name': prim.GetName(),
                 'vertexCount': int(len(pts)) if pts else 0,
                 'timeSampleCount': int(len(samples)),
+                'instanceProxy': bool(prim.IsInstanceProxy()),
+            })
+        elif any(prim.IsA(t) for t in (UsdGeom.Sphere, UsdGeom.Cube, UsdGeom.Cylinder, UsdGeom.Capsule, UsdGeom.Cone)):
+            meshes.append({
+                'path': str(prim.GetPath()),
+                'name': prim.GetName(),
+                'vertexCount': 0,
+                'timeSampleCount': 0,
                 'instanceProxy': bool(prim.IsInstanceProxy()),
             })
     return {
@@ -7424,6 +7474,177 @@ def apply_cache_edit(stage, cache_cfg):
     _apply_cache_edit(stage, cache_cfg)
 
 
+def _apply_hair_surface_binding(stage, cfg):
+    """Bind matching Hair/CreatedHair BasisCurves to a deforming surface mesh via barycentric triangle frames."""
+    import numpy as np
+    from pxr import Gf, Usd, UsdGeom, UsdSkel, Vt
+
+    surface_path = str(cfg.get('surfaceMeshPath') or '').strip()
+    if not surface_path:
+        return False
+
+    mesh_prim = stage.GetPrimAtPath(surface_path)
+    if not mesh_prim or not mesh_prim.IsValid() or not mesh_prim.IsA(UsdGeom.Mesh):
+        mesh_prim = _find_head_mesh_prim(stage, surface_path)
+    if not mesh_prim or not mesh_prim.IsValid() or not mesh_prim.IsA(UsdGeom.Mesh):
+        return False
+
+    # Collect skinning / blendshape entry if the surface mesh is under a UsdSkel.Root
+    skin_entry = None
+    skel_cache = UsdSkel.Cache()
+    for p in stage.Traverse():
+        if p.IsA(UsdSkel.Root):
+            skel_cache.Populate(UsdSkel.Root(p), Usd.TraverseInstanceProxies())
+    try:
+        binding = UsdSkel.BindingAPI(mesh_prim)
+        skel_targets = binding.GetSkeletonRel().GetTargets()
+        if skel_targets:
+            skel_prim = stage.GetPrimAtPath(skel_targets[0])
+            if skel_prim and skel_prim.IsValid() and skel_prim.IsA(UsdSkel.Skeleton):
+                sq_skin = UsdSkel.SkinningQuery(mesh_prim)
+                sq = skel_cache.GetSkelQuery(UsdSkel.Skeleton(skel_prim))
+                bs_query = None
+                try:
+                    bs_targets = binding.GetBlendShapeTargetsRel().GetTargets()
+                    if bs_targets:
+                        bs_query = UsdSkel.BlendShapeQuery(binding)
+                except Exception:
+                    bs_query = None
+                if sq_skin.IsValid() and sq and sq.IsValid():
+                    skin_entry = (sq_skin, sq, bs_query)
+    except Exception:
+        skin_entry = None
+
+    # Gather timecodes from mesh point samples, skeleton animation, or stage/sim frame range
+    sim_mode = str(cfg.get('simMode') or 'static').strip().lower()
+    tc_set = set()
+    mesh_samples = UsdGeom.Mesh(mesh_prim).GetPointsAttr().GetTimeSamples() or []
+    for s in mesh_samples:
+        tc_set.add(float(s))
+    if skin_entry is not None:
+        try:
+            anim_q = skin_entry[1].GetAnimQuery()
+            if anim_q:
+                for s in (anim_q.GetJointTransformTimeSamples() or []):
+                    tc_set.add(float(s))
+                for s in (anim_q.GetBlendShapeWeightTimeSamples() or []):
+                    tc_set.add(float(s))
+        except Exception:
+            pass
+    if sim_mode == 'animated' and bool(cfg.get('simEnabled', False)):
+        sf = int(round(float(cfg.get('startFrame', 1.0))))
+        ef = int(round(float(cfg.get('endFrame', 48.0))))
+        for f in range(sf, ef + 1):
+            tc_set.add(float(f))
+    elif not tc_set and stage.HasAuthoredTimeCodeRange():
+        sf = int(round(float(stage.GetStartTimeCode())))
+        ef = int(round(float(stage.GetEndTimeCode())))
+        if ef >= sf and (ef - sf) <= 2000:
+            for f in range(sf, ef + 1):
+                tc_set.add(float(f))
+    if not tc_set:
+        return False
+
+    timecodes = [Usd.TimeCode(t) for t in sorted(tc_set)]
+    xform_cache = UsdGeom.XformCache()
+
+    # Check if the surface mesh has Default() rest points; Alembic cloth caches often only have time samples.
+    has_default_pts = bool(UsdGeom.Mesh(mesh_prim).GetPointsAttr().Get(Usd.TimeCode.Default()))
+    bind_tc = Usd.TimeCode.Default() if has_default_pts else timecodes[0]
+
+    tris = _triangulate_mesh_indices(mesh_prim)
+    if tris.shape[0] == 0:
+        return False
+    if has_default_pts:
+        verts_rest = _evaluate_mesh_world_points(mesh_prim, Usd.TimeCode.Default(), xform_cache, skin_entry, rest_only=True)
+    else:
+        verts_rest = _evaluate_mesh_world_points(mesh_prim, bind_tc, xform_cache, skin_entry, rest_only=False)
+    if verts_rest.shape[0] == 0:
+        return False
+
+    raw_query = str(cfg.get('targetQuery') or '').strip()
+    raw_low = raw_query.lower()
+    curve_prims = []
+    for prim in stage.Traverse():
+        if prim.IsInstanceProxy() or not prim.IsA(UsdGeom.BasisCurves):
+            continue
+        p_str = str(prim.GetPath())
+        is_created = (p_str == '/Scene/CreatedHair' or p_str.endswith('/CreatedHair'))
+        if is_created:
+            if '!/scene/createdhair' in raw_low or '!createdhair' in raw_low:
+                continue
+            curve_prims.append(prim)
+        elif _hair_query_matches(raw_query, p_str):
+            curve_prims.append(prim)
+
+    if not curve_prims:
+        return False
+
+    bound_any = False
+    for curves_prim in curve_prims:
+        curves = UsdGeom.BasisCurves(curves_prim)
+        counts = curves.GetCurveVertexCountsAttr().Get()
+        pts_rest_vt = curves.GetPointsAttr().Get(Usd.TimeCode.Default())
+        if not pts_rest_vt:
+            pts_rest_vt = curves.GetPointsAttr().Get(bind_tc)
+        if not counts or not pts_rest_vt:
+            continue
+        counts_np = np.asarray(counts, dtype=np.int32)
+        total_verts = int(np.sum(counts_np))
+        pts_rest_local = np.asarray(pts_rest_vt, dtype=np.float64)
+        if pts_rest_local.shape[0] < total_verts or len(counts_np) == 0:
+            continue
+        pts_rest_local = pts_rest_local[:total_verts]
+
+        xform_cache.SetTime(bind_tc)
+        curves_world_rest = xform_cache.GetLocalToWorldTransform(curves_prim)
+        rest_mat = np.asarray(curves_world_rest, dtype=np.float64)
+        pts_world_rest = pts_rest_local @ rest_mat[:3, :3] + rest_mat[3, :3]
+
+        root_offsets = np.zeros(len(counts_np), dtype=np.int32)
+        if len(counts_np) > 1:
+            root_offsets[1:] = np.cumsum(counts_np[:-1])
+        roots_rest = pts_world_rest[root_offsets]
+
+        tri_idx, bary = _bind_roots_to_triangles(roots_rest, verts_rest, tris)
+        tris_sel = tris[tri_idx]
+
+        v0_r, v1_r, v2_r, t_r, b_r, n_r = _triangle_frames(verts_rest, tris_sel)
+        attach_rest = bary[:, 0:1] * v0_r + bary[:, 1:2] * v1_r + bary[:, 2:3] * v2_r
+
+        strand_of_vert = np.repeat(np.arange(len(counts_np), dtype=np.int32), counts_np)
+        rel_rest = pts_world_rest - attach_rest[strand_of_vert]
+        c_t = np.sum(rel_rest * t_r[strand_of_vert], axis=-1, keepdims=True)
+        c_b = np.sum(rel_rest * b_r[strand_of_vert], axis=-1, keepdims=True)
+        c_n = np.sum(rel_rest * n_r[strand_of_vert], axis=-1, keepdims=True)
+
+        pts_attr = curves.CreatePointsAttr()
+        for tc in timecodes:
+            verts_def = _evaluate_mesh_world_points(mesh_prim, tc, xform_cache, skin_entry, rest_only=False)
+            if verts_def.shape[0] != verts_rest.shape[0]:
+                continue
+            v0_d, v1_d, v2_d, t_d, b_d, n_d = _triangle_frames(verts_def, tris_sel)
+            attach_def = bary[:, 0:1] * v0_d + bary[:, 1:2] * v1_d + bary[:, 2:3] * v2_d
+            pts_world_def = (
+                attach_def[strand_of_vert]
+                + c_t * t_d[strand_of_vert]
+                + c_b * b_d[strand_of_vert]
+                + c_n * n_d[strand_of_vert]
+            )
+            xform_cache.SetTime(tc)
+            inv_curves_world = np.asarray(xform_cache.GetLocalToWorldTransform(curves_prim).GetInverse(), dtype=np.float64)
+            pts_local_def = pts_world_def @ inv_curves_world[:3, :3] + inv_curves_world[3, :3]
+            pts_attr.Set(Vt.Vec3fArray.FromNumpy(pts_local_def.astype(np.float32)), tc)
+        bound_any = True
+
+    if bound_any and timecodes:
+        if not stage.HasAuthoredTimeCodeRange() or stage.GetStartTimeCode() > timecodes[0].GetValue():
+            stage.SetStartTimeCode(timecodes[0].GetValue())
+        if not stage.HasAuthoredTimeCodeRange() or stage.GetEndTimeCode() < timecodes[-1].GetValue():
+            stage.SetEndTimeCode(timecodes[-1].GetValue())
+    return bound_any
+
+
 def apply_hair(stage, hair_cfg):
     import math
     from pxr import UsdGeom, Vt
@@ -7443,13 +7664,15 @@ def apply_hair(stage, hair_cfg):
         raise ValueError('Hair root scale must be between 0 and 10')
 
     sim_enabled = bool(cfg.get('simEnabled', False))
+    surface_mesh_path = str(cfg.get('surfaceMeshPath') or '').strip()
+    sim_mode = str(cfg.get('simMode') or 'static').strip().lower()
     width_is_identity = (
         width_mode == 'multiply'
         and abs(width - 1.0) < 1e-9
         and abs(taper) < 1e-9
         and abs(root_scale - 1.0) < 1e-9
     )
-    if width_is_identity and not sim_enabled:
+    if width_is_identity and not sim_enabled and not surface_mesh_path:
         return
 
     raw_query = str(cfg.get('targetQuery') or '').strip()
@@ -7468,7 +7691,20 @@ def apply_hair(stage, hair_cfg):
                 sys.path.insert(0, _cand)
                 break
         from hair_sim import apply_hair_simulation
-        apply_hair_simulation(stage, cfg, _hair_query_matches)
+        if surface_mesh_path and sim_mode == 'animated':
+            # Bake static groom/created hair first, bind to the deforming surface across frames,
+            # then run animated GPU physics with roots locked to the moving surface.
+            if cfg.get('groomDeltas'):
+                apply_hair_simulation(stage, {**cfg, 'simMode': 'static', 'settleSteps': 1, 'gravity': 0.0}, _hair_query_matches)
+            _apply_hair_surface_binding(stage, cfg)
+            sim_cfg = {k: v for k, v in cfg.items() if k != 'groomDeltas'}
+            apply_hair_simulation(stage, sim_cfg, _hair_query_matches)
+        else:
+            apply_hair_simulation(stage, cfg, _hair_query_matches)
+            if surface_mesh_path:
+                _apply_hair_surface_binding(stage, cfg)
+    elif surface_mesh_path:
+        _apply_hair_surface_binding(stage, cfg)
 
     if not width_is_identity:
         _apply_hair_widths(stage, raw_query, width_mode, width, taper, root_scale)

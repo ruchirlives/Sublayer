@@ -1,4 +1,6 @@
 import { FogInspector } from "./FogInspector";
+import { OutputInspector, DEFAULT_OUTPUT_SETTINGS, type OutputSettings, type RenderOutputResult } from "./OutputInspector";
+import { FramingGateOverlay, findDownstreamOutputs } from "./FramingGateOverlay";
 import type { PoseEditing } from "./PoseViewportEditor";
 import {InspectorHint} from "./InspectorHint";
 import {HdriInspector} from "./HdriInspector";
@@ -62,6 +64,9 @@ const MaterialXPanel = lazy(() => import("./MaterialXPanel").then((m) => ({ defa
 import { MaterialBindingInspector } from "./MaterialBindingInspector";
 import { LightInspector } from "./LightInspector";
 const HairInspector = lazy(() => import("./HairInspector").then((m) => ({ default: m.HairInspector })));
+const FurInspector = lazy(() => import("./FurInspector").then((m) => ({ default: m.FurInspector })));
+import type { FurPaintState } from "./FurInspector";
+import { defaultFurSettings } from "./fileRegistry";
 const CacheEditInspector = lazy(() => import("./CacheEditInspector").then((m) => ({ default: m.CacheEditInspector })));
 const PoseInspector = lazy(() => import("./PoseInspector").then((m) => ({ default: m.PoseInspector })));
 const MetahumanInspector = lazy(() => import("./MetahumanInspector").then(m => ({default:m.MetahumanInspector})));
@@ -337,7 +342,7 @@ const Card = memo(function Card({ id, data, selected }: NodeProps<StageNode>) {
       <div className="card-body">
         <strong>{data.label}</strong>
         <p>
-          {["delete", "scatter", "instancer", "transform", "group", "output", "assetOverride", "materialx", "material_bind", "light", "hdri", "fog", "postfx", "hair", "cache_edit", "pose", "character"].includes(data.operation)
+          {["delete", "scatter", "instancer", "transform", "group", "output", "assetOverride", "materialx", "material_bind", "light", "hdri", "fog", "postfx", "hair", "fur", "cache_edit", "pose", "character"].includes(data.operation)
             ? "Combined USD inputs"
             : data.operation === "blender"
               ? (data.nativeProject?.split(/[\\/]/).pop() || "No .blend linked")
@@ -454,9 +459,19 @@ function Workspace() {
   const [viewportFrame, setViewportFrame] = useState(0);
   const [poseEditing,setPoseEditing] = useState<PoseEditing|null>(null);
   const [seekFrameRequest, setSeekFrameRequest] = useState<{ frame: number; seq: number } | null>(null);
+  const [furPaint, setFurPaint] = useState<FurPaintState | null>(null);
+  const [furRefreshSeq, setFurRefreshSeq] = useState(0);
+  useEffect(() => {
+    if (furPaint && selected !== furPaint.nodeId) {
+      setFurPaint(null);
+    }
+  }, [selected, furPaint]);
   const viewportFrameRef = useRef(0);
   viewportFrameRef.current = viewportFrame;
   const viewportCameraTransformRef = useRef<{ translate: [number, number, number]; rotate: [number, number, number] } | null>(null);
+  const renderCameraRef = useRef<unknown>(null);
+  const [framingGateMode, setFramingGateMode] = useState<string>("all");
+  const [dofPickTarget, setDofPickTarget] = useState<{ nodeId: string; rowId: string } | null>(null);
   function startInspectorResize(e: React.MouseEvent) {
     e.preventDefault();
     const startX = e.clientX;
@@ -976,10 +991,10 @@ function Workspace() {
       const position=flowInstance.current?.screenToFlowPosition({x:event.clientX,y:event.clientY});
       if(!position)return;
       const id=crypto.randomUUID();
-      const label=operation === "materialx"?"MaterialX":operation === "material_bind"?"Material Bind":operation === "light"?"Light":operation === "hdri"?"HDRI":operation === "postfx"?"PostFX":operation === "hair"?"Hair":operation === "cache_edit"?"Cache Sculptor":operation === "character"?"Character":operation === "camera"?"Camera":operation === "metahuman"?"MetaHuman":operation === "blender"?"Blender":operation === "assetOverride"?"Asset Override":operation === "source"?"Source stage":operation[0].toUpperCase()+operation.slice(1);
+      const label=operation === "materialx"?"MaterialX":operation === "material_bind"?"Material Bind":operation === "light"?"Light":operation === "hdri"?"HDRI":operation === "postfx"?"PostFX":operation === "hair"?"Hair":operation === "fur"?"Fur":operation === "cache_edit"?"Cache Sculptor":operation === "character"?"Character":operation === "camera"?"Camera":operation === "metahuman"?"MetaHuman":operation === "blender"?"Blender":operation === "assetOverride"?"Asset Override":operation === "source"?"Source stage":operation[0].toUpperCase()+operation.slice(1);
       const defaultCamera = { yaw: 35, pitch: 20, zoom: 1, panX: 0, panY: 0, fov: 45, dofEnabled: false, focusDistance: 5, fStop: 5.6 };
       const initialCamera = { ...defaultCamera, ...(projectRef.current.viewport?.camera ?? {}) };
-      const added=storeProject([{...seed[0],id,position,data:{...seed[0].data,label,operation,transform:structuredClone(identityTransform),...(operation === "application" ? defaultApplicationFields() : {}),...(operation === "fog" ? { fog: structuredClone(defaultFog) } : {}),...(operation === "postfx" ? { postFx: structuredClone(defaultPostFx) } : {}),...(operation === "cache_edit" ? { cacheEdit: structuredClone(defaultCacheEditSettings) } : {}),...(operation === "character" ? { character: structuredClone(defaultCharacterSettings) } : {}),...(operation === "camera" ? { cameraViews: [{ id: crypto.randomUUID(), name: "Camera 1", camera: initialCamera }] } : {})}}],[],[]).nodes[0];
+      const added=storeProject([{...seed[0],id,position,data:{...seed[0].data,label,operation,transform:structuredClone(identityTransform),...(operation === "application" ? defaultApplicationFields() : {}),...(operation === "fog" ? { fog: structuredClone(defaultFog) } : {}),...(operation === "postfx" ? { postFx: structuredClone(defaultPostFx) } : {}),...(operation === "fur" ? { fur: structuredClone(defaultFurSettings) } : {}),...(operation === "cache_edit" ? { cacheEdit: structuredClone(defaultCacheEditSettings) } : {}),...(operation === "character" ? { character: structuredClone(defaultCharacterSettings) } : {}),...(operation === "camera" ? { cameraViews: [{ id: crypto.randomUUID(), name: "Camera 1", camera: initialCamera }] } : {})}}],[],[]).nodes[0];
       try {
         const target=targetAt(event.target);
         applyProject(insertToolbarNode(projectRef.current,added,target),"Insert node");select(id);
@@ -1104,7 +1119,7 @@ function Workspace() {
         data: {
           ...seed[0].data,
           label:
-            operation === "materialx" ? "MaterialX" : operation === "material_bind" ? "Material Bind" : operation === "light" ? "Light" : operation === "hdri" ? "HDRI" : operation === "postfx" ? "PostFX" : operation === "hair" ? "Hair" : operation === "cache_edit" ? "Cache Sculptor" : operation === "character" ? "Character" : operation === "camera" ? "Camera" : operation === "metahuman" ? "MetaHuman" : operation === "blender" ? "Blender" : operation === "source"
+            operation === "materialx" ? "MaterialX" : operation === "material_bind" ? "Material Bind" : operation === "light" ? "Light" : operation === "hdri" ? "HDRI" : operation === "postfx" ? "PostFX" : operation === "hair" ? "Hair" : operation === "fur" ? "Fur" : operation === "cache_edit" ? "Cache Sculptor" : operation === "character" ? "Character" : operation === "camera" ? "Camera" : operation === "metahuman" ? "MetaHuman" : operation === "blender" ? "Blender" : operation === "source"
               ? "Source stage"
               : operation === "transform"
                 ? "Transform"
@@ -1117,6 +1132,7 @@ function Workspace() {
           transform: structuredClone(identityTransform),
           ...(operation === "application" ? defaultApplicationFields() : {}),
           ...(operation === "fog" ? { fog: structuredClone(defaultFog) } : {}),...(operation === "postfx" ? { postFx: structuredClone(defaultPostFx) } : {}),
+          ...(operation === "fur" ? { fur: structuredClone(defaultFurSettings) } : {}),
           ...(operation === "cache_edit" ? { cacheEdit: structuredClone(defaultCacheEditSettings) } : {}),
           ...(operation === "camera"
             ? {
@@ -1611,7 +1627,7 @@ function Workspace() {
             onDragStart={e=>{setGraphModeRequest(n=>n+1);e.dataTransfer.setData("application/orchflow-node",operation);e.dataTransfer.effectAllowed="copy";}}
             onDragEnd={()=>setDropTarget(null)} onClick={()=>addNode(operation)}>
             <span className="drag-grip" aria-hidden="true" />
-            ＋ {operation === "materialx"?"MaterialX":operation === "material_bind"?"Material Bind":operation === "light"?"Light":operation === "hdri"?"HDRI":operation === "postfx"?"PostFX":operation === "hair"?"Hair":operation === "cache_edit"?"Cache Sculptor":operation === "character"?"Character":operation === "camera"?"Camera":operation === "metahuman"?"MetaHuman":operation === "blender"?"Blender":operation === "assetOverride"?"Asset Override":operation[0].toUpperCase()+operation.slice(1)}
+            ＋ {operation === "materialx"?"MaterialX":operation === "material_bind"?"Material Bind":operation === "light"?"Light":operation === "hdri"?"HDRI":operation === "postfx"?"PostFX":operation === "hair"?"Hair":operation === "fur"?"Fur":operation === "cache_edit"?"Cache Sculptor":operation === "character"?"Character":operation === "camera"?"Camera":operation === "metahuman"?"MetaHuman":operation === "blender"?"Blender":operation === "assetOverride"?"Asset Override":operation[0].toUpperCase()+operation.slice(1)}
           </button>)}
           <span className="nav-divider" aria-hidden="true" />
           <button className="nav-action nav-action-danger" disabled={busy || (!nodes.length && !dependencies.length)}
@@ -1745,7 +1761,69 @@ function Workspace() {
               onCameraTransformChange={(t) => {
                 viewportCameraTransformRef.current = t;
               }}
+              onRenderCameraChange={(c) => {
+                renderCameraRef.current = c;
+              }}
+              framingOverlay={
+                node?.data.operation === "camera" ? (
+                  <FramingGateOverlay
+                    gates={findDownstreamOutputs(projectModel.nodes, projectModel.edges, node.id)}
+                    mode={framingGateMode}
+                  />
+                ) : null
+              }
+              dofPickActive={Boolean(dofPickTarget && node?.id === dofPickTarget.nodeId && node.data.operation === "camera")}
+              onCancelDofPick={() => {
+                setDofPickTarget(null);
+                reportStatus("Cancelled focus distance pick");
+              }}
+              onPickFocusDistance={(distance) => {
+                if (!dofPickTarget) return;
+                if (distance === null || !Number.isFinite(distance) || distance <= 0) {
+                  reportStatus("No surface hit — click on a mesh to set focus distance (Esc to cancel)");
+                  return;
+                }
+                const rounded = Math.max(0.01, Math.round(distance * 100) / 100);
+                const curProject = projectRef.current;
+                const targetNode = curProject.nodes.find((n) => n.id === dofPickTarget.nodeId);
+                if (!targetNode || targetNode.data.operation !== "camera") {
+                  setDofPickTarget(null);
+                  return;
+                }
+                const baseCam: ViewportCamera = {
+                  yaw: 35, pitch: 20, zoom: 1, panX: 0, panY: 0,
+                  projection: "perspective", fov: 45, dofEnabled: false, focusDistance: 5, fStop: 5.6,
+                };
+                const existingViews = targetNode.data.cameraViews ?? (targetNode.data.camera ? [{ id: "default", name: "Camera 1", camera: { ...baseCam, ...targetNode.data.camera } }] : []);
+                let pickedCam: ViewportCamera | null = null;
+                let pickedName = "Camera";
+                const nextViews = existingViews.map((v) => {
+                  if (v.id !== dofPickTarget.rowId) return v;
+                  pickedName = v.name;
+                  pickedCam = { ...baseCam, ...v.camera, dofEnabled: true, focusDistance: rounded };
+                  return { ...v, camera: pickedCam };
+                });
+                if (pickedCam) {
+                  const nextProj = editNodeData(curProject, targetNode.id, { cameraViews: nextViews, camera: undefined });
+                  applyProject(
+                    {
+                      ...nextProj,
+                      viewport: {
+                        pinnedNodeId: nextProj.viewport?.pinnedNodeId ?? null,
+                        ...nextProj.viewport,
+                        activeCameraViewId: dofPickTarget.rowId,
+                        camera: pickedCam,
+                      },
+                    },
+                    `Pick focus distance for ${pickedName}`,
+                  );
+                  reportStatus(`Focus distance for ${pickedName} set to ${rounded} m`);
+                }
+                setDofPickTarget(null);
+              }}
               seekFrameRequest={seekFrameRequest}
+              furPaint={furPaint}
+              furRefreshSeq={furRefreshSeq}
               onCommitHairGroom={(nodeId, groomDeltas) => {
                 const targetNode = projectRef.current.nodes.find((n) => n.id === nodeId);
                 if (!targetNode || targetNode.data.operation !== "hair") return;
@@ -2134,6 +2212,7 @@ function Workspace() {
                 ["fog", "Fog"],
                 ["postfx", "PostFX"],
                 ["hair", "Hair"],
+                ["fur", "Fur"],
                 ["cache_edit", "Cache Sculptor"],
                 ["character", "Character"],
                 ["metahuman", "MetaHuman"],
@@ -2284,7 +2363,57 @@ function Workspace() {
                 )}
                 {node.data.operation === "materialx" && <button onClick={()=>setMaterialXEditorId(node.id)}>Edit MaterialX shading rules...</button>}
                 {node.data.operation === "output" && (
-                  <p className="field-label">Combined output<InspectorHint text="Combines incoming stages in memory. Select this node to preview the result; it does not write a USD file."/></p>
+                  <>
+                    <p className="field-label">Combined output<InspectorHint text="Combines incoming stages in memory. Configure image or sequence rendering below."/></p>
+                    <OutputInspector
+                      settings={(node.data as { outputSettings?: OutputSettings }).outputSettings ?? DEFAULT_OUTPUT_SETTINGS}
+                      activeRenderer={projectRef.current.viewport?.renderer ?? "HdStormRendererPlugin"}
+                      cameraNodes={projectRef.current.nodes
+                        .filter((n) => n.data.operation === "camera")
+                        .flatMap((n) => {
+                          const views = n.data.cameraViews ?? (n.data.camera ? [{ id: "default", name: "Camera 1", camera: n.data.camera }] : []);
+                          if (views.length === 0) return [{ id: n.id, label: n.data.label || n.id }];
+                          return views.map((v) => ({
+                            id: `${n.id}::${v.id}`,
+                            label: views.length === 1 ? (n.data.label || v.name) : `${n.data.label || "Camera"} — ${v.name}`,
+                          }));
+                        })}
+                      onChange={(outputSettings) => update({ outputSettings } as Partial<typeof node.data>)}
+                      onRender={async (overrideSettings) => {
+                        const s = overrideSettings ?? ((node.data as { outputSettings?: OutputSettings }).outputSettings ?? DEFAULT_OUTPUT_SETTINGS);
+                        const activeRenderer = projectRef.current.viewport?.renderer ?? "HdStormRendererPlugin";
+                        const targetRenderer = !s.renderer || s.renderer === "active" ? activeRenderer : s.renderer;
+                        const liveCam = (renderCameraRef.current && typeof renderCameraRef.current === "object")
+                          ? (renderCameraRef.current as Record<string, unknown>)
+                          : (projectRef.current.viewport?.camera ? { ...projectRef.current.viewport.camera } : null);
+                        let cameraArg: Record<string, unknown> | null = liveCam;
+                        if (s.cameraNodeId) {
+                          const [camNodeId, viewId] = s.cameraNodeId.split("::");
+                          const camNode = projectRef.current.nodes.find((n) => n.id === camNodeId);
+                          if (camNode) {
+                            const views = camNode.data.cameraViews ?? (camNode.data.camera ? [{ id: "default", name: "Camera 1", camera: camNode.data.camera }] : []);
+                            const chosen = (viewId ? views.find((v) => v.id === viewId) : views[0]) ?? views[0];
+                            if (chosen?.camera) {
+                              cameraArg = {
+                                ...(liveCam ?? {}),
+                                ...chosen.camera,
+                              };
+                            }
+                          }
+                        }
+                        const res = await invoke<RenderOutputResult>("render_output", {
+                          project: projectRef.current,
+                          nodeId: node.id,
+                          renderer: targetRenderer,
+                          camera: cameraArg,
+                          frame: viewportFrame,
+                          outputSettings: s,
+                        });
+                        setStatus(`Rendered ${res.filesWritten.length} ${res.format.toUpperCase()} file(s) (${res.framesCreated.length} created, ${res.framesUpdated.length} updated)`);
+                        return res;
+                      }}
+                    />
+                  </>
                 )}
                 {["source", "application"].includes(node.data.operation) && (
                   <>
@@ -2636,8 +2765,40 @@ function Workspace() {
                       style={cellInputStyle}
                     />
                   );
+                  const downstreamGates = findDownstreamOutputs(projectModel.nodes, projectModel.edges, node.id);
                   return (
                     <div className="field" style={{ display: "grid", gap: 8 }}>
+                      <label style={{ display: "grid", gap: 4 }}>
+                        <span className="field-label">Framing Gate</span>
+                        {downstreamGates.length > 0 ? (
+                          <select
+                            value={
+                              framingGateMode === "off"
+                                ? "off"
+                                : downstreamGates.some((g) => g.id === framingGateMode)
+                                  ? framingGateMode
+                                  : downstreamGates.length > 1
+                                    ? "all"
+                                    : downstreamGates[0].id
+                            }
+                            onChange={(e) => setFramingGateMode(e.target.value)}
+                          >
+                            {downstreamGates.length > 1 && (
+                              <option value="all">All downstream ({downstreamGates.length})</option>
+                            )}
+                            {downstreamGates.map((g) => (
+                              <option key={g.id} value={g.id}>
+                                {g.label} ({g.width}×{g.height})
+                              </option>
+                            ))}
+                            <option value="off">Off</option>
+                          </select>
+                        ) : (
+                          <span className="hint" style={{ margin: 0 }}>
+                            Connect a downstream Output node to preview its resolution gate.
+                          </span>
+                        )}
+                      </label>
                       <div style={{ display: "flex", gap: 6, alignItems: "center", justifyContent: "space-between", flexWrap: "wrap" }}>
                         <button
                           type="button"
@@ -2686,8 +2847,35 @@ function Workspace() {
                                 const cam = { ...defaultCam, ...row.camera };
                                 const isOrthoCam = cam.projection === "orthographic";
                                 const isActive = row.id === activeViewId;
+                                const activateRow = () => {
+                                  applyProject(
+                                    {
+                                      ...projectRef.current,
+                                      viewport: {
+                                        pinnedNodeId: projectRef.current.viewport?.pinnedNodeId ?? null,
+                                        ...projectRef.current.viewport,
+                                        activeCameraViewId: row.id,
+                                        camera: cam,
+                                      },
+                                    },
+                                    `Apply ${row.name} to viewport`,
+                                  );
+                                  reportStatus(`Applied ${row.name} to viewport`);
+                                };
                                 return (
-                                  <tr key={row.id} style={isActive ? { background: "rgba(90, 170, 255, 0.1)" } : undefined}>
+                                  <tr
+                                    key={row.id}
+                                    title={isActive ? "Active viewport camera (double-click to reapply)" : "Double-click to make this camera active"}
+                                    onDoubleClick={(e) => {
+                                      const target = e.target as HTMLElement | null;
+                                      if (target?.closest("button, select, input[type='checkbox']")) return;
+                                      activateRow();
+                                    }}
+                                    style={{
+                                      cursor: isActive ? undefined : "pointer",
+                                      ...(isActive ? { background: "rgba(90, 170, 255, 0.1)" } : {}),
+                                    }}
+                                  >
                                     <td style={{ padding: "4px 6px", borderBottom: "1px solid rgba(255,255,255,0.06)" }}>
                                       <input
                                         type="text"
@@ -2724,7 +2912,45 @@ function Workspace() {
                                       />
                                     </td>
                                     <td style={{ padding: "4px 6px", borderBottom: "1px solid rgba(255,255,255,0.06)", opacity: isOrthoCam ? 0.45 : 1 }}>
-                                      {numCell(cam.focusDistance ?? 5, 0.1, (focusDistance) => patchRow(row.id, { focusDistance }), 0.01)}
+                                      <div style={{ display: "inline-flex", alignItems: "center", gap: 3 }}>
+                                        {numCell(cam.focusDistance ?? 5, 0.1, (focusDistance) => patchRow(row.id, { focusDistance }), 0.01)}
+                                        <button
+                                          type="button"
+                                          disabled={isOrthoCam}
+                                          title={
+                                            dofPickTarget?.nodeId === node.id && dofPickTarget.rowId === row.id
+                                              ? "Cancel focus distance pick (Esc)"
+                                              : "Pick focus distance from viewport surface"
+                                          }
+                                          onClick={() => {
+                                            if (dofPickTarget?.nodeId === node.id && dofPickTarget.rowId === row.id) {
+                                              setDofPickTarget(null);
+                                              return;
+                                            }
+                                            if (!isActive) activateRow();
+                                            setDofPickTarget({ nodeId: node.id, rowId: row.id });
+                                            reportStatus(`Click a surface in the viewport to set focus distance for ${row.name} (Esc to cancel)`);
+                                          }}
+                                          style={{
+                                            padding: "1px 5px",
+                                            fontSize: 11,
+                                            lineHeight: "16px",
+                                            borderRadius: 4,
+                                            border:
+                                              dofPickTarget?.nodeId === node.id && dofPickTarget.rowId === row.id
+                                                ? "1px solid #60a5fa"
+                                                : "1px solid rgba(255,255,255,0.16)",
+                                            background:
+                                              dofPickTarget?.nodeId === node.id && dofPickTarget.rowId === row.id
+                                                ? "rgba(59, 130, 246, 0.3)"
+                                                : "rgba(255,255,255,0.06)",
+                                            color: "inherit",
+                                            cursor: isOrthoCam ? "default" : "pointer",
+                                          }}
+                                        >
+                                          ◎
+                                        </button>
+                                      </div>
                                     </td>
                                     <td style={{ padding: "4px 6px", borderBottom: "1px solid rgba(255,255,255,0.06)", opacity: isOrthoCam ? 0.45 : 1 }}>
                                       {numCell(cam.fStop ?? 5.6, 0.1, (fStop) => patchRow(row.id, { fStop }), 0.1)}
@@ -2750,21 +2976,7 @@ function Workspace() {
                                           type="button"
                                           title={isActive ? "Active viewport camera (edits apply live)" : "Apply this camera view to the viewport"}
                                           disabled={isActive}
-                                          onClick={() => {
-                                            applyProject(
-                                              {
-                                                ...projectRef.current,
-                                                viewport: {
-                                                  pinnedNodeId: projectRef.current.viewport?.pinnedNodeId ?? null,
-                                                  ...projectRef.current.viewport,
-                                                  activeCameraViewId: row.id,
-                                                  camera: cam,
-                                                },
-                                              },
-                                              `Apply ${row.name} to viewport`,
-                                            );
-                                            reportStatus(`Applied ${row.name} to viewport`);
-                                          }}
+                                          onClick={activateRow}
                                         >
                                           {isActive ? "Active" : "Apply"}
                                         </button>
@@ -2820,6 +3032,34 @@ function Workspace() {
                       value={node.data.hair}
                       graph={edges.some((e) => e.target === node.id) ? graphPreview(projectModel, node.id) : undefined}
                       onChange={(hair) => update({ hair })}
+                    />
+                  </Suspense>
+                )}
+
+                {node.data.operation === "fur" && (
+                  <Suspense fallback={<p className="hint">Loading fur inspector...</p>}>
+                    <FurInspector
+                      nodeId={node.id}
+                      value={node.data.fur}
+                      graph={edges.some((e) => e.target === node.id) ? graphPreview(projectModel, node.id) : undefined}
+                      dependencies={dependencies}
+                      activePaint={furPaint}
+                      onSetActivePaint={setFurPaint}
+                      onRegisterTexturePath={(filePath) => {
+                        const existing = projectRef.current.dependencies.find(
+                          (d) => d.path.toLowerCase() === filePath.toLowerCase(),
+                        );
+                        if (existing) return existing.id;
+                        const depId = crypto.randomUUID();
+                        const nextDeps = [
+                          ...projectRef.current.dependencies,
+                          { id: depId, path: filePath, kind: "asset" as const },
+                        ];
+                        applyProject({ ...projectRef.current, dependencies: nextDeps }, "Link fur mask texture");
+                        return depId;
+                      }}
+                      onChange={(fur) => update({ fur })}
+                      onRefreshViewport={() => setFurRefreshSeq((n) => n + 1)}
                     />
                   </Suspense>
                 )}

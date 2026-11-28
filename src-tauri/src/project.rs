@@ -369,6 +369,112 @@ pub struct InstancerInstance {
     #[serde(default)]
     pub transform: Transform,
 }
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct OutputSettings {
+    #[serde(default = "default_output_name")]
+    pub name: String,
+    #[serde(default)]
+    pub directory: String,
+    #[serde(default = "default_output_format")]
+    pub format: String,
+    #[serde(default = "default_output_mode")]
+    pub mode: String,
+    #[serde(default = "default_frame_start")]
+    pub frame_start: i32,
+    #[serde(default = "default_frame_end")]
+    pub frame_end: i32,
+    #[serde(default = "default_frame_step")]
+    pub frame_step: i32,
+    #[serde(default = "default_frame_padding")]
+    pub frame_padding: i32,
+    #[serde(default = "default_output_width")]
+    pub width: i32,
+    #[serde(default = "default_output_height")]
+    pub height: i32,
+    #[serde(default = "default_jpg_quality")]
+    pub jpg_quality: i32,
+    #[serde(default = "default_exr_passes")]
+    pub exr_passes: Vec<String>,
+    #[serde(default = "default_true")]
+    pub upsert_sequence: bool,
+    #[serde(default = "default_output_renderer")]
+    pub renderer: String,
+    #[serde(default = "default_output_rtx_mode")]
+    pub rtx_mode: String,
+    #[serde(default = "default_output_samples")]
+    pub samples: i32,
+    #[serde(default)]
+    pub camera_node_id: String,
+}
+
+fn default_output_name() -> String {
+    "render".into()
+}
+fn default_output_format() -> String {
+    "png".into()
+}
+fn default_output_mode() -> String {
+    "single".into()
+}
+fn default_frame_start() -> i32 {
+    1
+}
+fn default_frame_end() -> i32 {
+    100
+}
+fn default_frame_step() -> i32 {
+    1
+}
+fn default_frame_padding() -> i32 {
+    4
+}
+fn default_output_width() -> i32 {
+    1920
+}
+fn default_output_height() -> i32 {
+    1080
+}
+fn default_jpg_quality() -> i32 {
+    92
+}
+fn default_exr_passes() -> Vec<String> {
+    vec!["color".into()]
+}
+fn default_output_renderer() -> String {
+    "active".into()
+}
+fn default_output_rtx_mode() -> String {
+    "pathTracing".into()
+}
+fn default_output_samples() -> i32 {
+    64
+}
+
+impl Default for OutputSettings {
+    fn default() -> Self {
+        Self {
+            name: default_output_name(),
+            directory: String::new(),
+            format: default_output_format(),
+            mode: default_output_mode(),
+            frame_start: default_frame_start(),
+            frame_end: default_frame_end(),
+            frame_step: default_frame_step(),
+            frame_padding: default_frame_padding(),
+            width: default_output_width(),
+            height: default_output_height(),
+            jpg_quality: default_jpg_quality(),
+            exr_passes: default_exr_passes(),
+            upsert_sequence: true,
+            renderer: default_output_renderer(),
+            rtx_mode: default_output_rtx_mode(),
+            samples: default_output_samples(),
+            camera_node_id: String::new(),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct InstancerSettings {
@@ -386,6 +492,8 @@ fn default_instancer_movement() -> String {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NodeData {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_settings: Option<OutputSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instancer: Option<InstancerSettings>,
     #[serde(default = "default_true")]
@@ -481,6 +589,8 @@ pub struct NodeData {
     pub fog: Option<FogSettings>,
     #[serde(default)]
     pub hair: Option<HairSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fur: Option<FurSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_edit: Option<CacheEditSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -831,8 +941,140 @@ pub struct HairSettings {
     pub friction: f64,
     #[serde(default = "default_hair_sim_scale")]
     pub sim_scale: f64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub surface_mesh_path: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub groom_deltas: BTreeMap<String, HairGroomDelta>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FurGroomEntry {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_fur_mode")]
+    pub mode: String,
+    #[serde(default)]
+    pub groom_query: String,
+    #[serde(default)]
+    pub surface_mesh_path: String,
+    #[serde(default)]
+    pub output_prim_path: String,
+    #[serde(default = "default_fur_density")]
+    pub density: u32,
+    #[serde(default = "default_fur_length")]
+    pub length: f64,
+    #[serde(default = "default_fur_length_jitter")]
+    pub length_jitter: f64,
+    #[serde(default = "default_fur_segments")]
+    pub segments: u32,
+    #[serde(default = "default_fur_width")]
+    pub width: f64,
+    #[serde(default = "default_fur_taper")]
+    pub taper: f64,
+    #[serde(default = "default_hair_width")]
+    pub root_scale: f64,
+    #[serde(default = "default_fur_clump_strength")]
+    pub clump_strength: f64,
+    #[serde(default = "default_fur_clump_count")]
+    pub clump_count: u32,
+    #[serde(default = "default_fur_frizz")]
+    pub frizz: f64,
+    #[serde(default = "default_fur_frizz_freq")]
+    pub frizz_freq: f64,
+    #[serde(default = "default_fur_bend")]
+    pub bend: f64,
+    #[serde(default = "default_fur_seed")]
+    pub seed: u32,
+    #[serde(default)]
+    pub guide_query: String,
+    #[serde(default)]
+    pub hide_guides: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FurTextureAssignment {
+    pub id: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub groom_id: String,
+    #[serde(default = "default_fur_param")]
+    pub parameter: String,
+    #[serde(default)]
+    pub texture_dependency_id: String,
+    #[serde(default = "default_fur_channel")]
+    pub channel: String,
+    #[serde(default)]
+    pub invert: bool,
+    #[serde(default = "default_hair_width")]
+    pub strength: f64,
+    #[serde(default = "default_fur_mask_res")]
+    pub resolution: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct FurSettings {
+    #[serde(default)]
+    pub grooms: Vec<FurGroomEntry>,
+    #[serde(default)]
+    pub texture_assignments: Vec<FurTextureAssignment>,
+    #[serde(default)]
+    pub hide_fur_while_painting: bool,
+}
+
+fn default_fur_mode() -> String {
+    "generate".into()
+}
+fn default_fur_density() -> u32 {
+    2000
+}
+fn default_fur_length() -> f64 {
+    0.03
+}
+fn default_fur_length_jitter() -> f64 {
+    0.2
+}
+fn default_fur_segments() -> u32 {
+    6
+}
+fn default_fur_width() -> f64 {
+    0.0008
+}
+fn default_fur_taper() -> f64 {
+    0.75
+}
+fn default_fur_clump_strength() -> f64 {
+    0.35
+}
+fn default_fur_clump_count() -> u32 {
+    64
+}
+fn default_fur_frizz() -> f64 {
+    0.1
+}
+fn default_fur_frizz_freq() -> f64 {
+    2.5
+}
+fn default_fur_bend() -> f64 {
+    0.25
+}
+fn default_fur_seed() -> u32 {
+    1
+}
+fn default_fur_param() -> String {
+    "density".into()
+}
+fn default_fur_channel() -> String {
+    "luma".into()
+}
+fn default_fur_mask_res() -> u32 {
+    1024
 }
 fn default_hair_sim_scale() -> f64 {
     1.0
@@ -1878,6 +2120,7 @@ impl Project {
                     "postfx",
                     "fog",
                     "hair",
+                    "fur",
                     "cache_edit",
                     "camera",
                     "delete",

@@ -990,6 +990,71 @@ class HairSimTests(unittest.TestCase):
                 self.assertGreaterEqual(min_r, radius - 0.002, f"{tool} penetrated sphere: min_r={min_r}")
                 self.assertLess(float(np.max(np.linalg.norm(pts_np[::12] - roots_before, axis=1))), 1e-5, f"{tool} detached roots")
 
+    def test_hair_node_surface_binding_follows_deforming_mesh(self):
+        """Hair node surfaceMeshPath binds roots via barycentric frames to follow deforming cloth/character meshes."""
+        import numpy as np
+        from pxr import Gf, Usd, UsdGeom, Vt
+        import hair_sim
+        from usd_graph import apply_hair
+
+        self.addCleanup(hair_sim.reset_hair_sessions)
+
+        def _make_deforming_cloth_and_hair():
+            stage = Usd.Stage.CreateInMemory()
+            UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.y)
+            UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+            UsdGeom.Xform.Define(stage, "/Scene")
+
+            # Time-sampled deforming quad mesh (simulating an Alembic cloth cache with frames 1..5 only)
+            cloth = UsdGeom.Mesh.Define(stage, "/Scene/Cloth")
+            cloth.CreateFaceVertexCountsAttr().Set(Vt.IntArray([4]))
+            cloth.CreateFaceVertexIndicesAttr().Set(Vt.IntArray([0, 1, 2, 3]))
+            pts_attr = cloth.CreatePointsAttr()
+            for f in range(1, 6):
+                dx = float(f - 1) * 0.25
+                dy = float(f - 1) * 0.10
+                pts_attr.Set(Vt.Vec3fArray([
+                    Gf.Vec3f(-0.5 + dx, 0.0 + dy, -0.5),
+                    Gf.Vec3f(0.5 + dx, 0.0 + dy, -0.5),
+                    Gf.Vec3f(0.5 + dx, 0.0 + dy, 0.5),
+                    Gf.Vec3f(-0.5 + dx, 0.0 + dy, 0.5),
+                ]), Usd.TimeCode(float(f)))
+
+            # 2 vertical strands rooted at (0, 0, 0) and (0.2, 0, 0.1) on the frame-1 cloth
+            curves = UsdGeom.BasisCurves.Define(stage, "/Scene/Fur")
+            curves.CreateTypeAttr().Set(UsdGeom.Tokens.linear)
+            curves.CreateCurveVertexCountsAttr().Set(Vt.IntArray([4, 4]))
+            pts = [
+                Gf.Vec3f(0.0, 0.0, 0.0), Gf.Vec3f(0.0, 0.05, 0.0), Gf.Vec3f(0.0, 0.10, 0.0), Gf.Vec3f(0.0, 0.15, 0.0),
+                Gf.Vec3f(0.2, 0.0, 0.1), Gf.Vec3f(0.2, 0.05, 0.1), Gf.Vec3f(0.2, 0.10, 0.1), Gf.Vec3f(0.2, 0.15, 0.1),
+            ]
+            curves.CreatePointsAttr().Set(Vt.Vec3fArray(pts))
+            return stage, curves
+
+        # 1. Pure surface binding (simEnabled=False)
+        stage, curves = _make_deforming_cloth_and_hair()
+        apply_hair(stage, {"simEnabled": False, "surfaceMeshPath": "/Scene/Cloth"})
+        p5 = np.asarray(curves.GetPointsAttr().Get(Usd.TimeCode(5.0)), dtype=np.float32)
+        # Frame 5 shifts cloth by (+1.0, +0.4, 0.0)
+        self.assertTrue(np.allclose(p5[0], [1.0, 0.4, 0.0], atol=1e-4), f"root 0 did not follow cloth: {p5[0]}")
+        self.assertTrue(np.allclose(p5[4], [1.2, 0.4, 0.1], atol=1e-4), f"root 1 did not follow cloth: {p5[4]}")
+        self.assertTrue(np.allclose(p5[3], [1.0, 0.55, 0.0], atol=1e-4), f"tip 0 did not follow cloth: {p5[3]}")
+
+        # 2. Animated GPU physics + surface binding (roots stay locked to moving cloth while tips simulate)
+        hair_sim.reset_hair_sessions()
+        stage2, curves2 = _make_deforming_cloth_and_hair()
+        apply_hair(stage2, {
+            "simEnabled": True,
+            "simMode": "animated",
+            "startFrame": 1,
+            "endFrame": 5,
+            "gravity": 9.81,
+            "surfaceMeshPath": "/Scene/Cloth",
+        })
+        p5_sim = np.asarray(curves2.GetPointsAttr().Get(Usd.TimeCode(5.0)), dtype=np.float32)
+        self.assertTrue(np.allclose(p5_sim[0], [1.0, 0.4, 0.0], atol=1e-4), f"sim root 0 detached: {p5_sim[0]}")
+        self.assertTrue(np.allclose(p5_sim[4], [1.2, 0.4, 0.1], atol=1e-4), f"sim root 1 detached: {p5_sim[4]}")
+
 
 if __name__ == "__main__":
     unittest.main()

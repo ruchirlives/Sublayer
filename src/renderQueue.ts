@@ -63,6 +63,16 @@ export class LatestRenderQueue<Request, Frame> {
     if (!this.disposed) this.options.busy(false);
   }
 
+  abortAll() {
+    this.epoch++;
+    this.context = undefined;
+    this.pending = null;
+    this.required = [];
+    if (this.scheduled !== null) this.options.cancel(this.scheduled);
+    this.scheduled = null;
+    if (!this.disposed) this.options.busy(false);
+  }
+
   dispose() {
     this.disposed = true;
     this.required = [];

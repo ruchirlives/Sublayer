@@ -416,6 +416,13 @@ pub fn evaluation_graph(
                 }
             }
         }
+        if let Some(fur) = &n.data.fur {
+            for ta in &fur.texture_assignments {
+                if ta.enabled && !ta.texture_dependency_id.is_empty() {
+                    used.insert(&ta.texture_dependency_id);
+                }
+            }
+        }
         if !(n.id==node_id && application_input) {if let Some(live)=&n.data.live_adjustment {used.insert(&live.edited_dependency_id);used.insert(&live.baseline_dependency_id);used.insert(&live.handoff_dependency_id);}}
         if let Some(id) = &n.data.metahuman_body_dependency_id { used.insert(id); }
         let mut value=serde_json::json!({"id":n.id,"operation":operation,"inputDependencyId":n.data.input_dependency_id,"publishedDependencyId":published,"nativeProjectDependencyId":if n.id == node_id && application_input { None } else { n.data.native_project_dependency_id.as_ref() },"instanced":n.data.instanced.unwrap_or(false),"axis":n.data.axis,"frontAxis":n.data.front_axis,"scale":n.data.scale,"transform":n.data.transform,"assetOverrides":n.data.asset_overrides,"publication":if n.id == node_id && application_input {None} else {n.data.publication.as_ref().map(|p|serde_json::json!({"sourceRevisions":p.source_revisions}))}});
@@ -452,6 +459,7 @@ if n.data.operation=="camera"{if let Some(cam)=&n.data.camera{value["camera"]=se
         if n.data.operation=="fog" {if let Some(fog)=&n.data.fog {value["fog"]=serde_json::to_value(fog).unwrap();}}
         if n.data.operation=="postfx"{if let Some(post_fx)=&n.data.post_fx {value["postFx"]=serde_json::to_value(post_fx).unwrap();}}
         if n.data.operation=="hair"{if let Some(hair)=&n.data.hair {value["hair"]=serde_json::to_value(hair).unwrap();}}
+        if n.data.operation=="fur"{if let Some(fur)=&n.data.fur {value["fur"]=serde_json::to_value(fur).unwrap();}}
         if n.data.operation=="cache_edit"{if let Some(ce)=&n.data.cache_edit {value["cacheEdit"]=serde_json::to_value(ce).unwrap();}}
         if n.data.operation=="pose" { value["pose"]=serde_json::to_value(&n.data.pose).unwrap(); }
         if n.data.operation=="character"{if let Some(ch)=&n.data.character {value["character"]=serde_json::to_value(ch).unwrap();}}

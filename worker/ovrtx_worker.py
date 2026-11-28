@@ -786,9 +786,12 @@ class OvrtxViewport:
         self._last_camera_transform = usd_graph.decompose_camera_transform(
             matrix, self.current_usd_stage, Usd.TimeCode(float(request.get("frame", 0)))
         )
-        persp_h_aperture = 36.0 * aspect
-        persp_v_aperture = 36.0
-        focal_length = 36.0 / (2 * math.tan(half_fov))
+        # USD UsdGeomCamera apertures and focalLength are in tenths of a scene unit.
+        # Viewport stages are normalized to meters (1.0 m/unit), so 1 mm = 0.01 tenths of a meter.
+        # Standard 35mm full-frame sensor height = 24 mm -> 0.24 in USD aperture units.
+        persp_v_aperture = 0.24
+        persp_h_aperture = persp_v_aperture * aspect
+        focal_length = persp_v_aperture / (2 * math.tan(half_fov))
         ortho_h_aperture = 20.0 * ortho_half_width
         ortho_v_aperture = 20.0 * ortho_half_height
         horizontal_aperture = ortho_h_aperture if is_ortho else persp_h_aperture
@@ -838,7 +841,7 @@ class OvrtxViewport:
         product_prim = stage.GetPrimAtPath("/Render/RenderProduct_Viewport")
         if product_prim and product_prim.IsValid():
             product_prim.CreateAttribute("omni:rtx:post:dof:enabled", Sdf.ValueTypeNames.Bool, custom=False).Set(cam_params["dof_enabled"])
-            product_prim.CreateAttribute("omni:rtx:post:dof:overrideEnabled", Sdf.ValueTypeNames.Bool, custom=False).Set(cam_params["dof_enabled"])
+            product_prim.CreateAttribute("omni:rtx:post:dof:overrideEnabled", Sdf.ValueTypeNames.Bool, custom=False).Set(False)
         ortho_product = stage.GetPrimAtPath("/Render/RenderProduct_ViewportOrtho")
         if ortho_product and ortho_product.IsValid():
             ortho_product.CreateAttribute("omni:rtx:post:dof:enabled", Sdf.ValueTypeNames.Bool, custom=False).Set(False)
@@ -2068,6 +2071,127 @@ class OvrtxViewport:
         self.render_graphs[key] = graph
         self.render_graph_hashes[key] = hashlib.sha256(json.dumps(graph, sort_keys=True).encode()).hexdigest()
 
+    def render_output(self, request):
+        import io
+        import os
+        import tempfile
+        from pathlib import Path
+        import numpy as np
+        from PIL import Image
+        from output_writer import compute_sequence_upsert_plan, write_exr
+
+        settings = request.get("outputSettings") or {}
+        name = str(settings.get("name") or "render").strip() or "render"
+        directory = str(settings.get("directory") or "").strip()
+        if not directory:
+            raise ValueError("Output directory cannot be empty")
+        fmt = str(settings.get("format") or "png").lower()
+        if fmt not in ("png", "jpg", "exr"):
+            raise ValueError(f"Unsupported output format: {fmt}")
+        mode = str(settings.get("mode") or "single").lower()
+        if mode not in ("single", "sequence"):
+            raise ValueError(f"Unsupported output mode: {mode}")
+        width = int(settings.get("width") or request.get("width") or 1920)
+        height = int(settings.get("height") or request.get("height") or 1080)
+        jpg_quality = max(1, min(100, int(settings.get("jpgQuality") or 92)))
+        exr_passes = list(settings.get("exrPasses") or ["color"])
+        upsert_sequence = bool(settings.get("upsertSequence", True))
+
+        out_dir = Path(directory)
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        if mode == "single":
+            fnum = float(request.get("frame") or 1.0)
+            target_path = str(out_dir / f"{name}.{fmt}")
+            is_update = os.path.exists(target_path)
+            tasks = [(fnum, target_path, is_update)]
+            frames_preserved = []
+        else:
+            frame_start = int(settings.get("frameStart") if settings.get("frameStart") is not None else 1)
+            frame_end = int(settings.get("frameEnd") if settings.get("frameEnd") is not None else 100)
+            frame_step = max(1, int(settings.get("frameStep") or 1))
+            padding = max(1, min(8, int(settings.get("framePadding") or 4)))
+            tasks, frames_preserved = compute_sequence_upsert_plan(
+                out_dir, name, fmt, frame_start, frame_end, frame_step, padding, upsert_sequence
+            )
+
+        files_written = []
+        frames_created = []
+        frames_updated = []
+
+        for fnum, target_path, is_update in tasks:
+            frame_req = dict(request)
+            if isinstance(request.get("camera"), dict):
+                for ck, cv in request["camera"].items():
+                    if ck not in frame_req:
+                        frame_req[ck] = cv
+            frame_req["operation"] = "render"
+            frame_req["frame"] = float(fnum)
+            frame_req["width"] = width
+            frame_req["height"] = height
+            frame_req["interactive"] = False
+            frame_req["pick"] = None
+            frame_req["binaryFrame"] = True
+            samples = max(1, int(settings.get("samples") or request.get("samples") or 64))
+            frame_req["samples"] = samples
+            frame_req["spp"] = samples
+            rtx_mode = str(settings.get("rtxMode") or "pathTracing")
+            frame_req["renderMode"] = rtx_mode
+            result = self.render(frame_req)
+            if isinstance(result, dict) and result.get("_binary_bytes"):
+                raw = bytes(result["_binary_bytes"])
+                if result.get("encoding") == "rgba":
+                    w_out = int(result.get("width") or width)
+                    h_out = int(result.get("height") or height)
+                    img = Image.frombytes("RGBA", (w_out, h_out), raw)
+                else:
+                    img = Image.open(io.BytesIO(raw))
+            elif isinstance(result, dict) and isinstance(result.get("image"), str) and "," in result["image"]:
+                import base64
+                img = Image.open(io.BytesIO(base64.b64decode(result["image"].split(",", 1)[1])))
+            else:
+                raise RuntimeError("Omniverse RTX did not return image bytes")
+            target = Path(target_path)
+            if fmt in ("png", "jpg"):
+                fd, tmp_path = tempfile.mkstemp(prefix=f".{target.stem}_", suffix=f".{fmt}", dir=str(target.parent))
+                os.close(fd)
+                try:
+                    if fmt == "jpg":
+                        img.convert("RGB").save(tmp_path, format="JPEG", quality=jpg_quality)
+                    else:
+                        img.save(tmp_path, format="PNG")
+                    os.replace(tmp_path, target)
+                except Exception:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+                    raise
+            else:
+                rgba = np.asarray(img.convert("RGBA"), dtype=np.float32) / 255.0
+                channels = {
+                    "R": rgba[:, :, 0],
+                    "G": rgba[:, :, 1],
+                    "B": rgba[:, :, 2],
+                    "A": rgba[:, :, 3],
+                }
+                write_exr(target_path, img.width, img.height, channels)
+
+            files_written.append(target_path)
+            if is_update:
+                frames_updated.append(fnum)
+            else:
+                frames_created.append(fnum)
+
+        return {
+            "filesWritten": files_written,
+            "framesCreated": frames_created,
+            "framesUpdated": frames_updated,
+            "framesPreserved": frames_preserved,
+            "format": fmt,
+            "passes": exr_passes if fmt == "exr" else ["color"],
+        }
+
     def render(self, request):
         self._ensure_initialized()
         t_total_start = time.time()
@@ -2658,7 +2782,7 @@ class OvrtxViewport:
                 product_prim = product.GetPrim()
                 product_prim.CreateAttribute("omni:rtx:rendermode", Sdf.ValueTypeNames.Token, custom=False).Set(_RENDER_MODES[render_mode])
                 product_prim.CreateAttribute("omni:rtx:post:dof:enabled", Sdf.ValueTypeNames.Bool, custom=False).Set(prod_dof)
-                product_prim.CreateAttribute("omni:rtx:post:dof:overrideEnabled", Sdf.ValueTypeNames.Bool, custom=False).Set(prod_dof)
+                product_prim.CreateAttribute("omni:rtx:post:dof:overrideEnabled", Sdf.ValueTypeNames.Bool, custom=False).Set(False)
                 if render_mode == "realtime":
                     product_prim.CreateAttribute("omni:rtx:post:aa:op", Sdf.ValueTypeNames.Token, custom=False).Set("dlss")
                     product_prim.CreateAttribute("omni:rtx:post:dlss:execMode", Sdf.ValueTypeNames.Token, custom=False).Set("quality")
@@ -2750,7 +2874,7 @@ class OvrtxViewport:
                 and dict(_POSTFX_DEFAULTS, **(prev_postfx_cfg or {})).get("tonemapColorMode") == dict(_POSTFX_DEFAULTS, **(postfx_cfg or {})).get("tonemapColorMode")
                 and dict(_POSTFX_DEFAULTS, **(prev_postfx_cfg or {})).get("autoExposureHistogramFilter") == dict(_POSTFX_DEFAULTS, **(postfx_cfg or {})).get("autoExposureHistogramFilter")
             )
-            if (not self.live_groom_modified and self.base_layer is not None and self.last_suffix == scene_suffix and previous_path
+            if (not size_changed and not self.live_groom_modified and self.base_layer is not None and self.last_suffix == scene_suffix and previous_path
                     and self.current_usd_stage is not None and not request.get("reload") and postfx_tokens_same):
                 phase("diffing material changes")
                 delta = ovrtx_material_delta.plan(self.base_layer, flat)
@@ -2826,7 +2950,26 @@ class OvrtxViewport:
                 old_overlay_path = self.overlay_path
                 old_temp_path = self.temp_usd_path
                 self._flush_stage_pool()
-                if self.stage is not None and (
+                if size_changed and self.last_width and self.renderer is not None:
+                    if self.stage is not None:
+                        try:
+                            self.stage.destroy()
+                        except Exception:
+                            pass
+                        self.stage = None
+                    try:
+                        self.renderer.destroy()
+                    except Exception:
+                        pass
+                    self.renderer = None
+                    self._ensure_initialized()
+                    self.overlay_handle = None
+                    self._pose_overlay_handle = None
+                    self._pose_overlay_seq = 0
+                    self._hair_topo_overlay_handle = None
+                    self._hair_topo_overlay_seq = 0
+                    self.ordinal = 0
+                elif self.stage is not None and (
                     self.last_graph_hash is not None
                     or self.ordinal > 0
                     or self.overlay_handle is not None
@@ -3158,7 +3301,7 @@ class OvrtxViewport:
                         self.stage.write_attribute(prod_query, "omni:rtx:post:dof:enabled", self.ordinal,
                             np.asarray([prod_dof], dtype=np.bool_), is_array=False, semantic=0).wait()
                         self.stage.write_attribute(prod_query, "omni:rtx:post:dof:overrideEnabled", self.ordinal,
-                            np.asarray([prod_dof], dtype=np.bool_), is_array=False, semantic=0).wait()
+                            np.asarray([False], dtype=np.bool_), is_array=False, semantic=0).wait()
                     finally:
                         paths.destroy_path_list(prod_plist)
                 if size_changed and render_mode == "pathTracing" and target_spp > 1:
@@ -3592,6 +3735,51 @@ class OvrtxViewport:
                         _cache_edit.export_session_cache_deltas(self.current_usd_stage, cache_cfg, frame=c_frame)
                     )
                     committed_cache_node_id = ctid
+        fur_brush = request.get("furMaskBrush")
+        if (
+            isinstance(fur_brush, dict)
+            and self.stage is not None
+            and self.current_usd_stage is not None
+            and hasattr(self, "last_camera_basis")
+            and isinstance(active_graph, dict)
+        ):
+            fnid = str(fur_brush.get("nodeId") or active_graph.get("targetNodeId") or "")
+            fur_cfg_live = None
+            for n in active_graph.get("nodes") or []:
+                if n.get("id") == fnid and n.get("operation") == "fur":
+                    fur_cfg_live = n.get("fur")
+                    break
+            if isinstance(fur_cfg_live, dict):
+                _wdir = os.path.dirname(os.path.abspath(__file__))
+                if _wdir not in sys.path:
+                    sys.path.insert(0, _wdir)
+                import fur_node as _fur_node
+                dep_paths_fur = {
+                    d["id"]: d["path"]
+                    for d in (active_graph.get("dependencies") or [])
+                    if d.get("id") and d.get("path")
+                }
+                fur_res = _fur_node.step_fur_mask_brush(
+                    self.current_usd_stage,
+                    fur_cfg_live,
+                    dep_paths_fur,
+                    fnid,
+                    fur_brush,
+                    self.last_camera_basis,
+                    frame=float(request.get("frame", 0.0)),
+                )
+                if fur_res.get("changed"):
+                    with Usd.EditContext(self.current_usd_stage, self.current_usd_stage.GetSessionLayer()):
+                        _fur_node.apply_fur(
+                            self.current_usd_stage,
+                            fur_cfg_live,
+                            dep_paths=dep_paths_fur,
+                            node_id=fnid,
+                            painting_active=True,
+                        )
+                    self.last_graph_hash = None
+                    self._flush_stage_pool()
+                    hair_brushed = True
         cache_mask_tool = isinstance(cache_brush, dict) and str(cache_brush.get("tool") or "").lower() in ("mask", "unmask")
         show_cache_mask = bool(request.get("showCacheMask")) or cache_mask_tool
         self._cache_mask_overlay_active = show_cache_mask
@@ -3709,6 +3897,7 @@ class OvrtxViewport:
         picked_prim = None
         picked_material = None
         picked_point = None
+        picked_distance = None
         pick_pending = bool(pick_coord)
         render_started = time.perf_counter()
         for step_idx in range(step_count):
@@ -3751,6 +3940,24 @@ class OvrtxViewport:
                         picked_point = hit["point"]
                         hit_mesh_path = hit.get("meshPath")
                         hit_face_index = hit.get("faceIndex")
+                        orig = cb["origin"]
+                        dx = float(picked_point[0]) - float(orig[0])
+                        dy = float(picked_point[1]) - float(orig[1])
+                        dz = float(picked_point[2]) - float(orig[2])
+                        plane_dist = dx * float(fwd[0]) + dy * float(fwd[1]) + dz * float(fwd[2])
+                        euclid_dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+                        picked_distance = float(plane_dist if plane_dist > 1e-4 else euclid_dist)
+                    else:
+                        prim_obj = self.current_usd_stage.GetPrimAtPath(picked_prim)
+                        if prim_obj and prim_obj.IsValid():
+                            bbox = UsdGeom.BBoxCache(Usd.TimeCode(float(request.get("frame", 0))), [UsdGeom.Tokens.default_, UsdGeom.Tokens.render]).ComputeWorldBound(prim_obj).ComputeAlignedBox()
+                            if not bbox.IsEmpty():
+                                mid = bbox.GetMidpoint()
+                                orig = cb["origin"]
+                                dx, dy, dz = float(mid[0]) - float(orig[0]), float(mid[1]) - float(orig[1]), float(mid[2]) - float(orig[2])
+                                plane_dist = dx * float(fwd[0]) + dy * float(fwd[1]) + dz * float(fwd[2])
+                                euclid_dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+                                picked_distance = float(plane_dist if plane_dist > 1e-4 else euclid_dist)
                 if picked_prim and self.current_usd_stage:
                     picked_material = usd_graph.resolve_prim_material(
                         self.current_usd_stage,
@@ -3990,6 +4197,7 @@ class OvrtxViewport:
             "pickedPrim": picked_prim,
             "pickedMaterial": picked_material,
             "pickedPoint": picked_point,
+            "pickedDistance": picked_distance,
             "cameraAnchor": {
                 "session": self.camera_fit_key[0], "fit": self.camera_fit_key[1],
                 "center": list(self.camera_anchor[0]), "radius": self.camera_anchor[1],
@@ -4131,6 +4339,11 @@ def dispatch(request):
             _ce.reset_cache_sessions()
         except Exception:
             pass
+        try:
+            import fur_node as _fn
+            _fn.reset_fur_mask_cache()
+        except Exception:
+            pass
         used_mb, total_mb = _query_gpu_vram()
         return {"cleared": True, "vramUsedMb": used_mb, "vramTotalMb": total_mb, "cachedScenes": 0}
 
@@ -4159,8 +4372,54 @@ def dispatch(request):
         vp._flush_stage_pool()
         return {"reset": True}
 
+    if operation == "fur_mask_save":
+        _wdir = os.path.dirname(os.path.abspath(__file__))
+        if _wdir not in sys.path:
+            sys.path.insert(0, _wdir)
+        import fur_node
+        res = fur_node.save_fur_mask_png(
+            str(request.get("nodeId") or ""),
+            str(request.get("assignmentId") or ""),
+            str(request.get("destPath") or ""),
+            int(request.get("resolution") or 1024),
+        )
+        return res
+
+    if operation == "fur_mask_action":
+        _wdir = os.path.dirname(os.path.abspath(__file__))
+        if _wdir not in sys.path:
+            sys.path.insert(0, _wdir)
+        import fur_node
+        vp = viewport()
+        graph = getattr(vp, "last_graph", None) or request.get("graph") or {}
+        nid = str(request.get("nodeId") or "")
+        fur_cfg = None
+        for n in (graph.get("nodes") or []):
+            if n.get("id") == nid and n.get("operation") == "fur":
+                fur_cfg = n.get("fur")
+                break
+        if fur_cfg is None:
+            fur_cfg = request.get("fur") or {}
+        dep_paths = {d["id"]: d["path"] for d in (graph.get("dependencies") or []) if d.get("id") and d.get("path")}
+        res = fur_node.step_fur_mask_brush(
+            vp.current_usd_stage,
+            fur_cfg,
+            dep_paths,
+            nid,
+            request,
+            getattr(vp, "last_camera_basis", None) or {"origin": (0, 0, 1), "forward": (0, 0, -1), "right": (1, 0, 0), "up": (0, 1, 0)},
+            frame=float(request.get("frame") or 0.0),
+        )
+        if res.get("changed"):
+            vp.last_graph_hash = None
+            vp._flush_stage_pool()
+        return res
+
     if operation in ("render", "update_nvidia_materials"):
         return viewport().render(request)
+
+    if operation == "render_output":
+        return viewport().render_output(request)
 
     if operation == "scene_children":
         return viewport().scene_children(request)

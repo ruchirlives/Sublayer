@@ -436,6 +436,62 @@ export function HairInspector({ value, graph, onChange }: Props) {
           : ""}
       </p>
 
+      <details open={Boolean(settings.surfaceMeshPath)}>
+        <summary style={{ cursor: "pointer", fontWeight: 600, fontSize: "12px", padding: "4px 0" }}>
+          Surface Binding (Deforming Mesh)
+        </summary>
+        <div style={{ display: "flex", flexDirection: "column", gap: "6px", marginTop: "6px" }}>
+          <label>
+            <span className="field-label">Bind roots to mesh</span>
+            <select
+              value={
+                !settings.surfaceMeshPath
+                  ? ""
+                  : meshes?.some((m) => m.path === settings.surfaceMeshPath)
+                    ? settings.surfaceMeshPath
+                    : "__custom__"
+              }
+              onChange={(e) => {
+                if (e.target.value !== "__custom__") {
+                  updateImmediate({ surfaceMeshPath: e.target.value });
+                }
+              }}
+            >
+              <option value="">None (static world roots)</option>
+              {(meshes ?? []).map((m) => (
+                <option key={m.path} value={m.path}>
+                  {m.name} ({m.path})
+                </option>
+              ))}
+              {settings.surfaceMeshPath &&
+                !(meshes ?? []).some((m) => m.path === settings.surfaceMeshPath) && (
+                  <option value="__custom__">Custom: {settings.surfaceMeshPath}</option>
+                )}
+            </select>
+          </label>
+          <input
+            type="text"
+            placeholder="Drop mesh prim path or leave empty..."
+            value={settings.surfaceMeshPath ?? ""}
+            onChange={(e) => update({ surfaceMeshPath: e.target.value })}
+            onDragOver={(e) => {
+              if (e.dataTransfer.types.includes("application/orchflow-prim-path")) {
+                e.preventDefault();
+              }
+            }}
+            onDrop={(e) => {
+              const primPath = e.dataTransfer.getData("application/orchflow-prim-path");
+              if (!primPath) return;
+              e.preventDefault();
+              updateImmediate({ surfaceMeshPath: primPath });
+            }}
+          />
+          <p className="muted" style={{ margin: 0, fontSize: "11px" }}>
+            Binds each strand root via barycentric triangle coordinates so hair or fur follows skinned characters and deforming cloth caches.
+          </p>
+        </div>
+      </details>
+
       <details open={settings.simEnabled}>
         <summary style={{ cursor: "pointer", fontWeight: 600, fontSize: "12px", padding: "4px 0" }}>
           GPU Physics Simulation (Warp)

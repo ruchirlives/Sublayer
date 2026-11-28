@@ -301,6 +301,7 @@ export type HairSettings = {
   collisionMargin: number;
   friction: number;
   simScale?: number;
+  surfaceMeshPath?: string;
   groomDeltas?: Record<string, HairGroomDelta>;
 };
 
@@ -326,6 +327,100 @@ export const defaultHairSettings: HairSettings = {
   collisionMargin: 0.005,
   friction: 0.25,
   simScale: 1.0,
+  surfaceMeshPath: "",
+};
+
+export type FurParameterName = "density" | "length" | "width" | "clump" | "frizz" | "bend";
+export type FurMaskChannel = "luma" | "r" | "g" | "b" | "a";
+
+export type FurGroomEntry = {
+  id: string;
+  name: string;
+  enabled: boolean;
+  mode: "generate" | "existing";
+  groomQuery: string;
+  surfaceMeshPath: string;
+  outputPrimPath: string;
+  density: number;
+  length: number;
+  lengthJitter: number;
+  segments: number;
+  width: number;
+  taper: number;
+  rootScale: number;
+  clumpStrength: number;
+  clumpCount: number;
+  frizz: number;
+  frizzFreq: number;
+  bend: number;
+  seed: number;
+  guideQuery?: string;
+  hideGuides?: boolean;
+};
+
+export type FurTextureAssignment = {
+  id: string;
+  enabled: boolean;
+  groomId: string;
+  parameter: FurParameterName;
+  textureDependencyId: string;
+  channel: FurMaskChannel;
+  invert: boolean;
+  strength: number;
+  resolution: number;
+};
+
+export type FurSettings = {
+  grooms: FurGroomEntry[];
+  textureAssignments: FurTextureAssignment[];
+  hideFurWhilePainting: boolean;
+};
+
+export function createDefaultFurGroomEntry(index = 1): FurGroomEntry {
+  return {
+    id: crypto.randomUUID(),
+    name: `Fur ${index}`,
+    enabled: true,
+    mode: "generate",
+    groomQuery: "",
+    surfaceMeshPath: "",
+    outputPrimPath: `/Scene/Fur_${index}`,
+    density: 2000,
+    length: 0.03,
+    lengthJitter: 0.2,
+    segments: 6,
+    width: 0.0008,
+    taper: 0.75,
+    rootScale: 1.0,
+    clumpStrength: 0.35,
+    clumpCount: 64,
+    frizz: 0.1,
+    frizzFreq: 2.5,
+    bend: 0.25,
+    seed: index,
+    guideQuery: "",
+    hideGuides: false,
+  };
+}
+
+export function createDefaultFurTextureAssignment(parameter: FurParameterName = "density"): FurTextureAssignment {
+  return {
+    id: crypto.randomUUID(),
+    enabled: true,
+    groomId: "",
+    parameter,
+    textureDependencyId: "",
+    channel: "luma",
+    invert: false,
+    strength: 1.0,
+    resolution: 1024,
+  };
+}
+
+export const defaultFurSettings: FurSettings = {
+  grooms: [],
+  textureAssignments: [],
+  hideFurWhilePainting: false,
 };
 
 export type CacheEditDelta = {
@@ -779,6 +874,7 @@ export type Data = {
   postFx?: PostFxSettings;
   fog?: FogSettings;
   hair?: HairSettings;
+  fur?: FurSettings;
   cacheEdit?: CacheEditSettings;
   metahumanLod?: number;
   metahumanBodyPath?: string;
@@ -1376,11 +1472,10 @@ export function graphPreview(
       ...(n.data.operation==="fog" ? {fog: n.data.fog || defaultFog}:{}),
       ...(n.data.operation==="postfx" ? {postFx: n.data.postFx || defaultPostFx}:{}),
       ...(n.data.operation==="hair" && n.data.hair ? {hair: n.data.hair}:{}),
+      ...(n.data.operation==="fur" ? {fur: n.data.fur || defaultFurSettings}:{}),
       ...(n.data.operation==="cache_edit" ? {cacheEdit: n.data.cacheEdit || defaultCacheEditSettings}:{}),
       ...(n.data.operation==="pose" ? {pose: n.data.pose || {mappings:[],entries:[]}}:{}),
       ...(n.data.operation==="character" ? {character: n.data.character || defaultCharacterSettings}:{}),
-      ...(n.data.operation==="camera" && n.data.camera ? {camera: n.data.camera}:{}),
-      ...(n.data.operation==="camera" && n.data.cameraViews ? {cameraViews: n.data.cameraViews}:{}),
       assetOverrides: n.data.assetOverrides || [],
       ...(n.data.operation === "materialx"
         ? {
@@ -1415,6 +1510,7 @@ export function graphPreview(
         ...(n.pose?.entries || []).map(e => e.dependencyId),
         ...(n.character?.clothCaches || []).map(c => c.dependencyId),
         ...(n.character?.headGrooms || []).filter(g => g.sourceMode === "file").map(g => g.dependencyId),
+        ...(n.fur?.textureAssignments || []).filter(a => a.enabled).map(a => a.textureDependencyId),
         ...(n.materialXRules || []).flatMap(r => materialTextures(r.material)),
       ])
       .filter(Boolean),
