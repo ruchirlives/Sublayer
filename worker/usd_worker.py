@@ -416,6 +416,7 @@ class Viewport:
         self.render_stage_id = None
         self.selection_resolver = None
         self.has_scene_lights = None
+        self.has_lighting_node = False
         self._normalized_lights_key = None
         self.renderer_capabilities = None
         self.stage_cache = {}
@@ -1155,31 +1156,33 @@ class Viewport:
         engine.SetRenderBufferSize(Gf.Vec2i(width, height))
         if materials == 'solid':
             has_scene_lights = False
+            has_lighting_node = False
         else:
+            has_lighting_node = False
+            if isinstance(self.current_graph, dict):
+                tgt = self.current_graph.get('targetNodeId')
+                nmap = {n.get('id'): n for n in (self.current_graph.get('nodes') or []) if isinstance(n, dict) and n.get('id')}
+                if tgt and tgt in nmap:
+                    inc = {}
+                    for e in (self.current_graph.get('edges') or []):
+                        if isinstance(e, dict) and e.get('target') and e.get('source'):
+                            inc.setdefault(e['target'], []).append(e['source'])
+                    seen, stack = set(), [tgt]
+                    while stack:
+                        nid = stack.pop()
+                        if nid in seen:
+                            continue
+                        seen.add(nid)
+                        n = nmap.get(nid)
+                        if not n:
+                            continue
+                        op = n.get('operation') or (n.get('data') or {}).get('operation')
+                        if op in ('light', 'hdri'):
+                            has_lighting_node = True
+                            break
+                        stack.extend(inc.get(nid, ()))
+            self.has_lighting_node = has_lighting_node
             if self.has_scene_lights is None:
-                has_lighting_node = False
-                if isinstance(self.current_graph, dict):
-                    tgt = self.current_graph.get('targetNodeId')
-                    nmap = {n.get('id'): n for n in (self.current_graph.get('nodes') or []) if isinstance(n, dict) and n.get('id')}
-                    if tgt and tgt in nmap:
-                        inc = {}
-                        for e in (self.current_graph.get('edges') or []):
-                            if isinstance(e, dict) and e.get('target') and e.get('source'):
-                                inc.setdefault(e['target'], []).append(e['source'])
-                        seen, stack = set(), [tgt]
-                        while stack:
-                            nid = stack.pop()
-                            if nid in seen:
-                                continue
-                            seen.add(nid)
-                            n = nmap.get(nid)
-                            if not n:
-                                continue
-                            op = n.get('operation') or (n.get('data') or {}).get('operation')
-                            if op in ('light', 'hdri'):
-                                has_lighting_node = True
-                                break
-                            stack.extend(inc.get(nid, ()))
                 self.has_scene_lights = has_lighting_node or any(
                     ('Light' in p.GetTypeName() or (hasattr(UsdLux, 'LightAPI') and p.HasAPI(UsdLux.LightAPI)))
                     and not p.GetPath().HasPrefix(Sdf.Path('/Render/DefaultLights'))
@@ -1216,7 +1219,7 @@ class Viewport:
             if def_prim and def_prim.IsValid():
                 with Usd.EditContext(stage, session):
                     stage.RemovePrim(Sdf.Path('/Render/DefaultLights'))
-            if self._normalized_lights_key != (id(stage), frame):
+            if not self.has_lighting_node and self._normalized_lights_key != (id(stage), frame):
                 _normalize_storm_lights(stage, session, frame)
                 self._normalized_lights_key = (id(stage), frame)
             engine.SetLightingState([], Glf.SimpleMaterial(), Gf.Vec4f(0.04, 0.04, 0.04, 1.0))

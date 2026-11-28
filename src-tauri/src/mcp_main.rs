@@ -190,6 +190,12 @@ fn definitions() -> Vec<Value> {
             vec!["project"],
         ),
         (
+            "desktop_tutorial_action",
+            "Drive the built-in virtual tutorial pointer in the open desktop window (show, hide, move_to, click, drag_node).",
+            json!({"kind":s,"nodeId":s,"text":s,"selector":s,"x":{"type":"number"},"y":{"type":"number"},"dx":{"type":"number"},"dy":{"type":"number"},"durationMs":{"type":"number"}}),
+            vec!["kind"],
+        ),
+        (
             "inspect_stage_skeletons",
             "Discover UsdSkel Skeletons (with joints), Animations (with time ranges), and Xformable prims for a Character node.",
             json!({"project":p,"nodeId":s}),
@@ -202,7 +208,7 @@ fn definitions() -> Vec<Value> {
             vec!["project", "nodeId", "destination"],
         ),
     ];
-    entries.into_iter().map(|(name,description,properties,required)|{let write=["project_save","export_materialx","export_character_body","create_handoff","publish_reviewed","reconcile_upstream","desktop_open_project","desktop_select_node","desktop_pin_node","desktop_set_viewport","desktop_apply_project"].contains(&name);json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false},"annotations":{"readOnlyHint":!write,"destructiveHint":name=="project_save","idempotentHint":!write,"openWorldHint":false}})}).collect()
+    entries.into_iter().map(|(name,description,properties,required)|{let write=["project_save","export_materialx","export_character_body","create_handoff","publish_reviewed","reconcile_upstream","desktop_open_project","desktop_select_node","desktop_pin_node","desktop_set_viewport","desktop_apply_project","desktop_tutorial_action"].contains(&name);json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false},"annotations":{"readOnlyHint":!write,"destructiveHint":name=="project_save","idempotentHint":!write,"openWorldHint":false}})}).collect()
 }
 fn call(name: &str, a: &Value, service: &usd::UsdService) -> Result<Value, String> {
     match name {
@@ -256,6 +262,7 @@ fn call(name: &str, a: &Value, service: &usd::UsdService) -> Result<Value, Strin
      }
      desktop_bridge::send_command("apply_project", payload)
  }
+ "desktop_tutorial_action"=>desktop_bridge::send_command("tutorial_action", a.clone()),
  _=>Err("Unknown OrchFlow tool".into())
  }
 }

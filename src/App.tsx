@@ -1499,6 +1499,14 @@ function Workspace() {
               ctx.select(nextProject.nodes[0]?.id || "");
             }
             await reply(true, { applied: true, nodes: nextProject.nodes.length });
+          } else if (action === "tutorial_action") {
+            const { runTutorialAction } = await import("./components/TutorialPointer");
+            const result = await runTutorialAction(args as Record<string, unknown>, {
+              getProject: () => projectRef.current,
+              applyProject: ctx.applyProject,
+              select: ctx.select,
+            });
+            await reply(true, result);
           } else {
             await reply(false, undefined, `Unknown desktop action: ${action}`);
           }
@@ -2922,4 +2930,5 @@ function Workspace() {
   );
 }
 
-export default function App(){return <ApplicationCatalogProvider><Workspace/></ApplicationCatalogProvider>;}
+import { TutorialPointer } from "./components/TutorialPointer";
+export default function App(){return <ApplicationCatalogProvider><Workspace/><TutorialPointer/></ApplicationCatalogProvider>;}

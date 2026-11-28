@@ -47,7 +47,12 @@ Built with Tauri 2, React/TypeScript (React Flow), Rust and upstream OpenUSD. Li
 - **DCC & Application Round Trips**:
   - **Blender**: Importer & `Application` round trips with explicit handoff export, reversible coordinate/axis conversion snapshots, baseline comparison, selective sparse adjustment publishing, upstream reconciliation, and MaterialX node‑tree extraction.
   - **Substance 3D Painter 2023+**: One‑click `sublayer_bridge` plugin installation, creating/opening `.spp` projects directly from a handoff USD, and exporting/syncing painted PBR textures back into Sublayer as a MaterialX layer (`sp_materials.py`).
-  - **Additional Profile Templates**: ZBrush (GoZ) and Marvelous Designer.
+  - **ZBrush**:
+    - Direct binary **`.goz` (GoZ) Source node** support: parses multi‑SubTool `.goz` streams into in‑memory OpenUSD stages with triangles/quads, UVs (`st`), Polypaint (`displayColor`), Mask (`primvars:zbrush_mask`), Polygroups (`primvars:zbrush_polygroup` & `UsdGeom.Subset`), and Diffuse/Normal/Displacement textures (`UsdPreviewSurface`).
+    - **`Application` node round trips**: Reopen `.zpr` / `.ztl` native projects directly, and run manual baseline/edited round trips via USD, polygon OBJ, or Alembic (`.abc`) with explicit prim correspondence mapping (handling renamed roots and local‑origin offsets), topology/vertex checks, reversible coordinate/unit snapshots, and selective sparse adjustments that preserve incoming USD materials.
+  - **Marvelous Designer**:
+    - **Live MD Bridge** (`scripts/md_bridge/`): Export upstream avatars in millimetres (`0.001 m/unit`) as a **30‑frame Pose Ramp (`.abc`, 0→30f)** from rest pose into the current pose or as a **Static Avatar (`.obj`)**, with one‑click copy of `sublayer_pull_avatar.py` to import directly into an open MD session.
+    - **Native projects & Garment Pull**: Reopen `.zprj` / `.zpac` projects directly, and pull simulated garments (`.abc` or `.obj`, including unified PBR maps exported via `sublayer_send_garment.py`) back into the Sublayer scene output combined with the upstream avatar (automatic mm → m conversion).
 - **Local MCP Server**: `orchflow-mcp` exposes headless USD inspection, stage composition, and rendering over stdio.
 
 ---
