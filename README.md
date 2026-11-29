@@ -54,7 +54,7 @@ Built with Tauri 2, React/TypeScript (React Flow), Rust and upstream OpenUSD. Li
 - **Lighting, Cameras & PostFX**: `Light` (with physical light units), `HDRI`, `Camera`, and `PostFX` nodes (tone mapping including ACES, Hable Filmic, Heji‑Hable ALU, Reinhard, and Iray, plus color grading and per‑channel RGB controls).
 - **DCC & Application Round Trips**:
 
-![Additional screenshot](media_1795873964259_e0c97068.png)
+![Additional screenshot](Screenshot%202026-11-29%20105427.jpg)
   - **Blender**: Importer & `Application` round trips with explicit handoff export, reversible coordinate/axis conversion snapshots, baseline comparison, selective sparse adjustment publishing, upstream reconciliation, and MaterialX node‑tree extraction.
   - **Substance 3D Painter 2023+**: One‑click `sublayer_bridge` plugin installation, creating/opening `.spp` projects directly from a handoff USD, and exporting/syncing painted PBR textures back into Sublayer as a MaterialX layer (`sp_materials.py`).
   - **ZBrush**:
