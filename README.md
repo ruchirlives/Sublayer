@@ -53,6 +53,8 @@ Built with Tauri 2, React/TypeScript (React Flow), Rust and upstream OpenUSD. Li
 - **Pose node & Live Pose Editing**: Map upstream skeletons to loaded USD animations or poses in an inspector table, edit poses directly with the interactive viewport pose editor, and stream real-time `livePose` delta updates in Omniverse RTX. Switch entries, bypass individual mappings, play clips, or sample a fixed pose frame. Compatible joint names are required; no automatic retargeting. External animation assets stay linked in place.
 - **Lighting, Cameras & PostFX**: `Light` (with physical light units), `HDRI`, `Camera`, and `PostFX` nodes (tone mapping including ACES, Hable Filmic, Heji‑Hable ALU, Reinhard, and Iray, plus color grading and per‑channel RGB controls).
 - **DCC & Application Round Trips**:
+
+![Additional screenshot](media_1795873964259_e0c97068.png)
   - **Blender**: Importer & `Application` round trips with explicit handoff export, reversible coordinate/axis conversion snapshots, baseline comparison, selective sparse adjustment publishing, upstream reconciliation, and MaterialX node‑tree extraction.
   - **Substance 3D Painter 2023+**: One‑click `sublayer_bridge` plugin installation, creating/opening `.spp` projects directly from a handoff USD, and exporting/syncing painted PBR textures back into Sublayer as a MaterialX layer (`sp_materials.py`).
   - **ZBrush**:
@@ -108,6 +110,8 @@ $env:ORCHFLOW_USD_ROOT = "I:\\AI\\OpenUSD-runtime\\25.08"
 > **Note:** For `.abc` (Alembic) source stages when `usdAbc` is not in the primary OpenUSD build, `worker/usd_graph.py` can invoke an imaging runtime via `ORCHFLOW_IMAGING_PYTHON` or `.venv-imaging\Scripts\python.exe`.
 
 #### 3. Optional: Configure NVIDIA Omniverse RTX (`ovrtx`)
+
+RTX Real-Time can retain one inactive populated scene for same-size Source, Blender and directly connected HDRI preview switches when GPU memory headroom is available. The worker falls back to normal population when the scene cannot be reused.
 
 Omniverse RTX runs in a separate isolated Python environment (`.venv-ovrtx`) to avoid ABI or symbol collisions with upstream OpenUSD / Hydra:
 
