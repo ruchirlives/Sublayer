@@ -3,7 +3,7 @@
   "app": {
     "windows": [{
       "label": "main",
-      "title": "OrchFlow - Development (live reload)",
+      "title": "Sublayer - Development (live reload)",
       "width": 1440,
       "height": 900,
       "dragDropEnabled": false

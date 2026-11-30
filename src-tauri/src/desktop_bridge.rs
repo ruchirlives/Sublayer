@@ -181,12 +181,12 @@ impl DesktopBridge {
     }
 }
 
-// Used by the `orchflow-mcp` binary (`mcp_main.rs`), not by `tauri-app` lib.
+// Used by the `sublayer-mcp` binary (`mcp_main.rs`), not by `tauri-app` lib.
 #[allow(dead_code)]
 pub fn send_command(action: &str, args: Value) -> Result<Value, String> {
     let path = bridge_file_path();
     let raw = std::fs::read_to_string(&path).map_err(|_| {
-        "No active OrchFlow desktop window found. Launch OrchFlow first.".to_string()
+        "No active Sublayer desktop window found. Launch Sublayer first.".to_string()
     })?;
     let info: BridgeInfo =
         serde_json::from_str(&raw).map_err(|e| format!("Corrupt desktop bridge info: {e}"))?;
@@ -194,7 +194,7 @@ pub fn send_command(action: &str, args: Value) -> Result<Value, String> {
         .parse()
         .map_err(|e| format!("Invalid bridge address: {e}"))?;
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).map_err(|_| {
-        "OrchFlow desktop window is not reachable (it may have closed).".to_string()
+        "Sublayer desktop window is not reachable (it may have closed).".to_string()
     })?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));

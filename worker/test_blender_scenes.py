@@ -62,10 +62,15 @@ class BlenderScenes(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'no longer exists'):
                     exec(script, env)
 
-    def test_disk_keys_separate_scenes_and_skeleton_modes(self):
-        keys = {usd_graph._blender_disk_cache_paths('shared.blend', 1, 2, skeletons, scene)[1]
-                for scene in (None, 'Cycles', 'Octane') for skeletons in (False, True)}
-        self.assertEqual(len(keys), 6)
+    def test_disk_keys_separate_scenes_and_export_modes(self):
+        keys = {
+            usd_graph._blender_disk_cache_paths(
+                'shared.blend', 1, 2, skeletons, scene, collection_instances=instances,
+            )[1]
+            for scene in (None, 'Cycles', 'Octane')
+            for skeletons, instances in ((True, False), (False, False), (False, True))
+        }
+        self.assertEqual(len(keys), 9)
 
     def test_full_cache_never_reuses_another_scene(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -78,7 +83,7 @@ class BlenderScenes(unittest.TestCase):
                 UsdGeom.Xform.Define(stage, '/root')
                 entry = {'raw_layer': stage.GetRootLayer(), 'mat_bundles': {}, 'has_materials': False,
                          'scene': scene, 'scene_objects': {'Body'}, 'default_visible': ['Body']}
-                usd_graph._BLENDER_FULL_LAYER_CACHE[(norm, mtime, scene, True, scene)] = entry
+                usd_graph._BLENDER_FULL_LAYER_CACHE[(norm, mtime, scene, True, scene, False)] = entry
             with patch.object(usd_graph, 'find_blender_executable', side_effect=AssertionError('Unexpected launch')):
                 for scene in ('Octane', 'Cycles', 'Octane'):
                     result = usd_graph._get_or_extract_full_blender_layer(

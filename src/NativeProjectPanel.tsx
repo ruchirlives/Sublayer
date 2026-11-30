@@ -627,7 +627,7 @@ export function NativeProjectPanel({
           >
             Open Bridge Folder
           </button>
-          <details className="node-options">
+          <details className="node-options inspector-section">
             <summary>Advanced: USD Handoff &amp; coordinates</summary>
             {data.handoff && (
               <div
@@ -836,7 +836,7 @@ export function NativeProjectPanel({
                             nodeId,
                           });
                           onStatus(
-                            "Created Blender project and requested opening. Save OrchFlow to retain its native link and import snapshot. Published USD is unchanged.",
+                            "Created Blender project and requested opening. Save Sublayer to retain its native link and import snapshot. Published USD is unchanged.",
                           );
                         } catch (error) {
                           onStatus(
@@ -974,7 +974,7 @@ export function NativeProjectPanel({
             )}
           </section>
 
-          <details className="node-options">
+          <details className="node-options inspector-section">
             <summary>Advanced: Manual baseline diff</summary>
             <PublicationPanel
               key={data.nativeImport?.baselineDependencyId}
@@ -1005,7 +1005,7 @@ export function NativeProjectPanel({
         />
       )}
 
-      <details className="node-options app-advanced">
+      <details className="node-options app-advanced inspector-section">
         <summary>Advanced</summary>
         {!!data.path && (
           <p className="hint">

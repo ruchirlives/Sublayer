@@ -8,6 +8,22 @@ import usd_worker  # noqa: E402, F401
 
 
 class HairSimTests(unittest.TestCase):
+    def test_hierarchy_evaluation_does_not_run_hair_physics(self):
+        from unittest.mock import patch
+        from pxr import UsdGeom
+        import hair_sim
+        import usd_graph
+
+        stage, *_ = self._make_stage()
+        hair = UsdGeom.BasisCurves.Get(stage, "/Scene/Hair")
+        points = hair.GetPointsAttr().Get()
+        with patch.object(usd_graph, "_SKIP_SIMULATION", True, create=True):
+            with patch.object(hair_sim, "apply_hair_simulation") as solve:
+                usd_graph.apply_hair(stage, {"simEnabled": True, "width": 2.0})
+                solve.assert_not_called()
+        self.assertEqual(hair.GetPointsAttr().Get(), points)
+        self.assertAlmostEqual(hair.GetWidthsAttr().Get()[0], 0.004)
+
     def _make_stage(self):
         from pxr import Gf, Sdf, Usd, UsdGeom, Vt
 

@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::io::{BufReader, BufWriter, Write};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -16,6 +17,38 @@ pub struct Project {
         skip_serializing_if = "Option::is_none"
     )]
     pub procedural_graph: Option<ProceduralGraph>,
+    #[serde(
+        rename = "globalVariables",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub global_variables: Vec<ProjectVariable>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectVariable {
+    pub id: String,
+    pub name: String,
+    pub value: f64,
+}
+
+pub fn validate_project_variables(variables: &[ProjectVariable]) -> Result<(), String> {
+    let mut ids = HashSet::new();
+    let mut names = HashSet::new();
+    for variable in variables {
+        if variable.id.is_empty()
+            || !ids.insert(&variable.id)
+            || variable.name.trim().is_empty()
+            || !names.insert(variable.name.trim().to_lowercase())
+            || !variable.value.is_finite()
+        {
+            return Err(
+                "Project variables require distinct IDs and names and finite values".into(),
+            );
+        }
+    }
+    Ok(())
 }
 
 const PROCEDURAL_NODE_KINDS: &[&str] = &[
@@ -24,6 +57,7 @@ const PROCEDURAL_NODE_KINDS: &[&str] = &[
     "position",
     "place3d",
     "triplanar",
+    "image2d",
     "noise2d",
     "noise3d",
     "fractal3d",
@@ -49,6 +83,10 @@ const PROCEDURAL_NODE_KINDS: &[&str] = &[
     "hsvadjust",
     "bump",
     "colorramp",
+    "constant",
+    "global_input",
+    "frame_input",
+    "parameter_output",
     "output",
 ];
 
@@ -79,6 +117,10 @@ pub struct ProceduralNodeData {
     pub params: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub material_x_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variable_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -553,6 +595,8 @@ pub struct NodeData {
     pub scale: f64,
     #[serde(default)]
     pub input_dependency_id: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub source_variable_overrides: BTreeMap<String, f64>,
     #[serde(default)]
     pub native_project_dependency_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -609,6 +653,8 @@ pub struct NodeData {
     pub megascans_normal_convention: Option<String>,
     #[serde(default)]
     pub pose: Option<PoseSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub animation: Option<serde_json::Value>,
     #[serde(default)]
     pub camera: Option<ViewportCamera>,
     #[serde(default)]
@@ -2047,6 +2093,7 @@ impl Project {
         Ok(project)
     }
     pub fn validate(&self) -> Result<(), String> {
+        validate_project_variables(&self.global_variables)?;
         if self.version != 2 {
             return Err("Unsupported project version".into());
         }
@@ -2101,6 +2148,15 @@ impl Project {
             {
                 return Err("Transform values must be finite".into());
             }
+            if n.data
+                .source_variable_overrides
+                .iter()
+                .any(|(id, value)| id.is_empty() || !value.is_finite())
+            {
+                return Err(
+                    "Source variable overrides require a variable ID and a finite value".into(),
+                );
+            }
             if n.id.is_empty() || !ids.insert(n.id.as_str()) {
                 return Err("Duplicate or empty node ID".into());
             }
@@ -2129,6 +2185,7 @@ impl Project {
                     "instancer",
                     "character",
                     "pose",
+                    "animation",
                 ]
                 .contains(&n.data.operation.as_str())
             {
@@ -2143,6 +2200,11 @@ impl Project {
                     .contains(&n.data.front_axis.as_str())
             {
                 return Err("Invalid axis, scale, or position".into());
+            }
+            if n.data.operation == "animation" {
+                if let Some(settings) = &n.data.animation {
+                    validate_animation(settings)?;
+                }
             }
             if let Some(id) = &n.data.input_dependency_id {
                 check(
@@ -2517,17 +2579,21 @@ impl Project {
             }
             if n.data.delete_paths.len() > 1000
                 || n.data.delete_paths.iter().any(|p| {
-                    !p.starts_with('/')
-                        || p == "/"
-                        || p.contains('.')
-                        || p.contains('{')
-                        || p.contains('}')
-                        || p.contains('[')
-                        || p.contains(']')
-                        || p.contains("//")
+                    let target = p.trim();
+                    if target.starts_with('/') && !target.contains('*') && !target.ends_with('$') {
+                        target.ends_with('/')
+                            || target.contains("//")
+                            || target.contains(['.', '{', '}', '[', ']'])
+                            || target.chars().any(char::is_whitespace)
+                            || target.chars().count() > 4096
+                    } else {
+                        target.is_empty() || target.chars().count() > 512
+                    }
                 })
             {
-                return Err("Delete targets must be absolute USD prim paths".into());
+                return Err(
+                    "Delete targets must be absolute USD prim paths or search patterns".into(),
+                );
             }
             if let Some(pose) = &n.data.pose {
                 let mut entry_ids = HashSet::new();
@@ -3110,6 +3176,13 @@ impl Project {
             *indegree.get_mut(e.target.as_str()).unwrap() += 1;
             outgoing.entry(&e.source).or_default().push(&e.target);
         }
+        if self
+            .nodes
+            .iter()
+            .any(|node| node.data.operation == "animation" && indegree[&node.id.as_str()] > 1)
+        {
+            return Err("Animation nodes accept one incoming scene".into());
+        }
         let mut queue: VecDeque<_> = indegree
             .iter()
             .filter(|(_, d)| **d == 0)
@@ -3131,9 +3204,164 @@ impl Project {
         }
         if let Some(pg) = &self.procedural_graph {
             validate_procedural_graph(pg)?;
+            for node in pg.nodes.iter().filter(|node| node.data.kind == "image2d") {
+                if let Some(id) = node
+                    .data
+                    .params
+                    .as_ref()
+                    .and_then(|params| params.get("textureDependencyId"))
+                {
+                    let id = id
+                        .as_str()
+                        .ok_or("Texture 2D requires an asset dependency ID")?;
+                    if dependencies.get(id).copied() != Some(&DependencyKind::Asset) {
+                        return Err(format!(
+                            "Texture 2D dependency is not a registered asset: {id}"
+                        ));
+                    }
+                }
+                if let Some(space) = node
+                    .data
+                    .params
+                    .as_ref()
+                    .and_then(|params| params.get("colorSpace"))
+                {
+                    if !matches!(space.as_str(), Some("raw" | "srgb_texture")) {
+                        return Err("Invalid Texture 2D color space".into());
+                    }
+                }
+            }
+            let operations: HashMap<_, _> = self
+                .nodes
+                .iter()
+                .map(|node| (node.id.as_str(), &node.data))
+                .collect();
+            let project_sources: HashSet<_> = self
+                .dependencies
+                .iter()
+                .filter(|dependency| {
+                    std::path::Path::new(&dependency.path)
+                        .extension()
+                        .and_then(|extension| extension.to_str())
+                        .is_some_and(|extension| {
+                            extension.eq_ignore_ascii_case("sublayer")
+                                || extension.eq_ignore_ascii_case("orchflow")
+                        })
+                })
+                .map(|dependency| dependency.id.as_str())
+                .collect();
+            for output in &pg.nodes {
+                let data = &output.data;
+                if let Some(id) = &data.variable_id {
+                    if data.kind != "global_input"
+                        || !self
+                            .global_variables
+                            .iter()
+                            .any(|variable| &variable.id == id)
+                    {
+                        return Err(format!("Unknown procedural project variable: {id}"));
+                    }
+                }
+                if let Some(target) = data.target_node_id.as_deref() {
+                    let target_data = operations.get(target).copied();
+                    let operation = target_data
+                        .map(|node| node.operation.as_str())
+                        .unwrap_or_default();
+                    let parameter = data.parameter.as_deref().unwrap_or_default();
+                    let valid = match operation {
+                        "transform" => matches!(
+                            parameter,
+                            "translation.0"
+                                | "translation.1"
+                                | "translation.2"
+                                | "rotation.0"
+                                | "rotation.1"
+                                | "rotation.2"
+                                | "scale.0"
+                                | "scale.1"
+                                | "scale.2"
+                        ),
+                        "light" => parameter == "lightIntensityScale",
+                        "scatter" => matches!(parameter, "count" | "seed"),
+                        "source" => {
+                            parameter
+                                .strip_prefix("global:")
+                                .is_some_and(|id| !id.is_empty())
+                                && target_data
+                                    .and_then(|node| node.input_dependency_id.as_deref())
+                                    .is_some_and(|id| project_sources.contains(id))
+                        }
+                        _ => false,
+                    };
+                    if data.kind != "parameter_output" || !valid {
+                        return Err(format!(
+                            "Unsupported procedural target {target}: {parameter}"
+                        ));
+                    }
+                }
+            }
         }
         Ok(())
     }
+}
+
+fn validate_animation(settings: &serde_json::Value) -> Result<(), String> {
+    let objects = settings["objects"]
+        .as_array()
+        .ok_or("Missing Animation objects")?;
+    let assignments = settings["assignments"]
+        .as_array()
+        .ok_or("Missing Animation assignments")?;
+    let mut object_ids = HashSet::new();
+    for object in objects {
+        let id = object["id"].as_str().ok_or("Missing Animation object ID")?;
+        let start = object["startFrame"]
+            .as_i64()
+            .ok_or("Invalid Animation start frame")?;
+        let end = object["endFrame"]
+            .as_i64()
+            .ok_or("Invalid Animation end frame")?;
+        if id.is_empty()
+            || !object_ids.insert(id)
+            || !object["algorithmId"]
+                .as_str()
+                .is_some_and(|v| !v.is_empty())
+            || !object["version"].as_str().is_some_and(|v| !v.is_empty())
+            || !object["parameters"].is_object()
+            || start >= end
+            || !matches!(
+                object["playback"].as_str(),
+                Some("once" | "loop" | "pingpong")
+            )
+            || !matches!(
+                object["variation"].as_str(),
+                Some("sync" | "stagger" | "vary")
+            )
+            || object["seed"].as_i64().is_none()
+            || (!object["repeatUntil"].is_null()
+                && !object["repeatUntil"].as_i64().is_some_and(|v| v >= end))
+        {
+            return Err(format!("Invalid Animation object {id}"));
+        }
+    }
+    let mut row_ids = HashSet::new();
+    for row in assignments {
+        let id = row["id"]
+            .as_str()
+            .ok_or("Missing Animation assignment ID")?;
+        if id.is_empty()
+            || !row_ids.insert(id)
+            || !row["objectId"]
+                .as_str()
+                .is_some_and(|id| object_ids.contains(id))
+            || !matches!(row["searchType"].as_str(), Some("simple" | "regex"))
+            || !row["query"].is_string()
+            || !row["enabled"].is_boolean()
+        {
+            return Err(format!("Invalid Animation assignment {id}"));
+        }
+    }
+    Ok(())
 }
 
 fn validate_procedural_graph(pg: &ProceduralGraph) -> Result<(), String> {
@@ -3154,6 +3382,9 @@ fn validate_procedural_graph(pg: &ProceduralGraph) -> Result<(), String> {
             return Err(format!("Unknown procedural node kind: {}", n.data.kind));
         }
         if let Some(mapping) = &n.data.mapping_type {
+            if n.data.kind == "parameter_output" && mapping == "bump_normal" {
+                return Err("Scene parameter outputs cannot use bump mapping".into());
+            }
             if !matches!(
                 mapping.as_str(),
                 "replace" | "multiply" | "add" | "mix" | "bump_normal"
@@ -3223,20 +3454,24 @@ pub fn save(path: &str, project: &Project) -> Result<(), String> {
     {
         return Err("The project JSON cannot overwrite a linked external file".into());
     }
-    let bytes = serde_json::to_vec_pretty(project).map_err(|e| e.to_string())?;
-    if bytes.len() > 20_000_000 {
-        return Err(
-            "Project exceeds the 20 MB persistence limit; previous file was preserved".into(),
-        );
+    let path = std::path::Path::new(path);
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    {
+        let mut writer = BufWriter::new(staged.as_file_mut());
+        serde_json::to_writer(&mut writer, project).map_err(|e| e.to_string())?;
+        writer.flush().map_err(|e| e.to_string())?;
     }
-    std::fs::write(path, bytes).map_err(|e| e.to_string())
+    staged.as_file().sync_all().map_err(|e| e.to_string())?;
+    staged.persist(path).map_err(|e| e.error.to_string())?;
+    Ok(())
 }
 pub fn load(path: &str) -> Result<Project, String> {
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    if file.metadata().map_err(|e| e.to_string())?.len() > 20_000_000 {
-        return Err("Project exceeds 20 MB limit".into());
-    }
-    Project::from_value(serde_json::from_reader(file).map_err(|e| e.to_string())?)
+    Project::from_value(serde_json::from_reader(BufReader::new(file)).map_err(|e| e.to_string())?)
 }
 #[cfg(test)]
 mod tests {
@@ -3435,6 +3670,25 @@ mod tests {
         }
         std::fs::remove_dir(folder).unwrap();
     }
+    #[test]
+    fn replaces_and_reopens_project_above_previous_size_limit() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("large.sublayer");
+        let path = path.to_str().unwrap();
+        let mut p = project();
+        std::fs::write(path, serde_json::to_vec_pretty(&p).unwrap()).unwrap();
+        assert_eq!(load(path).unwrap().nodes.len(), p.nodes.len());
+
+        p.nodes[0].data.label = "x".repeat(20_000_001);
+        save(path, &p).unwrap();
+        assert!(std::fs::metadata(path).unwrap().len() > 20_000_000);
+        assert_eq!(
+            load(path).unwrap().nodes[0].data.label,
+            p.nodes[0].data.label
+        );
+        assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 1);
+    }
+
     fn legacy() -> serde_json::Value {
         serde_json::json!({"version":1,"nodes":[{"id":"a","type":"stage","position":{"x":0,"y":0},"selected":true,"data":{"label":"a","path":"I:/original.usd","operation":"source","app":"","axis":"preserve","scale":1}},{"id":"b","type":"stage","position":{"x":1,"y":0},"data":{"label":"b","path":"I:/original.usd","nativeProject":"I:/project.blend","operation":"application","app":"Blender","axis":"Y","scale":1}}],"edges":[{"id":"ab","source":"a","target":"b"}]})
     }
@@ -3599,6 +3853,48 @@ mod tests {
         assert!(Project::from_value(v).is_err());
     }
     #[test]
+    fn project_variables_and_source_drivers_round_trip_into_evaluation() {
+        let mut p = project();
+        p.dependencies[0].path = "I:/nested.sublayer".into();
+        let node_id = p.nodes[0].id.clone();
+        p.nodes[0].data.operation = "source".into();
+        p.nodes[0]
+            .data
+            .source_variable_overrides
+            .insert("child".into(), 2.0);
+        p.global_variables.push(ProjectVariable {
+            id: "amount".into(),
+            name: "Amount".into(),
+            value: 3.0,
+        });
+        p.procedural_graph = Some(serde_json::from_value(serde_json::json!({
+            "nodes": [
+                {"id":"input","type":"procedural","position":{"x":0,"y":0},
+                 "data":{"kind":"global_input","variableId":"amount"}},
+                {"id":"output","type":"procedural","position":{"x":1,"y":0},
+                 "data":{"kind":"parameter_output","targetNodeId":node_id,"parameter":"global:child"}}
+            ],
+            "edges": [{"id":"driver","source":"input","target":"output"}]
+        })).unwrap());
+        let restored = Project::from_value(serde_json::to_value(p).unwrap()).unwrap();
+        let graph = crate::application::evaluation_graph(&restored, &node_id, false).unwrap();
+        assert_eq!(graph["globalValues"]["amount"], 3.0);
+        assert_eq!(graph["nodes"][0]["sourceVariableOverrides"]["child"], 2.0);
+        assert_eq!(
+            graph["proceduralGraph"]["nodes"][1]["data"]["parameter"],
+            "global:child"
+        );
+        let mut invalid = restored;
+        invalid.global_variables.clear();
+        assert!(
+            invalid
+                .validate()
+                .unwrap_err()
+                .contains("Unknown procedural project variable")
+        );
+    }
+
+    #[test]
     fn validates_procedural_graph_dag_and_rejects_cycles_and_dangling_edges() {
         let mut p = project();
         p.procedural_graph = Some(ProceduralGraph {
@@ -3612,6 +3908,8 @@ mod tests {
                         label: Some("Noise 2D".into()),
                         params: Some(serde_json::json!({"amplitude": 1.0})),
                         material_x_node_id: None,
+                        target_node_id: None,
+                        variable_id: None,
                         rule_id: None,
                         parameter: None,
                         mapping_type: None,
@@ -3628,6 +3926,8 @@ mod tests {
                         label: Some("Output".into()),
                         params: None,
                         material_x_node_id: Some("mx1".into()),
+                        target_node_id: None,
+                        variable_id: None,
                         rule_id: Some("r1".into()),
                         parameter: Some("base_color".into()),
                         mapping_type: Some("mix".into()),
@@ -3692,6 +3992,28 @@ mod tests {
         bad_kind.procedural_graph = Some(pg);
         assert!(bad_kind.validate().is_err());
     }
+    #[test]
+    fn animation_settings_round_trip_into_domain_evaluation() {
+        let mut p = project();
+        p.nodes[0].data.operation = "animation".into();
+        let value = serde_json::json!({
+            "objects": [{"id":"fly","name":"Fly","algorithmId":"example.fly","version":"1.7",
+                "parameters":{"range":[1,2,3]},"startFrame":1,"endFrame":9,"playback":"loop",
+                "variation":"vary","seed":13}],
+            "assignments": [{"id":"rule","enabled":true,"query":"Bat.*","searchType":"regex","objectId":"fly"}],
+        });
+        p.nodes[0].data.animation = Some(value.clone());
+        let reopened: Project = serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
+        reopened.validate().unwrap();
+        let graph =
+            crate::application::evaluation_graph(&reopened, &reopened.nodes[0].id, false).unwrap();
+        assert_eq!(graph["nodes"][0]["animation"], value);
+        let mut invalid = reopened;
+        invalid.nodes[0].data.animation.as_mut().unwrap()["assignments"][0]["objectId"] =
+            serde_json::json!("missing");
+        assert!(invalid.validate().is_err());
+    }
+
     #[test]
     fn pose_library_validates_and_survives_domain_graph() {
         let mut p = project();

@@ -1,3 +1,5 @@
+import { useFloatingWindow } from "./useFloatingWindow";
+import { CanvasReferenceContext, useCanvasReferencePicker } from "./CanvasReferencePicker";
 import { FogInspector } from "./FogInspector";
 import { OutputInspector, DEFAULT_OUTPUT_SETTINGS, type OutputSettings, type RenderOutputResult } from "./OutputInspector";
 import { FramingGateOverlay, findDownstreamOutputs } from "./FramingGateOverlay";
@@ -21,6 +23,7 @@ import {
 } from "react";
 import {ProjectHistory,historyShortcut} from "./projectHistory";
 import {SceneOverview} from "./SceneOverview";
+import { ProjectVariablesPanel, SourceVariablesPanel, useLinkedProjectVariables } from "./ProjectVariables";
 const DependencyTable = lazy(() => import("./DependencyTable").then((m) => ({ default: m.DependencyTable })));
 import {
   recordHandoff,
@@ -47,7 +50,10 @@ import {
   type Data,
   type StageNode,
   type Dependency,
+  isProjectSource,
+  proceduralParameters,
   type ProceduralGraph,
+  type ProjectVariable,
   type StoredProject,
   type ViewportCamera,
   type ViewportSettings,
@@ -55,12 +61,15 @@ import {
 import type { FabDropOutcome, MegascansAssetSummary } from "./MegascansPanel";
 const MegascansPanel = lazy(() => import("./MegascansPanel").then((m) => ({ default: m.MegascansPanel })));
 import { detachNodeFromEdges, insertExistingNodeOnEdge, insertToolbarNode, toolbarOperations, type DropTarget } from "./graphInsertion";
-import { previewTarget } from "./previewTarget";
+import { previewTarget, sceneHierarchyKey } from "./previewTarget";
 import { NativeViewport } from "./NativeViewport";
+import { AnimationInspector, MotionPluginSettings } from "./AnimationInspector";
 import { ApplicationCatalogProvider, ApplicationSettings, useApplicationCatalog } from "./applicationProfiles";
 import { defaultEditScope } from "./profilePolicy";
 import { NativeProjectPanel } from "./NativeProjectPanel";
+const ProceduralEditor = lazy(() => import("./ProceduralEditor").then((m) => ({ default: m.ProceduralEditor })));
 const MaterialXPanel = lazy(() => import("./MaterialXPanel").then((m) => ({ default: m.MaterialXPanel })));
+import { DeleteInspector } from "./DeleteInspector";
 import { MaterialBindingInspector } from "./MaterialBindingInspector";
 import { LightInspector } from "./LightInspector";
 const HairInspector = lazy(() => import("./HairInspector").then((m) => ({ default: m.HairInspector })));
@@ -96,6 +105,7 @@ import {
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 import "./App.css";
+import "./Inspector.css";
 const LAST_PROJECT_STORAGE_KEY = "sublayer.lastProjectPath";
 const seed: StageNode[] = [
   {
@@ -237,6 +247,86 @@ const THEMES: Record<string, { label: string; vars: Record<string, string> }> = 
       "--accent-text": "#ccfbf4",
     },
   },
+  coastal: {
+    label: "Coastal Blue",
+    vars: {
+      "--bg-app": "#0c1721",
+      "--bg-header": "#10212e",
+      "--bg-sidebar": "#132532",
+      "--bg-control": "#192f41",
+      "--bg-control-muted": "#142635",
+      "--bg-card": "#182c3aeb",
+      "--bg-canvas-center": "#254967",
+      "--bg-canvas-mid": "#132938",
+      "--bg-canvas-edge": "#0b1721",
+      "--border-subtle": "#2b4153",
+      "--border-strong": "#395a71",
+      "--accent": "#82c6ff",
+      "--accent-soft": "#193b54",
+      "--accent-border": "#538eb9",
+      "--accent-text": "#d8efff",
+    },
+  },
+  ember: {
+    label: "Ember Copper",
+    vars: {
+      "--bg-app": "#191310",
+      "--bg-header": "#241914",
+      "--bg-sidebar": "#281d17",
+      "--bg-control": "#36251d",
+      "--bg-control-muted": "#2a1d17",
+      "--bg-card": "#31221beb",
+      "--bg-canvas-center": "#4b3023",
+      "--bg-canvas-mid": "#281b15",
+      "--bg-canvas-edge": "#17110e",
+      "--border-subtle": "#483126",
+      "--border-strong": "#674536",
+      "--accent": "#ffaf83",
+      "--accent-soft": "#482b21",
+      "--accent-border": "#a46446",
+      "--accent-text": "#ffe6d8",
+    },
+  },
+  orchid: {
+    label: "Orchid Night",
+    vars: {
+      "--bg-app": "#19111a",
+      "--bg-header": "#221724",
+      "--bg-sidebar": "#271a2a",
+      "--bg-control": "#352338",
+      "--bg-control-muted": "#2a1c2d",
+      "--bg-card": "#302034eb",
+      "--bg-canvas-center": "#482b48",
+      "--bg-canvas-mid": "#291b2b",
+      "--bg-canvas-edge": "#180f19",
+      "--border-subtle": "#452d49",
+      "--border-strong": "#604163",
+      "--accent": "#f4a5de",
+      "--accent-soft": "#462644",
+      "--accent-border": "#a35d92",
+      "--accent-text": "#ffe1f7",
+    },
+  },
+  moss: {
+    label: "Moss and Brass",
+    vars: {
+      "--bg-app": "#15170f",
+      "--bg-header": "#1d2115",
+      "--bg-sidebar": "#222619",
+      "--bg-control": "#2b311e",
+      "--bg-control-muted": "#242919",
+      "--bg-card": "#292f1deb",
+      "--bg-canvas-center": "#3c4729",
+      "--bg-canvas-mid": "#222818",
+      "--bg-canvas-edge": "#14170f",
+      "--border-subtle": "#383f29",
+      "--border-strong": "#505b37",
+      "--accent": "#e1d083",
+      "--accent-soft": "#39361e",
+      "--accent-border": "#8e8145",
+      "--accent-text": "#fcf3cf",
+    },
+  },
 };
 
 function applyTheme(id: string) {
@@ -342,7 +432,7 @@ const Card = memo(function Card({ id, data, selected }: NodeProps<StageNode>) {
       <div className="card-body">
         <strong>{data.label}</strong>
         <p>
-          {["delete", "scatter", "instancer", "transform", "group", "output", "assetOverride", "materialx", "material_bind", "light", "hdri", "fog", "postfx", "hair", "fur", "cache_edit", "pose", "character"].includes(data.operation)
+          {["delete", "scatter", "instancer", "transform", "group", "output", "assetOverride", "materialx", "material_bind", "light", "hdri", "fog", "postfx", "hair", "fur", "cache_edit", "pose", "animation", "character"].includes(data.operation)
             ? "Combined USD inputs"
             : data.operation === "blender"
               ? (data.nativeProject?.split(/[\\/]/).pop() || "No .blend linked")
@@ -430,10 +520,38 @@ function Workspace() {
     [busy, setBusy] = useState(false),
     [inspection, setInspection] = useState<unknown>(null);
   const [sceneMode, setSceneMode] = useState(false);
+  const [canvasModeHeld, setCanvasModeHeld] = useState(false);
+  useEffect(() => {
+    const reset = () => setCanvasModeHeld(false);
+    reset();
+    if (activeTab !== "canvas") return;
+    const onDown = (event: KeyboardEvent) => {
+      if (event.repeat || (event.key !== "Control" && event.key !== "Shift") ||
+        !event.ctrlKey || !event.shiftKey || event.altKey || event.metaKey ||
+        (event.target instanceof Element &&
+          event.target.closest('input, textarea, select, [contenteditable], [role="dialog"]'))) return;
+      setCanvasModeHeld(true);
+    };
+    const onUp = (event: KeyboardEvent) => {
+      if (!event.ctrlKey || !event.shiftKey) reset();
+    };
+    window.addEventListener("keydown", onDown, true);
+    window.addEventListener("keyup", onUp, true);
+    window.addEventListener("blur", reset);
+    document.addEventListener("visibilitychange", reset);
+    return () => {
+      window.removeEventListener("keydown", onDown, true);
+      window.removeEventListener("keyup", onUp, true);
+      window.removeEventListener("blur", reset);
+      document.removeEventListener("visibilitychange", reset);
+    };
+  }, [activeTab]);
   const [graphModeRequest,setGraphModeRequest]=useState(0);
   const [pinnedNodeId, setPinnedNodeId] = useState<string | null>(null);
   const [viewportPrefs, setViewportPrefs] = useState<Omit<ViewportSettings, "pinnedNodeId">>({});
   const [proceduralGraph, setProceduralGraph] = useState<ProceduralGraph | null>(null);
+  const [globalVariables, setGlobalVariables] = useState<ProjectVariable[]>([]);
+  const [variableRefresh, setVariableRefresh] = useState(0);
   const [backendOutdated, setBackendOutdated] = useState(false);
   const reportStatus = useCallback((message: string) => {
     if (/command .*not found/i.test(message)) {
@@ -448,6 +566,10 @@ function Workspace() {
   const projectPathRef = useRef<string | null>(null);
   const [dependencies, setDependencies] = useState<Dependency[]>([]);
   const [materialXEditorId,setMaterialXEditorId]=useState<string|null>(null);
+  const proceduralWindow = useFloatingWindow(() => ({ x: 16, y: 62 }));
+  const [proceduralEditorOpen, setProceduralEditorOpen] = useState(false);
+  const [proceduralTabRequest, setProceduralTabRequest] = useState(0);
+  const emptyProceduralGraph = useRef<ProceduralGraph>({ nodes: [], edges: [] }).current;
   const [materialXPrimDrop,setMaterialXPrimDrop]=useState<{primPath:string;seq:number}|null>(null);
   const [megascansOpen, setMegascansOpen] = useState(false);
   const [pendingFabDrops, setPendingFabDrops] = useState<Record<string, { nodeId: string; url: string; title: string }>>({});
@@ -457,6 +579,15 @@ function Workspace() {
   const [inspectorWidth, setInspectorWidth] = useState(310);
   const [resizingInspector, setResizingInspector] = useState(false);
   const [viewportFrame, setViewportFrame] = useState(0);
+  const [motionPluginRevision, setMotionPluginRevision] = useState(0);
+  const [animationRange, setAnimationRange] = useState<[number, number]>([1, 48]);
+  const [animationSelection, setAnimationSelection] = useState<{
+    id: string | null;
+    region?: { centre: [number, number, number]; size: [number, number, number] };
+  }>({ id: null });
+  const selectAnimationObject = useCallback((id: string | null, region?: {
+    centre: [number, number, number]; size: [number, number, number];
+  }) => setAnimationSelection({ id, region }), []);
   const [poseEditing,setPoseEditing] = useState<PoseEditing|null>(null);
   const [seekFrameRequest, setSeekFrameRequest] = useState<{ frame: number; seq: number } | null>(null);
   const [furPaint, setFurPaint] = useState<FurPaintState | null>(null);
@@ -495,6 +626,7 @@ function Workspace() {
     () => ({
       ...storeProject(nodes, edges, dependencies),
       ...(proceduralGraph ? { proceduralGraph } : {}),
+      ...(globalVariables.length ? { globalVariables } : {}),
       viewport: {
         pinnedNodeId: nodes.some((n) => n.id === pinnedNodeId)
           ? pinnedNodeId
@@ -502,8 +634,13 @@ function Workspace() {
         ...viewportPrefs,
       },
     }),
-    [nodes, edges, dependencies, proceduralGraph, pinnedNodeId, viewportPrefs],
+    [nodes, edges, dependencies, proceduralGraph, globalVariables, pinnedNodeId, viewportPrefs],
   );
+  const linkedVariables = useLinkedProjectVariables(nodes.flatMap(({ data }) =>
+    data.operation === "source" && isProjectSource(data.path) ? [data.path] : []), variableRefresh);
+  const sourceVariables = useMemo(() => Object.fromEntries(nodes.flatMap(({ id, data }) =>
+    data.operation === "source" && isProjectSource(data.path) && linkedVariables[data.path]
+      ? [[id, linkedVariables[data.path].variables] as const] : [])), [nodes, linkedVariables]);
   const projectRef = useRef(projectModel);
   projectRef.current = projectModel;
   const scanPromise = useRef<Promise<void> | null>(null);
@@ -511,6 +648,13 @@ function Workspace() {
   const currentProjectSession=projectSession.current;
   useEffect(()=>setPoseEditing(null),[currentProjectSession]);
   const [clearScenePrompt,setClearScenePrompt]=useState(false);
+  const [confirmPreviewFlatten, setConfirmPreviewFlatten] = useState(() => {
+    try {
+      return localStorage.getItem("sublayer.confirmPreviewFlatten") === "true";
+    } catch {
+      return false;
+    }
+  });
   const clearSceneDialog=useRef<HTMLDialogElement>(null);
   useEffect(()=>{
     if(clearScenePrompt)clearSceneDialog.current?.showModal();
@@ -537,6 +681,32 @@ function Workspace() {
         ? project.viewport!.pinnedNodeId
         : null,
     };
+    const pg = project.proceduralGraph;
+    if (pg) {
+      const sceneNodes = new Map(project.nodes.map(({ id, data }) => [id, data]));
+      const paths = new Map(project.dependencies.map(({ id, path }) => [id, path]));
+      const variables = new Set(project.globalVariables?.map(({ id }) => id));
+      const invalidInputs = new Set<string>();
+      const nextNodes = pg.nodes.map((node) => {
+        const { data } = node;
+        if (data.kind === "global_input" && data.variableId && !variables.has(data.variableId)) {
+          invalidInputs.add(node.id);
+          return { ...node, data: { ...data, variableId: undefined } };
+        }
+        if (data.kind !== "parameter_output" || !data.targetNodeId) return node;
+        const target = sceneNodes.get(data.targetNodeId);
+        const valid = target?.operation === "source"
+          ? data.parameter?.startsWith("global:") && isProjectSource(paths.get(target.inputDependencyId ?? "") ?? "")
+          : proceduralParameters[target?.operation ?? ""]?.some((parameter) => parameter.value === data.parameter);
+        return valid ? node : { ...node, data: { ...data, targetNodeId: undefined, parameter: undefined } };
+      });
+      if (nextNodes.some((node, index) => node !== pg.nodes[index])) {
+        project = { ...project, proceduralGraph: {
+          nodes: nextNodes,
+          edges: pg.edges.filter((edge) => !invalidInputs.has(edge.source)),
+        } };
+      }
+    }
     project = { ...project, viewport: nextViewport };
     if(record && history.current.record(projectRef.current,project,label,group))historyChanged(v=>v+1);
     projectRef.current = project;
@@ -554,6 +724,7 @@ function Workspace() {
     setEdges(expanded.edges);
     setDependencies(project.dependencies);
     setProceduralGraph(project.proceduralGraph ?? null);
+    setGlobalVariables(project.globalVariables ?? []);
     setInspection(null);
   }
   function clearScene() {
@@ -561,7 +732,7 @@ function Workspace() {
     projectSession.current++;
     history.current.clear();historyChanged(v=>v+1);
     select("");setProjectName("Untitled");projectPathRef.current = null;
-    setMaterialXEditorId(null);setOverrideNodeId(null);
+    setMaterialXEditorId(null);setProceduralEditorOpen(false);setOverrideNodeId(null);
     setApplicationPreviews({});setPrimSelection({key:"",path:""});
     setDropTarget(null);setSceneMode(false);setGraphModeRequest(v=>v+1);
     setActiveTab("canvas");setOperationProgress("");
@@ -603,6 +774,12 @@ function Workspace() {
   }, []);
   function pin(id:string|null){applyProject({...projectRef.current,viewport:{...projectRef.current.viewport,pinnedNodeId:id}},"Pin preview");}
   const node = nodes.find((n) => n.id === selected);
+  const drivenParameters = useMemo(() => {
+    const connected = new Set(proceduralGraph?.edges.map(({ target }) => target));
+    return new Set((proceduralGraph?.nodes ?? []).flatMap(({ id, data }) =>
+      data.kind === "parameter_output" && data.targetNodeId === selected &&
+      data.enabled !== false && data.parameter && connected.has(id) ? [data.parameter] : []));
+  }, [proceduralGraph, selected]);
   useEffect(() => { setInstancerEditing(node?.data.operation === "instancer" ? node.id : null); setInstancerSelection(null); }, [node?.id, currentProjectSession]);
   const pinnedNode = nodes.find((n) => n.id === pinnedNodeId);
   const previewNode = pinnedNode || node;
@@ -632,10 +809,19 @@ function Workspace() {
     () => JSON.stringify([target.path, target.graph]),
     [target.path, target.graph],
   );
+  const hierarchyKey = useMemo(() => sceneHierarchyKey(target.graph), [target.graph]);
+  const hierarchyRequest = useMemo(() => ({ path: target.path, hierarchyKey, currentProjectSession }), [target.path, hierarchyKey, currentProjectSession]);
+  const [readyHierarchy, setReadyHierarchy] = useState<typeof hierarchyRequest | null>(null);
+  const hierarchyReady = viewportPrefs.renderer !== "OmniverseRTX" || readyHierarchy === hierarchyRequest;
   const [primSelection,setPrimSelection]=useState({key:"",path:""});
   const [isolatedPrim, setIsolatedPrim] = useState<string | null>(null);
   const [hiddenPrims, setHiddenPrims] = useState<string[]>([]);
   const [activeGroomGizmo, setActiveGroomGizmo] = useState<{ nodeId: string; groomId: string } | null>(null);
+  const referencePicker = useCanvasReferencePicker(JSON.stringify([currentProjectSession, activeTab, node?.id, hierarchyKey, target.path]));
+  const activeReference = referencePicker.active;
+  useEffect(() => {
+    if (activeReference?.kind === "node") setGraphModeRequest(value => value + 1);
+  }, [activeReference]);
   const selectedPrim=primSelection.key===sceneKey?primSelection.path:"";
   const flowInstance=useRef<ReactFlowInstance<StageNode,Edge>|null>(null);
   const [dropTarget,setDropTarget]=useState<DropTarget>(null);
@@ -1370,7 +1556,7 @@ function Workspace() {
   async function openProjectAtPath(path: string) {
     setOperationProgress("Loading project...");
     const p = await invoke<StoredProject>("load_project", { path });
-    history.current.clear();historyChanged(v=>v+1);setMaterialXEditorId(null);
+    history.current.clear();historyChanged(v=>v+1);setMaterialXEditorId(null);setProceduralEditorOpen(false);
     applyProject(p,"Open project",null,false);
     select(p.nodes[0]?.id || "");
     setInspection(null);
@@ -1449,6 +1635,7 @@ function Workspace() {
                 else if (op === "materialx") settings = d.materialXRules ? { materialXRules: d.materialXRules } : { materialX: d.materialX ?? null };
                 else if (op === "transform") settings = { transform: d.transform ?? null, transformTargets: d.transformTargets ?? null };
                 else if (op === "pose") settings = { pose: d.pose ?? null };
+                else if (op === "animation") settings = { animation: d.animation ?? null };
                 else if (op === "instancer") settings = { instancer: d.instancer ?? defaultInstancer };
                 else if (op === "delete") settings = { deletePaths: d.deletePaths ?? [] };
                 else if (op === "camera") settings = { camera: d.camera ?? null, cameraViews: d.cameraViews ?? [] };
@@ -1545,7 +1732,7 @@ function Workspace() {
       : await open({
           filters: [
             { name: "Sublayer", extensions: ["sublayer", "orchflow"] },
-            { name: "Legacy OrchFlow", extensions: ["orchflow"] },
+            { name: "Legacy project (.orchflow)", extensions: ["orchflow"] },
           ],
           multiple: false,
         });
@@ -1604,6 +1791,36 @@ function Workspace() {
           >
             ◈ Megascans / Fab
           </button>
+          <button
+            type="button"
+            className="nav-action"
+            aria-label="Confirm flatten"
+            aria-pressed={confirmPreviewFlatten}
+            title={confirmPreviewFlatten
+              ? "RTX will ask the next time the viewport needs to flatten USD. Reload stage to request a fresh preview."
+              : "Enable confirmation before RTX flattens USD for a preview."}
+            onClick={() => {
+              const next = !confirmPreviewFlatten;
+              setConfirmPreviewFlatten(next);
+              try {
+                localStorage.setItem("sublayer.confirmPreviewFlatten", String(next));
+              } catch {
+                // Keep the setting active for this session if storage is unavailable.
+              }
+            }}
+          >
+            Confirm flatten {confirmPreviewFlatten ? "on" : "off"}
+          </button>
+          <button className="nav-action" type="button" onClick={() => {
+            setActiveTab("canvas");
+            setVariableRefresh((revision) => revision + 1);
+            if (materialXEditorId && projectModel.nodes.some((node) =>
+              node.id === materialXEditorId && node.data.operation === "materialx")) {
+              setProceduralTabRequest((request) => request + 1);
+            } else {
+              setProceduralEditorOpen(true);
+            }
+          }}>Procedural Editor</button>
           <button className="nav-action" disabled={!isTauri()} onClick={() => void invoke("open_fab_browser").catch(e => reportStatus(String(e)))}>Fab Browser</button>
           {backendOutdated && (
             <button
@@ -1685,7 +1902,26 @@ function Workspace() {
           />
         </Suspense>
       )}
-      {materialXEditorId && projectModel.nodes.some(n=>n.id===materialXEditorId && n.data.operation==="materialx") && <Suspense fallback={null}><MaterialXPanel key={materialXEditorId} project={projectModel} nodeId={materialXEditorId} pendingPrimDrop={materialXPrimDrop} onProjectChange={applyProject} onClose={()=>setMaterialXEditorId(null)}/></Suspense>}
+      <CanvasReferenceContext.Provider value={referencePicker}>
+      {proceduralEditorOpen && (
+        <section ref={proceduralWindow.windowRef} style={proceduralWindow.style}
+          className="materialx-window procedural-window" role="dialog" aria-label="Procedural Editor">
+          <header {...proceduralWindow.headerDrag}>
+            <strong>Procedural Editor</strong>
+            <button type="button" onClick={() => setProceduralEditorOpen(false)}>Close</button>
+          </header>
+          <Suspense fallback={null}>
+            <ProceduralEditor project={projectModel} sourceVariables={sourceVariables} graph={proceduralGraph ?? emptyProceduralGraph}
+              onGraphChange={(graph, dependencies) => applyProject({
+                ...projectRef.current,
+                dependencies: dependencies ?? projectRef.current.dependencies,
+                proceduralGraph: graph.nodes.length ? graph : undefined,
+              }, "Edit procedural graph")} />
+          </Suspense>
+        </section>
+      )}
+      {materialXEditorId && projectModel.nodes.some(n=>n.id===materialXEditorId && n.data.operation==="materialx") && <Suspense fallback={null}><MaterialXPanel key={materialXEditorId} project={projectModel} nodeId={materialXEditorId} frame={viewportFrame} sourceVariables={sourceVariables} proceduralTabRequest={proceduralTabRequest} pendingPrimDrop={materialXPrimDrop} onProjectChange={applyProject} onClose={()=>setMaterialXEditorId(null)}/></Suspense>}
+      </CanvasReferenceContext.Provider>
       {overrideNodeId && projectModel.nodes.some(n => n.id === overrideNodeId) && (
         <div className="override-backdrop" onKeyDown={e => {
           if(e.key === "Escape") setOverrideNodeId(null);
@@ -1702,14 +1938,28 @@ function Workspace() {
           </div>
         </div>
       )}
-        <div className="application-tab-host" hidden={activeTab!=="applications"}><Suspense fallback={null}>{activeTab==="applications" && <ApplicationSettings focusProfileId={settingsTarget.id} focusVisit={settingsTarget.visit}/>}</Suspense></div>
+        <div className="application-tab-host" hidden={activeTab!=="applications"}>
+          {activeTab==="applications" && <Suspense fallback={null}>
+            <ApplicationSettings focusProfileId={settingsTarget.id} focusVisit={settingsTarget.visit}/>
+            <MotionPluginSettings onChange={() => setMotionPluginRevision(value => value + 1)} />
+          </Suspense>}
+        </div>
         <section className="workspace" style={activeTab==="applications"?{display:"none"}:undefined}>
-          <SceneOverview path={target.path} graph={target.graph} selected={selectedPrim} onSelect={path=>setPrimSelection({key:sceneKey,path})} onAddToMaterialX={materialXEditorId && projectModel.nodes.some(n=>n.id===materialXEditorId && n.data.operation==="materialx") ? (primPath)=>setMaterialXPrimDrop(c=>({primPath,seq:(c?.seq ?? 0)+1})) : undefined} isolatedPrim={isolatedPrim} hiddenPrims={hiddenPrims} onHidePrim={p=>setHiddenPrims(prev=>prev.includes(p)?prev:[...prev,p])} onShowPrim={p=>setHiddenPrims(prev=>prev.filter(x=>x!==p))} onIsolatePrim={p=>setIsolatedPrim(cur=>cur===p?null:p)} onShowAll={()=>{setHiddenPrims([]);setIsolatedPrim(null);}} onStatus={reportStatus}/>
-          <div className={"canvas " + (sceneMode ? "scene-mode" : "")} onDrop={dropNode} onDragOver={e=>{
+          <SceneOverview footer={<ProjectVariablesPanel variables={globalVariables}
+            onChange={(variables, editingId) => applyProject({ ...projectRef.current, globalVariables: variables },
+              "Edit project variables", editingId ? `variable:${editingId}` : null)}
+            onCommit={() => history.current.endGroup()} />}
+            frame={viewportFrame} path={target.path} graph={target.graph} ready={hierarchyReady} selected={selectedPrim} onSelect={(path,type)=>{
+            if (activeReference?.kind === "prim" || (activeReference?.kind === "material" && type === "Material")) referencePicker.complete(activeReference, path);
+            else setPrimSelection({key:sceneKey,path});
+          }} onAddToMaterialX={materialXEditorId && projectModel.nodes.some(n=>n.id===materialXEditorId && n.data.operation==="materialx") ? (primPath)=>setMaterialXPrimDrop(c=>({primPath,seq:(c?.seq ?? 0)+1})) : undefined} isolatedPrim={isolatedPrim} hiddenPrims={hiddenPrims} onHidePrim={p=>setHiddenPrims(prev=>prev.includes(p)?prev:[...prev,p])} onShowPrim={p=>setHiddenPrims(prev=>prev.filter(x=>x!==p))} onIsolatePrim={p=>setIsolatedPrim(cur=>cur===p?null:p)} onShowAll={()=>{setHiddenPrims([]);setIsolatedPrim(null);}} onStatus={reportStatus}/>
+          <div className={"canvas " + (sceneMode ? "scene-mode" : "")} data-reference-pick={activeReference?.kind} onDrop={dropNode} onDragOver={e=>{
             if(isExternalAssetDrag(e.dataTransfer)){e.preventDefault();e.dataTransfer.dropEffect="copy";const target=targetAt(e.target);setDropTarget(previous=>JSON.stringify(previous)===JSON.stringify(target)?previous:target);}
           }} onDragLeave={e=>{if(!e.currentTarget.contains(e.relatedTarget as Node))setDropTarget(null);}}>
             <NativeViewport key={currentProjectSession}
+              confirmPreviewFlatten={confirmPreviewFlatten}
               onViewportError={(err) => { (bridgeStateRef.current as Record<string, unknown>).viewportError = err || null; }}
+              onSceneReady={() => setReadyHierarchy(hierarchyRequest)}
               cameraKey={comparison ? previewId : undefined}
               comparison={comparison}
               selectedPrim={selectedPrim}
@@ -1740,6 +1990,7 @@ function Workspace() {
               ) : undefined}
               onRuntime={setRuntime}
               onMode={setSceneMode}
+              canvasModeHeld={canvasModeHeld}
               graphModeRequest={graphModeRequest}
               viewportSettings={projectModel.viewport}
               onViewportSettingsChange={(patch) =>
@@ -1758,6 +2009,17 @@ function Workspace() {
                 )
               }
               onTimeChange={setViewportFrame}
+              onPlaybackRangeChange={setAnimationRange}
+              motionPluginRevision={motionPluginRevision}
+              animationRegion={(() => {
+                const obj = node?.data.animation?.objects.find(o => o.id === animationSelection.id);
+                if (activeTab !== "canvas" || node?.data.operation !== "animation" || obj?.algorithmId !== "sublayer.flock") return undefined;
+                return {
+                  centre: obj.parameters.centrePrim ? animationSelection.region?.centre : obj.parameters.centre as [number, number, number],
+                  size: obj.parameters.size as [number, number, number],
+                  guide: obj.parameters.guide as [number, number, number][] | undefined,
+                };
+              })()}
               onCameraTransformChange={(t) => {
                 viewportCameraTransformRef.current = t;
               }}
@@ -2008,9 +2270,18 @@ function Workspace() {
               onIsolatedPrimChange={setIsolatedPrim}
               hiddenPrims={hiddenPrims}
               onHiddenPrimsChange={setHiddenPrims}
+              referencePickId={activeReference?.kind !== "node" ? activeReference?.id : undefined}
+              onCanvasReferencePick={activeReference && activeReference.kind !== "node" ? (hit => {
+                referencePicker.complete(activeReference, activeReference.kind === "material" ? hit.material ?? "" : hit.prim);
+              }) : undefined}
               onSelectPrim={path=>setPrimSelection({key:sceneKey,path})}
               onAddToMaterialX={materialXEditorId && projectModel.nodes.some(n=>n.id===materialXEditorId && n.data.operation==="materialx") ? (primPath)=>setMaterialXPrimDrop(c=>({primPath,seq:(c?.seq ?? 0)+1})) : undefined}
             />
+            {activeReference && <div className="reference-pick-banner" role="status">
+              <span aria-hidden="true">⌖</span>
+              {activeReference.kind === "node" ? "Pick a graph node" : activeReference.kind === "material" ? "Pick a material" : "Pick a prim"}
+              <kbd>Esc</kbd> to cancel
+            </div>}
             {pinnedNode && (
               <div className="viewport-pin-badge">
                 Pinned: {pinnedNode.data.label}
@@ -2033,7 +2304,7 @@ function Workspace() {
                 nodeTypes={nodeTypes}
                 onNodesChange={changes=>{
                   if (changes.every(c => c.type === "select" || c.type === "dimensions" || (c.type === "position" && c.dragging))) {
-                    setNodes(ns => applyNodeChanges(changes, ns));
+                    setNodes(ns => applyNodeChanges(activeReference?.kind === "node" ? changes.filter(change => change.type !== "select") : changes, ns));
                     return;
                   }
                   const current=projectRef.current,expanded=expandProject(current);
@@ -2051,6 +2322,10 @@ function Workspace() {
                 onNodeClick={(_, n) => {
                   setNodeContextMenu(null);
                   setEdgeContextMenu(null);
+                  if (activeReference?.kind === "node") {
+                    referencePicker.complete(activeReference, n.id);
+                    return;
+                  }
                   select(n.id);
                   setInspection(null);
                 }}
@@ -2117,6 +2392,11 @@ function Workspace() {
                   setEdgeContextMenu(null);
                 }}
                 onConnect={(c) => {
+                  if (nodes.some(n => n.id === c.target && n.data.operation === "animation") &&
+                      edges.some(e => e.target === c.target)) {
+                    setStatus("Animation accepts one incoming scene");
+                    return;
+                  }
                   const reaches = (
                     id: string,
                     seen = new Set<string>(),
@@ -2217,6 +2497,7 @@ function Workspace() {
                 ["character", "Character"],
                 ["metahuman", "MetaHuman"],
                 ["pose", "Pose"],
+                ["animation", "Animation"],
                 ["camera", "Camera"],
                 ["delete", "Delete prims"],
                 ["scatter", "Scatter"],
@@ -2304,8 +2585,13 @@ function Workspace() {
             aria-label="Resize node inspector"
             onMouseDown={startInspectorResize}
           />
+          <CanvasReferenceContext.Provider key={node?.id} value={referencePicker}>
           <aside className="node-inspector" style={{ width: inspectorWidth }}>
             <small className="eyebrow">NODE INSPECTOR</small>
+            {activeReference && <p className="hint" role="status">
+              {activeReference.kind === "node" ? "Click a compatible node on the graph." : activeReference.kind === "material" ? "Click a surface in the viewport or a material in the scene tree." : "Click a prim in the viewport or scene tree."}
+              {" "}Press Esc to cancel.
+            </p>}
             {node ? (
               <>
                 <h2>{node.data.label}</h2>
@@ -2327,7 +2613,15 @@ function Workspace() {
                   />
                 </label>
                 {node.data.operation === "assetOverride" && <button onClick={() => setOverrideNodeId(node.id)}>Edit Asset Overrides… ({node.data.assetOverrides?.length || 0})</button>}
-                {node.data.operation === "delete" && <label><span className="field-label">Prim paths<InspectorHint text="One absolute path per line. Deactivates these prims on this branch; original files are unchanged. Instance-proxy children cannot be deleted separately."/></span><textarea value={(node.data.deletePaths || []).join("\n")} onChange={e=>update({deletePaths:e.target.value.split("\n").map(v=>v.trim()).filter(Boolean)})}/></label>}
+                {node.data.operation === "delete" && (
+                  <DeleteInspector
+                    key={node.id}
+                    project={projectModel}
+                    nodeId={node.id}
+                    targets={node.data.deletePaths ?? []}
+                    onChange={(deletePaths) => update({ deletePaths })}
+                  />
+                )}
                 {node.data.operation === "instancer" && <InstancerInspector
                   value={node.data.instancer || defaultInstancer}
                   selectedId={instancerSelection?.nodeId === node.id ? instancerSelection.id : null}
@@ -2341,12 +2635,14 @@ function Workspace() {
                     project={projectModel}
                     nodeId={node.id}
                     value={node.data.scatter}
+                    drivenParameters={drivenParameters}
                     onChange={(scatter) => update({ scatter })}
                   />
                 )}
                 {node.data.operation === "transform" && (
                   <TransformInspector
                     value={node.data.transform}
+                    drivenParameters={drivenParameters}
                     targets={node.data.transformTargets}
                     selectedPrim={selectedPrim}
                     onTransformChange={(transform) => update({ transform })}
@@ -2361,7 +2657,7 @@ function Workspace() {
                     onTransformChange={(transform) => update({ transform })}
                   />
                 )}
-                {node.data.operation === "materialx" && <button onClick={()=>setMaterialXEditorId(node.id)}>Edit MaterialX shading rules...</button>}
+                {node.data.operation === "materialx" && <button onClick={()=>{setProceduralEditorOpen(false);setMaterialXEditorId(node.id);}}>Edit MaterialX shading rules...</button>}
                 {node.data.operation === "output" && (
                   <>
                     <p className="field-label">Combined output<InspectorHint text="Combines incoming stages in memory. Configure image or sequence rendering below."/></p>
@@ -2606,6 +2902,13 @@ function Workspace() {
                       onChange={patch => applyProject(editNodeData(projectRef.current, node.id, patch),"Edit node",`field:${node.id}:${Object.keys(patch).join()}`)} onLive={(edited,result)=>{applyProject(recordLiveAdjustment(projectRef.current,node.id,edited,result));setApplicationPreviews(p=>({...p,[node.id]:"published"}));}} onPublished={(edited,result)=>{applyProject(recordPublication(projectRef.current,node.id,edited,result));setApplicationPreviews(p=>({...p,[node.id]:"published"}));}} onBaseline={result=>applyProject(recordManualBaseline(projectRef.current,node.id,result))} onQuickstartCreated={(original,prepared)=>commitQuickstart(node.id,original,prepared)} onNativeCreated={created=>{const next=recordNativeCreation(projectRef.current,node.id,created);applyProject(next);return next;}} onHandoff={created=>{const next=recordHandoff(projectRef.current,node.id,created);applyProject(next);setApplicationPreviews(p=>({...p,[node.id]:"handoff"}));return next;}} onStatus={reportStatus}/>}
 
                     {node.data.operation === "source" && <>
+                    {isProjectSource(node.data.path) && <SourceVariablesPanel key={node.id}
+                      loaded={linkedVariables[node.data.path]} overrides={node.data.sourceVariableOverrides ?? {}}
+                      driven={new Set([...drivenParameters].filter((parameter) => parameter.startsWith("global:"))
+                        .map((parameter) => parameter.slice(7)))}
+                      onChange={(sourceVariableOverrides) => update({ sourceVariableOverrides })}
+                      onCommit={() => history.current.endGroup()}
+                      onRefresh={() => setVariableRefresh((revision) => revision + 1)} />}
                     <hr />
                     <button
                       className="primary"
@@ -2650,6 +2953,7 @@ function Workspace() {
                     overrides={node.data.lightOverrides}
                     globalScale={node.data.scale}
                     intensityScale={node.data.lightIntensityScale}
+                    intensityDriven={drivenParameters.has("lightIntensityScale")}
                     onScalesChange={(patch) => update(patch)}
                     getViewportCameraTransform={() => viewportCameraTransformRef.current}
                     onStatus={reportStatus}
@@ -2817,22 +3121,22 @@ function Workspace() {
                         </button>
                         <small style={{ opacity: 0.7 }}>{views.length} view{views.length === 1 ? "" : "s"}</small>
                       </div>
-                      <div style={{ overflowX: "auto" }}>
-                        <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 11, whiteSpace: "nowrap" }}>
+                      <div className="inspector-table-scroll">
+                        <table className="inspector-table">
                           <thead>
-                            <tr style={{ textAlign: "left", opacity: 0.75 }}>
-                              <th style={{ padding: "4px 6px", borderBottom: "1px solid rgba(255,255,255,0.12)" }}>Name</th>
-                              <th style={{ padding: "4px 6px", borderBottom: "1px solid rgba(255,255,255,0.12)" }}>Proj</th>
-                              <th style={{ padding: "4px 6px", borderBottom: "1px solid rgba(255,255,255,0.12)" }}>FoV</th>
-                              <th style={{ padding: "4px 6px", borderBottom: "1px solid rgba(255,255,255,0.12)" }}>DoF</th>
-                              <th style={{ padding: "4px 6px", borderBottom: "1px solid rgba(255,255,255,0.12)" }}>Focus</th>
-                              <th style={{ padding: "4px 6px", borderBottom: "1px solid rgba(255,255,255,0.12)" }}>f-Stop</th>
-                              <th style={{ padding: "4px 6px", borderBottom: "1px solid rgba(255,255,255,0.12)" }}>Yaw</th>
-                              <th style={{ padding: "4px 6px", borderBottom: "1px solid rgba(255,255,255,0.12)" }}>Pitch</th>
-                              <th style={{ padding: "4px 6px", borderBottom: "1px solid rgba(255,255,255,0.12)" }}>Zoom</th>
-                              <th style={{ padding: "4px 6px", borderBottom: "1px solid rgba(255,255,255,0.12)" }}>Pan X</th>
-                              <th style={{ padding: "4px 6px", borderBottom: "1px solid rgba(255,255,255,0.12)" }}>Pan Y</th>
-                              <th style={{ padding: "4px 6px", borderBottom: "1px solid rgba(255,255,255,0.12)" }}>Actions</th>
+                            <tr>
+                              <th scope="col">Name</th>
+                              <th scope="col">Proj</th>
+                              <th scope="col">FoV</th>
+                              <th scope="col">DoF</th>
+                              <th scope="col">Focus</th>
+                              <th scope="col">f-Stop</th>
+                              <th scope="col">Yaw</th>
+                              <th scope="col">Pitch</th>
+                              <th scope="col">Zoom</th>
+                              <th scope="col">Pan X</th>
+                              <th scope="col">Pan Y</th>
+                              <th scope="col">Actions</th>
                             </tr>
                           </thead>
                           <tbody>
@@ -3077,6 +3381,11 @@ function Workspace() {
                   </Suspense>
                 )}
 
+                {node.data.operation === "animation" && (
+                  <AnimationInspector key={node.id} value={node.data.animation} range={animationRange}
+                    graph={edges.some(e => e.target === node.id) ? graphPreview(projectModel, node.id) : null}
+                    onChange={animation => update({ animation })} onSelection={selectAnimationObject} />
+                )}
                 {node.data.operation === "pose" && (
                   <Suspense fallback={<p>Loading Pose...</p>}>
                     <PoseInspector key={node.id} value={node.data.pose} graph={graphPreview(projectModel,node.id)} dependencies={dependencies}
@@ -3161,6 +3470,7 @@ function Workspace() {
               <p className="hint">Select or add a node to begin.</p>
             )}
           </aside>
+          </CanvasReferenceContext.Provider>
         </section>
       <footer className="status">
         <span>{status}</span>

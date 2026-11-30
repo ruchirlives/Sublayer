@@ -1,7 +1,10 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import type { ChangeEvent, InputHTMLAttributes, PointerEvent } from "react";
 
-type NumberInputProps = Omit<InputHTMLAttributes<HTMLInputElement>, "type">;
+type NumberInputProps = Omit<InputHTMLAttributes<HTMLInputElement>, "type"> & {
+  onDragEnd?: () => void;
+  driven?: boolean;
+};
 
 function stepDecimals(step: number): number {
   const s = String(step);
@@ -34,6 +37,8 @@ export function NumberInput({
   readOnly,
   onChange,
   onBlur,
+  onDragEnd,
+  driven,
   ...rest
 }: NumberInputProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -108,10 +113,11 @@ export function NumberInput({
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
     setDragging(false);
+    onDragEnd?.();
   };
 
   return (
-    <div className="number-input-wrap">
+    <div className={`number-input-wrap${driven ? " procedural-driven" : ""}`}>
       <input
         ref={inputRef}
         type="number"
@@ -121,6 +127,7 @@ export function NumberInput({
         max={max}
         disabled={disabled}
         readOnly={readOnly}
+        title={driven ? "Driven by the procedural graph. This is the base value." : undefined}
         onChange={(event) => {
           const input = event.currentTarget;
           if (input.value !== "" && Number.isFinite(input.valueAsNumber)) onChange?.(event);
@@ -144,6 +151,7 @@ export function NumberInput({
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerUp}
+        onLostPointerCapture={handlePointerUp}
       />
     </div>
   );

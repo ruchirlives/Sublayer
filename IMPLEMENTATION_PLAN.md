@@ -1,4 +1,4 @@
-# OrchFlow implementation plan
+# Sublayer implementation plan
 
 
 
@@ -22,7 +22,7 @@ A Windows Rust desktop application with a React Flow graph over a USD scene view
 
 - The UI consumes frames and scene metadata; it does not implement USD composition.
 
-- A stage reference identifies an external root layer and linked dependencies; original file locations and provenance belong in the single OrchFlow JSON.
+- A stage reference identifies an external root layer and linked dependencies; original file locations and provenance belong in the single Sublayer JSON.
 
 - A later MCP server reuses Rust domain operations with structured errors, cancellation, and artifact IDs.
 
@@ -56,7 +56,7 @@ Remaining foundation verification: inspection command output through Tauri IPC. 
 
 
 
-- [x] Provisioned NVIDIA's upstream OpenUSD 25.08 / Python 3.12 Windows imaging build at `I:/AI/OpenUSD-runtime/25.08`, with a checksum-pinned setup helper and separate `.venv-imaging` environment. Core inspection fallback remains upstream 26.11.
+- [x] Provisioned NVIDIA's upstream OpenUSD 25.08 / Python 3.12 Windows imaging build at `I:/AI/Sublayer/OpenUSD-runtime/25.08`, with a checksum-pinned setup helper and separate `.venv-imaging` environment. Core inspection fallback remains upstream 26.11.
 
 - [x] Worker discovers installed delegates (Storm on this machine); delegate selection is validated with no silent fallback. Selected renderer reports AOVs and pause/stop support; schema/material feature parity is explicitly not inferred.
 
@@ -96,7 +96,7 @@ Proof limits: idle frames are bounded to 1440x1080 in the UI; interactive previe
 
 
 
-Design decision: OrchFlow owns one `.orchflow` JSON file. Native application projects, USD files, textures and other assets stay at their original locations. The JSON stores their original file paths in a shared dependency registry. OrchFlow must not create node folders, per-node JSON files, asset copies, symlinks, packaged projects or managed asset directories.
+Design decision: Sublayer owns one `.orchflow` JSON file. Native application projects, USD files, textures and other assets stay at their original locations. The JSON stores their original file paths in a shared dependency registry. Sublayer must not create node folders, per-node JSON files, asset copies, symlinks, packaged projects or managed asset directories.
 
 
 
@@ -108,11 +108,11 @@ Design decision: OrchFlow owns one `.orchflow` JSON file. Native application pro
 
 - [x] Dependencies tab: a spreadsheet-style grid with filename, file type/extension, category, original location, referencing node(s), availability, and a per-row Relink button. Include search/filter and explicit asset registration; referencing nodes are derived and read-only.
 
-- [x] Relink browses a replacement original file and updates the registry entry, preserving its ID and all node references. If the replacement is already listed, warn and merge references into the existing entry rather than creating duplicates. Relinking OrchFlow references does not rewrite links embedded inside external USD/native files.
+- [x] Relink browses a replacement original file and updates the registry entry, preserving its ID and all node references. If the replacement is already listed, warn and merge references into the existing entry rather than creating duplicates. Relinking Sublayer references does not rewrite links embedded inside external USD/native files.
 
 - [x] Browse stage checks the registry before adding a file. If already registered, reuse that entry for the selected node and show a shared-dependency warning. Compare Windows case/slash differences, normalized paths and filesystem aliases where resolvable.
 
-- [x] Save/load only OrchFlow JSON. Validate IDs, graph topology, dependency references and conversion settings. Preserve missing paths; do not silently relocate, guess replacement files, rewrite external references, or take ownership of originals.
+- [x] Save/load only Sublayer JSON. Validate IDs, graph topology, dependency references and conversion settings. Preserve missing paths; do not silently relocate, guess replacement files, rewrite external references, or take ownership of originals.
 
 - [x] Automated migration, deduplication, shared-reference relinking and schema validation tests. Leave screen verification to the user.
 
@@ -244,7 +244,7 @@ Manual check remains with the user: create two source/transform branches, connec
 
 - [ ] Typed sockets, DAG scheduling, cancellation, logs and invalidation when linked originals change.
 
-- [ ] Publication/version provenance recorded in OrchFlow JSON while outputs stay in user-selected external locations; no managed artifact directories.
+- [ ] Publication/version provenance recorded in Sublayer JSON while outputs stay in user-selected external locations; no managed artifact directories.
 
 - [ ] Layer/reference/payload/variant operations, if added, require explicit scope and output destinations. The current storage pivot does not authorize rewriting external assets.
 
@@ -254,9 +254,9 @@ Manual check remains with the user: create two source/transform branches, connec
 
 
 
-- [x] Separate dependency roles for upstream input, generated handoff/layers, editable native project, immutable initial export baseline, raw edited export, published composition and sparse edit layer. All links/provenance remain in OrchFlow JSON.
+- [x] Separate dependency roles for upstream input, generated handoff/layers, editable native project, immutable initial export baseline, raw edited export, published composition and sparse edit layer. All links/provenance remain in Sublayer JSON.
 
-- [x] Explicit new-destination handoff and Blender native creation; reopen existing native files without reimport. Saving OrchFlow writes no external USD/native/assets.
+- [x] Explicit new-destination handoff and Blender native creation; reopen existing native files without reimport. Saving Sublayer writes no external USD/native/assets.
 
 - [x] Resolve application defaults and node axis/units/additional scale, apply an enclosing geometric conversion, and freeze forward/inverse matrices, graph/dependency revisions and full policy on preparation. Preserve animation time rates/ranges. Native import records Blender's own axis correction separately.
 
@@ -316,7 +316,7 @@ Planned USD Scene â†’ Application Node â†’ Output â†’ Hydra workf
 
 - [x] Retain incoming material definitions, texture references, networks and bindings alongside geometry. USD may carry several material representations/render contexts for an object; retain those that an adapter does not understand.
 
-- [ ] Add an application-node material policy stored in OrchFlow JSON. Choices: **Preserve incoming; override only explicitly changed materials** (default), **Convert compatible materials to MaterialX/UsdPreviewSurface**, **Bake unsupported shaders to PBR textures**, or **Replace with exported application materials** (explicit choice).
+- [ ] Add an application-node material policy stored in Sublayer JSON. Choices: **Preserve incoming; override only explicitly changed materials** (default), **Convert compatible materials to MaterialX/UsdPreviewSurface**, **Bake unsupported shaders to PBR textures**, or **Replace with exported application materials** (explicit choice).
 
 - [ ] Add material conversion as an optional node operation, not an implicit step on every application boundary. Native Blender/renderer graphs are not assumed to translate automatically through UsdShade; adapters or a dedicated converter/baker must implement supported translations.
 
@@ -332,7 +332,7 @@ Planned USD Scene â†’ Application Node â†’ Output â†’ Hydra workf
 
 - [x] Keep selective overrides in anonymous USD layers for in-memory evaluation. If an external publication/bake is explicitly requested later, require user-selected destinations; no managed material/texture directories, copies or symlinks are introduced by project save.
 
-- [ ] Register material documents, textures and bake/publication outputs as external dependency links in the single OrchFlow JSON. File relinking alone does not translate shaders or rewrite authored external references.
+- [ ] Register material documents, textures and bake/publication outputs as external dependency links in the single Sublayer JSON. File relinking alone does not translate shaders or rewrite authored external references.
 
 - [x] Preserve shared USD instancing where material/geometry edits are compatible with sharing. Per-branch differing overrides may require distinct variants/prototypes or explicit de-instancing; never duplicate large geometry merely to retain an unchanged material.
 
@@ -388,7 +388,7 @@ Acceptance: a geometry-only edit must retain the original materials where corres
 
 
 
-The earlier managed-folder, symlink and Make Portable proposals are superseded. OrchFlow currently owns only its JSON; packaging/copying external dependencies is not part of this implementation.
+The earlier managed-folder, symlink and Make Portable proposals are superseded. Sublayer currently owns only its JSON; packaging/copying external dependencies is not part of this implementation.
 
 
 
@@ -450,7 +450,7 @@ Manual checkpoint: restart the updated standalone build; connect **Source â†�
 
 - [x] Blender Application node exposes native-project and executable Browse/Relink, availability checks, and Open in App.
 
-- [x] Persist `appExecutableDependencyId` (dependency category `executable`) alongside the existing native-project link. Older v2 files default to no executable. Saving writes only OrchFlow JSON.
+- [x] Persist `appExecutableDependencyId` (dependency category `executable`) alongside the existing native-project link. Older v2 files default to no executable. Saving writes only Sublayer JSON.
 
 - [x] Domain launch preparation validates the graph, application, absolute existing file links, executable extension and `.blend` native extension. Process spawning runs outside the UI thread with an argument vector, never shell interpolation. Process exit does not trigger publication.
 
@@ -512,7 +512,7 @@ Manual checkpoint: connect one or more Sources/Transforms to an Application node
 
 
 
-Manual test point: create a handoff, inspect its generated root/layer folder, save/reopen OrchFlow, and toggle Handoff/Published with the Application selected and pinned. Slider selection is session UI state. Creating a new handoff does not populate published output or create a native project. External importer/exporter double-conversion behaviour, native-project-bound provenance and first-import automation remain pending.
+Manual test point: create a handoff, inspect its generated root/layer folder, save/reopen Sublayer, and toggle Handoff/Published with the Application selected and pinned. Slider selection is session UI state. Creating a new handoff does not populate published output or create a native project. External importer/exporter double-conversion behaviour, native-project-bound provenance and first-import automation remain pending.
 
 
 
@@ -588,7 +588,7 @@ Implemented: `nativeImport.baselineDependencyId`, adapter v2 baseline digest/exp
 
 
 
-Automated verification: frontend production build, frontend domain tests, Rust formatting/unit tests, upstream USD 25.08 fixtures and real headless Storm rendering. Fixtures cover dropped unsupported input data, units/axis, animation/transform interpolation, geometry/UV/material/subset/rig changes, stable mappings, explicit deletion, stale input/review rejection, exclusive outputs and a 20,000-point shared-asset edit. Embedded-worker dispatch is tested independently of Blender. Verified: 52 upstream USD tests (including 22 publisher tests), 31 frontend tests, 23 standard Rust tests and the opt-in Rust/real-GPU worker test pass. Production frontend build and Rust formatting pass; the custom-protocol desktop executable built at `I:/AI/OrchFlow-build/debug/orchflow-updated.exe`. Blender adapter syntax compiles; Blender execution remains untested by request.
+Automated verification: frontend production build, frontend domain tests, Rust formatting/unit tests, upstream USD 25.08 fixtures and real headless Storm rendering. Fixtures cover dropped unsupported input data, units/axis, animation/transform interpolation, geometry/UV/material/subset/rig changes, stable mappings, explicit deletion, stale input/review rejection, exclusive outputs and a 20,000-point shared-asset edit. Embedded-worker dispatch is tested independently of Blender. Verified: 52 upstream USD tests (including 22 publisher tests), 31 frontend tests, 23 standard Rust tests and the opt-in Rust/real-GPU worker test pass. Production frontend build and Rust formatting pass; the custom-protocol desktop executable built at `I:/AI/Sublayer/build/debug/orchflow-updated.exe`. Blender adapter syntax compiles; Blender execution remains untested by request.
 
 
 
@@ -596,13 +596,13 @@ User checkpoint:
 
 1. In Applications, use Blender adapter version 2 and an actual matching application version. If a saved catalog uses adapter 1, edit it explicitly and verify the relevant capabilities; no silent migration occurs.
 
-2. Create a new handoff and new native project. Confirm the disclosed sibling `.baseline.usdc` appears. Save OrchFlow. Existing native projects are never overwritten/reimported.
+2. Create a new handoff and new native project. Confirm the disclosed sibling `.baseline.usdc` appears. Save Sublayer. Existing native projects are never overwritten/reimported.
 
 3. In Blender, edit a known mesh and export the complete prepared scene with the recorded exporter options/custom properties. Keep the round-trip identity, export axis/units/time rate and material/texture links.
 
 4. Use **Review / Publish edited USDâ€¦**, browse the export and analyze. Inspect preserved/conflicting changes, correct any explicit prim mapping and confirm only intended deletions. If permissions changed, use **Authorize current scope for this baseline** first.
 
-5. Publish to a new filename, compare Handoff/Published, inspect downstream Output and save/reopen OrchFlow. Change an upstream transform and confirm further publication requires reconciliation while native edits and the last valid publication remain available.
+5. Publish to a new filename, compare Handoff/Published, inspect downstream Output and save/reopen Sublayer. Change an upstream transform and confirm further publication requires reconciliation while native edits and the last valid publication remain available.
 
 
 
@@ -622,9 +622,9 @@ The revised workflow uses USD composition with existing node opinions stronger t
 - [x] Automated cases cover stronger point precedence, new cameras/properties, upstream graph transforms, Z-up/centimeters/additional scale, repeated reconciliation, exclusive output, unchanged native/export files, shared edited 20,000-point prototypes, redundant UV omission, interpolation inheritance and registry/provenance persistence.
 - [ ] User verifies the new button, file destinations, Handoff/Published and downstream previews, and project save/reopen. No screen tools or Blender execution used.
 
-Manual checkpoint: publish once, change upstream Transform/source data, choose **Reconcile upstream...**, and save to a new filename. Output should contain new upstream data with node-authored properties still winning; Blender/native/export files need no resave. Save/reopen OrchFlow. Handoff remains the original native preparation; Published uses reconciled input. Later Blender-export review still uses its original preparation baseline; this feature does not migrate that native scene/baseline.
+Manual checkpoint: publish once, change upstream Transform/source data, choose **Reconcile upstream...**, and save to a new filename. Output should contain new upstream data with node-authored properties still winning; Blender/native/export files need no resave. Save/reopen Sublayer. Handoff remains the original native preparation; Published uses reconciled input. Later Blender-export review still uses its original preparation baseline; this feature does not migrate that native scene/baseline.
 
-Native-project rebase/reimport, automatic namespace/vertex remapping and additive sculpt-delta authoring remain future work. Verification passed: 55 upstream USD tests (25 publishing/reconciliation), 31 frontend tests, 23 standard Rust tests and the opt-in Rust/real Storm worker test on RTX 3090. Frontend production build and Rust formatting pass. Updated custom-protocol executable: `I:/AI/OrchFlow-build/debug/orchflow-updated.exe`. Blender execution and screen verification remain with the user.
+Native-project rebase/reimport, automatic namespace/vertex remapping and additive sculpt-delta authoring remain future work. Verification passed: 55 upstream USD tests (25 publishing/reconciliation), 31 frontend tests, 23 standard Rust tests and the opt-in Rust/real Storm worker test on RTX 3090. Frontend production build and Rust formatting pass. Updated custom-protocol executable: `I:/AI/Sublayer/build/debug/orchflow-updated.exe`. Blender execution and screen verification remain with the user.
 
 ## Undo/redo, application templates, MCP and MaterialX authoring - 2026-11-08
 
@@ -636,7 +636,7 @@ Native-project rebase/reimport, automatic namespace/vertex remapping and additiv
 - [x] Automated history/registry/profile tests, backend parameter validation, real USD dual-context/binding/instancing/document/texture fixtures, real Storm MaterialX rendering and stdio MCP create/validate/save/render/document integration.
 - [ ] User checks toolbar/keyboard undo on graph drag/delete/settings/links, editable new profiles, MaterialX controls/bindings/export and saved project reopening. Reload Codex MCP connections/new chat if newly registered tools are absent. No screen automation or Blender tests performed.
 
-Verified: 36 frontend tests, 24 standard Rust tests, 60 upstream USD tests (including real Storm MaterialX rendering), and live stdio MCP handshake/15 tools/project safety/MaterialX export/render integration pass. Frontend production build and Rust formatting pass. Desktop executable: `I:/AI/OrchFlow-build/debug/orchflow-updated.exe`; MCP: `I:/AI/OrchFlow-build/debug/orchflow-mcp.exe`. No Blender or screen verification performed. MaterialX capability discovery/preservation remains distinct from arbitrary shader translation. MCP is no longer deferred; new workflow APIs must remain reusable through domain modules.
+Verified: 36 frontend tests, 24 standard Rust tests, 60 upstream USD tests (including real Storm MaterialX rendering), and live stdio MCP handshake/15 tools/project safety/MaterialX export/render integration pass. Frontend production build and Rust formatting pass. Desktop executable: `I:/AI/Sublayer/build/debug/orchflow-updated.exe`; MCP: `I:/AI/Sublayer/build/debug/sublayer-mcp.exe`. No Blender or screen verification performed. MaterialX capability discovery/preservation remains distinct from arbitrary shader translation. MCP is no longer deferred; new workflow APIs must remain reusable through domain modules.
 
 ## Windows toolbar drag/drop correction - 2026-11-08
 
@@ -644,7 +644,7 @@ Verified: 36 frontend tests, 24 standard Rust tests, 60 upstream USD tests (incl
 - [x] Kept existing insertion/spacing/history behavior and frontend gesture handlers. Native configuration change requires a rebuilt/restarted desktop window.
 - [ ] User checks toolbar drag onto empty canvas, edges, Source and other nodes in the rebuilt app. No screen interaction used. Build/check results recorded below.
 
-Drag/drop fix verification: frontend production build, Rust formatting, three insertion domain tests and 24 Rust tests pass. Native configuration compiled into `I:/AI/OrchFlow-build/debug/orchflow-dragfix.exe`. The launcher selects the newest successful known desktop build, so the old running executable did not need to be closed or overwritten. Actual Windows gesture verification remains with the user.
+Drag/drop fix verification: frontend production build, Rust formatting, three insertion domain tests and 24 Rust tests pass. Native configuration compiled into `I:/AI/Sublayer/build/debug/orchflow-dragfix.exe`. The launcher selects the newest successful known desktop build, so the old running executable did not need to be closed or overwritten. Actual Windows gesture verification remains with the user.
 
 ## Selective Auto material preview - 2026-11-08
 
@@ -654,7 +654,7 @@ Drag/drop fix verification: frontend production build, Rust formatting, three in
 - [x] Regression fixtures cover healthy colored material pixel output next to missing-opacity geometry, unconnected shaders, implementation assets, inherited instance materials, face subsets, one shared prototype, mode switching, asset restoration/relinking and unchanged source bytes.
 - [ ] User checks the supplied scene in restarted Auto mode, then Scene/Solid and Reload after repairs. No screen interaction used.
 
-Selective material preview verification: 64 upstream USD tests (including real Storm pixel/mode checks), 24 Rust tests, frontend production build, formatting and live MCP integration pass. Updated desktop `I:/AI/OrchFlow-build/debug/orchflow-updated.exe` and MCP executable rebuilt successfully. The launcher selects this newer desktop build; manual verification remains pending.
+Selective material preview verification: 64 upstream USD tests (including real Storm pixel/mode checks), 24 Rust tests, frontend production build, formatting and live MCP integration pass. Updated desktop `I:/AI/Sublayer/build/debug/orchflow-updated.exe` and MCP executable rebuilt successfully. The launcher selects this newer desktop build; manual verification remains pending.
 
 ## Relink path spelling and invalid UV-reader preview - 2026-11-08
 
@@ -663,7 +663,7 @@ Selective material preview verification: 64 upstream USD tests (including real S
 - [x] Actual headless Storm reproduction: 37 links repaired in an in-memory graph, 8 unresolved shader assets, 2 invalid readers, 4 fallback materials, successful mixed shading. All referenced source-layer checksums unchanged. A separate pre-existing missing MaterialBindingAPI warning remains unmodified.
 - [x] Added prefix normalization/deduplication and invalid-reader preview/mode regression tests. Final automated checks/build recorded below. User performs desktop verification.
 
-Relink/UV fix verification: 37 frontend tests, 65 upstream USD tests, 24 Rust tests, focused invalid-reader/unused-network regressions, frontend build, formatting and rebuilt MCP integration pass. Uranus mixed preview was rendered headlessly with source checksums preserved. Updated desktop build is `I:/AI/OrchFlow-build/debug/orchflow-dragfix.exe`; the launcher selects the newest build.
+Relink/UV fix verification: 37 frontend tests, 65 upstream USD tests, 24 Rust tests, focused invalid-reader/unused-network regressions, frontend build, formatting and rebuilt MCP integration pass. Uranus mixed preview was rendered headlessly with source checksums preserved. Updated desktop build is `I:/AI/Sublayer/build/debug/orchflow-dragfix.exe`; the launcher selects the newest build.
 
 ## Node-drop connection direction - 2026-11-08
 
@@ -681,7 +681,7 @@ Node-drop direction checks: 37 frontend tests, production frontend build and Rus
 - [x] Automated fixtures check direct/graph hierarchy paths, instance proxy children, invalid parents, real Storm highlighted/cleared image differences and source preservation. Final checks/build follow.
 - [ ] User checks sidebar expansion, selection on the supplied scene, pinned previews and save/reopen behavior. Geometry/ancestor selections highlight; material/shader prims have no own geometry highlight.
 
-Scene overview verification: 68 upstream USD tests, 24 Rust tests, frontend build/formatting and live MCP 16-tool hierarchy/render integration pass. Desktop rebuilt at `I:/AI/OrchFlow-build/debug/orchflow-updated.exe` because the open dragfix executable was locked. The launcher chooses the newer successful build; no user process was closed.
+Scene overview verification: 68 upstream USD tests, 24 Rust tests, frontend build/formatting and live MCP 16-tool hierarchy/render integration pass. Desktop rebuilt at `I:/AI/Sublayer/build/debug/orchflow-updated.exe` because the open dragfix executable was locked. The launcher chooses the newer successful build; no user process was closed.
 
 ## Explain disabled native-application actions - 2026-11-08
 
@@ -690,7 +690,7 @@ Scene overview verification: 68 upstream USD tests, 24 Rust tests, frontend buil
 
 ## Requested desktop verification of native opening - 2026-11-08
 
-User explicitly authorized desktop takeover. Observed the running OrchFlow window: native project `I:/CGPROJECTS/Uranus/project.blend` and Blender executable both report Available; Open in App is enabled, while native creation is disabled because the node already has a native project. Clicked Open in App and observed the launch status/process followed by a Blender 5.2.1 LTS window titled with the linked project and its Handoff scene collection. Native reopening is manually verified for this project. No USD import, native save/edit or publication was performed. This does not verify a complete native round trip. The running window predates the newly added disabled-reason labels. Observed viewport frame diagnostics were approximately 45-55 ms round trip; this is rendering/transport timing, not a measured button or Blender-load latency. No UI responsiveness bottleneck was established by this check.
+User explicitly authorized desktop takeover. Observed the running Sublayer window: native project `I:/CGPROJECTS/Uranus/project.blend` and Blender executable both report Available; Open in App is enabled, while native creation is disabled because the node already has a native project. Clicked Open in App and observed the launch status/process followed by a Blender 5.2.1 LTS window titled with the linked project and its Handoff scene collection. Native reopening is manually verified for this project. No USD import, native save/edit or publication was performed. This does not verify a complete native round trip. The running window predates the newly added disabled-reason labels. Observed viewport frame diagnostics were approximately 45-55 ms round trip; this is rendering/transport timing, not a measured button or Blender-load latency. No UI responsiveness bottleneck was established by this check.
 
 ## Geometry edit missing from publication - 2026-11-08
 
@@ -700,7 +700,7 @@ User explicitly authorized desktop takeover. Observed the running OrchFlow windo
 - [x] Identified a separate exporter mismatch: baseline spans frames 152-352 while edited export is a static frame with an added root. Do not silently treat loss of animation as a permitted geometry edit. User must match recorded export settings or resolve reported differences explicitly.
 - [x] Regression tests cover sampled identity plus renamed export root and empty-scope no-op rejection. No capabilities were silently enabled, user USD/native files rewritten or new user publication produced. Final checks/build recorded below.
 
-Geometry-publication fix checks: 70 USD tests, 24 Rust tests, frontend build and formatting pass. Updated desktop at `I:/AI/OrchFlow-build/debug/orchflow-dragfix.exe`. The active MCP executable was locked, so an updated MCP binary was built separately and the existing `orchflow` Codex registration updated to `I:/AI/OrchFlow-build/debug/orchflow-mcp-updated.exe`; active clients must reconnect to use it. No running app/server was terminated. User source/native/export/publication files were only read.
+Geometry-publication fix checks: 70 USD tests, 24 Rust tests, frontend build and formatting pass. Updated desktop at `I:/AI/Sublayer/build/debug/orchflow-dragfix.exe`. The active MCP executable was locked, so an updated MCP binary was built separately and the existing `orchflow` Codex registration updated to `I:/AI/Sublayer/build/debug/sublayer-mcp-updated.exe`; active clients must reconnect to use it. No running app/server was terminated. User source/native/export/publication files were only read.
 
 ## Compact application workflow and shared executable defaults - 2026-11-08
 
@@ -716,7 +716,7 @@ Preparation action clarification: Create handoff USD remains an independent USD-
 
 Executable UI refinement: removed executable Browse, path editing and promote-to-default controls from the sidebar entirely. Configure executables in Applications only. Existing saved node overrides are not silently deleted; Advanced exposes only an explicit Use global application default action to clear them.
 
-Compact-sidebar checks: 39 frontend tests, 25 Rust tests (including executable-only preparation compatibility), production build and formatting pass. Desktop rebuilt at `I:/AI/OrchFlow-build/debug/orchflow-updated.exe`; the old open app was left running. No Blender execution or external project/asset writes were performed.
+Compact-sidebar checks: 39 frontend tests, 25 Rust tests (including executable-only preparation compatibility), production build and formatting pass. Desktop rebuilt at `I:/AI/Sublayer/build/debug/orchflow-updated.exe`; the old open app was left running. No Blender execution or external project/asset writes were performed.
 
 
 ## Preparation action simplification - 2026-11-08
@@ -735,7 +735,7 @@ Compact-sidebar checks: 39 frontend tests, 25 Rust tests (including executable-o
 
 ## Explicit handoff replacement - 2026-11-08
 
-- [x] Allow confirmed replacement of an existing OrchFlow-generated handoff, including reusing the node registry entry. Reject source files and symlink destinations. Generate fresh support layers, validate before atomic root replacement, and retain old support layers for existing references. Native projects/baselines are not rewritten.
+- [x] Allow confirmed replacement of an existing Sublayer-generated handoff, including reusing the node registry entry. Reject source files and symlink destinations. Generate fresh support layers, validate before atomic root replacement, and retain old support layers for existing references. Native projects/baselines are not rewritten.
 - [x] Production build, 13 upstream USD graph tests and 25 Rust tests pass (2 GPU tests ignored). Desktop rebuilt; user verifies the save/replacement dialog.
 
 Handoff confirmation permission fix: added dialog:allow-confirm to the main-window capability. The JavaScript confirm API invokes dialog.message internally; the explicit confirm permission authorizes that command. Frontend build, Rust formatting and desktop rebuild passed; user verifies the native confirmation after restart.
@@ -838,7 +838,7 @@ Publication review refinement: Prim correspondence is now collapsed by default w
 
 This section supersedes the disk-backed application publication/reconciliation workflow above.
 
-- [x] Review baseline/edited exports once and Apply reviewed edits to an anonymous adjustment layer. Persist the reviewed sparse USD opinions, baseline/edited links, frozen conversion/policy, topology guards and external-file revision checks inside the single OrchFlow JSON. No generated output USD is written by Apply.
+- [x] Review baseline/edited exports once and Apply reviewed edits to an anonymous adjustment layer. Persist the reviewed sparse USD opinions, baseline/edited links, frozen conversion/policy, topology guards and external-file revision checks inside the single Sublayer JSON. No generated output USD is written by Apply.
 - [x] Application graph evaluation includes its live upstream branches and composes the frozen adjustment over a newly prepared anonymous input. Material/asset relinks and ordinary upstream transforms flow through without a Reconcile button, Blender reimport, or recalculating baseline/edited differences.
 - [x] Cache parsed adjustment layers in memory; reopen projects from stored opinions without Analyse. Changed baseline/edited files and unsafe upstream topology/correspondence require review. USD point arrays remain complete edited-property opinions and may enlarge project JSON.
 - [x] Replace the disk-publication action with Apply reviewed edits; remove Reconcile from the sidebar. Export final USD is separate and explicitly writes the selected destination and disclosed sibling layer folder.
@@ -950,7 +950,7 @@ Explicit correspondence completion: corrected a handoff-identity local variable 
 
 ## Renamed ZBrush export root correspondence - 2026-11-09
 
-- [x] Read-only inspection of Body_Base.usd and Body_edited.usd: both have 32,340 points, identical face topology, Y-up and 0.01 m/unit. Both omit OrchFlow IDs. Paths differ at /Body_Base versus /Body_edited; 1,655 vertices differ.
+- [x] Read-only inspection of Body_Base.usd and Body_edited.usd: both have 32,340 points, identical face topology, Y-up and 0.01 m/unit. Both omit Sublayer IDs. Paths differ at /Body_Base versus /Body_edited; 1,655 vertices differ.
 - [x] Stop aborting review before inventory when edited paths differ. Return explicit correspondence conflicts, open/focus the corresponding baseline row, and offer edited prim paths as input suggestions. User chooses the new edited path; do not guess names or bypass identity/topology/coordinate guards.
 - [ ] User maps the edited root and reruns Analyse. Build and Python syntax compilation only; no tests or third-party app runs.
 
@@ -1106,7 +1106,7 @@ Verification: TypeScript/Vite production build, Rust formatting/check and comple
 - [x] HdAurora prefers mtlx, converting native Hydra MaterialX networks with upstream HdMtlx. Filter imported library declarations from per-material documents and supply Aurora's runtime MaterialX libraries. Explicit st primvar mapping to texcoord 0 matches Aurora mesh support; no guessing of arbitrary UV sets or source rewriting.
 - [x] Add sample target control and idle refinement, using Aurora's native current-sample counter to stop when complete. Preserve camera behavior and interactive low-cost frames. Give initial Aurora shader compilation a separate worker timeout.
 - [x] Headless GPU checks on RTX 3090: discover both delegates; render Standard Surface with deliberately conflicting PreviewSurface color and confirm MaterialX wins; render the authored st color texture; switch back to Storm in the same process. No third-party native application launched.
-- [x] Final GPU acceptance: solid MaterialX center RGB [210,61,42] beats deliberately green compatibility surface; st color texture renders [22,35,209]; both Aurora scenes converge at 16/16 samples. Storm then renders in the same process. Verification report is at I:/AI/Autodesk-Aurora-build/verification.json.
+- [x] Final GPU acceptance: solid MaterialX center RGB [210,61,42] beats deliberately green compatibility surface; st color texture renders [22,35,209]; both Aurora scenes converge at 16/16 samples. Storm then renders in the same process. Verification report is at I:/AI/Sublayer/Archive/Aurora/Autodesk-Aurora-build/verification.json.
 - [x] Frontend production build, Rust formatting, desktop build, individual/embedded Python syntax checks and setup PowerShell/CMake configuration checks passed. Headless-server build passed. No broad test suites or Blender/native-app execution.
 - [ ] User checks desktop renderer switching, interaction, scene lighting and complex real-project MaterialX support. Denoising, upscaling and full renderer/schema parity are not claimed.
 
@@ -1115,7 +1115,7 @@ Verification: TypeScript/Vite production build, Rust formatting/check and comple
 
 - [x] Extended `MaterialXSettings` schema and validation in Rust (`src-tauri/src/project.rs`) and TypeScript (`src/fileRegistry.ts`):
   - Full Standard Surface channels: `baseWeight`, `specularColor`, `specularIor`, `transmission`, `transmissionColor`, `emission`, `emissionColor`, `coat`, `coatRoughness`, `coatColor`, `sheen`, `sheenRoughness`, `sheenColor`, `subsurface`, `subsurfaceColor`.
-  - Seven external texture dependency slots: `baseColor`, `roughness`, `metallic`, `emission`, `normal` (`ND_normalmap_float`), `opacity`, `transmission`. All textures remain external dependencies in the OrchFlow project model.
+  - Seven external texture dependency slots: `baseColor`, `roughness`, `metallic`, `emission`, `normal` (`ND_normalmap_float`), `opacity`, `transmission`. All textures remain external dependencies in the Sublayer project model.
   - Procedural generators (`ProceduralConfig`): Perlin noise 2D/3D (`ND_noise2d_color3`, `ND_noise3d_color3`), Fractal 3D / fBm (`ND_fractal3d_color3`, `ND_fractal3d_float`), Cellular / Worley (`ND_worleynoise2d_float`), and ramps, supporting both UV (`st`) and object position (`Pobject`) spaces with scale, amplitude, and octaves.
 - [x] OpenUSD Python worker shading authoring (`worker/usd_graph.py`):
   - Generates compliant `ND_standard_surface_surfaceshader` with dual-context fallback to `UsdPreviewSurface`.
@@ -1161,7 +1161,7 @@ Verification: TypeScript/Vite production build, Rust formatting/check and comple
 - [x] Built and staged official commit 15f3e91c316d3fbabf8d4550daeaaaacfc7d3454 in a separate source/build/runtime. The prior v25.08 runtime and current desktop process remain intact.
 - [x] New renderer uses MaterialX 1.39.5 (Autodesk tag v1.39.5.20260603.dev_adsk), Slang 2026.14.1 and the existing host USD 25.08 ABI. Private MaterialX is statically linked; the host 1.39.3 HdMtlx converter is isolated in its own translation unit and exchanges XML strings only.
 - [x] Reproducible setup-aurora26.ps1, pinned external preparation, native MaterialX network bridge, unit setting and native-log routing. Retained exact-path SSS approximation sampling/normal handling corrections; fixed a duplicate scalar mx_square helper in the new Slang compilation path.
-- [x] Real saved Uranus scene converged at 64 samples on RTX 3090 with v26.08; native MaterialX rules and source material fallback compose. Switched to Storm in the same process and rendered successfully. Evidence: I:/AI/Autodesk-Aurora-26.08-build/verified-scene.png and verify-switch.log.
+- [x] Real saved Uranus scene converged at 64 samples on RTX 3090 with v26.08; native MaterialX rules and source material fallback compose. Switched to Storm in the same process and rendered successfully. Evidence: I:/AI/Sublayer/Archive/Aurora/Autodesk-Aurora-26.08-build/verified-scene.png and verify-switch.log.
 - [x] Activated the verified Slang runtime through an atomic manifest switch; runtime.previous.json retains the prior manifest. Loaded DLLs are never replaced. Runtime diagnostics disclose version, MaterialX version and pipeline.
 - [ ] Experimental MDL remains disabled. Its initial build/load succeeded, but real-stage rendering failed on legacy Hydra material parameter binding (optimized-away uniform properties); runtime switching also exposed upstream shader compilation failures. Do not advertise MDL acceptance or radius-dependent SSS as implemented. NVIDIA MDL SDK 2026.0.0 is downloaded for further investigation.
 - [ ] Desktop restart/manual visual acceptance remains with the user. Denoising/upscaling remain disabled and are not claimed as part of this upgrade.
@@ -1205,8 +1205,8 @@ Added NVIDIA Omniverse RTX as an optional, high-fidelity viewport renderer using
 +------------------------------------+   +------------------------------------------+
 ```
 
-1. **Process Isolation**: `ovrtx` bundles its own USD and runtime libraries. To prevent ABI and symbol collisions with OrchFlow's pinned OpenUSD 25.08 imaging runtime, `ovrtx` executes in its own isolated Python worker process (`worker/ovrtx_worker.py`) backed by a dedicated virtual environment (`.venv-ovrtx`).
-2. **Shared Protocol**: The worker implements the existing OrchFlow stdio protocol: stdout emits JSON lines prefixed with `ORCHFLOW:`, stderr captures native NVIDIA logs and driver diagnostics, and stdin receives JSON render requests.
+1. **Process Isolation**: `ovrtx` bundles its own USD and runtime libraries. To prevent ABI and symbol collisions with Sublayer's pinned OpenUSD 25.08 imaging runtime, `ovrtx` executes in its own isolated Python worker process (`worker/ovrtx_worker.py`) backed by a dedicated virtual environment (`.venv-ovrtx`).
+2. **Shared Protocol**: The worker implements the existing Sublayer stdio protocol: stdout emits JSON lines prefixed with `ORCHFLOW:`, stderr captures native NVIDIA logs and driver diagnostics, and stdin receives JSON render requests.
 3. **Asset Protection**: In-memory graph stages are bridged without altering original external USD files, texture assets, or native application projects.
 
 ---
@@ -1219,7 +1219,7 @@ Added NVIDIA Omniverse RTX as an optional, high-fidelity viewport renderer using
   - Created dedicated virtual environment at `.venv-ovrtx` using Python 3.12 (isolated from `.venv-imaging`).
   - Installed pinned PyPI packages: `ovrtx==0.6.0.1791947691`, `ovstage==0.3.0.1791986420`, `usd-core==26.11`, `numpy==2.5.4`, and `pillow==13.0.0`.
   - Validated package import, schema registration (`ovrtx.register_schema_paths()`), and basic renderer instantiation.
-- [x] Recorded runtime manifest at `I:/AI/OrchFlow-renderers/ovrtx/runtime.json`:
+- [x] Recorded runtime manifest at `I:/AI/Sublayer/renderers/ovrtx/runtime.json`:
   - Fields: `name`, `ovrtxVersion`, `ovstageVersion`, `driverVersion`, `device`, `installed`, `available`, `features` (Real-Time Ray Tracing, Path Tracing, MaterialX, MDL).
 - [x] Implemented `worker/ovrtx_runtime.py` discovery helper (analogous to `renderer_runtime.py` for Aurora) to inspect the manifest, test process health, and report availability to the Rust backend without throwing.
 
@@ -1232,7 +1232,7 @@ Added NVIDIA Omniverse RTX as an optional, high-fidelity viewport renderer using
   - Authored `/Render/RenderVar_LdrColor` targeted by the product.
 - [x] Implemented camera synchronization:
   - Authored transient `/Render/Camera` prim in the stage overlay.
-  - Converted OrchFlow viewport camera parameters (eye, target, up, FOV, clipping range) to USD camera transforms (`Gf.Matrix4d().SetLookAt()`) and attributes (`focalLength`, `horizontalAperture`, `verticalAperture`, `clippingRange`).
+  - Converted Sublayer viewport camera parameters (eye, target, up, FOV, clipping range) to USD camera transforms (`Gf.Matrix4d().SetLookAt()`) and attributes (`focalLength`, `horizontalAperture`, `verticalAperture`, `clippingRange`).
   - Connected camera to the render product: `orderedVars` and `camera` target `/Render/Camera`.
 - [x] Implemented warm-up and step loop:
   - Tracked scene change state via ordinal counters (`ordinal += 1`).
@@ -1244,7 +1244,7 @@ Added NVIDIA Omniverse RTX as an optional, high-fidelity viewport renderer using
   - Returned base64 data URI over the `ORCHFLOW:` protocol.
 
 #### Phase 3: Stage Handoff & Live Graph Bridge
-- [x] Bridged OrchFlow in-memory composed stages to `ovstage`:
+- [x] Bridged Sublayer in-memory composed stages to `ovstage`:
   - When rendering with Omniverse RTX, exported the evaluated anonymous stage into a flattened temporary binary file in `%TEMP%/orchflow_ovrtx_<hash>.usdc` via `compiled_stage.Flatten()`.
   - Called `ovstage.population.open_usd(stage, temp_path, ordinal=ordinal)`.
   - Sealed stage write floor: `stage.advance_write_floor(ordinal).wait()`.
@@ -1253,7 +1253,7 @@ Added NVIDIA Omniverse RTX as an optional, high-fidelity viewport renderer using
 
 #### Phase 4: MaterialX & MDL Shading Pipeline
 - [x] Verified native MaterialX standard surface networks:
-  - Tested `ND_standard_surface_surfaceshader` network authored by OrchFlow in Omniverse RTX (`scripts/test-materialx-ovrtx.py`).
+  - Tested `ND_standard_surface_surfaceshader` network authored by Sublayer in Omniverse RTX (`scripts/test-materialx-ovrtx.py`).
   - Validated parameters: `base`, `base_color`, `metalness`, `specular_roughness`, `specular_IOR`, `transmission`, `emission`, `coat`, `sheen`.
   - Validated subsurface scattering parameters: `subsurface`, `subsurface_color`, `subsurface_radius`, `subsurface_scale`, and `subsurface_anisotropy`.
   - Added safe `safe_vec3f` helper and default fallback in `worker/usd_graph.py` to prevent `pxr.Gf.Vec3f() argument after * must be an iterable, not NoneType` exceptions on missing or null color/radius parameters.
@@ -1331,7 +1331,7 @@ Added NVIDIA Omniverse RTX as an optional, high-fidelity viewport renderer using
 - [x] User explicitly renewed render-test authorization for a simple plane/cubes scene. Ran isolated worker renders with three coloured cubes and a plane; user project/assets untouched.
 - [x] Real execution exposed reset_usd NOT_FOUND on first population; corrected reset to run only when a previous scene exists.
 - [x] Rendered initial/orbit/pan/zoom at 640x360 and portrait resize at 360x640. Verified exact pixel dimensions, coloured object presence, and distinct frames (mean absolute differences 2.58, 3.36 and 5.24 levels/255). Inspected initial and orbit PNGs: cubes visible and view changes without apparent stretching.
-- [x] Successful render times approximately 0.34â€“0.52 seconds per request after renderer construction. Evidence and isolated test driver under I:/AI/OrchFlow-build/ovrtx-navigation and I:/AI/OrchFlow-build/test-ovrtx-navigation.py; log ovrtx-navigation.log.
+- [x] Successful render times approximately 0.34â€“0.52 seconds per request after renderer construction. Evidence and isolated test driver under I:/AI/Sublayer/build/ovrtx-navigation and I:/AI/Sublayer/build/test-ovrtx-navigation.py; log ovrtx-navigation.log.
 - [ ] Main desktop interaction and user's large scene remain separate acceptance checks. Runtime reports PCIe x8 vs maximum x16 and unavailable DLSS-NR; renders completed despite these warnings. No Cycles tests run.
 
 
@@ -1349,7 +1349,7 @@ Added NVIDIA Omniverse RTX as an optional, high-fidelity viewport renderer using
 - [x] Resolution changes update render product/camera only, without recompiling/flattening/exporting geometry. Resize still costs ~317 ms due renderer reconfiguration; first load ~441 ms. These are simple-scene worker timings, not production-scene desktop FPS.
 - [x] Return actual NVIDIA frame convergence/progression, add scene/step/readback timing fields and reduce idle batch to two steps.
 - [x] Release isolated NVIDIA worker/GPU allocations when routing a render back to Storm or another Hydra renderer. Build/check passes; this is a memory-pressure mitigation, not a reproduced/proven fix for the reported Storm crash.
-- [x] Python syntax, Rust formatting/check and frontend production build passed. Interaction evidence: I:/AI/OrchFlow-build/ovrtx-interaction.log.
+- [x] Python syntax, Rust formatting/check and frontend production build passed. Interaction evidence: I:/AI/Sublayer/build/ovrtx-interaction.log.
 - [ ] User desktop verification: navigation on production scene and repeated NVIDIA-to-Storm switches. Full crash root cause remains unconfirmed.
 
 
@@ -1359,8 +1359,8 @@ Added NVIDIA Omniverse RTX as an optional, high-fidelity viewport renderer using
 - [x] Populate composed world transforms once using upstream UsdGeom.XformCache; preserve scene geometry and instances. Real nested parent translation/rotation/nonuniform-scale test reads NVIDIA worldMatrix back and verifies equality with upstream USD after orbit/pan/zoom/resize. Navigation measured ~8â€“10 ms, resize ~240 ms.
 - [x] Saved Uranus graph real render completed: initial ~5.1 s, camera updates ~8.5â€“10.5 ms at 640x360; no worker exit in isolated run. Its character remains incomplete/dark: production skeletal/material acceptance has NOT passed. A trial BakeSkinning caused erroneous eyebrow scale and was removed; no implicit baking shipped.
 - [x] Native fault handler writes to stderr; Rust reports process exit status when available instead of only disconnected channel. Unique NVIDIA stage names avoid shared fixed identifiers.
-- [x] Isolated renderer attachment stalled while the desktop NVIDIA process was running, then succeeded after user closed OrchFlow. This is evidence of concurrent-runtime interference, not a proven explanation of the desktop worker exit. No source assets/project were changed.
-- [ ] Resolve remaining production skeletal/material fidelity and reproduce native exit. Keep these open; simple-cube/nested-transform success does not establish full UsdSkel parity. Logs: ovrtx-interaction6.log, ovrtx-nested.log, ovrtx-uranus.log under I:/AI/OrchFlow-build.
+- [x] Isolated renderer attachment stalled while the desktop NVIDIA process was running, then succeeded after user closed Sublayer. This is evidence of concurrent-runtime interference, not a proven explanation of the desktop worker exit. No source assets/project were changed.
+- [ ] Resolve remaining production skeletal/material fidelity and reproduce native exit. Keep these open; simple-cube/nested-transform success does not establish full UsdSkel parity. Logs: ovrtx-interaction6.log, ovrtx-nested.log, ovrtx-uranus.log under I:/AI/Sublayer-build.
 
 
 ### Full NVIDIA integration review â€” 2026-11-10
@@ -1380,12 +1380,12 @@ See OVRTX_REVIEW.md for findings, primary references and remaining acceptance wo
 
 - [x] Direct tested I:/CGPROJECTS/Uranus/Body_base.usd and Uranus.usd through the actual NVIDIA stdio worker. Body_base completed in 5.11 s including startup; Uranus stalled in populating NVIDIA scene and watchdog exited at 66.89 s total.
 - [x] Uranus contains 45 unresolved shader asset paths (omniverse://localhost/Projects/Uranus/textures/...) and two invalid connected primvar inputs. Shared the existing selective shader diagnostic/fallback helpers between Hydra and NVIDIA in worker/material_preview.py; embedded worker includes that module. Auto replaces only affected material networks in private layers; no source files or textures changed.
-- [x] Rerun same files: Body_base succeeds; Uranus population/render completes in 8.17 s including startup (2.14 s request work, 13 affected material fallbacks), instead of timing out. Artifacts/logs under I:/AI/OrchFlow-build/ovrtx-direct and ovrtx-direct-fixed.log.
+- [x] Rerun same files: Body_base succeeds; Uranus population/render completes in 8.17 s including startup (2.14 s request work, 13 affected material fallbacks), instead of timing out. Artifacts/logs under I:/AI/Sublayer/build/ovrtx-direct and ovrtx-direct-fixed.log.
 - [ ] Visual correctness remains OPEN: direct Uranus image is small/misoriented/incomplete. Successful population is not skeletal/coordinate/material parity. Scene mode explicitly rejects known unresolved shader assets/invalid inputs rather than silently passing them into NVIDIA. Missing assets and fallback count returned to viewport.
 
 Verification for shared material-helper extraction: nine targeted asset/selective-material tests completed (eight passed, one skipped in the isolated NVIDIA USD environment); frontend build, Rust formatting/check and desktop executable build passed. Existing Vite chunk-size advisory and custom Rust output-name warnings remain.
 
-NVIDIA request phase tracing is quiet by default. Set ORCHFLOW_OVRTX_DEBUG=1 before launching OrchFlow to enable it. Verified both logging modes and the watchdog's phase-specific timeout response. Frontend build and Rust format/check passed.
+NVIDIA request phase tracing is quiet by default. Set ORCHFLOW_OVRTX_DEBUG=1 before launching Sublayer to enable it. Verified both logging modes and the watchdog's phase-specific timeout response. Frontend build and Rust format/check passed.
 
 NVIDIA preview disk usage: found 25 abandoned preview snapshots totaling 16.6 GB on C: with about 60 MB free after a renderer switch reported corrupt crate values. Removed the inactive snapshots. New worker-owned scratch directories under the NVIDIA runtime root are cleaned on worker shutdown. Failed or empty exports return a concise error before population. Verified partial-write cleanup, successful snapshot reopen, frontend build, Rust check, and three consecutive NVIDIA replacements with an empty scratch directory afterward. Desktop switching on the original project remains to be checked.
 
@@ -1393,7 +1393,7 @@ NVIDIA preview disk usage: found 25 abandoned preview snapshots totaling 16.6 GB
 
 - [x] Removed Aurora runtime registration, render settings, frontend controls, setup scripts, and the experimental MDL launcher. The Aurora milestones above record historical work.
 - [x] Limited OpenUSD renderer discovery to Storm. NVIDIA Omniverse RTX remains available through its standalone worker. External Aurora downloads and build caches are outside the app removal scope.
-- [x] Re-enabled Autodesk Aurora (`HdAuroraRendererPlugin`) as a Hydra delegate in `worker/usd_worker.py` (`_configure_aurora_runtime()`), reading `ORCHFLOW_AURORA_ROOT` (defaulting to `I:/AI/OrchFlow-renderers/aurora`) and `runtime.json` (`binaryRoot` / `pluginInfo`) to register its DLLs and `PXR_PLUGINPATH_NAME`, and removing the `HdStormRendererPlugin`-only filter on `UsdImagingGL.Engine.GetRendererPlugins()`.
+- [x] Re-enabled Autodesk Aurora (`HdAuroraRendererPlugin`) as a Hydra delegate in `worker/usd_worker.py` (`_configure_aurora_runtime()`), reading `ORCHFLOW_AURORA_ROOT` (defaulting to `I:/AI/Sublayer/renderers/aurora`) and `runtime.json` (`binaryRoot` / `pluginInfo`) to register its DLLs and `PXR_PLUGINPATH_NAME`, and removing the `HdStormRendererPlugin`-only filter on `UsdImagingGL.Engine.GetRendererPlugins()`.
 - [x] Verified the frontend build, Rust formatting and test suite, and worker capability discovery. The OpenUSD worker advertised only Storm and the standalone worker reported NVIDIA RTX available. GPU render tests were skipped.
 
 MaterialX SSS authoring uses the Standard Surface inputs subsurface, subsurface_color, subsurface_radius and subsurface_scale. Removed the three legacy camel-case shader aliases and included radius and scale in portable .mtlx exports. Verified authored USD ports, numeric values, the universal fallback connection, exported values, and six MaterialX tests without rendering. Frontend build and Rust format/check passed. NVIDIA visual response to SSS scale and radius remains unverified.
@@ -1464,7 +1464,7 @@ NVIDIA viewport exposes Real-Time Path Tracing and Path Tracing. The mode is par
 
 ## Hair Node GPU Physics Simulation (NVIDIA Warp) — 2026-11-14
 
-- [x] Added encapsulated GPU hair strand simulation in `worker/hair_sim.py` using NVIDIA Warp (`warp-lang` + `numpy` installed on `I:\AI\OrchFlow-packages\py312` and loaded lazily only when `simEnabled` is true).
+- [x] Added encapsulated GPU hair strand simulation in `worker/hair_sim.py` using NVIDIA Warp (`warp-lang` + `numpy` installed on `I:\AI\Sublayer\packages\py312` and loaded lazily only when `simEnabled` is true).
 - [x] Implemented GPU-parallel local–global stretch/bend Discrete Elastic Rod constraints, root pinning, gravity/wind, stage up-axis & unit scaling, and `wp.Mesh` BVH collider response with Coulomb-style friction.
 - [x] Authors time-sampled `points` into the anonymous `hair.usda` overlay layer with an in-memory LRU simulation cache (`_SIM_CACHE`); source layers remain untouched.
 - [x] Extended `HairSettings` and validation in `src-tauri/src/project.rs`, `src/fileRegistry.ts`, `worker/usd_graph.py` (`apply_hair`, `inspect_stage_curves` returning both curves and meshes), and `src/HairInspector.tsx` (collapsible GPU Physics Simulation section).
@@ -1512,7 +1512,7 @@ NVIDIA viewport exposes Real-Time Path Tracing and Path Tracing. The mode is par
   - Added `loadPayloads` (`bool`, default `true`) to `NodeData` (`src-tauri/src/project.rs`, `src/fileRegistry.ts`, `src/App.tsx`). When unchecked on a `Source` node, `_open_source_stage` and `wrap_source_stage` open with `Usd.Stage.LoadNone` (keyed separately in `_SOURCE_STAGE_CACHE` / `_MULTI_ROOT_CACHE`) so heavy payloaded sub-assemblies stay unloaded until enabled.
   - Added `Draw` mode selector (`Shaded`, `Wireframe`, `Points`, `Bounds`) to `src/NativeViewport.tsx` and `worker/usd_worker.py`, wiring `UsdImagingGL.DrawMode` (`DRAW_SHADED_SMOOTH`, `DRAW_WIREFRAME`, `DRAW_POINTS`) and session-layer `UsdGeom.ModelAPI` `bounds` draw mode.
 - [x] **Verification**:
-  - `npm run build` (`tsc && vite build`), `cargo fmt --manifest-path src-tauri/Cargo.toml --check`, `cargo test --manifest-path src-tauri/Cargo.toml --target-dir I:/AI/OrchFlow-build project::tests` (17 passed in `tauri_app_lib` and `orchflow_mcp`), and Python unit tests (`worker/test_worker.py`, `worker/test_assets.py`, `worker/test_selective_materials.py`: 16 passed) passed.
+  - `npm run build` (`tsc && vite build`), `cargo fmt --manifest-path src-tauri/Cargo.toml --check`, `cargo test --manifest-path src-tauri/Cargo.toml --target-dir I:/AI/Sublayer/build project::tests` (17 passed in `tauri_app_lib` and `orchflow_mcp`), and Python unit tests (`worker/test_worker.py`, `worker/test_assets.py`, `worker/test_selective_materials.py`: 16 passed) passed.
 - [ ] **Remaining manual/desktop verification**: Rebuild/restart the desktop app (`.\scripts\build.ps1`) and verify `Scatter` `passThrough`, `surface` scattering, `loadPayloads` toggling, and viewport `Draw` modes (`Shaded` / `Wireframe` / `Points` / `Bounds`) in the live viewport.
 
 ## Hair comb root masking
@@ -1634,7 +1634,7 @@ NVIDIA viewport exposes Real-Time Path Tracing and Path Tracing. The mode is par
 - [x] Verified:
   - `worker/test_cache_edit.py`: 10/10 passed on `cuda:0` (NVIDIA GeForce RTX 3090), including automatic under-the-hood coarse cloth proxy solving (`worker/cloth_proxy.py` + `cloth_reconstruct_fine_kernel` in `worker/cloth_kernels.py`) for dense meshes (> 8,000 vertices): 96,100 fine vertices -> 4,096 proxy nodes in 262.1 ms one-time init, 24.3 ms per interactive brush step + fine reconstruction.
   - `npm run build` (`tsc && vite build`): passed cleanly in 159ms.
-  - `cargo test --manifest-path src-tauri/Cargo.toml --target-dir I:/AI/OrchFlow-build project::tests`: 17/17 passed in `tauri_app_lib` and `orchflow_mcp`.
+  - `cargo test --manifest-path src-tauri/Cargo.toml --target-dir I:/AI/Sublayer/build project::tests`: 17/17 passed in `tauri_app_lib` and `orchflow_mcp`.
   - Python syntax check (`py_compile`) passed on `cloth_kernels.py`, `cache_edit.py`, `usd_graph.py`, `usd_worker.py`, and `ovrtx_worker.py`.
   - Note: `cargo fmt --check` reported zero diffs in modified files (`project.rs`, `application.rs`); one pre-existing formatting diff remains in `src-tauri/src/lib.rs:570`.
 - [ ] **Remaining manual/desktop verification**: Rebuild/restart the desktop app (`.\scripts\build.ps1`), connect an animated USD/Alembic cloth mesh into a `Cache Edit` node, test `Cloth Drag` / `Cloth Relax` / `Cloth Push` and sculpt layers across frames in both Storm and Omniverse RTX viewports, and verify Undo/Redo and project save/reload.
@@ -1647,7 +1647,7 @@ NVIDIA viewport exposes Real-Time Path Tracing and Path Tracing. The mode is par
 - [x] Verified:
   - `worker/test_cache_edit.py`: 8/8 passed on `cuda:0` (NVIDIA GeForce RTX 3090), including animated cloth + moving collider + collider-bound vertex pins + self-collision + Sculpt Layer stacking + LRU cache hit + unchanged source SHA-256, and static drape mode.
   - `npm run build` (`tsc && vite build`): passed cleanly in 166ms.
-  - `cargo test --manifest-path src-tauri/Cargo.toml --target-dir I:/AI/OrchFlow-build project::tests`: 17/17 passed in `tauri_app_lib` and `orchflow_mcp`; zero `cargo fmt` diffs in `src-tauri/src/project.rs` (one pre-existing diff remains in `src-tauri/src/lib.rs:570`).
+  - `cargo test --manifest-path src-tauri/Cargo.toml --target-dir I:/AI/Sublayer/build project::tests`: 17/17 passed in `tauri_app_lib` and `orchflow_mcp`; zero `cargo fmt` diffs in `src-tauri/src/project.rs` (one pre-existing diff remains in `src-tauri/src/lib.rs:570`).
 - [ ] **Remaining manual/desktop verification**: Rebuild/restart the desktop app (`.\scripts\build.ps1`), connect a rest garment USD (e.g. from Marvelous Designer) and animated character body into a `Cache Sculptor` node, paint pin masks on the waistband/collar, enable **Cloth Simulation**, scrub the timeline in Storm/RTX, and layer a Sculpt Layer fix on top.
 
 ## Cache Sculptor — Explicit `Sim` vs `Play` & Skeletal Playback Overlay — 2026-11-20
@@ -1660,7 +1660,7 @@ NVIDIA viewport exposes Real-Time Path Tracing and Path Tracing. The mode is par
 - [x] Verified:
   - `worker/test_cache_edit.py`: 12/12 passed on `cuda:0` (RTX 3090), including `test_manual_sim_mode_and_step_cloth_simulation_from_current_frame` (manual mode skips auto-sim, `Sim` advances from frame 5, re-simulating from frame 6 replaces frames 6+ while preserving frame 5, and `apply_cache_edit` replays cached frames).
   - `npm run build`: passed in 164 ms with 0 warnings.
-  - `cargo test --manifest-path src-tauri/Cargo.toml --target-dir I:/AI/OrchFlow-build project::tests`: 17/17 passed in both crates.
+  - `cargo test --manifest-path src-tauri/Cargo.toml --target-dir I:/AI/Sublayer/build project::tests`: 17/17 passed in both crates.
 - [ ] **Remaining manual/desktop verification**: Rebuild/launch desktop (`.\scripts\build-and-launch.ps1`), open `DancerCharacter.sublayer`, click **Sim** from frame 0 (or mid-timeline) to watch live cloth draping over the dancing body, tweak `Substeps` (verify instant response with no recompile), re-click **Sim** mid-timeline to replace cache from that frame onwards, and click **Play (`▶`)** to verify smooth cached playback.
 
 ## Scatter Node Enhancements — 2026-11-23
@@ -1675,7 +1675,7 @@ NVIDIA viewport exposes Real-Time Path Tracing and Path Tracing. The mode is par
   - `worker/test_worker.py` Scatter suite (3/3 passed, including `test_scatter_enhanced_rotation_scale_weights_and_filters`).
   - `npm run build` (`tsc && vite build`): passed cleanly.
   - `cargo fmt --manifest-path src-tauri/Cargo.toml --check`: zero formatting diffs in modified files.
-  - `cargo test --manifest-path src-tauri/Cargo.toml --target-dir I:/AI/OrchFlow-build project::tests`: 17/17 passed in both crates.
+  - `cargo test --manifest-path src-tauri/Cargo.toml --target-dir I:/AI/Sublayer/build project::tests`: 17/17 passed in both crates.
 - [ ] **Remaining manual/desktop verification**: Rebuild/restart the desktop app (`.\scripts\build.ps1`), test `Scatter` rotation ranges, prototype weights, non-uniform scale, annulus/jitter/offset, and surface altitude/offset/align-strength in the live viewport.
 
 ## Pose Node Multi-Input Fan-In — 2026-11-23
@@ -1696,7 +1696,7 @@ NVIDIA viewport exposes Real-Time Path Tracing and Path Tracing. The mode is par
   - `worker/test_metahuman.py`: 7/7 passed (including `test_head_and_body_unified_skeleton_and_graph`, `test_body_riglogic_rbf_and_twist_swing_evaluation`, and `test_metahuman_auto_materials_discover_sibling_textures`).
   - `worker/test_pose_node.py`: 7/7 passed.
   - `npm run build`: passed cleanly.
-  - `cargo fmt --check` and `cargo test --manifest-path src-tauri/Cargo.toml --target-dir I:/AI/OrchFlow-build project::tests`: 19/19 passed in both crates.
+  - `cargo fmt --check` and `cargo test --manifest-path src-tauri/Cargo.toml --target-dir I:/AI/Sublayer/build project::tests`: 19/19 passed in both crates.
 - [ ] **Remaining manual/desktop verification**: Rebuild/restart the desktop app (`.\scripts\build.ps1`), load a MetaHuman Head + Body DNA, verify MaterialX materials/textures appear cleanly, and pose the arms/shoulders in a downstream `Pose` node to confirm the chest/shoulder pinch is resolved by Body RigLogic.
 
 
@@ -1705,13 +1705,13 @@ NVIDIA viewport exposes Real-Time Path Tracing and Path Tracing. The mode is par
 - [x] Added `metahuman` toolbar/function node with original DNA asset registry link, DNA-only picker, LOD control, empty-preview guidance, single-JSON persistence, backend extension/category/LOD validation, and desktop/MCP evaluation serialization. Embedded worker fallback includes the importer. Existing Scatter work was retained.
 - [x] Read-only Epic DNA reader integration creates anonymous upstream OpenUSD stages containing selected-LOD polygon geometry, indexed face-varying UVs (including seams), face-varying normals, parent-first joint paths/original joint names, local rest/global bind transforms, remapped normalized/padded skin weights, and sparse USD blend shapes with original channel names and zero default weights. Keeps original vertex order; validates hierarchy cycles, indices, topology-array sizes and finite values. Records source/LOD/version provenance. Skeletal stages are not made instanceable; identical sources share imported stages within graph evaluation. MetaHuman graph compilation bypasses disk stage caches.
 - [x] Preserves Maya-style left/up/front coordinates, translation/rotation units, modern rotation sequence/sign and face winding. Usual graph source wrapping geometrically converts scene units into meters. Other coordinate conventions fail explicitly. Node signature includes DNA file revision/LOD; no external DNA writes, copies or symlinks.
-- [x] Added `scripts/setup-metahuman.ps1`, pinned to Epic OpenRigLogic stable 5.8 revision `d3d329bbd6992ac38adc1c1b24203ceb998f75c0`. Built its Python 3.12 reader into `I:/AI/OpenRigLogic-runtime/py3.12/lib`; runtime auto-discovery is per Python ABI. `ORCHFLOW_DNA_ROOT` supports custom runtime/binding directories. Setup sources/builds/runtimes remain external under `I:/AI`; runtime license is installed alongside binaries. Legacy DNA Calibration can read legacy files only; the OpenRigLogic reader was verified with both legacy DNA 2.1 and modern DNA 2.5.
+- [x] Added `scripts/setup-metahuman.ps1`, pinned to Epic OpenRigLogic stable 5.8 revision `d3d329bbd6992ac38adc1c1b24203ceb998f75c0`. Built its Python 3.12 reader into `I:/AI/Sublayer/OpenRigLogic-runtime/py3.12/lib`; runtime auto-discovery is per Python ABI. `ORCHFLOW_DNA_ROOT` supports custom runtime/binding directories. Setup sources/builds/runtimes remain external under `I:/AI`; runtime license is installed alongside binaries. Legacy DNA Calibration can read legacy files only; the OpenRigLogic reader was verified with both legacy DNA 2.1 and modern DNA 2.5.
 - [x] Automated validation: all 13 existing `I:/CGPROJECTS` head/body DNA 2.5 files, all 80 LODs, including skeleton topology, identity rest-pose skinning transforms, vertex/face counts and unchanged SHA-256 source fingerprints. Legacy Epic Ada DNA 2.1 imports with both the old Calibration reader and new OpenRigLogic reader. Real Persian head graph composes at `/Scene/MetaHuman` with correct geometric centimeter-to-meter conversion. Synthetic tests cover UV seams, non-topological joints, skin weights, sparse shape sorting, malformed data, absent readers and rejected binary versions. Targeted frontend tests cover registry/LOD/preview serialization and empty-preview guidance; Rust project tests pass (19 in each crate). Frontend build, desktop compile and Rust formatting pass. Existing dynamic/static dialog import build warning remains.
 - [x] Broader regression audit: full frontend suite has five failures reproduced on clean HEAD (publication message, insertion direction, two legacy Application preview expectations, interactive render dimensions). USD graph suite has one transform-op representation expectation failure reproduced on clean HEAD (14/15 pass with MaterialX search path configured). These pre-existing failures were left outside this change.
 - [ ] Manual desktop/viewport verification is assigned to the user; no screen interaction or Blender tests were performed. Add a MetaHuman node, browse a head/body DNA, select a LOD and preview it in Storm/RTX after restarting the rebuilt app.
 - [ ] Not implemented: facial GUI/raw-control RigLogic evaluation, animated maps, body RBF/swing-twist correctives, automatic texture/material/groom/clothing import, head/body welding or skeleton stitching, DNA export/editing, and non-Maya coordinate conventions. Head and body use separate source nodes. Original DNA remains linked so unsupported behavioral data is retained externally; this milestone is a neutral rig import, not a complete animated/textured MetaHuman assembly.
 
-Runtime note: rebuilt `I:/AI/OrchFlow-build/debug/Sublayer.exe` without launching it. Existing `orchflow-mcp` processes were left running; their executable was not replaced. The new MCP/domain graph serialization is covered by Rust tests, and requires a later MCP rebuild/restart for the active server to expose the node.
+Runtime note: rebuilt `I:/AI/Sublayer/build/debug/Sublayer.exe` without launching it. Existing `sublayer-mcp` processes were left running; their executable was not replaced. The new MCP/domain graph serialization is covered by Rust tests, and requires a later MCP rebuild/restart for the active server to expose the node.
 
 ## Character Node — Head Grooms Section — 2026-11-24
 
@@ -1723,7 +1723,7 @@ Runtime note: rebuilt `I:/AI/OrchFlow-build/debug/Sublayer.exe` without launchin
 - [x] Implemented `headGrooms` evaluation in `worker/usd_graph.py` (`compose_character_node`, `_find_head_joint_index`, `_find_head_mesh_prim`, `_bind_roots_to_triangles`, `_apply_surface_bound_groom`), extended `inspect_stage_skeletons` to report `isCurves`, and stripped `headGrooms` from `export_character_body`.
 - [x] Verified:
   - `worker/test_character.py`: 2/2 passed (including `test_character_head_grooms_joint_and_surface_modes` covering external rigid rest-preserving head-joint attachment, upstream surface-bound `BasisCurves`, `isCurves` discovery, and `export_character_body` stripping).
-  - `cargo test --manifest-path src-tauri/Cargo.toml --target-dir I:/AI/OrchFlow-build project::tests`: 20/20 passed in both `tauri_app_lib` and `orchflow_mcp` (including `character_head_grooms_validate_and_round_trip`).
+  - `cargo test --manifest-path src-tauri/Cargo.toml --target-dir I:/AI/Sublayer/build project::tests`: 20/20 passed in both `tauri_app_lib` and `orchflow_mcp` (including `character_head_grooms_validate_and_round_trip`).
   - `cargo fmt --manifest-path src-tauri/Cargo.toml --check`: passed cleanly.
   - `npm run build` (`tsc && vite build`): passed cleanly in 369 ms.
 - [ ] **Remaining manual/desktop verification**: Rebuild/restart the desktop app (`.\scripts\build.ps1`), attach an external `.abc`/`.usd` groom or connected Hair/Source groom in a `Character` node, test both **Head Joint (Rigid)** and **Head Mesh (Surface)** modes while posing/animating the head in Storm/RTX, and verify project save/reload.
@@ -1742,7 +1742,7 @@ Runtime note: rebuilt `I:/AI/OrchFlow-build/debug/Sublayer.exe` without launchin
   - `worker/test_megascans.py`: 3/3 passed (GLB UV flip & PBR, ASCII FBX + DirectX normal flip + `convert_source_to_usd`, real `I:\EpicGames\Megascans` 6-variation 3D plant LOD + `Scatter` `PointInstancer`, and unchanged SHA-256 source fingerprints).
   - Headless Hydra Storm GPU renders verified on RTX 3090 for real Megascans FBX rock (`ulfucbn.json`), Alembic arch (`sboft.json`), and 6-variation 3D plant (`tbdpec3r.json`) with zero missing assets or OCIO color-space warnings.
   - `cargo fmt --check`, `cargo test` (`megascans::tests`: 4/4 passed including real `I:\EpicGames\Megascans` scan; `project::tests`: 21/21 passed), `npm run build`, and `.\scripts\build.ps1` passed cleanly.
-- [ ] **Remaining manual/desktop verification**: Launch the rebuilt app (`I:\AI\OrchFlow-build\debug\Sublayer.exe`), open **◈ Megascans / Fab** to browse/drag assets from `I:\EpicGames\Megascans` onto the canvas (3D props, 3D plants into `Scatter`, and Surfaces onto meshes), and test dragging a `fab.com` listing card from your browser onto the canvas followed by clicking Download in the browser tab.
+- [ ] **Remaining manual/desktop verification**: Launch the rebuilt app (`I:\AI\Sublayer\build\debug\Sublayer.exe`), open **◈ Megascans / Fab** to browse/drag assets from `I:\EpicGames\Megascans` onto the canvas (3D props, 3D plants into `Scatter`, and Surfaces onto meshes), and test dragging a `fab.com` listing card from your browser onto the canvas followed by clicking Download in the browser tab.
 
 ## Orthographic Viewport & Camera Views — 2026-11-27
 
@@ -1761,7 +1761,7 @@ Runtime note: rebuilt `I:/AI/OrchFlow-build/debug/Sublayer.exe` without launchin
   - `worker/test_imaging.py` (`test_orthographic_projection_presets_picking_and_anchor_settle` on RTX 3090 Storm): passed (equal pixel height for near/far boxes in ortho vs foreshortened in persp, `±90°` polar views, parallel-ray pick hit at `z = 2.0`, and constant `zoom` on depth-axis transform settle).
   - Headless Omniverse RTX verification on RTX 3090: passed (`Persp` heights `49 px` vs `35 px`, `Ortho` heights `39 px` vs `39 px`, `4.04 ms` Persp→Ortho switch without scene reload, `±90°` views, and exact orthographic pick at `[-1.2, 0.0, 2.0]`).
   - `worker/test_cache_edit.py` + `worker/test_hair_sim.py`: 25/25 GPU tests passed on `cuda:0`.
-  - `cargo test --manifest-path src-tauri/Cargo.toml --target-dir I:/AI/OrchFlow-build project::tests`: 21/21 passed in both `tauri_app_lib` and `orchflow_mcp` (including `orthographic_camera_views_validate_and_round_trip`).
+  - `cargo test --manifest-path src-tauri/Cargo.toml --target-dir I:/AI/Sublayer/build project::tests`: 21/21 passed in both `tauri_app_lib` and `orchflow_mcp` (including `orthographic_camera_views_validate_and_round_trip`).
   - `rustfmt --check --edition 2024` on modified Rust files, `tests/poseProjection.test.mjs` (2/2), and `npm run build` (`tsc && vite build`): passed cleanly.
 - [ ] **Remaining manual/desktop verification**: Rebuild/restart the desktop app (`.\scripts\build.ps1`), test the **Persp / Ortho** toggle, **View** preset dropdown, and `1`/`3`/`7`/`5`/`9`/`0` Scene-mode hotkeys in both Storm and Omniverse RTX, drag `TransformGizmo` handles in Front/Right/Top ortho views, and save/reload orthographic `Camera` node views.
 
@@ -1774,7 +1774,7 @@ Runtime note: rebuilt `I:/AI/OrchFlow-build/debug/Sublayer.exe` without launchin
 - [x] Scan the full library tree to depth six with an entry cap, skipped support/cache folders, no symlink/junction descent, category hints and asset-folder boundaries. Loose ZIPs extract beside themselves and retain the original archive. Extraction uses a private staging directory, rejects unsafe paths/symlinks and installs only after success, preserving existing destinations.
 - [x] Preserved and tested semanticTags-only names, assetCategories, Specular maps, Cavity discovery, 1K maps and single FBX files without LOD suffixes. Four Python importer tests passed with OpenUSD 25.08 and the imaging runtime. Seven library Rust tests and eight profile-policy frontend tests passed.
 - [x] Frontend production build, Rust formatting and compilation passed. Full Rust library suite reported 45 passed, four ignored and one existing failure because the Blender discovery test cannot find an installed executable.
-- [ ] The standard `scripts/build.ps1` reached linking but could not replace the running `I:/AI/OrchFlow-build/debug/Sublayer.exe`. A separate `Sublayer-fab-preview.exe` build linked successfully. Active MCP processes were left running.
+- [ ] The standard `scripts/build.ps1` reached linking but could not replace the running `I:/AI/Sublayer/build/debug/Sublayer.exe`. A separate `Sublayer-fab-preview.exe` build linked successfully. Active MCP processes were left running.
 - [ ] User desktop acceptance: open Fab Browser, log in and complete any human verification yourself, click the site's Download/format picker, confirm library files/indexing and a selected graph node. Drag a Fab listing card to the canvas and confirm its waiting node fills. Set the library/Downloads folders in Applications and save. Place an extracted asset in a nested library subfolder and Rescan. Authentication, site download behavior and end-to-end window interaction remain unverified.
 
 ## Manual Instancer node — 2026-11-27
@@ -1785,7 +1785,7 @@ Runtime note: rebuilt `I:/AI/OrchFlow-build/debug/Sublayer.exe` without launchin
 - [x] Reused TransformGizmo in world alignment with translation locks, cancellation, independent rotation/scale, and per-placement world pivots. Ground mode defaults to no movement along the active Y/Z up axis; direct dragging uses ray/plane placement with a damped screen-space fallback for edge-on views. Numeric inspector fields allow explicit coordinates.
 - [x] Compose anonymous reference prototypes once per distinct selected upstream prim, with outer placement transforms and stable prim paths. Preserve source world transforms (including authored ancestor transform samples), inherited constant primvars/materials and shared prototype geometry. Original assets stay unchanged; Instancer graph stages bypass compiled disk caches. Reject unsupported skeletal/skinned subtrees, PointInstancer targets, invalid/missing sources, invalid transforms/IDs and unsafe unresolved nested-instance material bindings. RTX skips its MaterialX-only shortcut when private Instancer prototypes need recomposition.
 - [x] Automated verification: five real OpenUSD composition tests cover sharing, inherited materials/primvars, transformed input/downstream placement, animation, proxy promotion, multi-input/visibility, stable deletion IDs, missing sources and source-byte preservation. Four frontend tests cover movement constraints, perspective/orthographic placement, serialization and history. All 22 Rust project tests pass in both desktop and MCP crates. Headless Storm and standalone Omniverse RTX on RTX 3090 render and pick generated reference instances and refresh moved placements (`worker/test_instancer_imaging.py`).
-- [x] Final `npm run build`, `cargo fmt --check`, and a separate desktop executable build passed: `I:/AI/OrchFlow-build/instancer-preview/Sublayer.exe`. Running desktop/MCP processes and the standard executables were left untouched. The preview executable uses the current repository workers through normal runtime discovery.
+- [x] Final `npm run build`, `cargo fmt --check`, and a separate desktop executable build passed: `I:/AI/Sublayer/build/instancer-preview/Sublayer.exe`. Running desktop/MCP processes and the standard executables were left untouched. The preview executable uses the current repository workers through normal runtime discovery.
 - [ ] Desktop acceptance remains with the user: connect a scene to Instancer, preview it, enter Scene mode, Alt-drag originals and generated instances, select/edit with W/E/R gizmos, test ground/free/custom locks and perspective/orthographic views, Escape/Undo/Redo/Delete, save/reopen, and switch Storm/RTX. No screen automation or Blender tests were performed. Continuous-drag latency on production scenes remains unmeasured; draft scene updates currently recompile/repopulate through the paced viewport queue.
 - [ ] Broader frontend regression run: 31/32 selected tests pass; `fileRegistry.test.mjs` retains the previously documented publication-message expectation mismatch, unrelated to Instancer. Skeletal instancing and editing individual points inside existing PointInstancers are outside this milestone.
 
@@ -1795,7 +1795,7 @@ Runtime note: rebuilt `I:/AI/OrchFlow-build/debug/Sublayer.exe` without launchin
 - [x] Reverted the earlier RTX live-transform population experiment, its shared graph helper/cache changes and its test. The user reported worse behavior and clarified that the scene blanks during dragging and recovers on release, potentially across renderers. Preserve all unrelated workspace work.
 - [x] Replaced encoded-image/RGBA surface switching with one permanently mounted canvas. Decode PNG/JPEG into ImageBitmap before presentation, paint the replacement before retiring the previous resource, avoid resetting same-sized canvas dimensions, and retain the last pixels when no replacement is available. Track decoded bitmaps for all renderers, release discarded bitmaps, and remove redundant React-effect repainting of frames whose resources may already be retired.
 - [x] Three focused presentation tests passed: consecutive PNG/RGBA/JPEG/release frames without canvas clearing, missing-frame pixel preservation, and immediate resize/repaint. Frontend production build, Rust formatting, 22 Rust project tests in both desktop and MCP crates, and both existing Storm gizmo regressions passed.
-- [ ] Desktop confirmation remains necessary: this addresses an identified presentation lifecycle problem, but does not establish that it is the sole cause of the user's scene blanking. Save/close the current app, then test `I:/AI/OrchFlow-build/viewport-preview/Sublayer.exe` with the current repository workers, drag/release repeatedly in Storm and RTX, and check perspective/orthographic views. No screen automation or Blender tests were run.
+- [ ] Desktop confirmation remains necessary: this addresses an identified presentation lifecycle problem, but does not establish that it is the sole cause of the user's scene blanking. Save/close the current app, then test `I:/AI/Sublayer/build/viewport-preview/Sublayer.exe` with the current repository workers, drag/release repeatedly in Storm and RTX, and check perspective/orthographic views. No screen automation or Blender tests were run.
 
 
 ## Visible prim motion throughout Transform gizmo drags — 2026-11-27
@@ -1804,7 +1804,7 @@ Runtime note: rebuilt `I:/AI/OrchFlow-build/debug/Sublayer.exe` without launchin
 - [x] RTX material-reference delta planning now fails closed on added/changed/removed xform properties. Each queued transform update uses the existing complete scene composition/population path instead of the reference overlay that lost the mesh. Material-only edits with unchanged transforms retain their incremental path. No transform change is deferred until pointer release, and the reverted direct-matrix update path remains absent.
 - [x] Extracted existing viewport graph-context normalization into a reusable tested helper. Two queue regressions verify that a stream of transform graphs presents completed moving frames while dragging, keeps only the latest pending transform, preserves the final release request, and invalidates images when target prim paths change.
 - [x] New real-GPU regression measures mesh silhouette centroids across four active-drag positions, release and reset in perspective and orthographic views. Verified whole-input transforms with/without source instancing and scoped prim transforms; an untargeted prim stays unchanged and original source bytes are preserved. Storm: 3/3 tests passed. RTX: 2 tests passed, Storm-only test skipped. Four USD delta-planner regressions passed, including preservation of material-only incremental updates.
-- [x] `npm run build`, `cargo fmt --check`, 22 Rust project tests in each desktop/MCP crate and desktop compilation passed. Built `I:/AI/OrchFlow-build/live-transform-preview/Sublayer.exe`, which discovers the current repository workers without the stale shared debug worker folder. No running app or MCP process was stopped.
+- [x] `npm run build`, `cargo fmt --check`, 22 Rust project tests in each desktop/MCP crate and desktop compilation passed. Built `I:/AI/Sublayer/build/live-transform-preview/Sublayer.exe`, which discovers the current repository workers without the stale shared debug worker folder. No running app or MCP process was stopped.
 - [ ] Queue/presentation suite: 13/14 pass; the existing interactive-resolution assertion still expects 800x600 while the unchanged implementation caps at 1440x1080. This pre-existing mismatch remains outside the motion fix.
 - [ ] User desktop acceptance: save/close the older build and run the live-transform preview. Confirm the selected prim follows the gizmo during an actual drag in Storm/RTX, rather than appearing only after release. Large production scenes may update slowly because RTX recomposes each transform frame; smooth/high-FPS drag performance is not claimed. No screen automation or Blender tests were performed. Aurora pixel-motion verification remains untested.
 
@@ -1812,7 +1812,7 @@ Runtime note: rebuilt `I:/AI/OrchFlow-build/debug/Sublayer.exe` without launchin
 ## Instancer top-toolbar registration correction — 2026-11-27
 
 - [x] Fixed the actual cause of the missing top-toolbar button: `toolbarOperations` in `src/graphInsertion.ts` omitted `instancer`, although the context-menu list already contained it. Registered Instancer immediately after Scatter, enabling toolbar click and drag/drop insertion. The earlier executable-only diagnosis was incorrect.
-- [x] Added a regression covering the top-toolbar operation registry and successful empty-canvas/edge insertion. All five Instancer frontend tests, `npm run build`, Rust formatting and desktop compilation passed. Rebuilt current source (including the later viewport fixes), backed up the previous main executable, replaced `I:/AI/OrchFlow-build/debug/Sublayer.exe`, and verified its SHA-256 matches the staged build. No app/MCP process was stopped.
+- [x] Added a regression covering the top-toolbar operation registry and successful empty-canvas/edge insertion. All five Instancer frontend tests, `npm run build`, Rust formatting and desktop compilation passed. Rebuilt current source (including the later viewport fixes), backed up the previous main executable, replaced `I:/AI/Sublayer/build/debug/Sublayer.exe`, and verified its SHA-256 matches the staged build. No app/MCP process was stopped.
 - [ ] Manual confirmation: reopen the main executable and verify **+ Instancer** appears immediately after **+ Scatter**. No screen interaction tools were used.
 
 ## Installed runtime permissions and setup feedback — 2026-11-27
@@ -1821,7 +1821,7 @@ Runtime note: rebuilt `I:/AI/OrchFlow-build/debug/Sublayer.exe` without launchin
 - [x] Replaced blocking stdout reads in the optional runtime wizard with concurrent asynchronous stdout/stderr draining and a UI event pump. Quiet commands display elapsed time and time since output; extraction emits entry counts, percentages and extracted MB. Package-manager stderr is displayed without misleading ERR prefixes. Commands use encoded Unicode arguments and suppress PowerShell progress serialization; close/reentry is blocked while work is active.
 - [x] Verified user scratch write/cleanup in both Rust targets (three relevant USD tests pass per target; three GPU tests remain ignored). Python snapshot helper checks verify protected runtime paths do not control fallback output and explicit scratch is honored. Windows PowerShell 5.1 regression checks cover UI timer activity during quiet commands, pipe saturation, quoting, nonzero exit/error details, ZIP progress completion and archive traversal rejection. Frontend production build and Rust formatting pass.
 - [x] Corrected Aurora resource mapping from a flattening glob to a directory mapping, preserving bin/usd/hdAurora/resources and material/library subdirectories. The installed previous bundle has flattened files despite its manifest expecting bin-relative paths. Renderer operation still requires user desktop verification.
-- [x] Release compilation and replacement Windows NSIS bundle build passed. Generated payload destinations were checked for preserved Aurora bin/plugin hierarchy, runtime manifest, updated wizard and excluded MDL SDK DLLs. Output: I:/AI/OrchFlow-build/release/bundle/nsis/Sublayer_0.1.0_x64-setup.exe (SHA-256 AE20460FCF7C62D9146312D8A20F21B6986FF1AC31A2DEE3341836D0FC208239). Existing installed app, runtimes and running processes have not been modified.
+- [x] Release compilation and replacement Windows NSIS bundle build passed. Generated payload destinations were checked for preserved Aurora bin/plugin hierarchy, runtime manifest, updated wizard and excluded MDL SDK DLLs. Output: I:/AI/Sublayer/build/release/bundle/nsis/Sublayer_0.1.0_x64-setup.exe (SHA-256 AE20460FCF7C62D9146312D8A20F21B6986FF1AC31A2DEE3341836D0FC208239). Existing installed app, runtimes and running processes have not been modified.
 - [ ] User acceptance: save/close the installed app, install the replacement, skip already installed runtimes, launch normally and verify RTX rendering. Verify wizard extraction progress on a future authorized installation. No screen automation or Blender tests were run. Existing runtime-discovery differences between wizard and app remain a separate issue.
 
 - [x] A follow-up audit found two additional RTX writes under Program Files: the datastore cache and NVIDIA's native log. The worker now uses LocalAppData for the persistent cache and its temporary folder for its native log and working directory. Python bytecode output is disabled for the RTX subprocess.
@@ -1838,5 +1838,135 @@ Runtime note: rebuilt `I:/AI/OrchFlow-build/debug/Sublayer.exe` without launchin
 - [x] Added automatic VDB bounds from bounded metadata-only parsing for seekable formats 222–224 and supported scale/translate/affine maps, plus manual local center/size for unsupported metadata. Voxel decoding remains with RTX. Fixed the existing grid-name reader's reversed magic bytes and incorrect UUID length; it previously fell back to a guessed density field for ordinary VDB headers.
 - [x] Six USD composition tests pass with upstream 25.08 and 26.11: branch-local bindings, relative external textures, source-byte preservation, refresh/bypass, instance rejection, multi-input instance preservation, targets, atmospheric reachability/schema/axis and private boundary visibility/pick mapping. Two metadata tests cover transforms, real header layout, malformed lengths/offsets and unsupported data. Frontend Fog insertion/save/history/evaluation regression passes. All 23 Rust project tests pass in both desktop and MCP targets.
 - [x] Headless RTX pixel checks on RTX 3090 verify atmospheric changes/reset/removal in Real-Time and Path Tracing, and localized rendering/density refresh/reset of the real external OpenVDB smoke sample. SDK 0.6 with upstream USD 26.11 was exercised; other runtime versions remain unverified.
-- [x] Final frontend production build, Rust formatting and preview executable build passed: `I:/AI/OrchFlow-build/fog-preview/Sublayer.exe`. The running desktop and MCP processes were left untouched. Existing broader-suite failures observed: graphInsertion's unrelated parallel-layout expectation (700 vs 1046) and test_graph's transform-op representation expectation (single matrix op vs separate TRS); neither implementation was changed by Fog.
+- [x] Final frontend production build, Rust formatting and preview executable build passed: `I:/AI/Sublayer/build/fog-preview/Sublayer.exe`. The running desktop and MCP processes were left untouched. Existing broader-suite failures observed: graphInsertion's unrelated parallel-layout expectation (700 vs 1046) and test_graph's transform-op representation expectation (single matrix op vs separate TRS); neither implementation was changed by Fog.
 - [ ] User desktop acceptance: launch the Fog preview build, insert/drag Fog from toolbar, connect a scene/VDB, adjust atmosphere and density shading, select manual Volume paths, verify automatic/manual bounds, bypass/Undo/Redo/save/reopen, and switch renderer/projection. No screen automation or Blender execution was performed. Storm/Aurora fog rendering, animated VDB, fire shading, physical atmospheric scattering and portable renderer-neutral fog export are not implemented in this milestone.
+
+## MaterialX texture replacement in the RTX viewport — 2026-11-28
+
+- [x] Reuse the loaded RTX scene when an existing MaterialX slot switches between valid external texture files and the cached bindings still apply. Update material opinions without recompiling or flattening the USD graph. Use a shorter first render batch and let subsequent frames refine. Slot additions, removals and unsupported graph changes use normal evaluation.
+- [x] Headless RTX 3090 pixel checks verified successive base-colour replacements and returning to a previous texture in Real-Time and Path Tracing. In a Real-Time test with 6,000 additional prims, fresh swaps returned the updated frame in 0.88–0.92 seconds versus 1.58–1.76 seconds with the full rebuild path. Texture slot removal and re-addition rebuilt the scene correctly.
+- [x] Frontend production build, Rust formatting and check, and 16 MaterialX and selective-preview tests on upstream USD 25.08 passed. Three separate transform-delta tests failed in the existing planner, which this change does not modify.
+- [ ] Verify Apply latency from the MaterialX editor in the desktop app on the affected project.
+
+## MaterialX texture slot additions and removals in RTX — 2026-11-28
+
+- [x] Extend incremental texture updates to adding and clearing slots. Author the revised shader network and redirect the cached bindings while keeping the existing RTX renderer, scene and geometry. Retain normal evaluation for unsupported composition changes and unresolved texture files.
+- [x] Compose the active MaterialX preview layer on demand for hierarchy, selection and material picking so inspection resolves the same binding used by the renderer.
+- [x] Headless RTX 3090 tests verified rendered pixels and inspected USD connections across multiple additions, removals and cached revisits in Real-Time and Path Tracing. Real-Time fresh edits with 6,000 additional prims returned a frame in 0.83–0.86 seconds versus 1.40–1.45 seconds with a full rebuild.
+- [x] Frontend production build, Rust formatting and check, Python syntax check and 16 MaterialX and selective-preview tests passed.
+- [ ] Verify editor Apply and material picking in the desktop app on the affected project.
+
+## Shared Fur evaluation across preview targets — 2026-11-28
+
+- [x] Reuse the anonymous Fur stage through the bounded node-result cache when the groom has one direct Source input and no texture assignments or painting session. Fur settings and Source changes alter the cache key. Explicit reload clears the cache.
+- [x] In a headless Storm Draw Bounds run on Furball, MaterialX generated the groom once in an 8.76-second initial preview. The first Light and Camera previews took 0.39 and 0.40 seconds respectively, down from 8.32 and 8.29 seconds. The groom was generated once across five target selections.
+- [x] Regression test verifies identical curve points across preview targets and regeneration after changing density, changing Source scale, and reloading. All four Fur tests passed with USD 26.11. The cache regression and 16 material tests passed with upstream USD 25.08, along with the frontend build and Rust formatting and check.
+- [ ] Verify the target switches in the desktop app after loading the updated worker.
+
+## Geometry-only Bounds preview and Camera stage reuse — 2026-11-28
+
+- [x] Hydra previews fold terminal single-input Camera nodes into their input stage. Draw Bounds can reuse that stage for terminal MaterialX and Light nodes that create lights under an unused light scope, keeping stable branch names for multi-input MaterialX.
+- [x] Draw Bounds skips the shader asset audit. Eligible generated mesh Fur outputs carry conservative extents in private layers, accounting for the sampled surface animation, clumping, bend, frizz and width. Shaded previews and exports evaluate the full groom. Bounds proxy state follows frame, isolation and visibility changes.
+- [x] Headless Storm on Furball began drawing bounds in about 0.57 seconds. MaterialX, Light and Camera used the same stage and engine, with 11–13 ms switches. Shaded mode generated all two million strands and a subsequent Camera switch reused the shaded engine in 29 ms.
+- [x] Automated checks exercise animated fur enclosure, geometry masking and restoration, Light namespace collisions, Draw Bounds without shader audit, and shaded camera updates.
+- [ ] Verify the updated worker in the desktop app on Furball.
+
+## DancerCharacter MaterialX and RTX preview latency — 2026-11-28
+
+- [x] Preserve nested binding precedence by indexing selected ancestor paths once. The prior implementation compared all matching prims and made over 31 million pairwise checks on DancerCharacter. Its headless hierarchy request dropped from 149.4 to 1.8 seconds using the existing Blender export cache.
+- [x] Generate strand UVs in bulk and skip their dense arrays and hair physics during hierarchy-only evaluation. RTX Scene Overview waits for the viewport's first frame before fetching automatically, then reads the prepared stage. Explicit hierarchy refresh remains available.
+- [x] RTX selective fallback authors a private session overlay when affected materials are outside prototypes. Preserve shared root geometry, load rules and source files. In a cached DancerCharacter RTX render, the fallback phase took about 20 ms versus up to 13.5 seconds previously.
+- [x] A headless RTX Real-Time render of the downstream MaterialX target completed in 28.9 seconds using the cached Blender export, with 2.67 seconds in graph evaluation and 39 ms in fallback. The focused OpenUSD imaging suite passed 23 tests. Frontend build and Rust formatting and check passed. Three existing frontend assertions fail in unchanged preview-target and render-queue code.
+- [ ] RTX still repopulates when switching between Blender and HDRI preview targets. A trial lighting overlay was discarded after pixel tests showed that it could retain the previous environment. The normal transition restored the expected background and took 45.9 seconds in the final headless run. Verify the updated desktop preview and hierarchy on DancerCharacter.
+
+## Preview evaluation coordinator, first slice — 2026-11-28
+
+- [x] The USD service identifies interactive preview requests. Renderer workers share the same dependency revision function while owning their native artefacts. Preview caching remains session-only.
+- [x] RTX keeps a bounded cache of prepared snapshots for Source and Blender previews and a directly connected HDRI. Keys incorporate the graph, declared inputs, project session, frame and renderer settings. Loaded USD layer and shader asset revisions are revalidated before reuse. Explicit reload and scene cleanup release cached files.
+- [x] On DancerCharacter, warm RTX revisits took 26.8–27.4 seconds. Both skipped graph evaluation, USD flattening and snapshot export, and pixel checks confirmed that each target restored its lighting. The cached Blender export supplied the geometry. Editing the HDRI file changes the HDRI cache key while preserving the upstream Blender key.
+- [x] Hydra uses the same dependency revisions to retain or invalidate composed preview stages. Headless Storm and Aurora tests verified target revisits, external USD refresh, retention of an unrelated cached stage, and stage reuse when switching from Aurora to Storm. The 21 focused imaging tests, three RTX cache tests, frontend build, Rust formatting and check passed.
+- [ ] Route all node types through coordinator-owned dependency tracking and versioned results. The prepared RTX snapshot cache covers the initial Source, Blender and HDRI case. RTX GPU repopulation remains separate work.
+
+## Retained RTX preview populations — 2026-11-29
+
+- [x] Retain one inactive populated RTX stage for same-size Real-Time switches covered by the prepared Source/Blender/HDRI snapshot cache. Reattach by the validated snapshot identity and restore its write ordinal. Keep the existing population path for unsupported switches, low VRAM headroom and resize. Clear inactive populations on reload, asset invalidation, eviction and scene teardown.
+- [x] Headless DancerCharacter HDRI → Blender → HDRI → Blender on RTX 3090, using the existing Blender export. Both warm revisits skipped graph evaluation, flattening, snapshot export and open_usd. End-to-end revisits took 8.81–8.90 s, with 0.97–1.00 s spent on scene preparation and reattachment. Background pixels matched the corresponding cold scene within the test tolerance. No Blender process was launched.
+- [ ] The installed SDK populated a transformed sphere from inline USDA, but the same sphere was absent when the inline USDA referenced an anonymous sublayer by identifier. General anonymous layer-stack population, layered HDRI replacement and static groom toggling remain proposed. Resize retains the existing renderer recreation workaround. Desktop verification remains pending.
+
+- [x] Add a persistent, opt-in top-bar confirmation for RTX viewport requests that need a newly flattened USD snapshot. The worker reports the applicable scene, reload, or cache reasons and pauses before graph compilation. Approval is scoped to one render request. Headless RTX checks covered initial and reload diagnostics, approved retry, disabled mode, and a viewport render with no flatten. Verify the native dialog and Cancel/Resume interaction in the desktop app.
+
+- [x] RTX Frame All and Frame Selected share the viewport framer. Explicit fits use the current composed stage at the requested frame. The headless regression test verifies matching camera parameters for a full-scene fit and an all-geometry selection on an animated stage with a stale anchor. Desktop framing verification remains pending.
+
+## RTX resize reuses the populated stage — 2026-11-29
+
+- [x] On a size-only resize, detach and recreate the RTX renderer around the existing populated stage. Commit the new render-product dimensions while the renderer is detached and preserve them when USD population reapplies scene opinions. Keep the geometry snapshot intact and reapply viewport selection to the new renderer.
+- [x] Headless DancerCharacter on RTX 3090 returned correct RGBA sizes in perspective and orthographic views in 8.48–8.72 seconds, compared with the earlier 35.77-second Hair preview resize. The three resizes kept the same stage and snapshot without flattening, exporting or opening USD. A subsequent material population update retained the resize dimensions. A separate small stage passed repeated Path Tracing resizes. The cached Blender export supplied Dancer geometry. Desktop verification remains pending.
+
+## Blender preview mesh instancing — 2026-11-29
+
+- [x] Group generated Blender placements under an identity `Instances` parent and invalidate cached Blender preview layouts. Verified extractor syntax and selection filtering with shared instances in a grouped OpenUSD fixture. Frontend build and Rust formatting passed. Actual Blender export and desktop outliner verification remain pending.
+
+- [x] For static Blender exports with material conversion disabled, repeated placements of the same evaluated mesh under one emitter are exported as temporary Blender collection instances. Preserve per-placement world transforms and source-object selection tags. Keep the existing representation for singleton placements, non-mesh geometry, skeleton exports and Blender material conversion. Version the instance-enabled extraction cache separately.
+- [x] Blender 5.3 and upstream OpenUSD verification on the saved Dancer source matched all 1,408 tassel placement transforms, mesh attributes, UVs and material networks/subsets in the standalone export comparison. The full HDRI, Hair and MaterialX targets retained 1,408 tassel instances and one prototype through the adapter, graph evaluation and flattened RTX snapshot.
+- [x] Headless RTX 3090 with the Blender extraction cached: Dancer HDRI, Hair and MaterialX first frames took 2.60, 3.40 and 4.60 seconds. Flattening took 0.22–0.32 seconds and open_usd took 0.18–0.20 seconds. Resize with the current RTX worker took 1.45–1.72 seconds. The first HDRI preview including fresh Blender extraction took 12.63 seconds. Frontend build, Python worker tests, Rust format/check and focused Rust tests passed.
+- [ ] Verify the updated worker in the desktop app on Dancer.
+
+## Delete target picker and search rules — 2026-11-29
+
+- [x] Replace the Delete multiline field with an editable target table and a searchable picker over the input before the Delete rules run. Apply picked paths as one edit. Reuse the handoff tree browser and keep instance proxies disabled.
+- [x] Keep exact paths in the existing project field. Accept Material Bind style substring, wildcard and anchored regex rules alongside them. Resolve patterns against the composed branch, report invalid regex, and preserve the default prim for pattern matches. The frontend build, 23 Rust project tests and nine focused OpenUSD Delete and Material Bind tests passed. Desktop picker verification remains pending.
+
+## Local workspace consolidation and naming
+
+- Consolidated Sublayer development directories under I:/AI/Sublayer and recorded the moves in moved-paths.csv. Updated repo defaults, runtime manifests and local Codex MCP configuration. Repaired the linked Aurora Git worktree. The old top-level build directory was left with one locked diagnostic log.
+- Renamed visible OrchFlow labels and the MCP executable/server to Sublayer. Kept legacy project extensions, USD identifiers, runtime environment variables and integration identifiers used by saved data.
+- Frontend build, focused Rust tests and stdio integration passed, including OpenUSD scene inspection, project save/load, MaterialX and headless Storm rendering. Existing Codex sessions must reload the MCP configuration. Archived Aurora CMake caches need reconfiguration if reused.
+
+## Canvas reference pickers — 2026-11-29
+
+- [x] Share one picker between inspector inputs, dropdowns and MaterialX rows. Pick prims from the viewport or scene tree, materials from a rendered surface or a Material prim, and an Output camera from the graph. Keep manual entry and display the full stored path on hover.
+- [x] Reuse the MaterialX Add / Replace dialog for existing multi-prim selections. Apply a compatible single reference directly. The frontend production build and Rust formatting check passed. Ten render queue tests passed and the existing interactive-resolution assertion failed. Desktop verification remains with the user.
+
+## Animation node and motion plugins — 2026-11-29
+
+- [x] Add project-owned Animation objects and assignments, prim picking, selector precedence, four built-in motions, timeline timing modes, point targeting by prototype, and a Flock volume outline. Standard USD transform and PointInstancer samples are authored in an anonymous layer.
+- [x] Add explicitly enabled, version-pinned trusted Python motion plugins with a generated inspector and shared desktop/MCP configuration. Document the manifest and evaluation contract in [Animation node and motion plugins](ANIMATION_NODE_IMPLEMENTATION.md).
+- [x] Verified OpenUSD 25.08 and 26.11 evaluation, source preservation, repeatable Flock paths, prototype sharing after flatten, and an external plugin with two versions. Headless Storm and RTX rendered visibly different fixture frames at time codes 1 and 5 and returned to time code 1. RTX needed the reset call corrected so it opened the existing snapshot at the new time.
+- [ ] Verify desktop inspector editing, picker, volume outline and plugin installation by using the app.
+- [x] Chain Animation nodes on Scatter and other PointInstancers with stable topology. Preserve upstream placement and orientation samples while layering downstream offsets. Unit regressions cover Linear → Spin → Linear and changing point counts. Headless Storm and RTX both rendered a two-node chain with the combined translation.
+- [x] Use a compact, horizontally scrolling Camera-style table for Animation assignments, with each control in its own column. Draw Flock guide points in the viewport and let users create a three-point starter guide. An OpenUSD regression verifies that guide points change motion and incomplete guides preserve the default preview. Desktop visual verification remains pending.
+
+- [x] Standardize node inspector spacing through shared classes for sections, field stacks, checkbox rows, responsive numeric vectors, and horizontally scrolling tables. Frontend build and eight focused tests passed. Desktop layout verification remains pending.
+- [x] Add four palettes to the workspace theme selector and contextual help for Animation assignments, timing, and variation, plus viewport playback and renderer controls. Frontend build and focused Animation test passed. Desktop visual verification remains pending.
+- [x] Show active reference pick mode on the canvas with a crosshair and Escape hint. Preview the hovered prim name using a delayed hit test through the existing viewport pick queue. Frontend build passed. Desktop verification of cursor and hover latency remains pending.
+- [x] Hold Ctrl+Shift to temporarily switch between Scene and Graph. Release either modifier or leave the window to restore the selected mode. Frontend build and viewport image tests passed. Desktop shortcut verification remains pending.
+- [x] Remove double-click switching between Scene and Graph. The toolbar buttons and Ctrl+Shift remain available. Frontend build and viewport image tests passed. Desktop verification remains pending.
+- [x] Scope MaterialX parameter overrides to matched bindings through private material references. Preserve other users of the shared material, untouched shader connections, and explicit subset bindings. RTX compiles these rules before planning a material delta. Verified with OpenUSD regression tests and a headless RTX Path Tracing edit on a shared-material fixture. Desktop verification on Dancer remains pending.
+- [x] Remove the project JSON size cap on save and load. Stream compact JSON to a temporary file and atomically replace the project once the write succeeds. Verified replacement and reopening above 20 MB in the Rust project tests.
+- [x] Keep Storm previews working when its OpenVDB plugin is unavailable by excluding only OpenVDB volumes from Hydra population and showing a viewport warning. Verified with the user's `007.vdb` alone and alongside a USD asset. RTX Path Tracing opened the same density grid headlessly.
+- [x] Improve standalone VDB contrast in RTX Path Tracing by dimming the automatic dome and retaining the directional scattering light. Headless RTX pixel tests verify localized density changes and reset on the user's `007.vdb`. Desktop preview verification remains pending.
+- [x] Exclude the raw VDB from the RTX population snapshot when a Fog boundary supplies its volume shading. Keep the original Volume in graph composition and viewport picking. Verified with OpenUSD and the headless RTX density test on `007.vdb`.
+- [x] Enable RTX Path Tracing volume integration from composed Fog boundaries, including when a saved Sublayer project is imported through a Source node. Headless renders of the user's `VDBTest.sublayer` matched when rendered directly and when imported into a separate graph.
+
+## Procedural scene parameters and project variables
+
+- [x] Open the resizable Procedural Editor from the top bar or MaterialX. MaterialX outputs target shading rules. Scalar Parameter Outputs support Transform axes, Light intensity scale, Scatter count and seed, and variables exposed by linked Sublayer Sources.
+- [x] Create, rename, edit and delete numeric project variables below the outliner. Project Variable nodes read values by stable ID. Source nodes store their own overrides in the parent project JSON. A connected parent driver takes precedence over the Source's manual override, and resetting the manual override uses the child default.
+- [x] Ignore editor layout and disconnected outputs in preview signatures. Evaluate each active scalar branch once. Cache material selection separately from shader definitions so shader edits reuse stable selections and changed prim matches reevaluate their bindings. OpenUSD tests verified Light and Scatter invalidation, a branch shared with roughness, and independent Source overrides that leave the linked project file intact.
+- [x] Headless RTX Path Tracing reused the populated scene for a Light intensity edit and for Scatter count changes with stable prototypes and material bindings. Scatter growth and shrink were compared against full population renders. Prototype or binding changes retain the full population path.
+- [x] Frontend production build, Rust formatting and check, 26 Rust project tests, and 21 focused OpenUSD tests passed. The broader suites retain five frontend failures and a USD transform assertion also reproduced on the committed baseline.
+- [ ] Verify the toolbar entry, resizing and Project Variables controls in the desktop window.
+
+- [x] Restore the live RTX camera and lens state before presenting a frame after a cached scene update. A headless RTX 3090 regression test moved the camera, changed a global Light driver, and compared the first edited frame against an explicit camera refresh. The fast lighting update retained its populated stage. Five RTX tests, a Storm rendering check, the frontend build, and Rust format and check passed. Desktop verification remains pending.
+
+- [x] Add Current Frame as a numeric procedural input. Resolve it for each requested timeline frame, including fractional frames and linked Sublayer projects. Verify direct and registered-graph rendering in Storm and RTX, including returning to a previously viewed frame. Linked projects that use Current Frame are sampled into anonymous snapshots.
+- [x] Add Replace, Multiply, Add and Mix mappings for scene parameter outputs. Use the inspector value or linked project default as the base, and highlight connected driven fields in their inspectors. Project Variables use draggable numeric dots with Shift for finer adjustment and grouped undo. Desktop interaction remains to be verified.
+
+- [x] Reuse populated RTX scenes across Current Frame changes when the scene has no USD time samples and an existing value update can apply safely. Cross-frame Transform, Light and MaterialX edits use their existing deltas. Scene changes that require evaluation retain the normal path. Keep only the active playback delta per population. In a 160×120 RTX 3090 fixture with five warmed updates, Light improved from 186 ms to 132 ms median per frame. Transform and MaterialX also retained the same population. Six RTX tests, the frontend build, and Rust format and check passed. Desktop playback remains to be verified.
+
+- [x] Add procedural wiring gestures. Alt-drag detaches a node and reconnects compatible sockets, and can insert the node on another edge. Dropping a palette control on an edge inserts it, and dropping on a node connects it downstream. Edges have a Remove edge menu. Invalid sockets and cycles leave the target edge intact.
+- [x] Add Texture 2D with a linked file picker, sRGB and Raw sampling, and an overridable UV input. Recognize common UDIM tile filenames and author one MaterialX template while keeping the selected tile as the registry link. Frontend build, Rust project tests, procedural wiring tests, and OpenUSD UV, UDIM resolution and MaterialX document checks passed. Desktop gestures remain unverified.
+- [ ] Confirm viewport sampling of a two-color UDIM set. The OpenUSD resolver found both tiles and the MaterialX document preserved the pattern. The first headless RTX pixel probe did not produce both expected colors.
+- [x] Detect UDIM sets in regular MaterialX texture slots. Resolve the linked tile to the same template for USD shader inputs and MaterialX export, including normal and bump maps. Regression tests cover shader and export path authoring and same-ID registry relinks. Desktop tile rendering remains unverified.
+- [x] Color-code procedural canvas nodes and palette drag cards by category. The standalone Procedural Editor and MaterialX windows share header dragging, and both retain CSS resizing. Frontend build and six focused graph tests passed. Desktop appearance and dragging remain to be verified.
+- [x] Document procedural authoring, project variables, UDIM textures and RTX playback in the README. Windows NSIS and Aurora bundled successfully. Frontend build, Rust formatting and 38 focused frontend and OpenUSD tests passed.

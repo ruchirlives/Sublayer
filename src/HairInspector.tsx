@@ -1,3 +1,4 @@
+import { CanvasReferenceInput } from "./CanvasReferencePicker";
 import { useEffect, useRef, useState } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { defaultHairSettings, type HairSettings } from "./fileRegistry";
@@ -299,14 +300,14 @@ export function HairInspector({ value, graph, onChange }: Props) {
   };
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+    <div className="inspector-stack">
       <label>
         <span className="field-label">Target curves</span>
-        <input
+        <CanvasReferenceInput multiplePrims
           type="text"
           placeholder="* (all BasisCurves), names, or !exclusions"
           value={settings.targetQuery}
-          onChange={(e) => update({ targetQuery: e.target.value })}
+          onValueChange={path => update({ targetQuery: path })}
           onDragOver={(e) => {
             if (e.dataTransfer.types.includes("application/orchflow-prim-path")) {
               e.preventDefault();
@@ -436,11 +437,11 @@ export function HairInspector({ value, graph, onChange }: Props) {
           : ""}
       </p>
 
-      <details open={Boolean(settings.surfaceMeshPath)}>
+      <details className="inspector-section" open={Boolean(settings.surfaceMeshPath)}>
         <summary style={{ cursor: "pointer", fontWeight: 600, fontSize: "12px", padding: "4px 0" }}>
           Surface Binding (Deforming Mesh)
         </summary>
-        <div style={{ display: "flex", flexDirection: "column", gap: "6px", marginTop: "6px" }}>
+        <div className="inspector-section-body">
           <label>
             <span className="field-label">Bind roots to mesh</span>
             <select
@@ -469,11 +470,11 @@ export function HairInspector({ value, graph, onChange }: Props) {
                 )}
             </select>
           </label>
-          <input
+          <CanvasReferenceInput
             type="text"
             placeholder="Drop mesh prim path or leave empty..."
             value={settings.surfaceMeshPath ?? ""}
-            onChange={(e) => update({ surfaceMeshPath: e.target.value })}
+            onValueChange={path => update({ surfaceMeshPath: path })}
             onDragOver={(e) => {
               if (e.dataTransfer.types.includes("application/orchflow-prim-path")) {
                 e.preventDefault();
@@ -492,11 +493,11 @@ export function HairInspector({ value, graph, onChange }: Props) {
         </div>
       </details>
 
-      <details open={settings.simEnabled}>
+      <details className="inspector-section" open={settings.simEnabled}>
         <summary style={{ cursor: "pointer", fontWeight: 600, fontSize: "12px", padding: "4px 0" }}>
           GPU Physics Simulation (Warp)
         </summary>
-        <div style={{ display: "flex", flexDirection: "column", gap: "8px", marginTop: "6px" }}>
+        <div className="inspector-section-body">
           <label style={{ display: "flex", alignItems: "center", gap: "8px", cursor: "pointer" }}>
             <input
               type="checkbox"
@@ -569,11 +570,11 @@ export function HairInspector({ value, graph, onChange }: Props) {
 
               <label>
                 <span className="field-label">Collider meshes</span>
-                <input
+                <CanvasReferenceInput multiplePrims
                   type="text"
                   placeholder="* (all meshes), __none__, or !exclude"
                   value={settings.colliderQuery}
-                  onChange={(e) => update({ colliderQuery: e.target.value })}
+                  onValueChange={path => update({ colliderQuery: path })}
                   onDragOver={(e) => {
                     if (e.dataTransfer.types.includes("application/orchflow-prim-path")) {
                       e.preventDefault();

@@ -15,8 +15,19 @@ import {
   type Node,
   type NodeChange,
   type NodeProps,
+  type OnNodeDrag,
 } from "@xyflow/react";
+import { isTauri } from "@tauri-apps/api/core";
+import { proceduralParameters, registerFiles } from "./fileRegistry";
+import {
+  connectProceduralEdge,
+  detachProceduralNode,
+  insertProceduralNodeOnEdge,
+  postConnectProceduralNode,
+  type SocketType,
+} from "./proceduralWiring";
 import type {
+  Dependency,
   ProceduralGraph,
   ProceduralGraphEdge,
   ProceduralGraphNode,
@@ -24,9 +35,8 @@ import type {
   ProceduralMappingType,
   ProceduralNodeKind,
   StoredProject,
+  SourceVariables,
 } from "./fileRegistry";
-
-export type SocketType = "float" | "vector2" | "vector3" | "color3" | "dynamic" | "string" | "integer" | "boolean";
 
 export interface ProceduralPortSpec {
   name: string;
@@ -151,6 +161,17 @@ export const PROCEDURAL_NODE_SPECS: Record<Exclude<ProceduralNodeKind, "triplana
       { name: "octaves", label: "Octaves", type: "integer", defaultValue: 3, min: 1, max: 8, step: 1 },
       { name: "lacunarity", label: "Lacunarity", type: "float", defaultValue: 2, min: 1, max: 4, step: 0.1 },
       { name: "diminish", label: "Diminish", type: "float", defaultValue: 0.5, min: 0, max: 1, step: 0.05 },
+    ],
+  },
+  image2d: {
+    kind: "image2d",
+    label: "Texture 2D",
+    category: "Generators",
+    outType: "color3",
+    inputs: [
+      { name: "texcoord", label: "UV", type: "vector2" },
+      { name: "colorSpace", label: "Color Space", type: "string", defaultValue: "srgb_texture",
+        connectable: false, options: [{ value: "srgb_texture", label: "sRGB" }, { value: "raw", label: "Raw" }] },
     ],
   },
   worley2d: {
@@ -413,6 +434,33 @@ export const PROCEDURAL_NODE_SPECS: Record<Exclude<ProceduralNodeKind, "triplana
     outType: "color3",
     inputs: [{ name: "in", label: "Fac", type: "float", defaultValue: 0.5, min: 0, max: 1, step: 0.02 }],
   },
+  constant: {
+    kind: "constant",
+    label: "Value",
+    category: "Math & Color",
+    outType: "float",
+    inputs: [{ name: "value", label: "Value", type: "float", defaultValue: 1, connectable: false }],
+  },
+  global_input: {
+    kind: "global_input",
+    label: "Project Variable",
+    category: "Math & Color",
+    outType: "float",
+    inputs: [],
+  },
+  frame_input: {
+    kind: "frame_input",
+    label: "Current Frame",
+    category: "Math & Color",
+    outType: "float",
+    inputs: [],
+  },
+  parameter_output: {
+    kind: "parameter_output",
+    label: "Parameter Output",
+    category: "Output",
+    inputs: [{ name: "in", label: "Value", type: "float" }],
+  },
   output: {
     kind: "output",
     label: "MaterialX Output",
@@ -499,18 +547,12 @@ const SOCKET_COLORS: Record<SocketType, string> = {
   boolean: "#81e6d9",
 };
 
-const CATEGORY_COLORS: Record<ProceduralNodeSpec["category"], string> = {
-  Coordinates: "#2c5282",
-  Generators: "#276749",
-  "Math & Color": "#744210",
-  Output: "#702459",
-};
-
 const PALETTE_GROUPS: { category: ProceduralNodeSpec["category"]; kinds: (Exclude<ProceduralNodeKind, "triplanar">)[] }[] = [
   { category: "Coordinates", kinds: ["uv", "place2d", "position", "place3d"] },
   {
     category: "Generators",
     kinds: [
+      "image2d",
       "noise2d",
       "noise3d",
       "fractal3d",
@@ -530,42 +572,29 @@ const PALETTE_GROUPS: { category: ProceduralNodeSpec["category"]; kinds: (Exclud
   },
   {
     category: "Math & Color",
-    kinds: ["colorramp", "mix", "multiply", "add", "remap", "clamp", "contrast", "saturate", "hsvadjust", "bump"],
+    kinds: ["constant", "global_input", "frame_input", "colorramp", "mix", "multiply", "add", "remap", "clamp", "contrast", "saturate", "hsvadjust", "bump"],
   },
-  { category: "Output", kinds: ["output"] },
+  { category: "Output", kinds: ["output", "parameter_output"] },
 ];
 
-export function wouldCreateProceduralCycle(
-  edges: { source: string; target: string }[],
-  source: string,
-  target: string,
-): boolean {
-  if (source === target) return true;
-  const visited = new Set<string>();
-  const queue = [target];
-  while (queue.length > 0) {
-    const curr = queue.shift()!;
-    if (curr === source) return true;
-    if (visited.has(curr)) continue;
-    visited.add(curr);
-    for (const edge of edges) {
-      if (edge.source === curr && !visited.has(edge.target)) {
-        queue.push(edge.target);
-      }
-    }
-  }
-  return false;
+function proceduralPorts(kind: ProceduralNodeKind) {
+  return PROCEDURAL_NODE_SPECS[kind === "triplanar" ? "noise3d" : kind];
 }
 
-export function isSocketCompatible(sourceType: SocketType | undefined, targetType: SocketType | undefined): boolean {
-  if (!sourceType || !targetType) return false;
-  if (sourceType === targetType) return true;
-  if (sourceType === "vector2" && targetType === "float") return true;
-  if (sourceType === "vector2" || targetType === "vector2") return false;
-  if (targetType === "dynamic" || sourceType === "dynamic") return true;
-  if (sourceType === "float" && targetType === "vector3") return true;
-  const scalarOrColor = new Set<SocketType>(["float", "color3", "integer"]);
-  return scalarOrColor.has(sourceType) && scalarOrColor.has(targetType);
+type DropTarget = { kind: "node" | "edge"; id: string };
+type PaletteKind = Exclude<ProceduralNodeKind, "triplanar">;
+const PALETTE_MIME = "application/orchflow-proc-kind";
+const makeEdgeId = () => 'pe-' + crypto.randomUUID().slice(0, 8);
+
+function dropTargetAt(canvas: HTMLElement | null, x: number, y: number, edgesOnly = false): DropTarget | null {
+  for (const element of document.elementsFromPoint(x, y)) {
+    if (!canvas?.contains(element)) continue;
+    const node = edgesOnly ? null : element.closest(".react-flow__node");
+    const edge = element.closest(".react-flow__edge");
+    const id = (node ?? edge)?.getAttribute("data-id");
+    if (id) return { kind: node ? "node" : "edge", id };
+  }
+  return null;
 }
 
 function rgbToHex(rgb: unknown): string {
@@ -614,7 +643,11 @@ export function collectRuleTargetOptions(project: StoredProject): RuleTargetOpti
 
 type FlowNodeData = ProceduralGraphNodeData & {
   connectedPorts?: string[];
+  variables?: StoredProject["globalVariables"];
   ruleOptions?: RuleTargetOption[];
+  texturePath?: string;
+  onBrowseTexture?: (nodeId: string) => void;
+  parameterTargets?: { id: string; label: string; parameters: { value: string; label: string }[] }[];
   onUpdateData?: (nodeId: string, patch: Partial<ProceduralGraphNodeData>) => void;
   onDeleteNode?: (nodeId: string) => void;
 };
@@ -624,6 +657,8 @@ function ProceduralNodeCard({ id, data }: NodeProps<Node<FlowNodeData>>) {
   const spec = PROCEDURAL_NODE_SPECS[kind];
   const connected = new Set(data.connectedPorts ?? []);
   const params = data.params ?? {};
+  const parameterTargets = data.parameterTargets ?? [];
+  const targetParameters = parameterTargets.find((node) => node.id === data.targetNodeId)?.parameters ?? [];
 
   function setParam(key: string, value: unknown) {
     data.onUpdateData?.(id, { params: { ...params, [key]: value } });
@@ -676,7 +711,7 @@ function ProceduralNodeCard({ id, data }: NodeProps<Node<FlowNodeData>>) {
     if (port.type === "vector2") {
       const arr = Array.isArray(val) ? val : [0, 0];
       return (
-        <div className="proc-vec">
+            <div className="proc-vec">
           {[0, 1].map((idx) => (
             <input
               key={idx}
@@ -767,8 +802,9 @@ function ProceduralNodeCard({ id, data }: NodeProps<Node<FlowNodeData>>) {
   })();
 
   return (
-    <div className={`proc-node ${kind === "output" ? "proc-node-output" : ""}`}>
-      <div className="proc-node-header" style={{ background: CATEGORY_COLORS[spec.category] }}>
+    <div className={spec.category === "Output" ? "proc-node proc-node-output" : "proc-node"}
+      data-proc-category={spec.category}>
+      <div className="proc-node-header">
         <span>{spec.label}</span>
         <button
           type="button"
@@ -812,10 +848,26 @@ function ProceduralNodeCard({ id, data }: NodeProps<Node<FlowNodeData>>) {
                 <div className="proc-port-ctrl">{renderInputControl(port)}</div>
               )}
               {isLinked && <span className="proc-linked-tag">linked</span>}
+              {kind === "image2d" && port.name === "texcoord" && !isLinked &&
+                <span className="proc-linked-tag">Default UV</span>}
             </div>
           );
         })}
 
+        {kind === "image2d" && (
+          <div className="proc-output-controls nodrag nopan">
+            <span className="proc-texture-path" title={data.texturePath}>
+              {data.texturePath?.split(/[\\/]/).pop() || "No texture selected"}
+            </span>
+            <div className="proc-vec">
+              <button type="button" disabled={!isTauri()} onClick={() => data.onBrowseTexture?.(id)}>Browseâ€¦</button>
+              {typeof params.textureDependencyId === "string" && <button type="button" onClick={() => {
+                const { textureDependencyId: _cleared, ...rest } = params;
+                data.onUpdateData?.(id, { params: rest });
+              }}>Clear</button>}
+            </div>
+          </div>
+        )}
         {kind === "colorramp" && (
           <div className="proc-ramp-box nodrag nopan">
             <div className="proc-ramp-bar" style={{ background: gradientCss }} />
@@ -894,6 +946,68 @@ function ProceduralNodeCard({ id, data }: NodeProps<Node<FlowNodeData>>) {
           </div>
         )}
 
+        {kind === "global_input" && (
+          <label className="proc-output-controls nodrag nopan">
+            Project Variable
+            <select className="proc-input" value={data.variableId ?? ""}
+              onChange={(e) => data.onUpdateData?.(id, { variableId: e.target.value || undefined })}>
+              <option value="">Select variable...</option>
+              {data.variables?.map((variable) => <option key={variable.id} value={variable.id}>{variable.name}</option>)}
+            </select>
+          </label>
+        )}
+        {kind === "parameter_output" && (
+          <div className="proc-output-controls nodrag nopan">
+            <label>
+              Target Node
+              <select className="proc-input" value={data.targetNodeId ?? ""} onChange={(e) => {
+                const target = parameterTargets.find((node) => node.id === e.target.value);
+                data.onUpdateData?.(id, { targetNodeId: target?.id, parameter: target?.parameters[0]?.value });
+              }}>
+                <option value="">Select scene node...</option>
+                {data.targetNodeId && !parameterTargets.some((node) => node.id === data.targetNodeId) &&
+                  <option value={data.targetNodeId}>Unavailable target node</option>}
+                {parameterTargets.map((node) => <option key={node.id} value={node.id}>{node.label}</option>)}
+              </select>
+            </label>
+            {targetParameters.length > 0 && (
+              <label>
+                Parameter
+                <select className="proc-input" value={data.parameter ?? ""}
+                  onChange={(e) => data.onUpdateData?.(id, { parameter: e.target.value })}>
+                  {data.parameter && !targetParameters.some((parameter) => parameter.value === data.parameter) &&
+                    <option value={data.parameter}>Unavailable parameter</option>}
+                  {targetParameters.map((parameter) => (
+                    <option key={parameter.value} value={parameter.value}>{parameter.label}</option>
+                  ))}
+                </select>
+              </label>
+            )}
+            <label>
+              Mapping
+              <select className="proc-input" value={mappingType}
+                onChange={(e) => data.onUpdateData?.(id, { mappingType: e.target.value as ProceduralMappingType })}>
+                {MAPPING_TYPES.filter((option) => option.value !== "bump_normal").map((option) => (
+                  <option key={option.value} value={option.value}>{option.label}</option>
+                ))}
+              </select>
+            </label>
+            {(mappingType === "add" || mappingType === "mix") && (
+              <label>
+                Strength
+                <input type="number" className="proc-input" step={0.05}
+                  min={mappingType === "mix" ? 0 : undefined} max={mappingType === "mix" ? 1 : undefined}
+                  value={data.strength ?? 1}
+                  onChange={(e) => data.onUpdateData?.(id, { strength: Number(e.target.value) })} />
+              </label>
+            )}
+            <label className="proc-enabled-row">
+              <input type="checkbox" checked={data.enabled !== false}
+                onChange={(e) => data.onUpdateData?.(id, { enabled: e.target.checked })} />
+              <span>Enabled</span>
+            </label>
+          </div>
+        )}
         {kind === "output" && (
           <div className="proc-output-controls nodrag nopan">
             <label>
@@ -992,6 +1106,7 @@ const NODE_TYPES = { procedural: ProceduralNodeCard };
 
 function ProceduralEditorInner({
   project,
+  sourceVariables,
   activeMaterialXNodeId,
   activeRuleId,
   graph,
@@ -1001,19 +1116,62 @@ function ProceduralEditorInner({
   onInspectOutput,
 }: {
   project: StoredProject;
-  activeMaterialXNodeId: string;
+  sourceVariables?: SourceVariables;
+  activeMaterialXNodeId?: string;
   activeRuleId?: string;
   graph: ProceduralGraph;
-  onGraphChange: (next: ProceduralGraph) => void;
+  onGraphChange: (next: ProceduralGraph, dependencies?: Dependency[]) => void;
   focusNodeId?: string | null;
   onFocusHandled?: () => void;
   onInspectOutput?: (node: ProceduralGraphNode) => void;
 }) {
   const [statusMessage, setStatusMessage] = useState("");
-  const { screenToFlowPosition, setCenter } = useReactFlow();
+  const { screenToFlowPosition, setCenter, getNode } = useReactFlow();
+  const canvasRef = useRef<HTMLDivElement>(null);
+  const menuButton = useRef<HTMLButtonElement>(null);
+  const paletteKind = useRef<PaletteKind | null>(null);
+  const previewId = useRef("drop-preview-" + crypto.randomUUID()).current;
+  const [dropTarget, setDropTarget] = useState<DropTarget | null>(null);
+  const [dragEdges, setDragEdges] = useState<ProceduralGraphEdge[] | null>(null);
+  const [edgeMenu, setEdgeMenu] = useState<{ id: string; x: number; y: number } | null>(null);
+  const drag = useRef<{ nodeId: string; detached: ProceduralGraph | null; target?: DropTarget | null } | null>(null);
+  const visibleEdges = dragEdges ?? graph.edges;
+
+  function highlight(next: DropTarget | null) {
+    setDropTarget((previous) => previous?.id === next?.id && previous?.kind === next?.kind ? previous : next);
+  }
+
+  useEffect(() => {
+    if (!edgeMenu) return;
+    menuButton.current?.focus({ preventScroll: true });
+    const dismiss = (event: PointerEvent) => {
+      if (!(event.target instanceof window.Node) || !menuButton.current?.contains(event.target)) setEdgeMenu(null);
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setEdgeMenu(null);
+    };
+    window.addEventListener("pointerdown", dismiss);
+    window.addEventListener("keydown", escape);
+    return () => {
+      window.removeEventListener("pointerdown", dismiss);
+      window.removeEventListener("keydown", escape);
+    };
+  }, [edgeMenu]);
   const ruleOptions = useMemo(() => collectRuleTargetOptions(project), [project]);
+  const parameterTargets = useMemo(() => project.nodes.flatMap((node) => {
+    const parameters = node.data.operation === "source"
+      ? sourceVariables?.[node.id]?.map(({ id, name }) => ({ value: `global:${id}`, label: name }))
+      : proceduralParameters[node.data.operation];
+    return parameters?.length ? [{ id: node.id, label: node.data.label || node.id, parameters }] : [];
+  }), [project.nodes, sourceVariables]);
   const graphRef = useRef(graph);
   graphRef.current = graph;
+  const latestProject = useRef(project);
+  latestProject.current = project;
+  const commit = useCallback((next: ProceduralGraph, dependencies?: Dependency[]) => {
+    graphRef.current = next;
+    onGraphChange(next, dependencies);
+  }, [onGraphChange]);
 
   const toFlowEdges = useCallback(
     (edges: ProceduralGraphEdge[]): Edge[] =>
@@ -1049,6 +1207,30 @@ function ProceduralEditorInner({
     [onGraphChange],
   );
 
+  const browseTexture = useCallback(async (nodeId: string) => {
+    try {
+      const { open } = await import("@tauri-apps/plugin-dialog");
+      const path = await open({
+        multiple: false,
+        filters: [{ name: "Texture", extensions: ["png", "jpg", "jpeg", "exr", "tif", "tiff", "tx", "tga", "bmp"] }],
+      });
+      if (typeof path !== "string") return;
+      const current = graphRef.current;
+      if (!current.nodes.some((node) => node.id === nodeId && node.data.kind === "image2d")) return;
+      const linked = registerFiles(latestProject.current.dependencies, [path], "asset");
+      const id = linked.ids[0];
+      if (!linked.dependencies.some((dependency) => dependency.id === id && dependency.kind === "asset")) {
+        throw new Error("The selected file is already registered with a different dependency type.");
+      }
+      commit({ ...current, nodes: current.nodes.map((node) => node.id === nodeId
+        ? { ...node, data: { ...node.data, params: { ...node.data.params, textureDependencyId: id } } } : node) },
+      linked.dependencies);
+      setStatusMessage("");
+    } catch (error) {
+      setStatusMessage(String(error));
+    }
+  }, [commit]);
+
   const toFlowNodes = useCallback(
     (nodes: ProceduralGraphNode[], edges: ProceduralGraphEdge[], prevNodes: Node<FlowNodeData>[] = []): Node<FlowNodeData>[] => {
       const prevMap = new Map(prevNodes.map((n) => [n.id, n]));
@@ -1063,27 +1245,31 @@ function ProceduralEditorInner({
             ...n.data,
             connectedPorts: edges.filter((e) => e.target === n.id).map((e) => e.targetHandle || "in"),
             ruleOptions,
+            texturePath: project.dependencies.find(({ id }) => id === n.data.params?.textureDependencyId)?.path,
+            onBrowseTexture: browseTexture,
+            variables: project.globalVariables,
+            parameterTargets,
             onUpdateData: updateNodeData,
             onDeleteNode: deleteNode,
           },
         };
       });
     },
-    [ruleOptions, updateNodeData, deleteNode],
+    [ruleOptions, project.dependencies, project.globalVariables, parameterTargets, updateNodeData, deleteNode, browseTexture],
   );
 
   const [rfNodes, setRfNodes, onRfNodesChange] = useNodesState<Node<FlowNodeData>>(
-    toFlowNodes(graph.nodes, graph.edges),
+    toFlowNodes(graph.nodes, visibleEdges),
   );
-  const [rfEdges, setRfEdges, onRfEdgesChange] = useEdgesState<Edge>(toFlowEdges(graph.edges));
+  const [rfEdges, setRfEdges, onRfEdgesChange] = useEdgesState<Edge>(toFlowEdges(visibleEdges));
 
   useEffect(() => {
-    setRfNodes((prev) => toFlowNodes(graph.nodes, graph.edges, prev));
-  }, [graph.nodes, graph.edges, toFlowNodes, setRfNodes]);
+    setRfNodes((prev) => toFlowNodes(graph.nodes, visibleEdges, prev));
+  }, [graph.nodes, visibleEdges, toFlowNodes, setRfNodes]);
 
   useEffect(() => {
-    setRfEdges(toFlowEdges(graph.edges));
-  }, [graph.edges, toFlowEdges, setRfEdges]);
+    setRfEdges(toFlowEdges(visibleEdges));
+  }, [visibleEdges, toFlowEdges, setRfEdges]);
 
   useEffect(() => {
     if (!focusNodeId) return;
@@ -1106,7 +1292,7 @@ function ProceduralEditorInner({
       const needsCommit = changes.some(
         (c) => c.type === "remove" || (c.type === "position" && c.dragging === false),
       );
-      if (!needsCommit) return;
+      if (!needsCommit || (drag.current?.detached && !changes.some((c) => c.type === "remove"))) return;
       const curr = graphRef.current;
       const removedIds = new Set(changes.filter((c) => c.type === "remove").map((c) => c.id));
       const posUpdates = new Map(
@@ -1116,11 +1302,16 @@ function ProceduralEditorInner({
       );
       const nextNodes = curr.nodes
         .filter((n) => !removedIds.has(n.id))
-        .map((n) => (posUpdates.has(n.id) ? { ...n, position: posUpdates.get(n.id)! } : n));
+        .map((n) => {
+          const position = posUpdates.get(n.id);
+          return position && (position.x !== n.position.x || position.y !== n.position.y) ? { ...n, position } : n;
+        });
       const nextEdges = curr.edges.filter((e) => !removedIds.has(e.source) && !removedIds.has(e.target));
-      onGraphChange({ nodes: nextNodes, edges: nextEdges });
+      if (removedIds.size || nextNodes.some((n, index) => n !== curr.nodes[index])) {
+        commit({ nodes: nextNodes, edges: nextEdges });
+      }
     },
-    [onRfNodesChange, onGraphChange],
+    [onRfNodesChange, commit],
   );
 
   const handleEdgesChange = useCallback(
@@ -1134,44 +1325,18 @@ function ProceduralEditorInner({
     [onRfEdgesChange, onGraphChange],
   );
 
-  const handleConnect = useCallback(
-    (connection: Connection) => {
-      if (!connection.source || !connection.target) return;
-      const curr = graphRef.current;
-      if (wouldCreateProceduralCycle(curr.edges, connection.source, connection.target)) {
-        setStatusMessage("Rejected connection: cycles are not allowed in MaterialX procedural graphs.");
-        return;
-      }
-      const srcNode = curr.nodes.find((n) => n.id === connection.source);
-      const dstNode = curr.nodes.find((n) => n.id === connection.target);
-      if (!srcNode || !dstNode) return;
-      const srcSpec = PROCEDURAL_NODE_SPECS[srcNode.data.kind as Exclude<ProceduralNodeKind, "triplanar">];
-      const dstSpec = PROCEDURAL_NODE_SPECS[dstNode.data.kind as Exclude<ProceduralNodeKind, "triplanar">];
-      const targetHandle = connection.targetHandle || "in";
-      const dstPort = dstSpec?.inputs.find((p) => p.name === targetHandle);
-      if (!isSocketCompatible(srcSpec?.outType, dstPort?.type)) {
-        setStatusMessage(
-          `Incompatible sockets: ${srcSpec?.outType ?? "unknown"} cannot connect to ${dstPort?.type ?? "unknown"}.`,
-        );
-        return;
-      }
-      setStatusMessage("");
-      const filtered = curr.edges.filter(
-        (e) => !(e.target === connection.target && (e.targetHandle || "in") === targetHandle),
-      );
-      const newEdge: ProceduralGraphEdge = {
-        id: `pe-${crypto.randomUUID().slice(0, 8)}`,
-        source: connection.source,
-        sourceHandle: connection.sourceHandle || "out",
-        target: connection.target,
-        targetHandle,
-      };
-      onGraphChange({ ...curr, edges: [...filtered, newEdge] });
-    },
-    [onGraphChange],
-  );
+  function acceptWiring(result: ReturnType<typeof connectProceduralEdge>) {
+    if (result.graph) commit(result.graph);
+    setStatusMessage(result.error ?? "");
+  }
 
-  function addNode(kind: Exclude<ProceduralNodeKind, "triplanar">, position?: { x: number; y: number }) {
+  function handleConnect(connection: Connection) {
+    acceptWiring(connectProceduralEdge(graphRef.current, {
+      ...connection, id: makeEdgeId(),
+    }, proceduralPorts));
+  }
+
+  function addNode(kind: PaletteKind, position?: { x: number; y: number }, target?: DropTarget | null) {
     const curr = graphRef.current;
     const spec = PROCEDURAL_NODE_SPECS[kind];
     const defaults: Record<string, unknown> = {};
@@ -1208,28 +1373,92 @@ function ProceduralEditorInner({
       position: pos,
       data,
     };
-    onGraphChange({ ...curr, nodes: [...curr.nodes, newNode] });
-    setStatusMessage("");
+    const added = { ...curr, nodes: [...curr.nodes, newNode] };
+    if (target) {
+      acceptWiring(wireDrop(added, newNode.id, target));
+    } else {
+      commit(added);
+      setStatusMessage("");
+    }
   }
 
-  function handlePaletteDragStart(e: DragEvent<HTMLButtonElement>, kind: Exclude<ProceduralNodeKind, "triplanar">) {
-    e.dataTransfer.setData("application/orchflow-proc-kind", kind);
-    e.dataTransfer.effectAllowed = "copy";
+  function wireDrop(base: ProceduralGraph, nodeId: string, target: DropTarget) {
+    return target.kind === "edge"
+      ? insertProceduralNodeOnEdge(base, nodeId, target.id, proceduralPorts, makeEdgeId)
+      : postConnectProceduralNode(base, nodeId, target.id, proceduralPorts, makeEdgeId);
   }
 
-  function handleCanvasDrop(e: DragEvent<HTMLDivElement>) {
-    e.preventDefault();
-    const kind = e.dataTransfer.getData("application/orchflow-proc-kind") as Exclude<ProceduralNodeKind, "triplanar">;
-    if (!kind || !PROCEDURAL_NODE_SPECS[kind]) return;
-    const position = screenToFlowPosition({ x: e.clientX, y: e.clientY });
-    addNode(kind, position);
+  function onPaletteDragOver(event: DragEvent<HTMLDivElement>) {
+    const kind = paletteKind.current;
+    if (!kind) return;
+    event.preventDefault();
+    const target = dropTargetAt(canvasRef.current, event.clientX, event.clientY);
+    const current = graphRef.current;
+    const preview = { ...current, nodes: [...current.nodes, {
+      id: previewId, type: "procedural", position: { x: 0, y: 0 }, data: { kind },
+    }] };
+    const valid = !target || Boolean(wireDrop(preview, previewId, target).graph);
+    event.dataTransfer.dropEffect = valid ? "copy" : "none";
+    highlight(valid ? target : null);
   }
+
+  function handleCanvasDrop(event: DragEvent<HTMLDivElement>) {
+    const kind = paletteKind.current;
+    if (!kind || event.dataTransfer.getData(PALETTE_MIME) !== kind) return;
+    event.preventDefault();
+    const target = dropTargetAt(canvasRef.current, event.clientX, event.clientY);
+    const upstream = target?.kind === "node" ? getNode(target.id) : undefined;
+    const position = upstream ? {
+      x: upstream.position.x + (upstream.measured?.width ?? 230) + 64,
+      y: upstream.position.y,
+    } : screenToFlowPosition({ x: event.clientX, y: event.clientY });
+    paletteKind.current = null;
+    highlight(null);
+    addNode(kind, position, target);
+  }
+
+  const handleNodeDrag: OnNodeDrag<Node<FlowNodeData>> = (event, node) => {
+    if (!("altKey" in event) || !event.altKey || !("clientX" in event)) {
+      if (drag.current) drag.current.target = null;
+      highlight(null);
+      return;
+    }
+    const session = drag.current;
+    if (!session || session.nodeId !== node.id) return;
+    if (!session.detached) {
+      session.detached = detachProceduralNode(graphRef.current, node.id, proceduralPorts);
+      setDragEdges(session.detached.edges);
+    }
+    const target = dropTargetAt(canvasRef.current, event.clientX, event.clientY, true);
+    session.target = target && wireDrop(session.detached, node.id, target).graph ? target : null;
+    highlight(session.target);
+  };
+
+  const handleNodeDragStop: OnNodeDrag<Node<FlowNodeData>> = (event, node, movedNodes) => {
+    const session = drag.current;
+    drag.current = null;
+    setDragEdges(null);
+    highlight(null);
+    if (!session?.detached) return;
+    const current = graphRef.current;
+    const positions = new Map([...movedNodes, node].map(({ id, position }) => [id, position]));
+    const base = {
+      ...detachProceduralNode(current, node.id, proceduralPorts),
+      nodes: current.nodes.map((item) => positions.has(item.id) ? { ...item, position: positions.get(item.id)! } : item),
+    };
+    const target = "clientX" in event && event.altKey
+      ? dropTargetAt(canvasRef.current, event.clientX, event.clientY, true) ?? session.target
+      : null;
+    const result = target ? wireDrop(base, node.id, target) : undefined;
+    commit(result?.graph ?? base);
+    setStatusMessage(result?.error ?? "");
+  };
 
   return (
     <div className="proc-editor-shell">
       <div className="proc-palette">
         {PALETTE_GROUPS.map((grp) => (
-          <div key={grp.category} className="proc-palette-group">
+          <div key={grp.category} className="proc-palette-group" data-proc-category={grp.category}>
             <span className="proc-palette-title">{grp.category}</span>
             <div className="proc-palette-buttons">
               {grp.kinds.map((k) => (
@@ -1237,7 +1466,16 @@ function ProceduralEditorInner({
                   key={k}
                   type="button"
                   draggable
-                  onDragStart={(e) => handlePaletteDragStart(e, k)}
+                  onDragStart={(event) => {
+                    paletteKind.current = k;
+                    setEdgeMenu(null);
+                    event.dataTransfer.setData(PALETTE_MIME, k);
+                    event.dataTransfer.effectAllowed = "copy";
+                  }}
+                  onDragEnd={() => {
+                    paletteKind.current = null;
+                    highlight(null);
+                  }}
                   onClick={() => addNode(k)}
                 >
                   + {PROCEDURAL_NODE_SPECS[k].label}
@@ -1249,20 +1487,41 @@ function ProceduralEditorInner({
       </div>
       {statusMessage && <div className="proc-status-warn">{statusMessage}</div>}
       <div
+        ref={canvasRef}
         className="proc-canvas-wrap"
-        onDragOver={(e) => {
-          e.preventDefault();
-          e.dataTransfer.dropEffect = "copy";
+        onDragOver={onPaletteDragOver}
+        onDragLeave={(event) => {
+          if (!(event.relatedTarget instanceof window.Node) || !event.currentTarget.contains(event.relatedTarget)) highlight(null);
         }}
         onDrop={handleCanvasDrop}
       >
         <ReactFlow
-          nodes={rfNodes}
-          edges={rfEdges}
+          nodes={dropTarget?.kind === "node" ? rfNodes.map((node) =>
+            node.id === dropTarget.id ? { ...node, className: "proc-drop-target" } : node) : rfNodes}
+          edges={dropTarget?.kind === "edge" ? rfEdges.map((edge) =>
+            edge.id === dropTarget.id ? { ...edge, className: "proc-drop-target" } : edge) : rfEdges}
           nodeTypes={NODE_TYPES}
           onNodesChange={handleNodesChange}
           onEdgesChange={handleEdgesChange}
           onConnect={handleConnect}
+          onNodeDragStart={(_event, node) => {
+            drag.current = { nodeId: node.id, detached: null };
+            setEdgeMenu(null);
+          }}
+          onNodeDrag={handleNodeDrag}
+          onNodeDragStop={handleNodeDragStop}
+          onEdgeContextMenu={(event, edge) => {
+            event.preventDefault();
+            event.stopPropagation();
+            const bounds = canvasRef.current?.getBoundingClientRect();
+            if (bounds) setEdgeMenu({
+              id: edge.id,
+              x: Math.max(4, Math.min(event.clientX - bounds.left, bounds.width - 194)),
+              y: Math.max(4, Math.min(event.clientY - bounds.top, bounds.height - 42)),
+            });
+          }}
+          onPaneClick={() => setEdgeMenu(null)}
+          onEdgeClick={() => setEdgeMenu(null)}
           onNodeDoubleClick={(_evt, rfNode) => {
             if (rfNode.data?.kind !== "output" || !onInspectOutput) return;
             const procNode = graphRef.current.nodes.find((n) => n.id === rfNode.id);
@@ -1274,6 +1533,14 @@ function ProceduralEditorInner({
           <Background color="#294448" gap={16} />
           <Controls />
         </ReactFlow>
+        {edgeMenu && <div className="scene-context-menu proc-edge-menu" role="menu" aria-label="Edge actions"
+          style={{ left: edgeMenu.x, top: edgeMenu.y }}>
+          <button ref={menuButton} type="button" role="menuitem" onClick={() => {
+            const current = graphRef.current;
+            commit({ ...current, edges: current.edges.filter((edge) => edge.id !== edgeMenu.id) });
+            setEdgeMenu(null);
+          }}>Remove edge</button>
+        </div>}
       </div>
     </div>
   );
@@ -1281,10 +1548,11 @@ function ProceduralEditorInner({
 
 export function ProceduralEditor(props: {
   project: StoredProject;
-  activeMaterialXNodeId: string;
+  sourceVariables?: SourceVariables;
+  activeMaterialXNodeId?: string;
   activeRuleId?: string;
   graph: ProceduralGraph;
-  onGraphChange: (next: ProceduralGraph) => void;
+  onGraphChange: (next: ProceduralGraph, dependencies?: Dependency[]) => void;
   focusNodeId?: string | null;
   onFocusHandled?: () => void;
   onInspectOutput?: (node: ProceduralGraphNode) => void;

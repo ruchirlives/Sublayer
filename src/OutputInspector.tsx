@@ -1,3 +1,4 @@
+import { CanvasReferenceSelect } from "./CanvasReferencePicker";
 import { useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 
@@ -156,7 +157,7 @@ export function OutputInspector({ settings, activeRenderer, cameraNodes = [], on
       : `${s.name || "render"}.${s.format}`;
 
   return (
-    <div className="output-inspector" style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+    <div className="output-inspector inspector-stack">
       <label>
         Name
         <input
@@ -183,7 +184,7 @@ export function OutputInspector({ settings, activeRenderer, cameraNodes = [], on
         </div>
       </label>
 
-      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "6px" }}>
+      <div className="inspector-pair">
         <label>
           Renderer
           <select
@@ -223,9 +224,10 @@ export function OutputInspector({ settings, activeRenderer, cameraNodes = [], on
 
       <label>
         Camera
-        <select
+        <CanvasReferenceSelect kind="node"
+          title={s.cameraNodeId}
           value={s.cameraNodeId}
-          onChange={(e) => update({ cameraNodeId: e.target.value })}
+          onValueChange={path => update({ cameraNodeId: path })}
         >
           <option value="">Viewport Camera</option>
           {cameraNodes.map((c) => (
@@ -233,10 +235,10 @@ export function OutputInspector({ settings, activeRenderer, cameraNodes = [], on
               {c.label}
             </option>
           ))}
-        </select>
+        </CanvasReferenceSelect>
       </label>
 
-      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "6px" }}>
+      <div className="inspector-pair">
         <label>
           Format
           <select
@@ -291,7 +293,7 @@ export function OutputInspector({ settings, activeRenderer, cameraNodes = [], on
         </div>
       )}
 
-      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "6px" }}>
+      <div className="inspector-pair">
         <label>
           Width
           <input
@@ -316,7 +318,7 @@ export function OutputInspector({ settings, activeRenderer, cameraNodes = [], on
 
       {s.mode === "sequence" && (
         <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr 1fr", gap: "6px" }}>
+          <div className="inspector-vector">
             <label>
               Start
               <input

@@ -59,7 +59,7 @@ export function GroupInspector({
                 ? "Rotation · °"
                 : "Scale"}
           </span>
-          <div className="vector-input">
+          <div className="vector-input inspector-vector">
             {["X", "Y", "Z"].map((axis, index) => (
               <label key={axis}>
                 {axis}

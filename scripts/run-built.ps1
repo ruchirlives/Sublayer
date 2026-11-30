@@ -1,14 +1,14 @@
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
 # Launch the built Sublayer desktop executable.
-$executable = 'I:\AI\OrchFlow-build\debug\Sublayer.exe'
+$executable = 'I:\AI\Sublayer\build\debug\Sublayer.exe'
 if (-not (Test-Path -LiteralPath $executable)) { throw 'No desktop build found. Run scripts/build.ps1 first.' }
 if (-not (Test-Path -LiteralPath $executable)) {
     throw 'The built app is missing. Build the frontend and the custom-protocol Rust executable first, or use scripts/dev.ps1.'
 }
 if (-not $env:ORCHFLOW_PYTHON) {
     $imagingPython = Join-Path $projectRoot '.venv-imaging\Scripts\python.exe'
-    $runtimeRoot = if ($env:ORCHFLOW_USD_ROOT) { $env:ORCHFLOW_USD_ROOT } else { 'I:\AI\OpenUSD-runtime\25.08' }
+    $runtimeRoot = if ($env:ORCHFLOW_USD_ROOT) { $env:ORCHFLOW_USD_ROOT } else { 'I:\AI\Sublayer\OpenUSD-runtime\25.08' }
     if ((Test-Path -LiteralPath $imagingPython) -and (Test-Path -LiteralPath (Join-Path $runtimeRoot 'lib\python\pxr\UsdImagingGL'))) {
         $env:ORCHFLOW_PYTHON = $imagingPython
         $env:ORCHFLOW_USD_ROOT = $runtimeRoot

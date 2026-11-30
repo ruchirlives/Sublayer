@@ -1,15 +1,15 @@
-"""Incremental material delta planning for the NVIDIA ovrtx preview.
+"""Incremental material and scene attribute deltas for the NVIDIA ovrtx preview.
 
 The ovstage population keeps the geometry that was opened from a flattened
 preview snapshot (the *base*). When a new flattened scene differs from that base
-only in material networks or material bindings, the difference is authored as a
-small anonymous delta layer. The worker adds it as a USD reference on the live
+in supported shader, light, transform, or Scatter placement opinions, the difference
+is authored as a small anonymous delta layer. The worker adds it as a USD reference on the live
 ovstage (and removes the previous delta), so the renderer, stage, geometry and
 camera all stay alive and only the affected material resources are rebuilt.
 
-``plan`` fails closed: it returns ``None`` for anything it cannot prove is
-material-only (geometry, transforms, removed specs, stage metadata, ...), and
-the caller then performs the existing full rebuild.
+``plan`` returns ``None`` for unsupported changes, including prototype replacement,
+geometry edits, binding changes, and stage metadata. The caller then rebuilds the
+population.
 """
 from pxr import Sdf, Vt
 
@@ -93,6 +93,28 @@ def _is_binding(path):
 
 def _is_transform_prop(path):
     return path.IsPropertyPath() and (path.name == "xformOpOrder" or path.name.startswith("xformOp:"))
+
+
+SCATTER_PLACEMENT_PROPS = {
+    "protoIndices", "positions", "scales", "orientations",
+    "primvars:scatterRandom", "primvars:displayColor",
+}
+
+
+def _is_scatter_placement_value(base, new, path):
+    if path.name not in SCATTER_PLACEMENT_PROPS:
+        return False
+    prim_path = path.GetPrimPath()
+    marker = prim_path.AppendProperty("primvars:scatterRandom")
+    before = base.GetAttributeAtPath(path)
+    after = new.GetAttributeAtPath(path)
+    return (
+        _type(base, prim_path) == _type(new, prim_path) == "PointInstancer"
+        and base.GetAttributeAtPath(marker) is not None
+        and new.GetAttributeAtPath(marker) is not None
+        and before is not None and after is not None
+        and _info_keys_changed(before, after) <= {"default"}
+    )
 
 
 def plan(base, new):
@@ -183,7 +205,8 @@ def plan(base, new):
             continue
         if _is_binding(path):
             return None
-        if _is_light_property(new, path) or _is_transform_prop(path):
+        if (_is_light_property(new, path) or _is_transform_prop(path)
+                or _is_scatter_placement_value(base, new, path)):
             prop_copies.add(path)
             continue
         return None

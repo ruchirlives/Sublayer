@@ -37,6 +37,7 @@ export type ProceduralNodeKind =
   | "position"
   | "place3d"
   | "triplanar"
+  | "image2d"
   | "noise2d"
   | "noise3d"
   | "fractal3d"
@@ -62,7 +63,18 @@ export type ProceduralNodeKind =
   | "hsvadjust"
   | "bump"
   | "colorramp"
+  | "constant"
+  | "global_input"
+  | "frame_input"
+  | "parameter_output"
   | "output";
+
+export type ProjectVariable = { id: string; name: string; value: number };
+export type SourceVariables = Record<string, ProjectVariable[]>;
+
+export function isProjectSource(path: string) {
+  return /\.(sublayer|orchflow)$/i.test(path);
+}
 
 export type ProceduralMappingType = "replace" | "multiply" | "add" | "mix" | "bump_normal";
 
@@ -71,6 +83,8 @@ export type ProceduralGraphNodeData = {
   label?: string;
   params?: Record<string, unknown>;
   // Output node fields
+  targetNodeId?: string;
+  variableId?: string;
   materialXNodeId?: string;
   ruleId?: string;
   parameter?: string;
@@ -94,10 +108,31 @@ export type ProceduralGraphEdge = {
   targetHandle?: string | null;
 };
 
+export const proceduralParameters: Partial<Record<string, { value: string; label: string }[]>> = {
+  transform: [
+    ...["translation", "rotation", "scale"].flatMap((field) =>
+      ["X", "Y", "Z"].map((axis, index) => ({
+        value: `${field}.${index}`,
+        label: `${field[0].toUpperCase()}${field.slice(1)} ${axis}`,
+      })),
+    ),
+  ],
+  light: [{ value: "lightIntensityScale", label: "Intensity Scale" }],
+  scatter: [
+    { value: "count", label: "Count" },
+    { value: "seed", label: "Seed" },
+  ],
+};
+
 export type ProceduralGraph = {
   nodes: ProceduralGraphNode[];
   edges: ProceduralGraphEdge[];
 };
+
+export function proceduralTextures(graph?: { nodes: Pick<ProceduralGraphNode, "data">[] } | null) {
+  return (graph?.nodes ?? []).flatMap(({ data }) => data.kind === "image2d" &&
+    typeof data.params?.textureDependencyId === "string" ? [data.params.textureDependencyId] : []);
+}
 
 export type ProceduralConfig = {
   type: "none" | "noise2d" | "noise3d" | "fractal3d" | "worley2d" | "ramp";
@@ -857,7 +892,27 @@ export const defaultFog: FogSettings = {
   volumePaths: [], volumeAutoBounds: true, volumeCenter: [0, 0, 0], volumeSize: [2, 2, 2], densityScale: 1, volumeColor: [0.9, 0.9, 0.9], anisotropy: 0,
 };
 
+export type AnimationValue = number | boolean | string | [number, number, number] | [number, number, number][];
+export type AnimationObject = {
+  id: string;
+  name: string;
+  algorithmId: string;
+  version: string;
+  parameters: Record<string, AnimationValue>;
+  startFrame: number;
+  endFrame: number;
+  playback: "once" | "loop" | "pingpong";
+  repeatUntil?: number;
+  variation: "sync" | "stagger" | "vary";
+  seed: number;
+};
+export type AnimationSettings = {
+  assignments: { id: string; enabled: boolean; searchType: "simple" | "regex"; query: string; objectId: string }[];
+  objects: AnimationObject[];
+};
+
 export type Data = {
+  animation?: AnimationSettings;
   blenderSelections?: string[];
   blenderScene?: string | null;
   blenderObjects?: BlenderObjectInfo[];
@@ -918,6 +973,7 @@ export type Data = {
   publishedPath: string;
   assetDependencyIds?: string[];
   transform?: Transform;
+  sourceVariableOverrides?: Record<string, number>;
   instanced?: boolean;
 };
 export type StageNode = Node<Data, "stage">;
@@ -969,6 +1025,7 @@ export type StoredProject = {
   dependencies: Dependency[];
   viewport?: ViewportSettings;
   proceduralGraph?: ProceduralGraph | null;
+  globalVariables?: ProjectVariable[];
 };
 
 /** Windows paths are case-insensitive; canonical filesystem matching happens in Rust. */
@@ -1120,6 +1177,10 @@ export function referencedBy(project: StoredProject, dependencyId: string) {
       )
       .map((n) => n.id),
   );
+  for (const node of project.nodes) {
+    if (node.data.operation === "materialx" && proceduralTextures(proceduralPreview(project, new Set([node.id])))
+      .some((id) => origins.has(id))) referenced.add(node.id);
+  }
   const outgoing = new Map<string, string[]>();
   for (const edge of project.edges)
     outgoing.set(edge.source, [
@@ -1150,6 +1211,13 @@ export function relinkDependency(
   const target = existing?.id || id;
   return {
     ...project,
+    proceduralGraph: target !== id && project.proceduralGraph ? {
+      ...project.proceduralGraph,
+      nodes: project.proceduralGraph.nodes.map((node) => node.data.kind === "image2d" &&
+        node.data.params?.textureDependencyId === id ? {
+          ...node, data: { ...node.data, params: { ...node.data.params, textureDependencyId: target } },
+        } : node),
+    } : project.proceduralGraph,
     dependencies: (existing
       ? project.dependencies
           .filter((d) => d.id !== id)
@@ -1397,6 +1465,53 @@ export function editNodeData(
   };
 }
 
+export function usedProceduralNodes(
+  graph: { nodes: Pick<ProceduralGraphNode, "id" | "data">[]; edges: ProceduralGraphEdge[] },
+  isOutput: (data: ProceduralGraphNodeData) => boolean,
+) {
+  const incoming = new Map<string, string[]>();
+  for (const edge of graph.edges) {
+    const sources = incoming.get(edge.target) ?? [];
+    sources.push(edge.source);
+    incoming.set(edge.target, sources);
+  }
+  const pending = graph.nodes.filter(({ id, data }) =>
+    data.enabled !== false && incoming.has(id) && isOutput(data)).map(({ id }) => id);
+  const used = new Set<string>();
+  while (pending.length) {
+    const id = pending.pop()!;
+    if (used.has(id)) continue;
+    used.add(id);
+    pending.push(...(incoming.get(id) ?? []));
+  }
+  return used;
+}
+
+function proceduralPreview(project: StoredProject, needed: Set<string>) {
+  const graph = project.proceduralGraph;
+  if (!graph) return undefined;
+  const used = usedProceduralNodes(graph, (data) => {
+    if (data.kind === "parameter_output") {
+      return !!data.targetNodeId && !!data.parameter && needed.has(data.targetNodeId);
+    }
+    if (data.kind !== "output" || !data.materialXNodeId || !needed.has(data.materialXNodeId)) return false;
+    const node = project.nodes.find((item) => item.id === data.materialXNodeId);
+    if (node?.data.operation !== "materialx") return false;
+    const rules = node.data.materialXRules;
+    return !rules || rules.some((rule) =>
+      rule.enabled !== false && rule.mode !== "override" &&
+      (!data.ruleId || data.ruleId === "*" || data.ruleId === rule.id));
+  });
+  if (!used.size) return undefined;
+  return {
+    nodes: graph.nodes.filter(({ id }) => used.has(id)).map(({ id, data }) => {
+      const { label: _label, ...settings } = data;
+      return { id, data: settings };
+    }),
+    edges: graph.edges.filter((edge) => used.has(edge.source) && used.has(edge.target)),
+  };
+}
+
 /** Preview specification excludes canvas/UI state so dragging a node does not
  * reconstruct the USD scene. Original paths are references, never output files.
  */
@@ -1427,6 +1542,8 @@ export function graphPreview(
       id: n.id,
       operation: applicationInput && n.id === targetNodeId ? (n.data.inputDependencyId ? "source" : "output") : n.data.operation,
       inputDependencyId: n.data.inputDependencyId,
+      ...(n.data.operation === "source" && Object.keys(n.data.sourceVariableOverrides ?? {}).length
+        ? { sourceVariableOverrides: n.data.sourceVariableOverrides } : {}),
       ...(n.data.operation === "source"
         ? {
             ...(typeof n.data.megascansLod === "number" ? { megascansLod: n.data.megascansLod } : {}),
@@ -1475,6 +1592,7 @@ export function graphPreview(
       ...(n.data.operation==="fur" ? {fur: n.data.fur || defaultFurSettings}:{}),
       ...(n.data.operation==="cache_edit" ? {cacheEdit: n.data.cacheEdit || defaultCacheEditSettings}:{}),
       ...(n.data.operation==="pose" ? {pose: n.data.pose || {mappings:[],entries:[]}}:{}),
+      ...(n.data.operation==="animation" ? {animation: n.data.animation || {assignments:[],objects:[]}}:{}),
       ...(n.data.operation==="character" ? {character: n.data.character || defaultCharacterSettings}:{}),
       assetOverrides: n.data.assetOverrides || [],
       ...(n.data.operation === "materialx"
@@ -1515,6 +1633,12 @@ export function graphPreview(
       ])
       .filter(Boolean),
   );
+  const proceduralGraph = proceduralPreview(project, needed);
+  for (const id of proceduralTextures(proceduralGraph)) used.add(id);
+  const variableIds = new Set(proceduralGraph?.nodes
+    .filter(({ data }) => data.kind === "global_input").map(({ data }) => data.variableId));
+  const globalValues = Object.fromEntries((project.globalVariables ?? [])
+    .filter(({ id }) => variableIds.has(id)).map(({ id, value }) => [id, value]));
   return JSON.stringify({
     namespaceVersion:2,
     targetNodeId,
@@ -1529,7 +1653,8 @@ export function graphPreview(
     dependencies: project.dependencies
       .filter((d) => used.has(d.id))
       .map((d) => ({ id: d.id, path: d.path })),
-    ...(project.proceduralGraph ? { proceduralGraph: project.proceduralGraph } : {}),
+    proceduralGraph,
+    ...(Object.keys(globalValues).length ? { globalValues } : {}),
   });
 }
 
@@ -1579,6 +1704,7 @@ export function overrideInputs(project: StoredProject, nodeId: string) {
       n.liveAdjustment?.editedDependencyId || "",
     ]).filter(Boolean)
   );
+  for (const id of proceduralTextures(spec.proceduralGraph)) roots.add(id);
   return project.dependencies.filter(d => (d.kind==="asset" && roots.has(d.id)) || (d.usdReferences || []).some(r => roots.has(r.sourceDependencyId)));
 }
 

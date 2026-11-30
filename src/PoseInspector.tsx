@@ -1,3 +1,4 @@
+import { CanvasReferenceSelect } from "./CanvasReferencePicker";
 import { useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { registerFiles, type PoseEntry, type PoseJoint, type PoseSettings, type Dependency } from "./fileRegistry";
@@ -66,9 +67,9 @@ export function PoseInspector({value,graph,dependencies,onChange,onStatus,curren
    <table className="pose-mappings"><colgroup><col className="pose-check-col"/><col/><col/><col className="pose-action-col"/></colgroup><thead><tr><th aria-label="Enabled"/><th>Skeleton</th><th>Animation / pose</th><th/></tr></thead><tbody>
     {cfg.mappings.map(row=><tr key={row.id} className={row.enabled===false?"pose-muted-row":""}>
      <td><input type="checkbox" aria-label="Enable mapping" title="Enable this mapping" checked={row.enabled!==false} onChange={e=>onChange({...cfg,mappings:cfg.mappings.map(r=>r.id===row.id?{...r,enabled:e.target.checked}:r)})}/></td>
-     <td><select aria-label="Target skeleton" title={row.skeletonPath} value={row.skeletonPath} onChange={e=>onChange({...cfg,mappings:cfg.mappings.map(r=>r.id===row.id?{...r,skeletonPath:e.target.value}:r)})}>
+     <td><CanvasReferenceSelect aria-label="Target skeleton" title={row.skeletonPath} value={row.skeletonPath} onValueChange={path =>onChange({...cfg,mappings:cfg.mappings.map(r=>r.id===row.id?{...r,skeletonPath:path}:r)})}>
       {!skeletons.some(s=>s.path===row.skeletonPath)&&<option value={row.skeletonPath}>{readable(leaf(row.skeletonPath))}</option>}{skeletons.map(s=><option key={s.path} value={s.path}>{readable(leaf(s.path))}</option>)}
-     </select></td>
+     </CanvasReferenceSelect></td>
      <td><select aria-label="Mapped animation or pose" title={cfg.entries.find(e=>e.id===row.entryId)?.name || "Keep upstream pose"} value={row.entryId || ""} onChange={e=>onChange({...cfg,mappings:cfg.mappings.map(r=>r.id===row.id?{...r,entryId:e.target.value || null}:r)})}><option value="">Upstream</option>{cfg.entries.map(e=><option key={e.id} value={e.id}>{e.name}</option>)}</select></td>
      <td><button className="pose-icon-button" aria-label="Remove mapping" title="Remove mapping" onClick={()=>onChange({...cfg,mappings:cfg.mappings.filter(r=>r.id!==row.id)})}>×</button></td>
     </tr>)}

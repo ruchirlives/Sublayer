@@ -1,3 +1,4 @@
+import { CanvasReferenceInput, CanvasReferenceSelect } from "./CanvasReferencePicker";
 import { useState, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { MaterialBindingRule, StoredProject } from "./fileRegistry";
@@ -62,7 +63,7 @@ export function MaterialBindingInspector({
   }
 
   return (
-    <div className="node-options material-binding-inspector" style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
+    <div className="node-options material-binding-inspector inspector-stack">
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
         <strong>Material Bindings</strong>
         <button onClick={addRule} style={{ fontSize: "11px", padding: "4px 8px" }}>
@@ -100,19 +101,19 @@ export function MaterialBindingInspector({
                     />
                   </td>
                   <td style={{ padding: "4px 6px" }}>
-                    <input
+                    <CanvasReferenceInput multiplePrims
                       type="text"
                       value={rule.targetQuery}
                       placeholder="e.g. *Mesh* or /Scene/Body"
-                      onChange={(e) => updateRule(rule.id, { targetQuery: e.target.value })}
+                      onValueChange={path => updateRule(rule.id, { targetQuery: path })}
                       style={{ width: "100%", minWidth: "110px", padding: "3px 5px", fontSize: "11px" }}
                     />
                   </td>
                   <td style={{ padding: "4px 6px" }}>
                     {availableMaterials.length > 0 ? (
-                      <select
+                      <CanvasReferenceSelect kind="material"
                         value={rule.materialPath}
-                        onChange={(e) => updateRule(rule.id, { materialPath: e.target.value })}
+                        onValueChange={path => updateRule(rule.id, { materialPath: path })}
                         style={{ width: "100%", minWidth: "110px", padding: "3px 5px", fontSize: "11px" }}
                       >
                         {availableMaterials.map((m) => (
@@ -120,13 +121,13 @@ export function MaterialBindingInspector({
                             {m.name} ({m.path})
                           </option>
                         ))}
-                      </select>
+                      </CanvasReferenceSelect>
                     ) : (
-                      <input
+                      <CanvasReferenceInput pickMaterial
                         type="text"
                         value={rule.materialPath}
                         placeholder="/Materials/MyMaterial"
-                        onChange={(e) => updateRule(rule.id, { materialPath: e.target.value })}
+                        onValueChange={path => updateRule(rule.id, { materialPath: path })}
                         style={{ width: "100%", minWidth: "110px", padding: "3px 5px", fontSize: "11px" }}
                       />
                     )}

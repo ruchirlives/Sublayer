@@ -1,3 +1,4 @@
+import { CanvasReferenceInput, CanvasReferenceSelect } from "./CanvasReferencePicker";
 import { useEffect, useRef, useState } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import {
@@ -442,7 +443,7 @@ export function CharacterInspector({
   }
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
+    <div className="inspector-stack">
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "6px" }}>
         <span className="field-label">Character Rig &amp; Assembly</span>
         <div style={{ display: "flex", gap: "4px" }}>
@@ -464,9 +465,9 @@ export function CharacterInspector({
       <label>
         <span className="field-label">Default Base Skeleton</span>
         {skeletons && skeletons.length > 0 ? (
-          <select
+          <CanvasReferenceSelect
             value={draft.baseSkeletonPath}
-            onChange={(e) => commitNow({ baseSkeletonPath: e.target.value })}
+            onValueChange={path => commitNow({ baseSkeletonPath: path })}
           >
             <option value="">Auto-detect first skeleton</option>
             {skeletons.map((s) => (
@@ -474,10 +475,11 @@ export function CharacterInspector({
                 {s.name} ({s.joints.length} joints) — {s.path}
               </option>
             ))}
-          </select>
+          </CanvasReferenceSelect>
         ) : (
           <input
             type="text"
+            title={draft.baseSkeletonPath}
             value={draft.baseSkeletonPath}
             onChange={(e) => commitDebounced({ baseSkeletonPath: e.target.value })}
             placeholder="Auto-detect (or /Scene/Branch_.../Skeleton)"
@@ -486,7 +488,7 @@ export function CharacterInspector({
       </label>
 
       {/* Section 1: Animation & Pose */}
-      <div style={{ borderTop: "1px solid rgba(255,255,255,0.12)", paddingTop: "8px", display: "flex", flexDirection: "column", gap: "6px" }}>
+      <div className="inspector-section inspector-stack">
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
           <span className="field-label">Animation &amp; Pose</span>
           <button type="button" onClick={addAnimationOverride} style={{ padding: "2px 7px", fontSize: "11px" }}>
@@ -529,18 +531,19 @@ export function CharacterInspector({
             <label>
               <span className="field-label">Target Skeleton</span>
               {skeletons && skeletons.length > 0 ? (
-                <select
+                <CanvasReferenceSelect
                   value={rule.skeletonPath}
-                  onChange={(e) => updateAnimationOverride(rule.id, { skeletonPath: e.target.value }, true)}
+                  onValueChange={path => updateAnimationOverride(rule.id, { skeletonPath: path }, true)}
                 >
                   <option value="">Default Base Skeleton</option>
                   {skeletons.map((s) => (
                     <option key={s.path} value={s.path}>{s.path}</option>
                   ))}
-                </select>
+                </CanvasReferenceSelect>
               ) : (
                 <input
                   type="text"
+                  title={rule.skeletonPath}
                   value={rule.skeletonPath}
                   onChange={(e) => updateAnimationOverride(rule.id, { skeletonPath: e.target.value })}
                   placeholder="Default Base Skeleton"
@@ -564,6 +567,7 @@ export function CharacterInspector({
               ) : (
                 <input
                   type="text"
+                  title={rule.animationPath}
                   value={rule.animationPath}
                   onChange={(e) => updateAnimationOverride(rule.id, { animationPath: e.target.value })}
                   placeholder="/Scene/Branch_.../Animation"
@@ -602,7 +606,7 @@ export function CharacterInspector({
       </div>
 
       {/* Section 2: Wildcard -> Skeleton Bindings */}
-      <div style={{ borderTop: "1px solid rgba(255,255,255,0.12)", paddingTop: "8px", display: "flex", flexDirection: "column", gap: "6px" }}>
+      <div className="inspector-section inspector-stack">
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
           <span className="field-label">Skeleton Bindings (Wildcard → Skel)</span>
           <button type="button" onClick={addSkeletonBinding} style={{ padding: "2px 7px", fontSize: "11px" }}>
@@ -644,28 +648,29 @@ export function CharacterInspector({
             </div>
             <label>
               <span className="field-label">Target Wildcard</span>
-              <input
+              <CanvasReferenceInput multiplePrims
                 type="text"
                 value={rule.targetQuery}
-                onChange={(e) => updateSkeletonBinding(rule.id, { targetQuery: e.target.value })}
+                onValueChange={path => updateSkeletonBinding(rule.id, { targetQuery: path })}
                 placeholder="*Shirt*, *Pants*, /Scene/Branch_..."
               />
             </label>
             <label>
               <span className="field-label">Target Skeleton</span>
               {skeletons && skeletons.length > 0 ? (
-                <select
+                <CanvasReferenceSelect
                   value={rule.skeletonPath}
-                  onChange={(e) => updateSkeletonBinding(rule.id, { skeletonPath: e.target.value }, true)}
+                  onValueChange={path => updateSkeletonBinding(rule.id, { skeletonPath: path }, true)}
                 >
                   <option value="">Default Base Skeleton</option>
                   {skeletons.map((s) => (
                     <option key={s.path} value={s.path}>{s.path}</option>
                   ))}
-                </select>
+                </CanvasReferenceSelect>
               ) : (
                 <input
                   type="text"
+                  title={rule.skeletonPath}
                   value={rule.skeletonPath}
                   onChange={(e) => updateSkeletonBinding(rule.id, { skeletonPath: e.target.value })}
                   placeholder="Default Base Skeleton"
@@ -687,7 +692,7 @@ export function CharacterInspector({
       </div>
 
       {/* Section 3: Wildcard -> Joint Attachments */}
-      <div style={{ borderTop: "1px solid rgba(255,255,255,0.12)", paddingTop: "8px", display: "flex", flexDirection: "column", gap: "6px" }}>
+      <div className="inspector-section inspector-stack">
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
           <span className="field-label">Joint Attachments (Wildcard → Joint)</span>
           <button type="button" onClick={addJointAttachment} style={{ padding: "2px 7px", fontSize: "11px" }}>
@@ -731,28 +736,29 @@ export function CharacterInspector({
               </div>
               <label>
                 <span className="field-label">Prim / Xform Wildcard</span>
-                <input
+                <CanvasReferenceInput multiplePrims
                   type="text"
                   value={rule.targetQuery}
-                  onChange={(e) => updateJointAttachment(rule.id, { targetQuery: e.target.value })}
+                  onValueChange={path => updateJointAttachment(rule.id, { targetQuery: path })}
                   placeholder="*Helmet*, *Sword*, /Scene/Branch_.../Prop"
                 />
               </label>
               <label>
                 <span className="field-label">Skeleton</span>
                 {skeletons && skeletons.length > 0 ? (
-                  <select
+                  <CanvasReferenceSelect
                     value={rule.skeletonPath}
-                    onChange={(e) => updateJointAttachment(rule.id, { skeletonPath: e.target.value }, true)}
+                    onValueChange={path => updateJointAttachment(rule.id, { skeletonPath: path }, true)}
                   >
                     <option value="">Default Base Skeleton</option>
                     {skeletons.map((s) => (
                       <option key={s.path} value={s.path}>{s.path}</option>
                     ))}
-                  </select>
+                  </CanvasReferenceSelect>
                 ) : (
                   <input
                     type="text"
+                    title={rule.skeletonPath}
                     value={rule.skeletonPath}
                     onChange={(e) => updateJointAttachment(rule.id, { skeletonPath: e.target.value })}
                     placeholder="Default Base Skeleton"
@@ -839,7 +845,7 @@ export function CharacterInspector({
       </div>
 
       {/* Section 4: Animated Cloth Caches */}
-      <div style={{ borderTop: "1px solid rgba(255,255,255,0.12)", paddingTop: "8px", display: "flex", flexDirection: "column", gap: "6px" }}>
+      <div className="inspector-section inspector-stack">
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
           <span className="field-label">Animated Cloth Caches (MD / Sim)</span>
           <button type="button" onClick={addClothCache} style={{ padding: "2px 7px", fontSize: "11px" }}>
@@ -956,7 +962,7 @@ export function CharacterInspector({
       </div>
 
       {/* Section 5: Head Grooms */}
-      <div style={{ borderTop: "1px solid rgba(255,255,255,0.12)", paddingTop: "8px", display: "flex", flexDirection: "column", gap: "6px" }}>
+      <div className="inspector-section inspector-stack">
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
           <span className="field-label">Head Grooms</span>
           <button type="button" onClick={addHeadGroom} style={{ padding: "2px 7px", fontSize: "11px" }}>
@@ -1088,11 +1094,11 @@ export function CharacterInspector({
                 <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
                   <label>
                     <span className="field-label">Groom Prim / Wildcard</span>
-                    <input
+                    <CanvasReferenceInput multiplePrims
                       type="text"
                       list={`groom-curves-${rule.id}`}
                       value={rule.targetQuery}
-                      onChange={(e) => updateHeadGroom(rule.id, { targetQuery: e.target.value })}
+                      onValueChange={path => updateHeadGroom(rule.id, { targetQuery: path })}
                       placeholder="*Hair*, *Groom*, *Eyebrows*, /Scene/..."
                     />
                     {scannedCurves.length > 0 && (
@@ -1224,18 +1230,19 @@ export function CharacterInspector({
                     <label>
                       <span className="field-label">Skeleton</span>
                       {skeletons && skeletons.length > 0 ? (
-                        <select
+                        <CanvasReferenceSelect
                           value={rule.skeletonPath}
-                          onChange={(e) => updateHeadGroom(rule.id, { skeletonPath: e.target.value }, true)}
+                          onValueChange={path => updateHeadGroom(rule.id, { skeletonPath: path }, true)}
                         >
                           <option value="">Default Base Skeleton</option>
                           {skeletons.map((s) => (
                             <option key={s.path} value={s.path}>{s.path}</option>
                           ))}
-                        </select>
+                        </CanvasReferenceSelect>
                       ) : (
                         <input
                           type="text"
+                          title={rule.skeletonPath}
                           value={rule.skeletonPath}
                           onChange={(e) => updateHeadGroom(rule.id, { skeletonPath: e.target.value })}
                           placeholder="Default Base Skeleton"
@@ -1279,20 +1286,20 @@ export function CharacterInspector({
                 <label>
                   <span className="field-label">Head Mesh (Surface Target)</span>
                   {scannedMeshes.length > 0 ? (
-                    <select
+                    <CanvasReferenceSelect
                       value={rule.headMeshPath}
-                      onChange={(e) => updateHeadGroom(rule.id, { headMeshPath: e.target.value }, true)}
+                      onValueChange={path => updateHeadGroom(rule.id, { headMeshPath: path }, true)}
                     >
                       <option value="">Auto-detect head mesh</option>
                       {scannedMeshes.map((m) => (
                         <option key={m.path} value={m.path}>{m.name} — {m.path}</option>
                       ))}
-                    </select>
+                    </CanvasReferenceSelect>
                   ) : (
-                    <input
+                    <CanvasReferenceInput
                       type="text"
                       value={rule.headMeshPath}
-                      onChange={(e) => updateHeadGroom(rule.id, { headMeshPath: e.target.value })}
+                      onValueChange={path => updateHeadGroom(rule.id, { headMeshPath: path })}
                       placeholder="Auto-detect (or /Scene/.../head_lod0_mesh)"
                     />
                   )}

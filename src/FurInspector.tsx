@@ -1,3 +1,4 @@
+import { CanvasReferenceInput } from "./CanvasReferencePicker";
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
@@ -269,7 +270,7 @@ export function FurInspector({
     settings.grooms.find((g) => g.id === selectedGroomId) ?? settings.grooms[0] ?? null;
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
+    <div className="inspector-stack">
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "6px" }}>
         <span className="field-label" style={{ margin: 0, fontWeight: 600 }}>
           Groom & Surface Binding ({settings.grooms.length})
@@ -355,13 +356,13 @@ export function FurInspector({
                           onChange={(e) => updateGroom(g.id, { outputPrimPath: e.target.value })}
                         />
                       ) : (
-                        <input
+                        <CanvasReferenceInput multiplePrims
                           type="text"
                           value={g.groomQuery}
                           placeholder="*Fur* or exact path"
                           style={{ width: "100%", fontSize: "11px" }}
                           onFocus={() => setSelectedGroomId(g.id)}
-                          onChange={(e) => updateGroom(g.id, { groomQuery: e.target.value })}
+                          onValueChange={path => updateGroom(g.id, { groomQuery: path })}
                         />
                       )}
                     </td>
@@ -415,18 +416,18 @@ export function FurInspector({
 
       {/* Selected Groom Settings */}
       {selectedGroom && (
-        <details open style={{ border: "1px solid var(--border)", borderRadius: "6px", padding: "6px 8px" }}>
+        <details className="inspector-section" open>
           <summary style={{ cursor: "pointer", fontWeight: 600, fontSize: "11px" }}>
             Selected Row: {selectedGroom.name || selectedGroom.outputPrimPath} ({selectedGroom.mode})
           </summary>
-          <div style={{ display: "flex", flexDirection: "column", gap: "6px", marginTop: "6px" }}>
+          <div className="inspector-section-body">
             <label>
               <span className="field-label">Surface mesh path (or drop prim)</span>
-              <input
+              <CanvasReferenceInput
                 type="text"
                 value={selectedGroom.surfaceMeshPath}
                 placeholder="/Scene/Coat"
-                onChange={(e) => updateGroom(selectedGroom.id, { surfaceMeshPath: e.target.value })}
+                onValueChange={path => updateGroom(selectedGroom.id, { surfaceMeshPath: path })}
                 onDragOver={(e) => {
                   if (e.dataTransfer.types.includes("application/orchflow-prim-path")) {
                     e.preventDefault();
@@ -445,11 +446,11 @@ export function FurInspector({
             {selectedGroom.mode === "existing" ? (
               <label>
                 <span className="field-label">Existing groom query (exact path or wildcard)</span>
-                <input
+                <CanvasReferenceInput multiplePrims
                   type="text"
                   value={selectedGroom.groomQuery}
                   placeholder="*, *CollarFur*, !*Eyelash*"
-                  onChange={(e) => updateGroom(selectedGroom.id, { groomQuery: e.target.value })}
+                  onValueChange={path => updateGroom(selectedGroom.id, { groomQuery: path })}
                 />
                 {curves && curves.length > 0 && (
                   <div style={{ display: "flex", flexWrap: "wrap", gap: "4px", marginTop: "4px" }}>
@@ -470,11 +471,11 @@ export function FurInspector({
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "6px" }}>
                 <label style={{ gridColumn: "1 / -1" }}>
                   <span className="field-label">Guide curves (optional — smoothly interpolates shape, flow, length, width & material)</span>
-                  <input
+                  <CanvasReferenceInput multiplePrims
                     type="text"
                     placeholder="Optional: *GuideFur* or curve prim path"
                     value={selectedGroom.guideQuery ?? ""}
-                    onChange={(e) => updateGroom(selectedGroom.id, { guideQuery: e.target.value })}
+                    onValueChange={path => updateGroom(selectedGroom.id, { guideQuery: path })}
                   />
                   {curves && curves.length > 0 && (
                     <div style={{ display: "flex", flexWrap: "wrap", gap: "4px", marginTop: "4px" }}>

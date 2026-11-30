@@ -9,6 +9,62 @@ import usd_worker  # noqa: E402, F401
 
 
 class FurNodeTests(unittest.TestCase):
+    def test_static_fur_is_reused_across_preview_targets_and_invalidated_on_edits(self):
+        from unittest.mock import patch
+        from pxr import Usd, UsdGeom
+        import fur_node
+        from usd_graph import clear_graph_caches, compile_graph
+
+        clear_graph_caches()
+        self.addCleanup(clear_graph_caches)
+        with tempfile.TemporaryDirectory() as folder:
+            path = str(Path(folder) / "surface.usda")
+            source = Usd.Stage.CreateNew(path)
+            UsdGeom.SetStageMetersPerUnit(source, 1)
+            UsdGeom.Cube.Define(source, "/Cube")
+            source.GetRootLayer().Save()
+            source_node = {"id": "source", "operation": "source", "inputDependencyId": "surface"}
+            groom = {
+                "id": "groom", "mode": "generate", "surfaceMeshPath": "/Scene/Cube",
+                "outputPrimPath": "/Scene/TestFur", "density": 16, "segments": 3,
+            }
+            graph = {
+                "targetNodeId": "fur",
+                "dependencies": [{"id": "surface", "path": path}],
+                "nodes": [
+                    source_node,
+                    {"id": "fur", "operation": "fur", "fur": {"grooms": [groom]}},
+                    {"id": "light", "operation": "light", "lightOverrides": []},
+                    {"id": "camera", "operation": "camera"},
+                ],
+                "edges": [
+                    {"id": "s-f", "source": "source", "target": "fur"},
+                    {"id": "f-l", "source": "fur", "target": "light"},
+                    {"id": "l-c", "source": "light", "target": "camera"},
+                ],
+            }
+
+            def compiled_points(target, strand_count, reload=False):
+                stage, keepalive, _ = compile_graph({**graph, "targetNodeId": target}, reload=reload)
+                curves = UsdGeom.BasisCurves.Get(stage, "/Scene/TestFur")
+                self.assertEqual(len(curves.GetCurveVertexCountsAttr().Get()), strand_count)
+                return list(curves.GetPointsAttr().Get())
+
+            with patch.object(fur_node, "apply_fur", wraps=fur_node.apply_fur) as apply:
+                initial = compiled_points("fur", 16)
+                self.assertEqual(compiled_points("light", 16), initial)
+                self.assertEqual(compiled_points("camera", 16), initial)
+                self.assertEqual(apply.call_count, 1)
+
+                groom["density"] = 24
+                denser = compiled_points("camera", 24)
+                self.assertEqual(apply.call_count, 2)
+                source_node["scale"] = 2
+                self.assertNotEqual(compiled_points("camera", 24), denser)
+                self.assertEqual(apply.call_count, 3)
+                compiled_points("camera", 24, reload=True)
+                self.assertEqual(apply.call_count, 4)
+
     def _make_deforming_cloth_stage(self):
         from pxr import Gf, Sdf, Usd, UsdGeom, Vt
 
@@ -38,6 +94,37 @@ class FurNodeTests(unittest.TestCase):
                 Gf.Vec3f(-0.5 + dx, 0.0 + dy, 0.5),
             ]), Usd.TimeCode(float(f)))
         return stage, cloth
+
+    def test_bounds_only_fur_contains_baked_animation_without_strands(self):
+        import numpy as np
+        from pxr import Usd, UsdGeom
+        from fur_node import apply_fur, apply_fur_bounds
+
+        proxy_stage, _ = self._make_deforming_cloth_stage()
+        full_stage, _ = self._make_deforming_cloth_stage()
+        groom = {
+            "id": "groom", "mode": "generate", "surfaceMeshPath": "/Scene/Cloth",
+            "outputPrimPath": "/Scene/TestFur", "density": 100, "segments": 6,
+            "length": 0.08, "lengthJitter": 0.5, "clumpStrength": 0.65, "frizz": 0.6, "bend": 1.85,
+        }
+        cfg = {"grooms": [groom]}
+        self.assertTrue(apply_fur_bounds(proxy_stage, cfg))
+        proxy = UsdGeom.BasisCurves.Get(proxy_stage, "/Scene/TestFur")
+        self.assertFalse(proxy.GetPointsAttr().HasAuthoredValueOpinion())
+        self.assertFalse(proxy.GetCurveVertexCountsAttr().HasAuthoredValueOpinion())
+        lower, upper = np.asarray(proxy.GetExtentAttr().Get())
+        apply_fur(full_stage, cfg)
+        full = UsdGeom.BasisCurves.Get(full_stage, "/Scene/TestFur")
+        for frame in full.GetPointsAttr().GetTimeSamples():
+            tc = Usd.TimeCode(frame)
+            points = np.asarray(full.GetPointsAttr().Get(tc))
+            self.assertTrue(np.all(points >= lower))
+            self.assertTrue(np.all(points <= upper))
+            extent = UsdGeom.BBoxCache(tc, ["default"]).ComputeWorldBound(proxy.GetPrim()).ComputeAlignedRange()
+            self.assertFalse(extent.IsEmpty())
+        unsupported, _ = self._make_deforming_cloth_stage()
+        self.assertFalse(apply_fur_bounds(unsupported, {"grooms": [groom, {**groom, "guideQuery": "Guides"}]}))
+        self.assertFalse(unsupported.GetPrimAtPath("/Scene/TestFur"))
 
     def test_procedural_fur_surface_binding_and_external_density_mask(self):
         import numpy as np

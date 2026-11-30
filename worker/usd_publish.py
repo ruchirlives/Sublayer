@@ -99,7 +99,7 @@ def manual_selection(stage,source,allow_new=False,mapping=None,edited=False):
             key=identity(original)
         if (not key or key not in known) and allow_new:continue
         if not key or key not in known:
-            raise ValueError('Selected export contains geometry/light without a matching OrchFlow ID: '+str(prim.GetPath()))
+            raise ValueError('Selected export contains geometry/light without a matching Sublayer ID: '+str(prim.GetPath()))
         selected.append((key,prim.GetTypeName()))
     if not selected:raise ValueError('Baseline selection has no identifiable geometry or lights')
     if len(set(selected))!=len(selected):raise ValueError('Selection has ambiguous duplicate geometry identities')
@@ -819,7 +819,7 @@ def write_publication(request,result,layer,output):
         child=previous.GetPrimAtPath('/Scene/PreservedInput')
         refs=child.GetMetadata('references') if child else None
         if not refs or not any(os.path.normcase(os.path.abspath(Sdf.ComputeAssetPathRelativeToLayer(previous.GetRootLayer(),r.assetPath)))==os.path.normcase(os.path.abspath(edit_path)) for r in refs.GetAddedOrExplicitItems()):
-            raise ValueError('Only an OrchFlow publication pair can be replaced')
+            raise ValueError('Only an Sublayer publication pair can be replaced')
     def stamp(target):
         if not os.path.lexists(target):return None
         value=os.stat(target);return value.st_size,value.st_mtime_ns,value.st_ino
@@ -972,7 +972,7 @@ def validate_manual_baseline(request):
         if not baseline.GetPrimAtPath(entry.get('baselinePath','')):raise ValueError('Mapped baseline prim does not exist')
     try:selection=manual_selection(baseline,source,mapping=mapping)
     except ValueError as error:
-        if not any(text in str(error) for text in ('matching OrchFlow ID','Explicit baseline correspondence has incompatible/missing input')):raise
+        if not any(text in str(error) for text in ('matching Sublayer ID','Explicit baseline correspondence has incompatible/missing input')):raise
         from pxr import UsdLux
         source_ids={identity(p) for p in source.Traverse(Usd.TraverseInstanceProxies()) if identity(p)}
         def inventory(stage):return [{'path':str(p.GetPath()),'type':p.GetTypeName()} for p in stage.Traverse(Usd.TraverseInstanceProxies()) if p.IsA(UsdGeom.Gprim) or p.HasAPI(UsdLux.LightAPI)]

@@ -1,10 +1,10 @@
 param(
     [string]$PythonExe = "$PSScriptRoot/../.venv-imaging/Scripts/python.exe",
-    [string]$SourceDir = 'I:/AI/OpenRigLogic',
-    [string]$BuildRoot = 'I:/AI/OpenRigLogic-build',
-    [string]$RuntimeRoot = 'I:/AI/OpenRigLogic-runtime',
-    [string]$SwigExe = 'I:/AI/MetaHuman-tools/swig/data/bin/swig.exe',
-    [string]$SwigLib = 'I:/AI/MetaHuman-tools/swig/data/share/swig/4.5.1'
+    [string]$SourceDir = 'I:/AI/Sublayer/OpenRigLogic',
+    [string]$BuildRoot = 'I:/AI/Sublayer/OpenRigLogic-build',
+    [string]$RuntimeRoot = 'I:/AI/Sublayer/OpenRigLogic-runtime',
+    [string]$SwigExe = 'I:/AI/Sublayer/MetaHuman-tools/swig/data/bin/swig.exe',
+    [string]$SwigLib = 'I:/AI/Sublayer/MetaHuman-tools/swig/data/share/swig/4.5.1'
 )
 $ErrorActionPreference = 'Stop'
 # Epic's immutable 5.8 release; reads both legacy and UE 5.6+ DNA.
@@ -23,7 +23,15 @@ if ($LASTEXITCODE -or $actual -ne $revision) {
 }
 $buildDir = Join-Path $BuildRoot "py$pythonVersion"
 $runtimeDir = Join-Path $RuntimeRoot "py$pythonVersion"
-cmake -S $SourceDir -B $buildDir -G 'Visual Studio 17 2022' -A x64 `
+$cachePath = Join-Path $buildDir 'CMakeCache.txt'
+$configureOptions = @()
+if (Test-Path -LiteralPath $cachePath) {
+    $cachedBuildDir = (Select-String -LiteralPath $cachePath -Pattern '^CMAKE_CACHEFILE_DIR:INTERNAL=').Line -replace '^CMAKE_CACHEFILE_DIR:INTERNAL=', ''
+    if ($cachedBuildDir -ne ((Resolve-Path -LiteralPath $buildDir).Path -replace '\\', '/')) {
+        $configureOptions += '--fresh'
+    }
+}
+cmake @configureOptions -S $SourceDir -B $buildDir -G 'Visual Studio 17 2022' -A x64 `
     "-DRL_BUILD_PYTHON_WRAPPER=$pythonVersion" '-DRL_BUILD_TESTS=OFF' `
     '-DRL_BUILD_EXAMPLES=OFF' '-DRL_BUILD_BENCHMARKS=OFF' '-DBUILD_SHARED_LIBS=ON' `
     "-DSWIG_EXECUTABLE=$SwigExe" "-DSWIG_DIR=$SwigLib" `

@@ -238,7 +238,7 @@ export function PublicationPanel({
       setMapping([]);
       setDeletions([]);
       setMessage(
-        "Baseline linked with reviewed correspondence. Save OrchFlow to retain it.",
+        "Baseline linked with reviewed correspondence. Save Sublayer to retain it.",
       );
     } catch (e) {
       setMessage(String(e));
@@ -339,7 +339,7 @@ export function PublicationPanel({
       <div className="app-section-heading">
         <h3>
           <span className="app-step-number">03</span> Adjustment
-          <InspectorHint text="Compare an unedited baseline with the edited export, using the same selection, format and export settings. USD, OBJ and Alembic are supported; binary USD is best for large files. Exports must match the handoff coordinates. Reviewed edits live in OrchFlow over the current upstream scene; save the project to retain them." />
+          <InspectorHint text="Compare an unedited baseline with the edited export, using the same selection, format and export settings. USD, OBJ and Alembic are supported; binary USD is best for large files. Exports must match the handoff coordinates. Reviewed edits live in Sublayer over the current upstream scene; save the project to retain them." />
         </h3>
         <span className={"app-state " + (liveForBaseline ? "ready" : "")}>
           {liveForBaseline ? "Applied" : native ? "Ready to review" : "Needs baseline"}
@@ -421,7 +421,7 @@ export function PublicationPanel({
           if (!baseline) return;
           if (
             !(await confirm(
-              `Confirm this file was exported before your edits, from this node's handoff. Use the same format, selection, vertex order and export settings for the edited file. OBJ/Alembic coordinates must use the recorded handoff convention: ${node?.data.handoff?.conversion.upAxis}-up, ${node?.data.handoff?.conversion.metersPerUnit} metres/unit. OBJ materials are preserved from upstream; MTL files are not imported. OrchFlow cannot prove the baseline is unedited.`,
+              `Confirm this file was exported before your edits, from this node's handoff. Use the same format, selection, vertex order and export settings for the edited file. OBJ/Alembic coordinates must use the recorded handoff convention: ${node?.data.handoff?.conversion.upAxis}-up, ${node?.data.handoff?.conversion.metersPerUnit} metres/unit. OBJ materials are preserved from upstream; MTL files are not imported. Sublayer cannot prove the baseline is unedited.`,
               { title: "Use manual baseline", kind: "warning" },
             ))
           )
@@ -981,10 +981,10 @@ export function PublicationPanel({
                     }
                     onLive(edited, result);
                     setMessage(
-                      "Live adjustment applied. Save OrchFlow to retain it.",
+                      "Live adjustment applied. Save Sublayer to retain it.",
                     );
                     onStatus(
-                      "Applied reviewed edits in memory over current upstream. Save OrchFlow to retain the adjustment. No USD files written.",
+                      "Applied reviewed edits in memory over current upstream. Save Sublayer to retain the adjustment. No USD files written.",
                     );
                     setOpen(false);
                   } catch (error) {

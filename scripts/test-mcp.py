@@ -1,8 +1,8 @@
 """Real stdio integration check; no desktop/third-party app interaction."""
 import json,os,pathlib,subprocess,tempfile
 root=pathlib.Path(__file__).resolve().parents[1]
-env=dict(os.environ,ORCHFLOW_PYTHON=str(root/'.venv-imaging/Scripts/python.exe'),ORCHFLOW_USD_ROOT='I:/AI/OpenUSD-runtime/25.08')
-executable=max((p for p in [pathlib.Path('I:/AI/OrchFlow-build/debug/orchflow-mcp.exe'),pathlib.Path('I:/AI/OrchFlow-build/debug/orchflow-mcp-updated.exe')] if p.exists()),key=lambda p:p.stat().st_mtime_ns)
+env=dict(os.environ,ORCHFLOW_PYTHON=str(root/'.venv-imaging/Scripts/python.exe'),ORCHFLOW_USD_ROOT='I:/AI/Sublayer/OpenUSD-runtime/25.08')
+executable=max((p for p in [pathlib.Path('I:/AI/Sublayer/build/debug/sublayer-mcp.exe'),pathlib.Path('I:/AI/Sublayer/build/debug/sublayer-mcp-updated.exe')] if p.exists()),key=lambda p:p.stat().st_mtime_ns)
 server=subprocess.Popen([str(executable)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,encoding='utf-8',env=env)
 seq=0
 def rpc(method,params={}):
@@ -22,7 +22,7 @@ try:
  assert call('scene_children',{'project':project,'nodeId':'output'})['children'][0]['path']=='/Scene'
  invalid=json.loads(json.dumps(project));invalid['edges'].append({'id':'cycle','source':'output','target':'source'})
  call('project_validate',{'project':invalid},True)
- with tempfile.TemporaryDirectory(prefix='orchflow-mcp-') as folder:
+ with tempfile.TemporaryDirectory(prefix='sublayer-mcp-') as folder:
   path=str(pathlib.Path(folder)/'test.sublayer');saved=call('project_save',{'path':path,'project':project});loaded=call('project_load',{'path':path});assert loaded['revision']==saved['revision']
   call('project_save',{'path':path,'project':project},True)
   call('project_save',{'path':path,'project':project,'expectedRevision':loaded['revision']})

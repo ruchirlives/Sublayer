@@ -66,7 +66,7 @@ fn definitions() -> Vec<Value> {
         ),
         (
             "project_validate",
-            "Validate a full OrchFlow JSON project without writes.",
+            "Validate a full Sublayer JSON project without writes.",
             json!({"project":p}),
             vec!["project"],
         ),
@@ -78,7 +78,7 @@ fn definitions() -> Vec<Value> {
         ),
         (
             "project_save",
-            "Explicitly save only OrchFlow JSON. Existing files require expectedRevision from project_load. Does not modify USD/native/assets.",
+            "Explicitly save only Sublayer JSON. Existing files require expectedRevision from project_load. Does not modify USD/native/assets.",
             json!({"path":s,"project":p,"expectedRevision":s}),
             vec!["path", "project"],
         ),
@@ -155,37 +155,37 @@ fn definitions() -> Vec<Value> {
         ),
         (
             "desktop_state",
-            "Inspect the open OrchFlow desktop window state (project path, nodes, selected/pinned node, active tab, viewport settings).",
+            "Inspect the open Sublayer desktop window state (project path, nodes, selected/pinned node, active tab, viewport settings).",
             json!({}),
             vec![],
         ),
         (
             "desktop_open_project",
-            "Open an existing .orchflow project file in the running OrchFlow desktop window.",
+            "Open an existing .orchflow project file in the running Sublayer desktop window.",
             json!({"path":s}),
             vec!["path"],
         ),
         (
             "desktop_select_node",
-            "Select a node in the open OrchFlow desktop window.",
+            "Select a node in the open Sublayer desktop window.",
             json!({"nodeId":s}),
             vec!["nodeId"],
         ),
         (
             "desktop_pin_node",
-            "Pin or unpin a node preview in the open OrchFlow desktop window.",
+            "Pin or unpin a node preview in the open Sublayer desktop window.",
             json!({"nodeId":json!({"type":["string","null"]})}),
             vec![],
         ),
         (
             "desktop_set_viewport",
-            "Update viewport settings (renderer, ovrtxMode, upAxis, materials, activeTab) in the open OrchFlow desktop window.",
+            "Update viewport settings (renderer, ovrtxMode, upAxis, materials, activeTab) in the open Sublayer desktop window.",
             json!({"renderer":s,"ovrtxMode":s,"upAxis":s,"materials":s,"activeTab":s}),
             vec![],
         ),
         (
             "desktop_apply_project",
-            "Validate and apply a project JSON object into the open OrchFlow desktop window without saving it to disk.",
+            "Validate and apply a project JSON object into the open Sublayer desktop window without saving it to disk.",
             json!({"project":p,"label":s,"selectNodeId":s}),
             vec!["project"],
         ),
@@ -216,7 +216,7 @@ fn call(name: &str, a: &Value, service: &usd::UsdService) -> Result<Value, Strin
  "project_validate"=>{let p=model(a)?;Ok(json!({"valid":true,"nodes":p.nodes.len(),"edges":p.edges.len(),"dependencies":p.dependencies.len()}))},
  "project_load"=>{let path=string(a,"path")?;let p=project::load(path)?;Ok(json!({"project":p,"revision":revision(path)?}))},
  "project_save"=>{let path=string(a,"path")?;let p=model(a)?;if std::path::Path::new(path).exists() && a.get("expectedRevision").and_then(Value::as_str)!=Some(&revision(path)?){return Err("Project changed or no expectedRevision supplied; load it before replacing existing JSON".into());}project::save(path,&p)?;Ok(json!({"path":path,"revision":revision(path)?}))},
- "export_materialx"=>application::export_materialx(&model(a)?,string(a,"nodeId")?,string(a,"destination")?,service),
+ "export_materialx"=>application::export_materialx(&model(a)?,string(a,"nodeId")?,string(a,"destination")?,0.0,service),
  "materialx_document"=>{let project=model(a)?;let id=string(a,"nodeId")?;let node=project.nodes.iter().find(|n|n.id==id && n.data.operation=="materialx").ok_or("Choose a MaterialX node")?;service.request(json!({"operation":"materialx_document","materialX":node.data.material_x,"dependencies":project.dependencies}))},
  "inspect_stage_skeletons"=>{let project=model(a)?;let id=string(a,"nodeId")?;service.request(json!({"operation":"inspect_stage_skeletons","graph":application::evaluation_graph(&project,id,false)?}))},
  "export_character_body"=>{let project=model(a)?;let id=string(a,"nodeId")?;if !project.nodes.iter().any(|n|n.id==id && n.data.operation=="character"){return Err("Choose a Character node".into());}service.request(json!({"operation":"export_character_body","graph":application::evaluation_graph(&project,id,false)?,"outputPath":string(a,"destination")?}))},
@@ -234,7 +234,7 @@ fn call(name: &str, a: &Value, service: &usd::UsdService) -> Result<Value, Strin
          let log_path = std::env::var_os("LOCALAPPDATA")
              .map(std::path::PathBuf::from)
              .unwrap_or_else(|| std::path::PathBuf::from("."))
-             .join("OrchFlow")
+             .join("Sublayer")
              .join("worker-errors.log");
          let tail: Vec<String> = std::fs::read_to_string(&log_path)
              .map(|text| {
@@ -263,7 +263,7 @@ fn call(name: &str, a: &Value, service: &usd::UsdService) -> Result<Value, Strin
      desktop_bridge::send_command("apply_project", payload)
  }
  "desktop_tutorial_action"=>desktop_bridge::send_command("tutorial_action", a.clone()),
- _=>Err("Unknown OrchFlow tool".into())
+ _=>Err("Unknown Sublayer tool".into())
  }
 }
 fn tool_result(result: Result<Value, String>) -> Value {
@@ -320,7 +320,7 @@ fn main() {
                     } else {
                         "2025-11-25"
                     };
-                json!({"result":{"protocolVersion":version,"capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"orchflow","version":"0.1.0"},"instructions":"Headless OrchFlow tools use real Rust validation and upstream OpenUSD. Never launch Blender tests unless requested. Project saves write only JSON; artifact tools explicitly write new user-selected USD destinations. When an OrchFlow desktop window is open, use the desktop_* tools (desktop_state, desktop_open_project, desktop_select_node, desktop_pin_node, desktop_set_viewport, desktop_apply_project) to inspect and control the live UI session."}})
+                json!({"result":{"protocolVersion":version,"capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"sublayer","version":"0.1.0"},"instructions":"Headless Sublayer tools use real Rust validation and upstream OpenUSD. Never launch Blender tests unless requested. Project saves write only JSON; artifact tools explicitly write new user-selected USD destinations. When an Sublayer desktop window is open, use the desktop_* tools (desktop_state, desktop_open_project, desktop_select_node, desktop_pin_node, desktop_set_viewport, desktop_apply_project) to inspect and control the live UI session."}})
             }
             "ping" => json!({"result":{}}),
             _ if !initialized => json!({"error":{"code":-32002,"message":"Initialize first"}}),

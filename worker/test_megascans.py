@@ -7,7 +7,7 @@ import sys
 import tempfile
 import unittest
 
-USD_ROOT = os.environ.get('ORCHFLOW_USD_ROOT') or r'I:\AI\OpenUSD-runtime\25.08'
+USD_ROOT = os.environ.get('ORCHFLOW_USD_ROOT') or r'I:\AI\Sublayer\OpenUSD-runtime\25.08'
 if os.path.isdir(USD_ROOT):
     for sub in ('bin', 'lib', os.path.join('plugin', 'usd')):
         d = os.path.join(USD_ROOT, sub)

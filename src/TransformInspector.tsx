@@ -1,3 +1,4 @@
+import { CanvasReferenceInput } from "./CanvasReferencePicker";
 import { useState } from "react";
 import { InspectorHint } from "./InspectorHint";
 import { NumberInput } from "./NumberInput";
@@ -33,12 +34,14 @@ const inputStyle: React.CSSProperties = {
 
 export function TransformInspector({
   value,
+  drivenParameters,
   targets,
   selectedPrim,
   onTransformChange,
   onTargetsChange,
 }: {
   value?: Transform;
+  drivenParameters?: ReadonlySet<string>;
   targets?: TransformTargetRule[];
   selectedPrim?: string;
   onTransformChange: (next: Transform) => void;
@@ -101,12 +104,13 @@ export function TransformInspector({
                 ? "Rotation · °"
                 : "Scale"}
           </span>
-          <div className="vector-input">
+          <div className="vector-input inspector-vector">
             {["X", "Y", "Z"].map((axis, index) => (
               <label key={axis}>
                 {axis}
                 <NumberInput
                   aria-label={`${field} ${axis}`}
+                  driven={drivenParameters?.has(`${field}.${index}`)}
                   step={field === "rotation" ? 1 : 0.1}
                   value={current[field][index]}
                   onChange={(e) => setAxis(field, index, Number(e.target.value))}
@@ -137,12 +141,12 @@ export function TransformInspector({
         </div>
 
         <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
-          <input
+          <CanvasReferenceInput multiplePrims
             type="text"
             style={inputStyle}
             placeholder="/Scene/* or *Mesh*"
             value={draftPattern}
-            onChange={(e) => setDraftPattern(e.target.value)}
+            onValueChange={path => setDraftPattern(path)}
             onKeyDown={(e) => {
               if (e.key === "Enter") {
                 e.preventDefault();
@@ -190,12 +194,12 @@ export function TransformInspector({
                       />
                     </td>
                     <td style={tdStyle}>
-                      <input
+                      <CanvasReferenceInput multiplePrims
                         type="text"
                         style={inputStyle}
                         placeholder="/Scene/* or *Mesh*"
                         value={row.pattern}
-                        onChange={(e) => updateRow(row.id, { pattern: e.target.value })}
+                        onValueChange={path => updateRow(row.id, { pattern: path })}
                       />
                     </td>
                     <td style={{ ...tdStyle, textAlign: "center" }}>

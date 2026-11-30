@@ -344,7 +344,7 @@ class ManualSelectionTests(unittest.TestCase):
   with tempfile.TemporaryDirectory() as folder:
    request,source,baseline,edited=self.fixture(folder)
    baseline.GetPrimAtPath('/SelectedMesh').RemoveProperty('userProperties:orchflowId');baseline.GetRootLayer().Save();request['baselineDigest']=file_digest(request['baseline'])
-   with self.assertRaisesRegex(ValueError,'matching OrchFlow ID'):review_publication(request)
+   with self.assertRaisesRegex(ValueError,'matching Sublayer ID'):review_publication(request)
  def test_manual_baseline_validation_is_read_only_and_hashed(self):
   from usd_publish import validate_manual_baseline
   with tempfile.TemporaryDirectory() as folder:

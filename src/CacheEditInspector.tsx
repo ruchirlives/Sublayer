@@ -1,3 +1,4 @@
+import { CanvasReferenceInput, CanvasReferenceSelect } from "./CanvasReferencePicker";
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
@@ -267,11 +268,11 @@ export function CacheEditInspector({
 
         <label className="field">
           <span>Target Query / Prim Path</span>
-          <input
+          <CanvasReferenceInput multiplePrims
             type="text"
             value={settings.targetQuery}
             placeholder="* or /Scene/Cloth/Dress"
-            onChange={(e) => patch({ targetQuery: e.target.value })}
+            onValueChange={path => patch({ targetQuery: path })}
           />
         </label>
       </div>
@@ -504,10 +505,9 @@ export function CacheEditInspector({
 
       {/* Full-Garment Cloth Simulation ("Simulate in Sublayer") */}
       <details
+        className="inspector-section"
         open
         style={{
-          padding: "10px 12px",
-          borderRadius: 8,
           border: settings.simEnabled
             ? "1px solid rgba(52,211,153,0.45)"
             : "1px solid rgba(255,255,255,0.08)",
@@ -519,7 +519,7 @@ export function CacheEditInspector({
         <summary style={{ cursor: "pointer", fontWeight: 600, fontSize: 12 }}>
           Cloth Simulation (Simulate in Sublayer)
         </summary>
-        <div style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: 10 }}>
+        <div className="inspector-section-body">
           <div className="field-row" style={{ alignItems: "center", justifyContent: "space-between", gap: 8 }}>
             <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer", fontSize: 12 }}>
               <input
@@ -783,10 +783,9 @@ export function CacheEditInspector({
 
       {/* Cloth Physics & Collider Settings */}
       <details
+        className="inspector-section"
         open
         style={{
-          padding: "10px 12px",
-          borderRadius: 8,
           border: "1px solid rgba(255,255,255,0.08)",
           background: "rgba(255,255,255,0.02)",
         }}
@@ -794,10 +793,10 @@ export function CacheEditInspector({
         <summary style={{ cursor: "pointer", fontWeight: 600, fontSize: 12 }}>
           Cloth Physics &amp; Collider (GPU XPBD)
         </summary>
-        <div style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: 10 }}>
+        <div className="inspector-section-body">
           <label className="field">
             <span>Body / Collider Mesh</span>
-            <select
+            <CanvasReferenceSelect
               value={
                 settings.colliderQuery === "__none__"
                   ? "__none__"
@@ -805,9 +804,10 @@ export function CacheEditInspector({
                     ? settings.colliderQuery
                     : "__custom__"
               }
-              onChange={(e) => {
-                if (e.target.value !== "__custom__") {
-                  patch({ colliderQuery: e.target.value });
+              title={settings.colliderQuery}
+              onValueChange={path => {
+                if (path !== "__custom__") {
+                  patch({ colliderQuery: path });
                 }
               }}
             >
@@ -821,7 +821,7 @@ export function CacheEditInspector({
                 !meshes.some((m) => m.path === settings.colliderQuery) && (
                   <option value="__custom__">Custom: {settings.colliderQuery}</option>
                 )}
-            </select>
+            </CanvasReferenceSelect>
           </label>
 
           <div className="field-row" style={{ gap: 6 }}>
@@ -974,9 +974,8 @@ export function CacheEditInspector({
 
       {/* Temporal Filter */}
       <details
+        className="inspector-section"
         style={{
-          padding: "10px 12px",
-          borderRadius: 8,
           border: "1px solid rgba(255,255,255,0.08)",
           background: "rgba(255,255,255,0.02)",
         }}

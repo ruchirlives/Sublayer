@@ -1,0 +1,48 @@
+[
+  {
+    "id": "sublayer.spin", "version": "1", "apiVersion": 1, "label": "Spin",
+    "targetKinds": ["prim", "point"], "variation": true,
+    "parameters": [
+      {"id":"axis","label":"Axis","type":"vector","default":[0,1,0]},
+      {"id":"degrees","label":"Degrees per cycle","type":"number","default":360},
+      {"id":"pivotMode","label":"Pivot","type":"choice","choices":["Self","Position","Prim"],"default":"Self"},
+      {"id":"pivot","label":"Pivot position","type":"vector","default":[0,0,0]},
+      {"id":"pivotPrim","label":"Pivot prim","type":"prim","default":""}
+    ]
+  },
+  {
+    "id": "sublayer.orbit", "version": "1", "apiVersion": 1, "label": "Orbit",
+    "targetKinds": ["prim", "point"], "variation": true,
+    "parameters": [
+      {"id":"centre","label":"Centre","type":"vector","default":[0,0,0]},
+      {"id":"centrePrim","label":"Centre prim","type":"prim","default":""},
+      {"id":"radius","label":"Radius","type":"number","default":1,"min":0.000001},
+      {"id":"axis","label":"Plane normal","type":"vector","default":[0,1,0]},
+      {"id":"faceTravel","label":"Face direction of travel","type":"boolean","default":false}
+    ]
+  },
+  {
+    "id": "sublayer.linear", "version": "1", "apiVersion": 1, "label": "Linear",
+    "targetKinds": ["prim", "point"], "variation": true,
+    "parameters": [
+      {"id":"direction","label":"Direction","type":"vector","default":[1,0,0]},
+      {"id":"distance","label":"Distance","type":"number","default":1},
+      {"id":"from","label":"From prim","type":"prim","default":""},
+      {"id":"to","label":"To prim","type":"prim","default":""},
+      {"id":"easing","label":"Timing","type":"choice","choices":["Linear","Ease in/out"],"default":"Linear"}
+    ]
+  },
+  {
+    "id": "sublayer.flock", "version": "1", "apiVersion": 1, "label": "Flock",
+    "targetKinds": ["prim", "point"], "variation": true,
+    "parameters": [
+      {"id":"centre","label":"Flight volume centre","type":"vector","default":[0,0,0]},
+      {"id":"centrePrim","label":"Flight volume centre prim","type":"prim","default":""},
+      {"id":"size","label":"Flight volume dimensions","type":"vector","default":[10,6,10]},
+      {"id":"guide","label":"Guide points","type":"points","default":[]},
+      {"id":"spacing","label":"Horizontal travel","type":"number","default":1,"min":0,"max":1},
+      {"id":"height","label":"Vertical variation","type":"number","default":0.35,"min":0,"max":1},
+      {"id":"bank","label":"Bank angle","type":"number","default":25}
+    ]
+  }
+]

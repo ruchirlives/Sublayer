@@ -36,6 +36,21 @@ class SelectiveMaterialTests(unittest.TestCase):
     material=UsdShade.MaterialBindingAPI(preview.GetPrimAtPath('/'+name+'/Mesh/BadFaces')).ComputeBoundMaterial()[0]
     self.assertTrue(material.ComputeSurfaceSource()[0].GetPath().name=='Solid')
     self.assertTrue(preview.GetPrimAtPath('/'+name).IsInstance())
+ def test_sparse_rtx_fallback_shares_root_and_keeps_changes_private(self):
+  with tempfile.TemporaryDirectory() as folder:
+   path=pathlib.Path(folder)/'asset.usda'
+   stage=self.fixture(path)
+   before=path.read_bytes()
+   preview,alive,affected=selective_material_preview(stage,missing_shader_assets(stage,0),0,sparse=True)
+   self.assertEqual(affected,['/Asset/Bad'])
+   self.assertEqual(preview.GetRootLayer(),stage.GetRootLayer())
+   flat=Usd.Stage.Open(preview.Flatten())
+   self.assertEqual(UsdShade.Material(flat.GetPrimAtPath('/Asset/Bad')).ComputeSurfaceSource()[0].GetPath(),Sdf.Path('/Asset/Bad/Solid'))
+   self.assertEqual(UsdShade.Material(flat.GetPrimAtPath('/Asset/Good')).ComputeSurfaceSource()[0].GetPath(),Sdf.Path('/Asset/Good/Surface'))
+   self.assertTrue(flat.GetPrimAtPath('/Asset/Gray'))
+   self.assertIsNone(flat.GetAttributeAtPath('/Asset/Bad/Texture.inputs:file').Get())
+   self.assertEqual(stage.GetAttributeAtPath('/Asset/Bad/Texture.inputs:file').Get().path,'./missing.png')
+   self.assertEqual(path.read_bytes(),before)
  def test_auto_image_retains_red_and_scene_mode_restores_original_network(self):
   if not usd_worker.dispatch({'operation':'capabilities'})['viewport']:self.skipTest('Requires imaging')
   from PySide6.QtGui import QImage

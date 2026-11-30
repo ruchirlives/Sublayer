@@ -607,7 +607,7 @@ export function BlenderInspector({
   }
 
   return (
-    <div className="node-options blender-inspector" style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
+    <div className="node-options blender-inspector inspector-stack">
       <div>
         <strong style={{ fontSize: "12px" }}>Blender Importer</strong>
         <p style={{ margin: "2px 0 6px", fontSize: "11px", color: "#8b9c96" }}>

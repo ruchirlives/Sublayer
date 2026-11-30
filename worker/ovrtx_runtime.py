@@ -6,7 +6,7 @@ from pathlib import Path
 
 def discover_ovrtx_runtime():
     """Inspects the ovrtx installation manifest and returns capability status."""
-    root = Path(os.environ.get('ORCHFLOW_OVRTX_ROOT', 'I:/AI/OrchFlow-renderers/ovrtx'))
+    root = Path(os.environ.get('ORCHFLOW_OVRTX_ROOT', 'I:/AI/Sublayer/renderers/ovrtx'))
     manifest_path = root / 'runtime.json'
     status = {
         'id': 'OmniverseRTX',

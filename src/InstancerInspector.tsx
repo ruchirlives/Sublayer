@@ -1,3 +1,4 @@
+import { CanvasReferenceInput } from "./CanvasReferencePicker";
 import { defaultInstancer, type InstancerSettings } from "./fileRegistry";
 import { NumberInput } from "./NumberInput";
 export function InstancerInspector({
@@ -90,14 +91,14 @@ export function InstancerInspector({
         <>
           <label>
             Source prim
-            <input
+            <CanvasReferenceInput
               value={selected.sourcePath}
-              onChange={(e) =>
+              onValueChange={path =>
                 onChange({
                   ...value,
                   instances: value.instances.map((item) =>
                     item.id === selected.id
-                      ? { ...item, sourcePath: e.target.value }
+                      ? { ...item, sourcePath: path }
                       : item,
                   ),
                 })
@@ -128,7 +129,7 @@ export function InstancerInspector({
                 : field === "rotation"
                   ? "Rotation (degrees)"
                   : "Scale"}
-              <div className="vector-input">
+              <div className="vector-input inspector-vector">
                 {[0, 1, 2].map((axis) => (
                   <label key={axis}>
                     {["X", "Y", "Z"][axis]}

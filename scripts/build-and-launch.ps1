@@ -6,7 +6,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
-$buildRoot = 'I:/AI/OrchFlow-build'
+$buildRoot = 'I:/AI/Sublayer/build'
 $exe = Join-Path $buildRoot 'debug/Sublayer.exe'
 
 $appProcessNames = @('sublayer-updated', 'orchflow-updated', 'orchflow-dragfix', 'tauri-app', 'Sublayer')
@@ -18,7 +18,7 @@ if ($running) {
     Start-Sleep -Milliseconds 300
 }
 
-$runtimeRoot = if ($env:ORCHFLOW_USD_ROOT) { $env:ORCHFLOW_USD_ROOT } else { 'I:\AI\OpenUSD-runtime\25.08' }
+$runtimeRoot = if ($env:ORCHFLOW_USD_ROOT) { $env:ORCHFLOW_USD_ROOT } else { 'I:\AI\Sublayer\OpenUSD-runtime\25.08' }
 if (-not $env:ORCHFLOW_PYTHON) {
     $imagingPython = Join-Path $projectRoot '.venv-imaging\Scripts\python.exe'
     if ((Test-Path -LiteralPath $imagingPython) -and (Test-Path -LiteralPath (Join-Path $runtimeRoot 'lib\python\pxr\UsdImagingGL'))) {

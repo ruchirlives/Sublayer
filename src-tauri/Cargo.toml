@@ -38,7 +38,7 @@ strip = true
 
 
 [[bin]]
-name = "orchflow-mcp"
+name = "sublayer-mcp"
 path = "src/mcp_main.rs"
 
 [target.'cfg(windows)'.dependencies]

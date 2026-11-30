@@ -168,7 +168,7 @@ export function CoordinatePanel({
             const exists = await targetFileExists(path);
             if (exists) {
               const overwrite = await confirm(
-                "Replace this existing file with a new OrchFlow handoff? Source files cannot be replaced. Texture files stay linked.",
+                "Replace this existing file with a new Sublayer handoff? Source files cannot be replaced. Texture files stay linked.",
                 { title: "Replace existing handoff", kind: "warning" },
               );
               if (!overwrite) {
@@ -192,7 +192,7 @@ export function CoordinatePanel({
               created.selection == null
                 ? "whole scene"
                 : `${created.selection.length} selected root(s)`;
-            const message = `Created ${created.path.split(/[\\/]/).pop()}${size} · ${scope}. Save OrchFlow to retain its link.`;
+            const message = `Created ${created.path.split(/[\\/]/).pop()}${size} · ${scope}. Save Sublayer to retain its link.`;
             setHandoffMessage(message);
             onStatus(message);
           } catch (error) {
@@ -217,7 +217,7 @@ export function CoordinatePanel({
         </p>
       )}
 
-      <details className="node-options">
+      <details className="node-options inspector-section">
         <summary>Coordinates &amp; scale</summary>
         <label>
           <span className="field-label">

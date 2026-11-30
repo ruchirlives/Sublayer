@@ -670,6 +670,127 @@ class WorkerTests(unittest.TestCase):
             self.assertTrue(res['image'].startswith('data:image/png;base64,'))
             self.assertGreater(len(res['image']), 100)
 
+    def test_storm_bounds_reuse_and_shaded_camera_switch(self):
+        import copy
+        import tempfile
+        from unittest.mock import patch
+        from pxr import Usd, UsdGeom
+        import usd_worker
+
+        if not dispatch({'operation': 'capabilities'}).get('viewport'):
+            self.skipTest('Hydra viewport runtime unavailable')
+        path = str(pathlib.Path(__file__).resolve().parents[1] / 'samples' / 'cube.usda')
+        graph = {
+            'targetNodeId': 'camera',
+            'nodes': [
+                {'id': 'source', 'operation': 'source', 'inputDependencyId': 'cube', 'instanced': False},
+                {'id': 'mx', 'operation': 'materialx', 'materialX': {'name': 'TestMaterial'}},
+                {'id': 'light', 'operation': 'light', 'lightOverrides': [
+                    {'mode': 'create', 'lightPath': '/Scene/Lights/Key', 'lightType': 'RectLight', 'intensity': 2},
+                ]},
+                {'id': 'camera', 'operation': 'camera'},
+            ],
+            'edges': [
+                {'id': 'a', 'source': 'source', 'target': 'mx'},
+                {'id': 'b', 'source': 'mx', 'target': 'light'},
+                {'id': 'c', 'source': 'light', 'target': 'camera'},
+            ],
+            'dependencies': [{'id': 'cube', 'path': path}],
+        }
+        vp = usd_worker.viewport()
+
+        def render(target, mode='bounds', **options):
+            end = next(index for index, node in enumerate(graph['nodes']) if node['id'] == target)
+            return vp.render({
+                'graph': {**graph, 'targetNodeId': target, 'nodes': graph['nodes'][:end + 1], 'edges': graph['edges'][:end]},
+                'renderer': 'HdStormRendererPlugin', 'drawMode': mode, 'width': 128, 'height': 128,
+                'cameraSession': 'bounds-cache-regression', **options,
+            })
+
+        with patch.object(usd_worker, 'missing_shader_assets', wraps=usd_worker.missing_shader_assets) as audit:
+            render('light', reload=True)
+            geometry_stage, bounds_engine = vp.stage, vp.engine
+            self.assertTrue(geometry_stage.GetPrimAtPath('/Render/BoundsProxy/Box_0'))
+            self.assertFalse(geometry_stage.GetPrimAtPath('/Scene/Lights/Key'))
+            graph = copy.deepcopy(graph)
+            graph['nodes'][1]['materialX']['roughness'] = 0.9
+            graph['nodes'][2]['lightOverrides'][0]['intensity'] = 12
+            render('camera')
+            self.assertIs(vp.stage, geometry_stage)
+            self.assertIs(vp.engine, bounds_engine)
+            audit.assert_not_called()
+            render('camera', hiddenPrims=['/Scene/World'])
+            self.assertFalse(geometry_stage.GetPrimAtPath('/Render/BoundsProxy/Box_0'))
+            render('camera')
+            self.assertTrue(geometry_stage.GetPrimAtPath('/Render/BoundsProxy/Box_0'))
+
+            first = render('light', 'shaded')
+            shaded_stage, shaded_engine = vp.stage, vp.engine
+            second = render('camera', 'shaded', yaw=72)
+            self.assertIs(vp.stage, shaded_stage)
+            self.assertIs(vp.engine, shaded_engine)
+            self.assertNotEqual(first['image'], second['image'])
+            self.assertTrue(shaded_stage.GetPrimAtPath('/Scene/Lights/Key'))
+            audit.assert_called_once()
+
+        with tempfile.TemporaryDirectory() as folder:
+            asset = str(pathlib.Path(folder) / 'light_scope.usda')
+            stage = Usd.Stage.CreateNew(asset)
+            UsdGeom.Cube.Define(stage, '/Lights')
+            stage.GetRootLayer().Save()
+            graph['dependencies'][0]['path'] = asset
+            render('light')
+            self.assertTrue(vp.stage.GetPrimAtPath('/Scene/Lights/Key'))
+
+    def test_hydra_prepared_preview_reuses_stage_and_refreshes_changed_source(self):
+        import tempfile
+        from unittest.mock import patch
+        from pxr import UsdGeom
+        import usd_worker
+
+        caps = dispatch({'operation': 'capabilities'})
+        if not caps.get('viewport'):
+            self.skipTest('Hydra viewport runtime unavailable')
+        renderer_ids = {item['id'] for item in caps.get('renderers', [])}
+        delegates = ['HdStormRendererPlugin', *sorted(item for item in renderer_ids if 'aurora' in item.lower())]
+        vp = usd_worker.viewport()
+        with tempfile.TemporaryDirectory() as folder:
+            source = pathlib.Path(folder) / 'source.usda'
+            alternate = pathlib.Path(folder) / 'alternate.usda'
+            template = '#usda 1.0\n(defaultPrim = "Box")\ndef Cube "Box"\n{\n    double size = %s\n}\n'
+            alternate.write_text(template % 2, encoding='utf-8')
+            for renderer in delegates:
+                with self.subTest(renderer=renderer):
+                    source.write_text(template % 1, encoding='utf-8')
+
+                    def render(path, delegate=renderer, **options):
+                        graph = {'targetNodeId': 'source', 'nodes': [{'id': 'source', 'operation': 'source',
+                                 'inputDependencyId': 'asset', 'instanced': False}], 'edges': [],
+                                 'dependencies': [{'id': 'asset', 'path': str(path)}]}
+                        return vp.render({'graph': graph, 'renderer': delegate, 'width': 128, 'height': 128,
+                                          **options})
+
+                    with patch.object(usd_worker, 'compile_graph', wraps=usd_worker.compile_graph) as compile_scene:
+                        render(source, reload=True)
+                        first_stage = vp.stage
+                        render(alternate)
+                        alternate_stage = vp.stage
+                        render(source)
+                        self.assertIs(vp.stage, first_stage)
+                        self.assertEqual(compile_scene.call_count, 2)
+                        render(alternate)
+                        source.write_text(template % 10, encoding='utf-8')
+                        render(source)
+                        self.assertEqual(UsdGeom.Cube.Get(vp.stage, '/Scene/Box').GetSizeAttr().Get(), 10)
+                        self.assertEqual(compile_scene.call_count, 3)
+                        render(alternate)
+                        self.assertIs(vp.stage, alternate_stage)
+                        self.assertEqual(compile_scene.call_count, 3)
+                        if renderer != delegates[0]:
+                            render(alternate, delegate=delegates[0])
+                            self.assertIs(vp.stage, alternate_stage)
+                            self.assertEqual(compile_scene.call_count, 3)
+
     def test_compiled_graph_disk_cache(self):
         import os
         from usd_graph import compile_graph, clear_graph_caches, _compiled_graph_cache_paths

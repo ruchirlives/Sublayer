@@ -363,6 +363,30 @@ class GraphTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'Invalid'):compile_graph(spec)
 
 class DeleteNodeTests(unittest.TestCase):
+    def test_delete_accepts_material_bind_style_queries(self):
+        from usd_graph import apply_delete
+
+        stage = Usd.Stage.CreateInMemory()
+        root = stage.DefinePrim('/Scene')
+        stage.SetDefaultPrim(root)
+        targets = ('TasselLeft', 'TrimFront', 'Button', 'Exact', 'ExactCopy', 'Keep')
+        for target in targets:
+            UsdGeom.Cube.Define(stage, '/Scene/' + target)
+
+        with self.assertRaisesRegex(ValueError, 'Delete row 2 regex'):
+            apply_delete(stage, ['Exact', '^('])
+        self.assertTrue(stage.GetPrimAtPath('/Scene/Exact').IsActive())
+
+        apply_delete(stage, ['tassel', '/Scene/Trim*', '^/Scene/Button$', '/Scene/Exact', 'missing'])
+        for target in targets[:4]:
+            self.assertFalse(stage.GetPrimAtPath('/Scene/' + target).IsActive())
+        for target in targets[4:]:
+            self.assertTrue(stage.GetPrimAtPath('/Scene/' + target).IsActive())
+
+        apply_delete(stage, ['*'])
+        self.assertTrue(root.IsActive())
+        self.assertFalse(stage.GetPrimAtPath('/Scene/Keep').IsActive())
+
     def test_delete_is_branch_local_and_does_not_change_source(self):
         with tempfile.TemporaryDirectory() as folder:
             path=pathlib.Path(folder)/'source.usda'

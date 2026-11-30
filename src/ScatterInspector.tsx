@@ -1,3 +1,4 @@
+import { CanvasReferenceInput } from "./CanvasReferencePicker";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { InspectorHint } from "./InspectorHint";
@@ -79,11 +80,13 @@ export function ScatterInspector({
   project,
   nodeId,
   value,
+  drivenParameters,
   onChange,
 }: {
   project: StoredProject;
   nodeId: string;
   value?: ScatterSettings | null;
+  drivenParameters?: ReadonlySet<string>;
   onChange: (next: ScatterSettings) => void;
 }) {
   const s = value || defaultScatter;
@@ -378,13 +381,13 @@ export function ScatterInspector({
                       />
                     </td>
                     <td style={tdStyle}>
-                      <input
+                      <CanvasReferenceInput
                         type="text"
                         style={inputStyle}
                         placeholder="/Scene/Prop"
                         value={row.primPath}
-                        onChange={(e) =>
-                          updateRow(row.id, { primPath: e.target.value })
+                        onValueChange={path =>
+                          updateRow(row.id, { primPath: path })
                         }
                       />
                     </td>
@@ -426,6 +429,7 @@ export function ScatterInspector({
         Count
         <NumberInput
           value={s.count}
+          driven={drivenParameters?.has("count")}
           min={1}
           max={1000000}
           step={10}
@@ -440,6 +444,7 @@ export function ScatterInspector({
         Seed
         <NumberInput
           value={s.seed}
+          driven={drivenParameters?.has("seed")}
           min={0}
           max={999999}
           step={1}
@@ -473,16 +478,16 @@ export function ScatterInspector({
               Surface prim path
               <InspectorHint text="Optional USD prim path of the target mesh (e.g. /Scene/Terrain). If blank with 2+ inputs, the last connected input is used as the surface." />
             </span>
-            <input
+            <CanvasReferenceInput
               type="text"
               placeholder="/Scene/Terrain (optional)"
               value={s.surfacePrimPath ?? ""}
-              onChange={(e) => patchScatter({ surfacePrimPath: e.target.value })}
+              onValueChange={path => patchScatter({ surfacePrimPath: path })}
             />
           </label>
           <label>
             Slope Min / Max (°)
-            <div className="vector-inputs">
+            <div className="inspector-vector">
               <NumberInput
                 value={minSlopeDeg}
                 min={0}
@@ -519,7 +524,7 @@ export function ScatterInspector({
               Altitude Min / Max (m)
               <InspectorHint text="Optional world elevation range along the stage up-axis. Leave blank for no limit." />
             </span>
-            <div className="vector-inputs">
+            <div className="inspector-vector">
               <input
                 type="number"
                 step={0.5}
@@ -605,7 +610,7 @@ export function ScatterInspector({
         <>
           <label>
             Area X / Y / Z
-            <div className="vector-inputs">
+            <div className="inspector-vector">
               <NumberInput
                 value={s.areaSize[0]}
                 min={0}
@@ -646,7 +651,7 @@ export function ScatterInspector({
           </label>
           <label>
             Center offset X / Y / Z
-            <div className="vector-inputs">
+            <div className="inspector-vector">
               {[0, 1, 2].map((axis) => (
                 <NumberInput
                   key={axis}
@@ -765,100 +770,105 @@ export function ScatterInspector({
         </label>
       )}
 
-      <label className="checkbox-row">
-        <input
-          type="checkbox"
-          checked={scaleUniform}
-          onChange={(e) => patchScatter({ scaleUniform: e.target.checked })}
-        />
-        Uniform scale
-      </label>
-      {scaleUniform ? (
-        <label>
-          Scale Min / Max
-          <div className="vector-inputs">
-            <NumberInput
-              value={s.scaleMin}
-              min={0.01}
-              step={0.05}
-              onChange={(e) => {
-                const scaleMin = Number(e.target.value);
-                if (Number.isFinite(scaleMin)) {
-                  const clamped = Math.max(0.01, scaleMin);
-                  patchScatter({
-                    scaleMin: clamped,
-                    scaleMax: Math.max(clamped, s.scaleMax),
-                  });
-                }
-              }}
+      <section className="inspector-section">
+        <h3 className="field-label">Scale</h3>
+        <div className="inspector-section-body">
+          <label className="checkbox-row">
+            <input
+              type="checkbox"
+              checked={scaleUniform}
+              onChange={(e) => patchScatter({ scaleUniform: e.target.checked })}
             />
-            <NumberInput
-              value={s.scaleMax}
-              min={0.01}
-              step={0.05}
-              onChange={(e) => {
-                const scaleMax = Number(e.target.value);
-                if (Number.isFinite(scaleMax))
-                  patchScatter({ scaleMax: Math.max(s.scaleMin, scaleMax) });
-              }}
-            />
-          </div>
-        </label>
-      ) : (
-        <>
-          <label>
-            Scale Min X / Y / Z
-            <div className="vector-inputs">
-              {[0, 1, 2].map((axis) => (
+            Uniform scale
+          </label>
+          {scaleUniform ? (
+            <label>
+              Min / Max
+              <div className="inspector-vector">
                 <NumberInput
-                  key={axis}
-                  value={scaleMinVec[axis]}
+                  value={s.scaleMin}
                   min={0.01}
                   step={0.05}
                   onChange={(e) => {
-                    const v = Number(e.target.value);
-                    if (Number.isFinite(v)) {
-                      const clamped = Math.max(0.01, v);
-                      const nextMin: [number, number, number] = [...scaleMinVec];
-                      const nextMax: [number, number, number] = [...scaleMaxVec];
-                      nextMin[axis] = clamped;
-                      nextMax[axis] = Math.max(clamped, nextMax[axis]);
-                      patchScatter({ scaleMinVec: nextMin, scaleMaxVec: nextMax });
+                    const scaleMin = Number(e.target.value);
+                    if (Number.isFinite(scaleMin)) {
+                      const clamped = Math.max(0.01, scaleMin);
+                      patchScatter({
+                        scaleMin: clamped,
+                        scaleMax: Math.max(clamped, s.scaleMax),
+                      });
                     }
                   }}
                 />
-              ))}
-            </div>
-          </label>
-          <label>
-            Scale Max X / Y / Z
-            <div className="vector-inputs">
-              {[0, 1, 2].map((axis) => (
                 <NumberInput
-                  key={axis}
-                  value={scaleMaxVec[axis]}
+                  value={s.scaleMax}
                   min={0.01}
                   step={0.05}
                   onChange={(e) => {
-                    const v = Number(e.target.value);
-                    if (Number.isFinite(v)) {
-                      const nextMax: [number, number, number] = [...scaleMaxVec];
-                      nextMax[axis] = Math.max(scaleMinVec[axis], v);
-                      patchScatter({ scaleMaxVec: nextMax });
-                    }
+                    const scaleMax = Number(e.target.value);
+                    if (Number.isFinite(scaleMax))
+                      patchScatter({ scaleMax: Math.max(s.scaleMin, scaleMax) });
                   }}
                 />
-              ))}
-            </div>
-          </label>
-        </>
-      )}
+              </div>
+            </label>
+          ) : (
+            <>
+              <label>
+                Scale Min X / Y / Z
+                <div className="inspector-vector">
+                  {[0, 1, 2].map((axis) => (
+                    <NumberInput
+                      key={axis}
+                      value={scaleMinVec[axis]}
+                      min={0.01}
+                      step={0.05}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        if (Number.isFinite(v)) {
+                          const clamped = Math.max(0.01, v);
+                          const nextMin: [number, number, number] = [...scaleMinVec];
+                          const nextMax: [number, number, number] = [...scaleMaxVec];
+                          nextMin[axis] = clamped;
+                          nextMax[axis] = Math.max(clamped, nextMax[axis]);
+                          patchScatter({ scaleMinVec: nextMin, scaleMaxVec: nextMax });
+                        }
+                      }}
+                    />
+                  ))}
+                </div>
+              </label>
+              <label>
+                Scale Max X / Y / Z
+                <div className="inspector-vector">
+                  {[0, 1, 2].map((axis) => (
+                    <NumberInput
+                      key={axis}
+                      value={scaleMaxVec[axis]}
+                      min={0.01}
+                      step={0.05}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        if (Number.isFinite(v)) {
+                          const nextMax: [number, number, number] = [...scaleMaxVec];
+                          nextMax[axis] = Math.max(scaleMinVec[axis], v);
+                          patchScatter({ scaleMaxVec: nextMax });
+                        }
+                      }}
+                    />
+                  ))}
+                </div>
+              </label>
+            </>
+          )}
+        </div>
+      </section>
 
-      <details open style={{ marginTop: 4 }}>
-        <summary className="field-label" style={{ cursor: "pointer", userSelect: "none" }}>
+      <details className="inspector-section" open>
+        <summary className="field-label">
           Rotation (°)
         </summary>
-        <div style={{ display: "grid", gap: 6, marginTop: 6 }}>
+        <div className="inspector-section-body">
           <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
             <button
               type="button"
@@ -916,7 +926,7 @@ export function ScatterInspector({
           </div>
           <label>
             Base rotation X / Y / Z
-            <div className="vector-inputs">
+            <div className="inspector-vector">
               {[0, 1, 2].map((axis) => (
                 <NumberInput
                   key={axis}
@@ -936,7 +946,7 @@ export function ScatterInspector({
           </label>
           <label>
             Random min X / Y / Z
-            <div className="vector-inputs">
+            <div className="inspector-vector">
               {[0, 1, 2].map((axis) => (
                 <NumberInput
                   key={axis}
@@ -962,7 +972,7 @@ export function ScatterInspector({
           </label>
           <label>
             Random max X / Y / Z
-            <div className="vector-inputs">
+            <div className="inspector-vector">
               {[0, 1, 2].map((axis) => (
                 <NumberInput
                   key={axis}
@@ -989,12 +999,12 @@ export function ScatterInspector({
         </div>
       </details>
 
-      <details style={{ marginTop: 4 }} open={colorVariationEnabled}>
-        <summary className="field-label" style={{ cursor: "pointer", userSelect: "none" }}>
+      <details className="inspector-section" open={colorVariationEnabled}>
+        <summary className="field-label">
           Color variation (Primvar)
           <InspectorHint text="Authors per-instance primvars:displayColor and primvars:scatterRandom on the PointInstancer. Supported in Hydra Storm and Omniverse RTX." />
         </summary>
-        <div style={{ display: "grid", gap: 6, marginTop: 6 }}>
+        <div className="inspector-section-body">
           <label className="checkbox-row">
             <input
               type="checkbox"
@@ -1035,7 +1045,7 @@ export function ScatterInspector({
                   </label>
                   <label>
                     Hue ± (°) / Sat ± / Val ±
-                    <div className="vector-inputs">
+                    <div className="inspector-vector">
                       <NumberInput
                         value={colorHueJitter}
                         min={0}
@@ -1081,7 +1091,7 @@ export function ScatterInspector({
               ) : (
                 <label>
                   Color A / Color B
-                  <div className="vector-inputs">
+                  <div className="inspector-vector">
                     <input
                       type="color"
                       aria-label="Color ramp start"
@@ -1119,7 +1129,7 @@ export function ScatterInspector({
         </div>
       </details>
 
-      <label className="checkbox-row">
+      <label className="checkbox-row inspector-divided-row" title="Include the incoming USD scene alongside the generated scatter.">
         <input
           type="checkbox"
           checked={Boolean(s.passThrough)}

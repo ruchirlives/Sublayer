@@ -1,13 +1,13 @@
 param(
     [string]$Targets = 'nsis',
     [switch]$IncludeAurora = $true,
-    [string]$AuroraSource = 'I:/AI/OrchFlow-renderers/aurora'
+    [string]$AuroraSource = 'I:/AI/Sublayer/renderers/aurora'
 )
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $tauriConfPath = Join-Path $projectRoot 'src-tauri\tauri.conf.json'
 if (-not $env:CARGO_TARGET_DIR) {
-    $env:CARGO_TARGET_DIR = 'I:\AI\OrchFlow-build'
+    $env:CARGO_TARGET_DIR = 'I:\AI\Sublayer\build'
 }
 $stagedAurora = Join-Path $env:CARGO_TARGET_DIR 'staged-aurora'
 $stagedJunction = Join-Path $projectRoot 'src-tauri\staged-aurora'

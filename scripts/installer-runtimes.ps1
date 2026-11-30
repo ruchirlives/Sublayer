@@ -76,7 +76,7 @@ function Test-AuroraInstalled {
         (Join-Path $exeDir 'renderers\aurora'),
         (Join-Path $exeDir 'resources\renderers\aurora'),
         (Join-Path $script:RuntimesRoot 'aurora'),
-        'I:\AI\OrchFlow-renderers\aurora'
+        'I:\AI\Sublayer\renderers\aurora'
     )) {
         if ($cand -and ((Test-Path -LiteralPath (Join-Path $cand 'runtime.json')) -or (Test-Path -LiteralPath (Join-Path $cand 'bin\usd\hdAurora\resources\plugInfo.json')))) {
             return $cand
@@ -324,7 +324,7 @@ if (-not (Test-Path -LiteralPath '$venvPy')) {
   if (`$LASTEXITCODE -ne 0) { throw 'Failed to create Python 3.12 venv' }
 }
 Write-Output 'Installing PySide6 and PyOpenGL...'
-& '$uv' pip install --python '$venvPy' 'PySide6>=6.7,<6.9' 'PyOpenGL>=3.1'
+& '$uv' pip install --python '$venvPy' 'PySide6>=6.7,<6.9' 'PyOpenGL>=3.1' 'numpy>=2.0' 'pillow>=10.0'
 if (`$LASTEXITCODE -ne 0) { throw 'Failed to install imaging packages' }
 Write-Output 'OpenUSD 25.08 + Imaging Python ready.'
 "@

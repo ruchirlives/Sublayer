@@ -3,6 +3,65 @@ import usd_worker
 from usd_graph import compile_graph,materialx_document
 from pxr import Usd,UsdGeom,UsdShade,Sdf
 class MaterialXTests(unittest.TestCase):
+ def test_sheen_override_is_local_and_preserves_shader_connections_and_subsets(self):
+  from usd_graph import author_materialx_rules
+  upstream=Usd.Stage.CreateInMemory()
+  material=UsdShade.Material.Define(upstream,'/Scene/Fabric')
+  surface=UsdShade.Shader.Define(upstream,'/Scene/Fabric/Surface')
+  surface.CreateIdAttr('ND_standard_surface_surfaceshader')
+  material.CreateSurfaceOutput('mtlx').ConnectToSource(surface.CreateOutput('out',Sdf.ValueTypeNames.Token))
+  shared=UsdShade.Shader.Define(upstream,'/Scene/SharedColor')
+  surface.CreateInput('base_color',Sdf.ValueTypeNames.Color3f).ConnectToSource(
+      shared.CreateOutput('out',Sdf.ValueTypeNames.Color3f))
+  surface.CreateInput('sheen',Sdf.ValueTypeNames.Float).Set(0.1)
+  for path in ('/Scene/Dress','/Scene/Other'):
+   UsdShade.MaterialBindingAPI.Apply(UsdGeom.Mesh.Define(upstream,path).GetPrim()).Bind(material)
+  trim=UsdShade.Material.Define(upstream,'/Scene/Trim')
+  subset=UsdGeom.Subset.Define(upstream,'/Scene/Dress/TrimFaces')
+  UsdShade.MaterialBindingAPI.Apply(subset.GetPrim()).Bind(trim)
+  layer=Sdf.Layer.CreateAnonymous()
+  layer.subLayerPaths=[upstream.GetRootLayer().identifier]
+  stage=Usd.Stage.Open(layer)
+  node={'id':'mx','materialXRules':[
+      {'id':'sheen','mode':'override','material':{'sheen':0.35},'overrideParams':['sheen']},
+  ]}
+  author_materialx_rules(stage,node,{},selected_override={'/Scene/Dress':0})
+  for result in (stage,Usd.Stage.Open(stage.Flatten(False))):
+   def bound(path):
+    return UsdShade.MaterialBindingAPI(result.GetPrimAtPath(path)).ComputeBoundMaterial()[0]
+   dress=bound('/Scene/Dress')
+   self.assertNotEqual(dress.GetPath(),material.GetPath())
+   overridden=dress.ComputeSurfaceSource('mtlx')[0]
+   self.assertAlmostEqual(overridden.GetInput('sheen').Get(),0.35)
+   self.assertEqual(overridden.GetInput('base_color').GetAttr().GetConnections(),
+                    [Sdf.Path('/Scene/SharedColor.outputs:out')])
+   self.assertEqual(bound('/Scene/Other').GetPath(),material.GetPath())
+   self.assertAlmostEqual(bound('/Scene/Other').ComputeSurfaceSource('mtlx')[0].GetInput('sheen').Get(),0.1)
+   self.assertEqual(bound('/Scene/Dress/TrimFaces').GetPath(),trim.GetPath())
+  self.assertAlmostEqual(surface.GetInput('sheen').Get(),0.1)
+
+ def test_nested_rules_yield_to_descendants_and_keep_strand_uvs(self):
+  from usd_graph import author_materialx_rules
+  stage=Usd.Stage.CreateInMemory()
+  root=UsdGeom.Xform.Define(stage,'/Scene')
+  stage.SetDefaultPrim(root.GetPrim())
+  parent=UsdGeom.Mesh.Define(stage,'/Scene/Parent')
+  curves=UsdGeom.BasisCurves.Define(stage,'/Scene/Parent/Curves')
+  curves.CreateCurveVertexCountsAttr().Set([1,3])
+  node={'id':'mx','materialXRules':[
+      {'id':'parent','material':{'name':'First'}},
+      {'id':'child','material':{'name':'Second','uvMode':'strand'}},
+  ]}
+  author_materialx_rules(stage,node,{},selected_override={str(parent.GetPath()):0,str(curves.GetPath()):1})
+  for purpose in (UsdShade.Tokens.allPurpose,UsdShade.Tokens.full,UsdShade.Tokens.preview):
+   bound=UsdShade.MaterialBindingAPI(curves.GetPrim()).ComputeBoundMaterial(purpose)[0]
+   self.assertTrue(bound.GetPrim().GetName().startswith('Second_'))
+  binding=UsdShade.MaterialBindingAPI(parent.GetPrim()).GetDirectBindingRel()
+  self.assertEqual(UsdShade.MaterialBindingAPI.GetMaterialBindingStrength(binding),UsdShade.Tokens.weakerThanDescendants)
+  uv=UsdGeom.PrimvarsAPI(curves).GetPrimvar('orchflow:strand_uv').Get()
+  self.assertEqual([v[1] for v in uv],[0.0,0.0,0.5,1.0])
+  self.assertAlmostEqual(uv[1][0],(2654435761 & 0xffff)/65535)
+
  def graph(self):
   sample=pathlib.Path(__file__).resolve().parents[1]/'samples/layered.usda'
   return {'targetNodeId':'material','nodes':[{'id':'a','operation':'source','inputDependencyId':'asset'},{'id':'b','operation':'source','inputDependencyId':'asset'},{'id':'material','operation':'materialx','materialX':{'name':'TestMaterial','baseColor':[.2,.5,.8],'metalness':.1,'roughness':.25,'bindingTargets':['*']}}],'edges':[{'id':'a-m','source':'a','target':'material'},{'id':'b-m','source':'b','target':'material'}],'dependencies':[{'id':'asset','path':str(sample)}]}
@@ -259,3 +318,68 @@ class MaterialXTests(unittest.TestCase):
   self.assertIsNotNone(sub_oct)
   oct_kinds={n['data']['kind'] for n in sub_oct['nodes']}
   self.assertTrue({'unified3d','colorramp'}.issubset(oct_kinds))
+
+ def test_texture_2d_uses_default_or_connected_uv_and_exports_udim(self):
+  import xml.etree.ElementTree as ET
+  from procedural_mtlx import texture_udim_path
+  with tempfile.TemporaryDirectory() as folder:
+   directory = pathlib.Path(folder)
+   for name in ('diffuse.1002.png', 'diffuse.1003.png', 'single.1001.png', 'resize.1024.png'):
+    (directory / name).touch()
+   picked = (directory / 'diffuse.1002.png').as_posix()
+   pattern = (directory / 'diffuse.<UDIM>.png').as_posix()
+   self.assertEqual(texture_udim_path(picked), pattern)
+   self.assertTrue(texture_udim_path((directory / 'single.1001.png').as_posix()).endswith('single.<UDIM>.png'))
+   self.assertTrue(texture_udim_path((directory / 'resize.1024.png').as_posix()).endswith('resize.1024.png'))
+   graph = self.graph()
+   graph['dependencies'].append({'id': 'texture', 'path': picked})
+   graph['proceduralGraph'] = {
+    'nodes': [
+     {'id': 'tex', 'data': {'kind': 'image2d', 'params': {'textureDependencyId': 'texture', 'colorSpace': 'raw'}}},
+     {'id': 'out', 'data': {'kind': 'output', 'materialXNodeId': 'material', 'parameter': 'base_color'}},
+     {'id': 'uv', 'data': {'kind': 'uv', 'params': {'geomprop': 'customUV'}}},
+    ],
+    'edges': [{'id': 'a', 'source': 'tex', 'target': 'out'}],
+   }
+   for explicit_uv in (False, True):
+    if explicit_uv:
+     graph['proceduralGraph']['edges'].append({
+      'id': 'explicit', 'source': 'uv', 'target': 'tex', 'targetHandle': 'texcoord',
+     })
+    stage, alive, _ = compile_graph(graph)
+    shader = next(UsdShade.Shader(prim) for prim in stage.Traverse() if prim.GetName() == 'Proc_tex')
+    self.assertEqual(shader.GetIdAttr().Get(), 'ND_image_color3')
+    self.assertEqual(shader.GetInput('file').Get().path, pattern)
+    self.assertEqual(shader.GetInput('file').GetAttr().GetColorSpace(), 'raw')
+    coord = shader.GetInput('texcoord').GetConnectedSource()[0]
+    self.assertEqual(coord.GetInput('geomprop').Get(), 'customUV' if explicit_uv else 'st')
+    self.assertEqual(len(UsdShade.UdimUtils.ResolveUdimTilePaths(pattern, stage.GetRootLayer())), 2)
+    request = {**graph, 'materialXNodeId': 'material', 'materialX': graph['nodes'][-1]['materialX']}
+    image = ET.fromstring(materialx_document(request)['document']).find('image')
+    self.assertEqual(image.find("input[@name='file']").get('value'), pattern)
+    self.assertEqual(image.find("input[@name='texcoord']").get('nodename'), 'Proc_uv' if explicit_uv else 'UV_st')
+
+ def test_regular_texture_slots_resolve_udim_and_follow_registry_relinks(self):
+  import xml.etree.ElementTree as ET
+  with tempfile.TemporaryDirectory() as folder:
+   path=pathlib.Path(folder)
+   for name in ('albedo.1001.png','albedo.1002.png','normal.1001.png','plain.png'):
+    (path/name).touch()
+   graph=self.graph()
+   graph['dependencies'] += [{'id':'color','path':(path/'albedo.1002.png').as_posix()},
+                             {'id':'normal','path':(path/'normal.1001.png').as_posix()}]
+   settings=graph['nodes'][-1]['materialX']
+   settings.update(baseColorTextureDependencyId='color',normalTextureDependencyId='normal')
+
+   def verify(expected):
+    stage,alive,_=compile_graph(graph)
+    shaders={p.GetName():UsdShade.Shader(p) for p in stage.Traverse() if p.IsA(UsdShade.Shader)}
+    self.assertEqual(shaders['Image_color3'].GetInput('file').Get().path,expected)
+    self.assertEqual(shaders['PreviewTexture_color3'].GetInput('file').Get().path,expected)
+    self.assertEqual(shaders['Image_normal'].GetInput('file').Get().path,(path/'normal.<UDIM>.png').as_posix())
+    document=ET.fromstring(materialx_document({**graph,'materialX':settings})['document'])
+    self.assertEqual(document.find("image[@name='Image_base_color']/input[@name='file']").get('value'),expected)
+
+   verify((path/'albedo.<UDIM>.png').as_posix())
+   graph['dependencies'][-2]['path']=(path/'plain.png').as_posix()
+   verify((path/'plain.png').as_posix())

@@ -1,6 +1,6 @@
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
-$runtimeRoot = if ($env:ORCHFLOW_USD_ROOT) { $env:ORCHFLOW_USD_ROOT } else { 'I:\AI\OpenUSD-runtime\25.08' }
+$runtimeRoot = if ($env:ORCHFLOW_USD_ROOT) { $env:ORCHFLOW_USD_ROOT } else { 'I:\AI\Sublayer\OpenUSD-runtime\25.08' }
 if (-not $env:ORCHFLOW_PYTHON) {
     $imagingPython = Join-Path $projectRoot '.venv-imaging\Scripts\python.exe'
     if ((Test-Path -LiteralPath $imagingPython) -and (Test-Path -LiteralPath (Join-Path $runtimeRoot 'lib\python\pxr\UsdImagingGL'))) {
@@ -18,7 +18,7 @@ if (-not $env:ORCHFLOW_OVRTX_PYTHON) {
         $env:ORCHFLOW_OVRTX_PYTHON = $ovrtxPython
     }
 }
-if (-not $env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR = 'I:\AI\OrchFlow-build' }
+if (-not $env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR = 'I:\AI\Sublayer\build' }
 Write-Host 'Development mode: frontend edits hot-reload; Rust changes rebuild/restart automatically.'
 Push-Location $projectRoot
 try { npm.cmd run tauri -- dev --config (Join-Path $projectRoot 'src-tauri\tauri.dev.conf.json') } finally { Pop-Location }

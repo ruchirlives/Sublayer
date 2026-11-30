@@ -1,3 +1,4 @@
+import { CanvasReferenceSelect } from "./CanvasReferencePicker";
 import { useState, useEffect, useMemo, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { graphPreview, type CameraWorldTransform, type LightOverride, type StoredProject } from "./fileRegistry";
@@ -273,6 +274,7 @@ export function LightInspector({
   overrides,
   globalScale = 1,
   intensityScale = 1,
+  intensityDriven,
   onScalesChange,
   getViewportCameraTransform,
   onStatus,
@@ -283,6 +285,7 @@ export function LightInspector({
   overrides?: LightOverride[];
   globalScale?: number;
   intensityScale?: number;
+  intensityDriven?: boolean;
   onScalesChange?: (patch: { scale?: number; lightIntensityScale?: number }) => void;
   getViewportCameraTransform?: () => CameraWorldTransform | null;
   onStatus?: (message: string) => void;
@@ -529,7 +532,7 @@ export function LightInspector({
   const compactLabelStyle = { margin: 0, fontSize: "10px", color: "#9eb6ab" };
 
   return (
-    <div className="node-options light-inspector" style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+    <div className="node-options light-inspector inspector-stack">
       {/* Action bar */}
       <div style={{ display: "flex", flexWrap: "wrap", gap: "4px", alignItems: "center" }}>
         <button type="button" onClick={() => createNewLight(false)} style={{ fontSize: "10px", padding: "3px 6px" }}>
@@ -641,6 +644,7 @@ export function LightInspector({
                   min="0.0001"
                   step="any"
                   value={currentIntScale}
+                  driven={intensityDriven}
                   onChange={(e) => {
                     const v = Number(e.target.value);
                     if (Number.isFinite(v) && v > 0) onScalesChange({ lightIntensityScale: v });
@@ -916,12 +920,12 @@ export function LightInspector({
                       <label style={{ ...compactLabelStyle, flex: 2 }}>
                         {isCreated ? "Path" : "Target"}
                         {!isCreated && discoveredLights.length > 0 ? (
-                          <select
+                          <CanvasReferenceSelect
                             value={item.lightPath}
-                            onChange={(e) => {
-                              const found = discoveredLights.find((l) => l.path === e.target.value);
+                            onValueChange={path => {
+                              const found = discoveredLights.find((l) => l.path === path);
                               updateOverride(item.id, {
-                                lightPath: e.target.value,
+                                lightPath: path,
                                 ...(found
                                   ? {
                                       lightType: found.type,
@@ -942,11 +946,12 @@ export function LightInspector({
                             {!discoveredLights.some((l) => l.path === item.lightPath) && (
                               <option value={item.lightPath}>{item.lightPath}</option>
                             )}
-                          </select>
+                          </CanvasReferenceSelect>
                         ) : (
                           <input
                             type="text"
                             value={item.lightPath}
+                            title={item.lightPath}
                             placeholder="/Scene/Lights/KeyLight"
                             onChange={(e) => updateOverride(item.id, { lightPath: e.target.value })}
                             style={{ ...compactInputStyle, marginTop: "2px" }}

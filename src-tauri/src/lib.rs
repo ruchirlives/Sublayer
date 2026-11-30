@@ -5,6 +5,7 @@ pub mod blender_node;
 mod dependency_search;
 mod desktop_bridge;
 pub mod megascans;
+mod motion_plugins;
 mod project;
 mod runtime_setup;
 pub mod substance_painter;
@@ -75,12 +76,13 @@ async fn authorize_publication_scope(
 async fn materialx_rule_matches(
     project: Project,
     node_id: String,
+    frame: Option<f64>,
     service: tauri::State<'_, std::sync::Arc<usd::UsdService>>,
 ) -> Result<serde_json::Value, String> {
     let graph = application::evaluation_graph(&project, &node_id, false)?;
     let service = service.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        service.request(serde_json::json!({"operation":"materialx_rule_matches","graph":graph}))
+        service.request(serde_json::json!({"operation":"materialx_rule_matches","graph":graph,"frame":frame.unwrap_or(0.0)}))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -118,11 +120,18 @@ async fn export_materialx(
     project: Project,
     node_id: String,
     destination: String,
+    frame: Option<f64>,
     service: tauri::State<'_, std::sync::Arc<usd::UsdService>>,
 ) -> Result<serde_json::Value, String> {
     let service = service.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        application::export_materialx(&project, &node_id, &destination, &service)
+        application::export_materialx(
+            &project,
+            &node_id,
+            &destination,
+            frame.unwrap_or(0.0),
+            &service,
+        )
     })
     .await
     .map_err(|e| e.to_string())?
@@ -873,6 +882,34 @@ async fn load_project(path: String) -> Result<Project, String> {
         .map_err(|e| e.to_string())?
 }
 #[tauri::command]
+async fn read_project_variables(path: String) -> Result<Vec<project::ProjectVariable>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        #[derive(serde::Deserialize)]
+        struct Variables {
+            #[serde(rename = "globalVariables", default)]
+            globals: Vec<project::ProjectVariable>,
+        }
+        let path = std::path::Path::new(&path);
+        let extension = path
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default();
+        if !path.is_absolute()
+            || !(extension.eq_ignore_ascii_case("sublayer")
+                || extension.eq_ignore_ascii_case("orchflow"))
+        {
+            return Err("Choose a linked Sublayer project".into());
+        }
+        let file = std::fs::File::open(path).map_err(|err| err.to_string())?;
+        let variables: Variables = serde_json::from_reader(std::io::BufReader::new(file))
+            .map_err(|err| err.to_string())?;
+        project::validate_project_variables(&variables.globals)?;
+        Ok(variables.globals)
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+#[tauri::command]
 async fn usd_request(
     service: tauri::State<'_, std::sync::Arc<usd::UsdService>>,
     request: serde_json::Value,
@@ -957,7 +994,7 @@ fn open_hair_groom_window(app: tauri::AppHandle) -> Result<(), String> {
             "hair-groom",
             tauri::WebviewUrl::App("index.html".into()),
         )
-        .title("OrchFlow Hair Grooming & Live Physics")
+        .title("Sublayer Hair Grooming & Live Physics")
         .inner_size(1280.0, 860.0)
         .min_inner_size(720.0, 480.0)
         .background_color(tauri::window::Color(17, 19, 23, 255))
@@ -1646,6 +1683,9 @@ pub fn run() {
             export_live_output,
             render_output,
             validate_manual_baseline,
+            motion_plugins::list_motion_plugins,
+            motion_plugins::install_motion_plugin,
+            motion_plugins::set_motion_plugin_enabled,
             load_application_profiles,
             save_application_profiles,
             create_blender_project,
@@ -1667,6 +1707,7 @@ pub fn run() {
             send_to_md_bridge,
             save_project,
             load_project,
+            read_project_variables,
             find_dependency,
             dependency_statuses,
             find_missing_dependencies,
@@ -1689,7 +1730,7 @@ pub fn run() {
             ingest_dropped_local_file
         ])
         .build(tauri::generate_context!())
-        .expect("error while building OrchFlow")
+        .expect("error while building Sublayer")
         .run(move |_, event| {
             if let tauri::RunEvent::Exit = event {
                 if let Ok(mut guard) = ms_socket_shutdown.lock() {

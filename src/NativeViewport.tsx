@@ -75,7 +75,7 @@ type Frame = {
   vramUsedMb?: number | null;
   vramTotalMb?: number | null;
   cachedScenes?: number;
-  updateKind?: "camera" | "refining" | "transform-overlay" | "cache-hit" | "material-delta" | "material-delta-fast" | "full-rebuild" | "hair-delta" | "hair-brush" | "groom-commit" | "groom-xform-delta" | "pose-delta" | "cache-delta" | "postfx-delta";
+  updateKind?: "resize" | "camera" | "refining" | "transform-overlay" | "cache-hit" | "retained-scene" | "material-delta" | "material-delta-fast" | "full-rebuild" | "hair-delta" | "hair-brush" | "groom-commit" | "groom-xform-delta" | "pose-delta" | "cache-delta" | "postfx-delta";
   sceneMs?: number;
   stepMs?: number;
   hairGroomDeltas?: Record<string, HairGroomDelta>;
@@ -121,9 +121,48 @@ function hashContent(value: string): string {
   return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36);
 }
 
+type AnimationRegion = {
+  centre?: [number, number, number];
+  size: [number, number, number];
+  guide?: [number, number, number][];
+};
+
+function AnimationVolumeOverlay({ region, matrix }: { region: AnimationRegion; matrix: number[][] }) {
+  const { centre, size, guide = [] } = region;
+  function project(point: number[]) {
+    const p = [...point, 1];
+    const projected = [0, 1, 3].map(col => p.reduce((sum, value, row) => sum + value * matrix[row][col], 0));
+    return projected[2] > 0 ? [50 + 50 * projected[0] / projected[2], 50 - 50 * projected[1] / projected[2]] : null;
+  }
+  const points = centre && size?.every(v => Number.isFinite(v) && v > 0)
+    ? Array.from({ length: 8 }, (_, i) => project(centre.map((value, axis) =>
+      value + (i & (1 << axis) ? 0.5 : -0.5) * size[axis])))
+    : [];
+  const controls = guide.map(project);
+  return <svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-label="Flight volume and guide points"
+    style={{ position: "absolute", inset: 0, width: "100%", height: "100%", pointerEvents: "none", zIndex: 3 }}>
+    {points.flatMap((a, i) => a ? [1, 2, 4].flatMap(mask => {
+      const j = i ^ mask;
+      const b = points[j];
+      return j > i && b ? [<line key={i + "-" + j} x1={a[0]} y1={a[1]} x2={b[0]} y2={b[1]}
+        stroke="#90e0bd" strokeWidth="1.5" vectorEffect="non-scaling-stroke" />] : [];
+    }) : [])}
+    {controls.map((a, i) => {
+      if (!a) return null;
+      const b = controls[i + 1] ?? (controls.length >= 3 && i + 1 === controls.length ? controls[0] : null);
+      return <g key={i}>
+        {b && <line x1={a[0]} y1={a[1]} x2={b[0]} y2={b[1]} stroke="#f0c574" strokeWidth="2"
+          strokeDasharray="5 3" vectorEffect="non-scaling-stroke" />}
+        <circle cx={a[0]} cy={a[1]} r=".35" fill="#f0c574" />
+      </g>;
+    })}
+  </svg>;
+}
+
 export function NativeViewport({
   path,
   graph: sourceGraph,
+  confirmPreviewFlatten = false,
   instancerEditor,
   emptyTitle,
   emptyMessage,
@@ -142,13 +181,20 @@ export function NativeViewport({
   poseEditor,
   onRuntime,
   onMode,
+  canvasModeHeld = false,
   onSelectPrim,
+  onCanvasReferencePick,
+  referencePickId,
   onAddToMaterialX,
   onViewportSettingsChange,
   onViewportError,
+  onSceneReady,
   onCommitHairGroom,
   onCommitCacheEdit,
   onTimeChange,
+  onPlaybackRangeChange,
+  motionPluginRevision,
+  animationRegion,
   onCameraTransformChange,
   onRenderCameraChange,
   framingOverlay,
@@ -161,6 +207,7 @@ export function NativeViewport({
 }: {
   path: string;
   graph?: string;
+  confirmPreviewFlatten?: boolean;
   instancerEditor?: InstancerEditor | null;
   emptyTitle?: string;
   emptyMessage?: string;
@@ -184,10 +231,14 @@ export function NativeViewport({
   } | null;
   onRuntime: (text: string) => void;
   onMode: (scene: boolean) => void;
+  canvasModeHeld?: boolean;
+  onCanvasReferencePick?: (hit: PickResult) => void;
+  referencePickId?: string;
   onSelectPrim?: (path: string) => void;
   onAddToMaterialX?: (primPath: string) => void;
   onViewportSettingsChange?: (patch: Partial<ViewportSettings>) => void;
   onViewportError?: (error: string) => void;
+  onSceneReady?: () => void;
   onCommitHairGroom?: (nodeId: string, groomDeltas: Record<string, HairGroomDelta>) => void;
   onCommitCacheEdit?: (
     nodeId: string,
@@ -202,6 +253,9 @@ export function NativeViewport({
   onPickFocusDistance?: (distance: number | null) => void;
   onCancelDofPick?: () => void;
   onTimeChange?: (frame: number) => void;
+  onPlaybackRangeChange?: (range: [number, number]) => void;
+  motionPluginRevision?: number;
+  animationRegion?: AnimationRegion;
   seekFrameRequest?: { frame: number; seq: number } | null;
   furPaint?: {
     nodeId: string;
@@ -293,6 +347,8 @@ export function NativeViewport({
     (Pick<Frame, "hairSimMs" | "hairUploadMs" | "groomEncodeMs" | "hairSolveStats"> & { groomCommitMs?: number }) | null
   >(null);
   const [error, setError] = useState("");
+  const onSceneReadyRef = useRef(onSceneReady);
+  onSceneReadyRef.current = onSceneReady;
   useEffect(() => {
     onViewportError?.(error);
   }, [error, onViewportError]);
@@ -302,7 +358,12 @@ export function NativeViewport({
   const [cancelledContext, setCancelledContext] = useState<string | null>(null);
   const [presentedContext, setPresentedContext] = useState("");
   const latestContextKeyRef = useRef("");
-  const [sceneMode, setSceneMode] = useState(false);
+  const confirmPreviewFlattenRef = useRef(confirmPreviewFlatten);
+  confirmPreviewFlattenRef.current = confirmPreviewFlatten;
+  const declinedFlattenContext = useRef<string | null>(null);
+  const [baseSceneMode, setSceneMode] = useState(false);
+  const sceneMode = baseSceneMode !== canvasModeHeld;
+  useEffect(() => onMode(sceneMode), [onMode, sceneMode]);
   const [revision, setRevision] = useState(0);
   const [reloadTrigger, setReloadTrigger] = useState(0);
   const previousReload = useRef(0);
@@ -313,6 +374,9 @@ export function NativeViewport({
   const [simSession, setSimSession] = useState<{ id: number; originFrame: number } | null>(null);
   const [playStart, setPlayStart] = useState(1);
   const [playEnd, setPlayEnd] = useState(48);
+  useEffect(() => {
+    onPlaybackRangeChange?.([playStart, playEnd]);
+  }, [onPlaybackRangeChange, playStart, playEnd]);
   const hasCacheEditInGraph = useMemo(() => {
     if (!graph) return false;
     return graph.includes('"operation":"cache_edit"');
@@ -591,8 +655,7 @@ export function NativeViewport({
   useEffect(()=>{
     setSceneMode(false);setInteracting(false);drag.current=null;
     if(wheelEnd.current !== null)clearTimeout(wheelEnd.current);
-    onMode(false);
-  },[graphModeRequest,onMode]);
+  },[graphModeRequest]);
 
 
   useEffect(() => {
@@ -691,7 +754,6 @@ export function NativeViewport({
         const retainedAnchor = request.renderer === "OmniverseRTX" &&
           anchor?.session === request.cameraSession && anchor?.fit === request.frameFit ? anchor : undefined;
         const isExplicitReload = typeof request.reloadTrigger === "number" && request.reloadTrigger > 0 && request.reloadTrigger !== previousReload.current;
-        if (typeof request.reloadTrigger === "number") previousReload.current = request.reloadTrigger;
         let hb = cameraRequest.hairBrush as (NonNullable<typeof hairBrush> & { nodeId?: string }) | undefined;
         if (hb && hb.seq <= lastDispatchedHairSeq.current) {
           delete cameraRequest.hairBrush;
@@ -733,8 +795,49 @@ export function NativeViewport({
           cameraRequest.viewportImageId = `${cameraSession}:${++nextImageId}`;
           cameraRequest.presentedViewportImageId = presentedImage?.id;
         }
+        const renderContext = latestContextKeyRef.current;
         const render=async(register:boolean, handle?: string)=>{
-          const buf = await invoke<ArrayBuffer>("render_viewport_frame",{request:{...cameraRequest,pick:pick?.coords,cameraAnchor:retainedAnchor,...(handle?{graphKey:handle}:{}),...(register?{graph}:{}),reload:isExplicitReload}});
+          const viewportRequest = {
+            ...cameraRequest,
+            pick: pick?.coords,
+            cameraAnchor: retainedAnchor,
+            ...(handle ? { graphKey: handle } : {}),
+            ...(register ? { graph } : {}),
+            reload: isExplicitReload,
+            confirmPreviewFlatten: confirmPreviewFlattenRef.current,
+          };
+          let buf: ArrayBuffer;
+          try {
+            buf = await invoke<ArrayBuffer>("render_viewport_frame", { request: viewportRequest });
+          } catch (error) {
+            const prefix = "RTX_PREVIEW_FLATTEN_CONFIRMATION_REQUIRED\n";
+            const message = String(error);
+            if (!message.startsWith(prefix)) throw error;
+            const diagnostics = message.slice(prefix.length);
+            if (queue.current !== scheduler || latestContextKeyRef.current !== renderContext) {
+              throw new Error("Operation cancelled");
+            }
+            const { confirm } = await import("@tauri-apps/plugin-dialog");
+            const approved = !confirmPreviewFlattenRef.current || await confirm(
+              `Flatten the USD scene for this RTX preview?\n\n${diagnostics}`,
+              { title: "Flatten USD preview?", kind: "warning", okLabel: "Flatten" },
+            );
+            if (queue.current !== scheduler || latestContextKeyRef.current !== renderContext) {
+              throw new Error("Operation cancelled");
+            }
+            if (!approved) {
+              declinedFlattenContext.current = renderContext;
+              setCancelledContext(renderContext);
+              setPlaying(false);
+              setSimulating(false);
+              scheduler.abortAll();
+              throw new Error("Operation cancelled");
+            }
+            buf = await invoke<ArrayBuffer>("render_viewport_frame", {
+              request: { ...viewportRequest, previewFlattenApproved: true },
+            });
+          }
+          if (typeof request.reloadTrigger === "number") previousReload.current = request.reloadTrigger;
           const view = new DataView(buf);
           const metaLen = view.getUint32(0, true);
           const meta = JSON.parse(textDecoder.decode(new Uint8Array(buf, 4, metaLen))) as Frame;
@@ -906,6 +1009,7 @@ export function NativeViewport({
           setPinnedCount(result.hairPinnedCount);
         }
         setFrame(result);
+        onSceneReadyRef.current?.();
         if (result.hairSolveStats?.totalStrands) {
           setLastHairFrame((previous) => ({
             ...previous,
@@ -1488,6 +1592,7 @@ export function NativeViewport({
       interactive: interacting || playing || simulating || livePhysics || hairPopupOpen || Boolean(cacheBrush),
       transformGizmoNodeId: gizmoNodeId,
       frame: time,
+      motionPluginRevision,
       materials,
       activeHairNodeId: activeHairNodeId || undefined,
       activeCacheEditNodeId: activeCacheEditNodeId || undefined,
@@ -1547,6 +1652,7 @@ export function NativeViewport({
       size,
       camera,
       time,
+      motionPluginRevision,
       materials,
       activeHairNodeId,
       activeCacheEditNodeId,
@@ -1605,6 +1711,12 @@ export function NativeViewport({
     drawMode,
   ]);
   const currentContextKey = `${context}:${reloadTrigger}`;
+  useEffect(() => {
+    if (confirmPreviewFlatten || declinedFlattenContext.current === null) return;
+    const declinedContext = declinedFlattenContext.current;
+    declinedFlattenContext.current = null;
+    setCancelledContext((current) => current === declinedContext ? null : current);
+  }, [confirmPreviewFlatten]);
   const previousViewportRequest = useRef<{ context: string; request: typeof request } | null>(null);
 
   function commitHairBrush(
@@ -1794,15 +1906,13 @@ export function NativeViewport({
     if (hairGroomDirtyRef.current) finishHairStroke();
     setInteracting(false);
     if (wheelEnd.current !== null) clearTimeout(wheelEnd.current);
-    onMode(false);
-  }, [onMode]);
+  }, []);
   const switchToSceneMode = useCallback(() => {
     setSceneMode(true);
-    onMode(true);
-  }, [onMode]);
+  }, []);
   useEffect(() => {
     if (!dofPickActive) return;
-    if (!sceneMode) switchToSceneMode();
+    if (!baseSceneMode) switchToSceneMode();
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
@@ -1811,14 +1921,66 @@ export function NativeViewport({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [dofPickActive, sceneMode, switchToSceneMode, onCancelDofPick]);
-  const graphPickRef = useRef({ sceneMode, pickPrimAtClientPoint, switchToSceneMode });
-  graphPickRef.current = { sceneMode, pickPrimAtClientPoint, switchToSceneMode };
+  }, [dofPickActive, baseSceneMode, switchToSceneMode, onCancelDofPick]);
+  const graphPickRef = useRef({ sceneMode, canvasModeHeld, pickPrimAtClientPoint, onCanvasReferencePick });
+  graphPickRef.current = { sceneMode, canvasModeHeld, pickPrimAtClientPoint, onCanvasReferencePick };
+  const [hoveredPick, setHoveredPick] = useState<{
+    path: string; x: number; y: number; alignRight: boolean; above: boolean;
+  } | null>(null);
   useEffect(() => {
-    let pending: { x: number; y: number } | null = null;
+    setHoveredPick(null);
+    if (!referencePickId) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let generation = 0;
+    const invalidate = () => {
+      clearTimeout(timer);
+      generation++;
+      setHoveredPick(null);
+    };
+    const onMove = (event: globalThis.PointerEvent) => {
+      invalidate();
+      if (event.buttons || event.pointerType === "touch" || !host.current ||
+        !(event.target instanceof Element) ||
+        !event.target.closest(".scene-input, .react-flow__pane") ||
+        event.target.closest(".react-flow__node, .react-flow__edge, .react-flow__controls, .react-flow__minimap")) return;
+      const rect = host.current.getBoundingClientRect();
+      const { clientX, clientY } = event;
+      const x = clientX - rect.left;
+      const y = clientY - rect.top;
+      if (x < 0 || x > rect.width || y < 0 || y > rect.height) return;
+      const requestGeneration = generation;
+      // Picking uses the render queue. Wait for the pointer to settle and
+      // give any click already in flight priority over this preview.
+      timer = setTimeout(async () => {
+        if (pendingPick.current) return;
+        const hit = await graphPickRef.current.pickPrimAtClientPoint(clientX, clientY, false);
+        if (hit && requestGeneration === generation) {
+          setHoveredPick({ path: hit.prim, x, y, alignRight: x > rect.width / 2, above: y > rect.height - 44 });
+        }
+      }, 180);
+    };
+    window.addEventListener("pointermove", onMove, true);
+    window.addEventListener("pointerdown", invalidate, true);
+    window.addEventListener("pointerout", invalidate);
+    window.addEventListener("wheel", invalidate, true);
+    window.addEventListener("blur", invalidate);
+    return () => {
+      clearTimeout(timer);
+      generation++;
+      window.removeEventListener("pointermove", onMove, true);
+      window.removeEventListener("pointerdown", invalidate, true);
+      window.removeEventListener("pointerout", invalidate);
+      window.removeEventListener("wheel", invalidate, true);
+      window.removeEventListener("blur", invalidate);
+    };
+  }, [referencePickId, currentContextKey, sceneMode]);
+  useEffect(() => {
+    let pending: { x: number; y: number; pointerId: number; complete?: (hit: PickResult) => void } | null = null;
     const onDown = (event: globalThis.PointerEvent) => {
-      if (graphPickRef.current.sceneMode) return;
-      if (event.button !== 0 || !(event.ctrlKey || event.metaKey)) return;
+      const complete = graphPickRef.current.onCanvasReferencePick;
+      if (!complete && (graphPickRef.current.sceneMode || graphPickRef.current.canvasModeHeld)) return;
+      if (event.button !== 0 || (!complete && !(event.ctrlKey || event.metaKey))) return;
+      if (complete && event.target instanceof Element && event.target.closest(".react-flow__node, .react-flow__edge, .react-flow__controls, .react-flow__minimap, .viewport-controls, aside")) return;
       if (!host.current) return;
       if (
         event.target instanceof Element &&
@@ -1835,13 +1997,27 @@ export function NativeViewport({
       ) {
         return;
       }
-      pending = { x: event.clientX, y: event.clientY };
+      pending = { x: event.clientX, y: event.clientY, pointerId: event.pointerId, complete };
+      if (complete) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
     };
     const onUp = (event: globalThis.PointerEvent) => {
       const start = pending;
+      if (!start || start.pointerId !== event.pointerId) return;
       pending = null;
-      if (!start || graphPickRef.current.sceneMode) return;
-      if (!(event.ctrlKey || event.metaKey)) return;
+      if (start.complete) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (Math.hypot(event.clientX - start.x, event.clientY - start.y) < 6) {
+          void graphPickRef.current.pickPrimAtClientPoint(event.clientX, event.clientY, false).then(hit => {
+            if (hit) start.complete?.(hit);
+          });
+        }
+        return;
+      }
+      if (graphPickRef.current.sceneMode || graphPickRef.current.canvasModeHeld || !(event.ctrlKey || event.metaKey)) return;
       if (Math.hypot(event.clientX - start.x, event.clientY - start.y) < 6) {
         void graphPickRef.current.pickPrimAtClientPoint(event.clientX, event.clientY);
       }
@@ -1849,57 +2025,13 @@ export function NativeViewport({
     const onCancel = () => {
       pending = null;
     };
-    const onDblClick = (event: globalThis.MouseEvent) => {
-      if (graphPickRef.current.sceneMode) return;
-      if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
-      if (!host.current) return;
-      if (
-        !(event.target instanceof Element) ||
-        !event.target.closest(".react-flow__pane") ||
-        event.target.closest(
-          ".react-flow__node, .react-flow__edge, .react-flow__controls, .react-flow__minimap, .viewport-controls, .viewport-bar, .viewport-caption, .override-backdrop, .floating-inspector, button, input, select, textarea, a",
-        )
-      ) {
-        return;
-      }
-      const rect = host.current.getBoundingClientRect();
-      if (
-        event.clientX < rect.left ||
-        event.clientX > rect.right ||
-        event.clientY < rect.top ||
-        event.clientY > rect.bottom
-      ) {
-        return;
-      }
-      event.preventDefault();
-      window.getSelection()?.removeAllRanges();
-      graphPickRef.current.switchToSceneMode();
-    };
-    const onMouseDown = (event: globalThis.MouseEvent) => {
-      if (graphPickRef.current.sceneMode || event.detail < 2) return;
-      if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
-      if (
-        !(event.target instanceof Element) ||
-        !event.target.closest(".react-flow__pane") ||
-        event.target.closest(
-          ".react-flow__node, .react-flow__edge, .react-flow__controls, .react-flow__minimap, .viewport-controls, .viewport-bar, .viewport-caption, .override-backdrop, .floating-inspector, button, input, select, textarea, a",
-        )
-      ) {
-        return;
-      }
-      event.preventDefault();
-    };
     window.addEventListener("pointerdown", onDown, true);
     window.addEventListener("pointerup", onUp, true);
     window.addEventListener("pointercancel", onCancel, true);
-    window.addEventListener("mousedown", onMouseDown, true);
-    window.addEventListener("dblclick", onDblClick, true);
     return () => {
       window.removeEventListener("pointerdown", onDown, true);
       window.removeEventListener("pointerup", onUp, true);
       window.removeEventListener("pointercancel", onCancel, true);
-      window.removeEventListener("mousedown", onMouseDown, true);
-      window.removeEventListener("dblclick", onDblClick, true);
     };
   }, []);
 
@@ -1925,7 +2057,7 @@ export function NativeViewport({
     if (!sceneMode) return;
     if (contextMenu) setContextMenu(null);
     if (wheelEnd.current !== null) clearTimeout(wheelEnd.current);
-    const isCtrl = event.ctrlKey || event.metaKey;
+    const isCtrl = !canvasModeHeld && (event.ctrlKey || event.metaKey);
     const isDolly = isCtrl && event.button === 2;
     clickStart.current = {
       x: event.clientX,
@@ -1990,7 +2122,7 @@ export function NativeViewport({
           screenRadiusFrac,
           strength: cacheBrushStrength,
           tool: cacheBrushTool,
-          invert: cacheBrushInvert || event.shiftKey,
+          invert: cacheBrushInvert || (!canvasModeHeld && event.shiftKey),
           newStroke: true,
           strokeId,
           seq: ++cacheSeqRef.current,
@@ -1999,7 +2131,7 @@ export function NativeViewport({
         return;
       }
     }
-    if (combMode && hasSimulatedHair && event.button === 0 && !event.shiftKey && !isDolly) {
+    if (combMode && hasSimulatedHair && event.button === 0 && (canvasModeHeld || !event.shiftKey) && !isDolly) {
       const rect = host.current?.getBoundingClientRect();
       if (rect && rect.width > 0 && rect.height > 0) {
         const nx = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
@@ -2064,7 +2196,7 @@ export function NativeViewport({
     drag.current = {
       x: event.clientX,
       y: event.clientY,
-      pan: !isDolly && (event.shiftKey || event.button === 2),
+      pan: !isDolly && ((!canvasModeHeld && event.shiftKey) || event.button === 2),
       dolly: isDolly,
       camera,
     };
@@ -2186,7 +2318,7 @@ export function NativeViewport({
         radius: cacheBrushRadius,
         strength: cacheBrushStrength,
         tool: cacheBrushTool,
-        invert: cacheBrushInvert || event.shiftKey,
+        invert: cacheBrushInvert || (!canvasModeHeld && event.shiftKey),
         commitUsd: true,
         commitOnly: true,
         strokeId: prev.strokeId,
@@ -2292,7 +2424,7 @@ export function NativeViewport({
         screenRadiusFrac,
         strength: cacheBrushStrength,
         tool: cacheBrushTool,
-        invert: cacheBrushInvert || event.shiftKey,
+        invert: cacheBrushInvert || (!canvasModeHeld && event.shiftKey),
         strokeId: prev.strokeId,
         seq: ++cacheSeqRef.current,
       });
@@ -2414,6 +2546,8 @@ export function NativeViewport({
           style={{ display: frame ? "block" : "none" }}
         />
         {framingOverlay}
+        {animationRegion && frame?.viewProjection && <AnimationVolumeOverlay
+          region={animationRegion} matrix={frame.viewProjection} />}
         {dofPickActive && (
           <div
             style={{
@@ -2470,7 +2604,7 @@ export function NativeViewport({
         )}
         <div
           className={"scene-input " + (sceneMode ? "enabled" : "")}
-          style={dofPickActive ? { cursor: "crosshair" } : undefined}
+          style={dofPickActive || onCanvasReferencePick ? { cursor: "crosshair" } : undefined}
           onContextMenu={(e) => e.preventDefault()}
           onMouseDown={(e) => {
             if (e.detail > 1) e.preventDefault();
@@ -2481,13 +2615,6 @@ export function NativeViewport({
           onPointerLeave={() => setBrushCursor(null)}
           onPointerCancel={endInteraction}
           onLostPointerCapture={endInteraction}
-          onDoubleClick={(e) => {
-            if (dofPickActive) return;
-            if (!sceneMode || e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
-            e.preventDefault();
-            window.getSelection()?.removeAllRanges();
-            switchToGraphMode();
-          }}
           onWheel={(e) => {
             if (sceneMode) {
               setInteracting(true);
@@ -2696,7 +2823,7 @@ export function NativeViewport({
         })()}
         {instancerEditor?.enabled && graphTargetNodeIdRef.current !== instancerEditor.nodeId && <div style={{position:"absolute",bottom:70,left:16,zIndex:8,background:"#13241e",padding:8}}>Preview the Instancer output to edit. <button onClick={instancerEditor.onPreviewNode}>Preview this node</button></div>}
         {instancerEditor && <InstancerViewport key={instancerEditor.nodeId} editor={instancerEditor} host={host}
-          active={sceneMode && instancerEditor.enabled && graphTargetNodeIdRef.current === instancerEditor.nodeId}
+          active={sceneMode && instancerEditor.enabled}
           camera={frame?.presentedCamera ?? camera} upAxis={upAxis} width={size.width} height={size.height}
           center={frame?.cameraAnchor?.center ?? [0,0,0]} radius={frame?.cameraAnchor?.radius ?? 1}
           matrix={frame?.viewProjection} handles={frame?.instancerHandles ?? []}
@@ -2882,13 +3009,16 @@ export function NativeViewport({
         )}
         {!showBusyStatus && cancelledContext === currentContextKey && (
           <div className="viewport-busy-hud" role="status" aria-live="polite">
-            <span className="viewport-busy-text">Compilation cancelled</span>
+            <span className="viewport-busy-text">
+              {declinedFlattenContext.current === currentContextKey ? "USD flattening cancelled" : "Compilation cancelled"}
+            </span>
             <button
               type="button"
               className="viewport-busy-cancel"
               title="Resume compiling and rendering this view"
               onClick={(e) => {
                 e.stopPropagation();
+                declinedFlattenContext.current = null;
                 setCancelledContext(null);
               }}
             >
@@ -2897,16 +3027,26 @@ export function NativeViewport({
           </div>
         )}
       </div>
+      {referencePickId && hoveredPick && <div className="reference-pick-label" aria-hidden="true"
+        style={{
+          left: hoveredPick.x + (hoveredPick.alignRight ? -14 : 14),
+          top: hoveredPick.y + (hoveredPick.above ? -12 : 14),
+          transform: `translate(${hoveredPick.alignRight ? "-100%" : "0"}, ${hoveredPick.above ? "-100%" : "0"})`,
+        }}>
+        {hoveredPick.path.split("/").pop() || hoveredPick.path}
+      </div>}
       <div className="toolbar viewport-controls">
         <div className="mode-buttons">
           <button
             className={!sceneMode ? "chosen" : ""}
+            disabled={canvasModeHeld}
             onClick={switchToGraphMode}
           >
             Graph
           </button>
           <button
             className={sceneMode ? "chosen" : ""}
+            disabled={canvasModeHeld}
             onClick={switchToSceneMode}
           >
             Scene
@@ -3482,6 +3622,7 @@ export function NativeViewport({
             <input
               type="range"
               aria-label="Timeline scrubber"
+              title="Drag to preview a USD time code within the playback range."
               disabled={!path || !capabilities?.viewport}
               min={playStart}
               max={Math.max(playStart, playEnd)}
@@ -3547,6 +3688,7 @@ export function NativeViewport({
           </div>
           <select
             aria-label="Renderer"
+            title="Choose the renderer used for this viewport. Available options depend on the installed runtime."
             disabled={!capabilities?.viewport}
             value={renderer}
             onChange={(e) => {
@@ -3571,6 +3713,7 @@ export function NativeViewport({
           {renderer === "OmniverseRTX" && (
             <select
               aria-label="NVIDIA render mode"
+              title="Choose Real-Time Path Tracing for interactive navigation or Path Tracing for progressive rendering."
               value={ovrtxMode}
               onChange={(event) => {
                 const next = event.target.value as OvrtxMode;
@@ -3683,8 +3826,9 @@ export function NativeViewport({
       <div className="viewport-caption">
         <span>
           {sceneMode
-            ? "Drag to orbit · Shift/right-drag to pan · 1/3/7/5 ortho views · Right-click for menu · Double-click for Graph · Ctrl+right-drag or scroll to dolly · Ctrl-click to pick"
-            : "Graph mode · Double-click canvas for Scene · Ctrl-click to pick"}
+            ? "Drag to orbit · Shift/right-drag to pan · 1/3/7/5 ortho views · Right-click for menu · Ctrl+right-drag or scroll to dolly · Ctrl-click to pick"
+            : "Graph mode · Ctrl-click to pick"}
+          {" · Hold Ctrl+Shift to switch modes"}
         </span>
         {showBusyStatus ? (
           <span className="viewport-status-active">

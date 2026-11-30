@@ -128,7 +128,7 @@ fn ensure_worker_script_dir() -> Result<std::path::PathBuf, String> {
             return Ok(dir);
         }
     }
-    let files: [(&str, &str); 15] = [
+    let files = [
         ("metahuman.py", include_str!("../../worker/metahuman.py")),
         (
             "metahuman_riglogic.py",
@@ -158,6 +158,18 @@ fn ensure_worker_script_dir() -> Result<std::path::PathBuf, String> {
         ("megascans.py", include_str!("../../worker/megascans.py")),
         ("usd_graph.py", include_str!("../../worker/usd_graph.py")),
         ("pose_node.py", include_str!("../../worker/pose_node.py")),
+        (
+            "animation_node.py",
+            include_str!("../../worker/animation_node.py"),
+        ),
+        (
+            "motion_algorithms.json",
+            include_str!("../../worker/motion_algorithms.json"),
+        ),
+        (
+            "motion_plugin_runner.py",
+            include_str!("../../worker/motion_plugin_runner.py"),
+        ),
         (
             "usd_publish.py",
             include_str!("../../worker/usd_publish.py"),
@@ -383,7 +395,6 @@ fn is_ovrtx_available() -> bool {
 
 struct RtxWorker {
     worker: Worker,
-    scene_key: Value,
 }
 
 #[derive(Default)]
@@ -541,6 +552,7 @@ impl UsdService {
             Some("inspect_stage_lights"),
             Some("inspect_stage_curves"),
             Some("inspect_stage_skeletons"),
+            Some("inspect_animation"),
             Some("export_character_body"),
             Some("export_md_bridge_handoff"),
             Some("reset_hair"),
@@ -660,30 +672,16 @@ impl UsdService {
             }
 
             let mut slot = self.ovrtx_worker.lock().map_err(|e| e.to_string())?;
-            let scene_key = serde_json::json!([
-                request.get("graphKey"),
-                request.get("path"),
-                request.get("revision"),
-                request.get("frame"),
-                request.get("materials"),
-                request.get("ovrtxMode"),
-                request.get("isolatedPrim"),
-                request.get("hiddenPrims"),
-                if request.get("graphKey").is_none() {
-                    request.get("graph")
-                } else {
-                    None
-                }
-            ]);
+            let mut request = request;
+            // The worker owns native snapshot handles. Export requests do not
+            // look up or populate the interactive preview cache.
+            request["preparedPreview"] = Value::Bool(is_render);
             let started = Instant::now();
             if slot.is_none() {
                 let listener = self.status_listener.lock().ok().and_then(|s| s.clone());
                 *slot = Some(RtxWorker {
                     worker: Worker::start_ovrtx(listener)?,
-                    scene_key,
                 });
-            } else if let Some(active) = slot.as_mut() {
-                active.scene_key = scene_key;
             }
             let epoch_before = self.cancel_epoch.load(Ordering::SeqCst);
             self.register_job(&slot.as_ref().unwrap().worker);
@@ -738,6 +736,10 @@ impl UsdService {
         if is_render {
             let mut rtx = self.ovrtx_worker.lock().map_err(|e| e.to_string())?;
             *rtx = None;
+            drop(rtx);
+            let mut request = request;
+            request["preparedPreview"] = Value::Bool(true);
+            return self.send_to_slot(&self.worker, &self.status_listener, &request, false);
         }
         self.send_to_slot(
             &self.worker,

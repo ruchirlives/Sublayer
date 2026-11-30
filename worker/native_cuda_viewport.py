@@ -321,7 +321,7 @@ def _check_cu(res, label):
 class NativeCudaViewport:
     """Standalone Win32 D3D11/DXGI pop-up window with native hair toolbar & zero-copy CUDA presentation."""
 
-    def __init__(self, title="OrchFlow Hair Grooming & Live Physics", on_input=None):
+    def __init__(self, title="Sublayer Hair Grooming & Live Physics", on_input=None):
         self.title = title
         self.on_input = on_input
         self._hwnd = None

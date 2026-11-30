@@ -1,4 +1,4 @@
-import { graphPreview, type StoredProject } from "./fileRegistry.ts";
+import { graphPreview, usedProceduralNodes, type ProceduralGraph, type StoredProject } from "./fileRegistry.ts";
 
 export function sceneHierarchyKey(graph?: string): string {
   if (!graph) return "";
@@ -32,6 +32,30 @@ export function sceneHierarchyKey(graph?: string): string {
         }
         return node;
       });
+    }
+    const procedures = parsed.proceduralGraph as ProceduralGraph | undefined;
+    if (procedures) {
+      const operations = new Map(parsed.nodes?.map((node: { id: string; operation: string }) =>
+        [node.id, node.operation]));
+      const used = usedProceduralNodes(procedures, (data) => {
+        if (data.kind === "output") return true;
+        const operation = operations.get(data.targetNodeId);
+        return data.kind === "parameter_output" && (operation === "scatter" || operation === "source");
+      });
+      if (used.size) {
+        parsed.proceduralGraph = {
+          nodes: procedures.nodes.filter(({ id }) => used.has(id)),
+          edges: procedures.edges.filter(({ source, target }) => used.has(source) && used.has(target)),
+        };
+      } else {
+        delete parsed.proceduralGraph;
+      }
+      if (parsed.globalValues) {
+        const variableIds = new Set(procedures.nodes.filter(({ id }) => used.has(id)).map(({ data }) => data.variableId));
+        const globals = Object.entries(parsed.globalValues).filter(([id]) => variableIds.has(id));
+        if (globals.length) parsed.globalValues = Object.fromEntries(globals);
+        else delete parsed.globalValues;
+      }
     }
     return JSON.stringify(parsed);
   } catch {

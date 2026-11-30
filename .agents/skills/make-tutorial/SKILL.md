@@ -1,17 +1,17 @@
 ---
 name: make-tutorial
 description: >-
-  Automatically record a live tutorial video of OrchFlow / Sublayer using OBS Studio
-  WebSocket control and the OrchFlow MCP desktop_* tools. Use when the user asks to
+  Automatically record a live tutorial video of Sublayer using OBS Studio
+  WebSocket control and the Sublayer MCP desktop_* tools. Use when the user asks to
   record, create, or generate a tutorial video or demo of the app.
 ---
 
-# Make Tutorial Video (OrchFlow MCP + OBS Studio)
+# Make Tutorial Video (Sublayer MCP + OBS Studio)
 
-Use this skill when the user asks to create or record a tutorial video of OrchFlow / Sublayer.
+Use this skill when the user asks to create or record a tutorial video of Sublayer.
 
 ## Prerequisites
-1. **OrchFlow / Sublayer desktop app** must be open so the `orchflow` MCP `desktop_*` tools can drive the live UI.
+1. **Sublayer desktop app** must be open so the `sublayer` MCP `desktop_*` tools can drive the live UI.
 2. **OBS Studio** must be running with **Tools -> WebSocket Server Settings -> Enable WebSocket server** turned on (default port `4455`).
    - If authentication is enabled in OBS, `OBS_WS_PASSWORD` must be set in the environment (or passed inline).
    - Optional: set `OBS_WS_URL` if using a non-default port (default `ws://127.0.0.1:4455`).
@@ -31,7 +31,7 @@ Commands:
 ## Step-by-Step Procedure
 
 ### 1. Preflight Check
-1. Call `desktop_state` (via `orchflow` MCP) to verify the desktop window is open and inspect the current project/nodes/viewport.
+1. Call `desktop_state` (via `sublayer` MCP) to verify the desktop window is open and inspect the current project/nodes/viewport.
 2. Run `node .agents/skills/make-tutorial/scripts/obs_control.mjs status` to verify OBS is reachable and not already recording.
 3. If either check fails, stop and tell the user what needs to be opened or enabled.
 

@@ -1,6 +1,6 @@
 # Hair Node Architecture & Developer Guide
 
-The OrchFlow **Hair** node modifies `UsdGeom.BasisCurves` width profiles and, when `simEnabled` is `true`, runs GPU-accelerated XPBD Discrete Elastic Rod simulation and interactive 3D grooming via NVIDIA Warp.
+The Sublayer **Hair** node modifies `UsdGeom.BasisCurves` width profiles and, when `simEnabled` is `true`, runs GPU-accelerated XPBD Discrete Elastic Rod simulation and interactive 3D grooming via NVIDIA Warp.
 
 ---
 
@@ -53,7 +53,7 @@ The GPU simulation and grooming backend is split across focused modules in `work
 
 ## 3. Groom Delta Storage (`groomDeltas`)
 
-Saved grooms live inside the single OrchFlow project JSON on the Hair node (`node.data.hair.groomDeltas`), keyed by USD prim path:
+Saved grooms live inside the single Sublayer project JSON on the Hair node (`node.data.hair.groomDeltas`), keyed by USD prim path:
 
 - **Vertex-only edits** (`comb`, `surfaceComb`, `grab`, `smooth`, `part`, `puff`, `clump`, `lengthen`, `shorten`, `cut`, etc.):
   - Stored as sparse Z-RLE compressed base64 float32 local-space offsets (`deltasZB64` + optional `pointIndicesZB64`) relative to `base_settled_local_np`.

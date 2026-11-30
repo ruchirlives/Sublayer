@@ -1,5 +1,5 @@
 param(
-    [string]$InstallRoot = 'I:/AI/OrchFlow-renderers/ovrtx',
+    [string]$InstallRoot = 'I:/AI/Sublayer/renderers/ovrtx',
     [string]$PythonVersion = '3.12'
 )
 $ErrorActionPreference = 'Stop'

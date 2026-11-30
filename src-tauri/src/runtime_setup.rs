@@ -34,7 +34,7 @@ pub fn find_usd_root() -> Option<PathBuf> {
         candidates.push(dir.join("openusd"));
     }
     candidates.push(runtimes_root().join("openusd-25.08"));
-    candidates.push(PathBuf::from("I:/AI/OpenUSD-runtime/25.08"));
+    candidates.push(PathBuf::from("I:/AI/Sublayer/OpenUSD-runtime/25.08"));
     candidates
         .into_iter()
         .find(|p| p.join("lib/python/pxr/UsdImagingGL").exists())
@@ -96,7 +96,7 @@ pub fn find_aurora_root() -> Option<PathBuf> {
         candidates.push(dir.join("renderers/aurora"));
     }
     candidates.push(runtimes_root().join("aurora"));
-    candidates.push(PathBuf::from("I:/AI/OrchFlow-renderers/aurora"));
+    candidates.push(PathBuf::from("I:/AI/Sublayer/renderers/aurora"));
     candidates.into_iter().find(|p| is_valid_aurora_root(p))
 }
 
@@ -117,7 +117,7 @@ pub fn find_ovrtx_root() -> PathBuf {
     if user_root.join("runtime.json").is_file() {
         return user_root;
     }
-    let dev_root = PathBuf::from("I:/AI/OrchFlow-renderers/ovrtx");
+    let dev_root = PathBuf::from("I:/AI/Sublayer/renderers/ovrtx");
     if dev_root.join("runtime.json").is_file() {
         return dev_root;
     }
@@ -140,9 +140,6 @@ pub fn find_ovrtx_python() -> Option<PathBuf> {
     candidates.push(runtimes_root().join("venv-ovrtx/Scripts/python.exe"));
     candidates.push(PathBuf::from(
         "e:/CODINGPROJECTS/Rust/Sublayer/.venv-ovrtx/Scripts/python.exe",
-    ));
-    candidates.push(PathBuf::from(
-        "e:/CODINGPROJECTS/Rust/OrchFlow/.venv-ovrtx/Scripts/python.exe",
     ));
     candidates.push(PathBuf::from(".venv-ovrtx/Scripts/python.exe"));
     candidates.into_iter().find(|p| p.is_file())

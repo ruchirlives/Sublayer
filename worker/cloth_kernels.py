@@ -1,7 +1,7 @@
 """NVIDIA Warp GPU kernels for Cache Sculptor mesh cache sculpting and cloth physics brushes.
 
 Provides:
-- Lazy Warp/CUDA initialization (reusing OrchFlow's package directory).
+- Lazy Warp/CUDA initialization (reusing Sublayer's package directory).
 - Live vertex normal recomputation on GPU.
 - Sculpt brushes: Grab, Smooth (Taubin/Laplacian), Inflate/Push, Pinch, Flatten, Mask/Unmask.
 - Interactive XPBD Cloth Physics Brush kernels:
@@ -31,7 +31,7 @@ def get_warp():
     _WP_INITIALIZED = True
     for pkg_dir in (
         os.environ.get("ORCHFLOW_PACKAGES_DIR"),
-        r"I:\AI\OrchFlow-packages\py312",
+        r"I:\AI\Sublayer\packages\py312",
     ):
         if pkg_dir and os.path.isdir(pkg_dir) and pkg_dir not in sys.path:
             sys.path.append(pkg_dir)

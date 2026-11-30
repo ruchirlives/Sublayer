@@ -806,6 +806,14 @@ def _generate_procedural_fur_curves(
     return prim, tri_idx, bary
 
 
+def _fur_bake_times(timecodes, vertex_count):
+    max_kf = max(2, min(64, int(18_000_000 // max(1, vertex_count))))
+    if len(timecodes) <= max_kf:
+        return timecodes
+    indices = np.unique(np.linspace(0, len(timecodes) - 1, max_kf).round().astype(np.int32))
+    return [timecodes[int(i)] for i in indices]
+
+
 def _bind_curves_prim_to_mesh(
     stage,
     curves_prim,
@@ -876,12 +884,7 @@ def _bind_curves_prim_to_mesh(
 
     pts_attr = curves.CreatePointsAttr()
     # Keep interactive preview baking memory-bounded and fast on huge caches/densities
-    max_kf = max(2, min(64, int(18_000_000 // max(1, total_verts))))
-    if len(timecodes) > max_kf:
-        idxs = np.unique(np.linspace(0, len(timecodes) - 1, max_kf).round().astype(np.int32))
-        eval_tcs = [timecodes[int(i)] for i in idxs]
-    else:
-        eval_tcs = timecodes
+    eval_tcs = _fur_bake_times(timecodes, total_verts)
 
     for tc in eval_tcs:
         verts_def = usd_graph._evaluate_mesh_world_points(mesh_prim, tc, xform_cache, skin_entry, rest_only=False)
@@ -910,6 +913,80 @@ def _bind_curves_prim_to_mesh(
             inv_curves_world = np.asarray(xform_cache.GetLocalToWorldTransform(curves_prim).GetInverse(), dtype=np.float32)
             pts_local_def = pts_world_def @ inv_curves_world[:3, :3] + inv_curves_world[3, :3]
         pts_attr.Set(Vt.Vec3fArray.FromNumpy(np.ascontiguousarray(pts_local_def, dtype=np.float32)), tc)
+
+
+def apply_fur_bounds(stage, fur_cfg):
+    """Author extents for unguided, unmasked mesh Fur with no skeletal binding."""
+    from pxr import Gf, Sdf, Usd, UsdGeom, UsdSkel, Vt
+    from usd_graph import _evaluate_mesh_world_points
+
+    cfg = fur_cfg if isinstance(fur_cfg, dict) else {}
+    if cfg.get("textureAssignments") or cfg.get("_paintingActive"):
+        return False
+    if any(prim.IsA(UsdSkel.Root) for prim in stage.Traverse()):
+        return False
+
+    pending = {}
+    for entry in cfg.get("grooms") or []:
+        if not isinstance(entry, dict) or not entry.get("enabled", True):
+            continue
+        if ((entry.get("mode") or "generate").strip().lower() != "generate"
+                or entry.get("guideQuery") or entry.get("hideGuides")):
+            return False
+        surface = _resolve_mesh_prim(stage, entry.get("surfaceMeshPath", ""))
+        if surface is None or not surface.IsA(UsdGeom.Mesh):
+            return False
+        if UsdSkel.BindingAPI(surface).GetInheritedSkeleton():
+            return False
+        path_text = entry.get("outputPrimPath")
+        if not isinstance(path_text, str) or not path_text.startswith("/Scene/"):
+            return False
+        out_path = Sdf.Path(path_text)
+        if (not out_path.IsPrimPath() or out_path.GetParentPath() != Sdf.Path("/Scene")
+                or out_path in pending or stage.GetPrimAtPath(out_path)):
+            return False
+
+        mesh = UsdGeom.Mesh(surface)
+        timecodes = _collect_mesh_timecodes(stage, surface, None)
+        has_default = bool(mesh.GetPointsAttr().Get(Usd.TimeCode.Default()))
+        bind_time = Usd.TimeCode.Default() if has_default or not timecodes else timecodes[0]
+        xforms = UsdGeom.XformCache()
+        rest = _evaluate_mesh_world_points(surface, bind_time, xforms, None, rest_only=has_default)
+        if rest.size == 0 or not np.isfinite(rest).all():
+            return False
+
+        unit_scale = 1.0 / max(UsdGeom.GetStageMetersPerUnit(stage), 1e-6)
+        length = max(1e-4, float(entry.get("length", 0.03))) * unit_scale
+        length *= 1 + max(0.0, min(0.95, float(entry.get("lengthJitter", 0.2))))
+        bend = max(0.0, min(2.0, float(entry.get("bend", 0.25))))
+        frizz = max(0.0, min(2.0, float(entry.get("frizz", 0.1))))
+        reach = length * (1 + 0.65 * bend + 0.18 * frizz)
+        if float(entry.get("clumpStrength", 0.35)) > 1e-5:
+            # Clumping blends positions from a guide whose root is within this radius.
+            reach += max(0.85 * length, 1e-4)
+        width = max(1e-5, float(entry.get("width", 0.0008))) * unit_scale
+        padding = reach + width * max(0.05, min(10.0, float(entry.get("rootScale", 1.0))))
+        density = max(1, min(2_000_000, int(entry.get("density", 2000))))
+        segments = max(2, min(32, int(entry.get("segments", 6))))
+        lo, hi = rest.min(axis=0), rest.max(axis=0)
+        # A union over the same baked frames also encloses interpolated curve points.
+        for time in _fur_bake_times(timecodes, density * segments):
+            points = _evaluate_mesh_world_points(surface, time, xforms, None, rest_only=False)
+            if points.shape != rest.shape or not np.isfinite(points).all():
+                return False
+            lo = np.minimum(lo, points.min(axis=0))
+            hi = np.maximum(hi, points.max(axis=0))
+        # Allow for rounding during strand generation, deformation and extent storage.
+        padding += 8 * np.finfo(np.float32).eps * np.maximum(1, np.maximum(abs(lo), abs(hi)))
+        low = np.asarray(lo - padding, dtype=np.float32)
+        high = np.asarray(hi + padding, dtype=np.float32)
+        pending[out_path] = Vt.Vec3fArray([Gf.Vec3f(*low.tolist()), Gf.Vec3f(*high.tolist())])
+
+    for path, extent in pending.items():
+        proxy = UsdGeom.BasisCurves.Define(stage, path)
+        proxy.SetResetXformStack(True)
+        proxy.CreateExtentAttr().Set(extent)
+    return True
 
 
 def apply_fur(stage, fur_cfg, dep_paths=None, node_id="", painting_active=False):

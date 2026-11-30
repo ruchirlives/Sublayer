@@ -209,7 +209,7 @@ export function PostFxInspector({
   const toggle = (key: string) => setOpenSections((prev) => ({ ...prev, [key]: !prev[key] }));
 
   return (
-    <div className="node-options postfx-inspector" style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+    <div className="node-options postfx-inspector inspector-stack">
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "6px" }}>
         <span style={{ fontSize: "10px", color: "#9eb6ab" }}>Omniverse RTX PostFX</span>
         <button

@@ -60,7 +60,7 @@
       "metersPerUnit": 1,
       "scale": 1,
       "executable": "",
-      "importBehavior": "USD Format plugin imports/exports meshes, not full scenes. Y-up and 1 m/unit are editable provisional handoff preferences, not verified native physical units; ZBrush Tool Export scale/offset can affect round trips. No OrchFlow native import/launch adapter is implemented. https://help.maxon.net/zbr/en-us/Content/html/user-guide/zbrush-other-programs/usd-format/usd-format.html",
+      "importBehavior": "USD Format plugin imports/exports meshes, not full scenes. Y-up and 1 m/unit are editable provisional handoff preferences, not verified native physical units; ZBrush Tool Export scale/offset can affect round trips. No Sublayer native import/launch adapter is implemented. https://help.maxon.net/zbr/en-us/Content/html/user-guide/zbrush-other-programs/usd-format/usd-format.html",
       "exportBehavior": "Geometry-only workflow; retain incoming materials and scene schemas. Use .zpr/.ztl as editable source. Verify installed version, axis/units and baseline correspondence before enabling any edit scope.",
       "capabilities": {
         "transforms": {
@@ -107,7 +107,7 @@
       "metersPerUnit": 0.001,
       "scale": 1,
       "executable": "",
-      "importBehavior": "USD import/export supports avatars, garments, trims and scene props. Y-up is documented. 0.001 m/unit is a provisional millimeter handoff preference; match actual USD import/export scale selections. No OrchFlow native import/launch adapter is implemented. https://www.marvelousdesigner.com/manuals/articles/47358343098777",
+      "importBehavior": "USD import/export supports avatars, garments, trims and scene props. Y-up is documented. 0.001 m/unit is a provisional millimeter handoff preference; match actual USD import/export scale selections. No Sublayer native import/launch adapter is implemented. https://www.marvelousdesigner.com/manuals/articles/47358343098777",
       "exportBehavior": "Garment mesh, material and cloth/avatar animation interchange is documented. Preserve .zprj as editable source and unsupported input scene data. Verify installed version, axis/units and baseline correspondence before enabling any edit scope.",
       "capabilities": {
         "transforms": {
@@ -154,7 +154,7 @@
       "metersPerUnit": 1,
       "scale": 1,
       "executable": "",
-      "importBehavior": "Native USD asset workflow; preserve .spp as editable source. Y-up and 1 m/unit are provisional handoff preferences; verify imported metadata and export settings. No OrchFlow native import/launch adapter is implemented. https://experienceleague.adobe.com/en/docs/substance-3d-painter/using/export/export-window/export-settings",
+      "importBehavior": "Native USD asset workflow; preserve .spp as editable source. Y-up and 1 m/unit are provisional handoff preferences; verify imported metadata and export settings. No Sublayer native import/launch adapter is implemented. https://experienceleague.adobe.com/en/docs/substance-3d-painter/using/export/export-window/export-settings",
       "exportBehavior": "USD Asset export produces texture files, a material USD and optionally an assembly referencing the original mesh. Prefer material-only edits and preserve upstream geometry. Verify installed version, axis/units and baseline correspondence before enabling any edit scope.",
       "capabilities": {
         "transforms": {

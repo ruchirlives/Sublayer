@@ -21,9 +21,9 @@ The integration is a standalone ovrtx/ovstage renderer in a separate process, no
 
 ## Verified and unverified behavior
 
-Verified using real RTX renders: plane and coloured cubes, parent translation/rotation/nonuniform scale, orbit/pan/zoom, exact landscape/portrait image dimensions, and runtime world-transform equality with upstream OpenUSD. Canonical transform test log: I:/AI/OrchFlow-build/ovrtx-canonical.log. Camera updates were 8–9 ms at 640x360; true resize remained about 252 ms. Saved Uranus worker updates were 9–11 ms, but its character image is not accepted as correct. That measurement is not desktop interaction FPS.
+Verified using real RTX renders: plane and coloured cubes, parent translation/rotation/nonuniform scale, orbit/pan/zoom, exact landscape/portrait image dimensions, and runtime world-transform equality with upstream OpenUSD. Canonical transform test log: I:/AI/Sublayer/build/ovrtx-canonical.log. Camera updates were 8–9 ms at 640x360; true resize remained about 252 ms. Saved Uranus worker updates were 9–11 ms, but its character image is not accepted as correct. That measurement is not desktop interaction FPS.
 
-Renderer attachment stalled while the desktop NVIDIA process was active, then succeeded after the user closed OrchFlow. The root cause of the earlier native worker exit remains unconfirmed. Process isolation limits retained scene state; it does not establish that all driver/runtime faults are resolved.
+Renderer attachment stalled while the desktop NVIDIA process was active, then succeeded after the user closed Sublayer. The root cause of the earlier native worker exit remains unconfirmed. Process isolation limits retained scene state; it does not establish that all driver/runtime faults are resolved.
 
 No automatic source edits, material conversion or skinning bake is shipped. The private preview still flattens into a temporary snapshot at scene load; geometry is not re-exported on camera movement. Full source composition/rig/material parity requires explicit validation.
 

@@ -9,7 +9,7 @@ Follow these steps in order to safely rebuild, rebundle, commit/push, and publis
 
 ## 1. Pre-flight Cleanup (Avoid Locked Exe & Aurora Staged-Resource Issues)
 
-1. Stop any running desktop instances that could lock `I:\AI\OrchFlow-build\debug\Sublayer.exe`:
+1. Stop any running desktop instances that could lock `I:\AI\Sublayer\build\debug\Sublayer.exe`:
    ```powershell
    Get-Process | Where-Object { $_.ProcessName -match 'sublayer|tauri-app' } | Stop-Process -Force -ErrorAction SilentlyContinue
    ```
@@ -28,8 +28,8 @@ Run the debug build first, then the NSIS installer bundle:
 if ($LASTEXITCODE -eq 0) { .\scripts\bundle-windows.ps1 }
 ```
 
-- `build.ps1` builds the frontend and debug desktop binary (skipping `orchflow-mcp.exe` if the MCP server is currently held open by an IDE/client).
-- `bundle-windows.ps1` stages open-source Autodesk Aurora (stripping proprietary `libmdl_*.dll`), builds `I:\AI\OrchFlow-build\release\bundle\nsis\Sublayer_0.1.0_x64-setup.exe`, and cleans up `src-tauri\staged-aurora` and `src-tauri\tauri.conf.json`.
+- `build.ps1` builds the frontend and debug desktop binary (skipping `sublayer-mcp.exe` if the MCP server is currently held open by an IDE/client).
+- `bundle-windows.ps1` stages open-source Autodesk Aurora (stripping proprietary `libmdl_*.dll`), builds `I:\AI\Sublayer\build\release\bundle\nsis\Sublayer_0.1.0_x64-setup.exe`, and cleans up `src-tauri\staged-aurora` and `src-tauri\tauri.conf.json`.
 
 ## 3. Post-Bundle Sanity Check
 
@@ -47,5 +47,5 @@ Before committing, confirm:
    ```
 2. Upload the newly built installer to the `v0.1.0` GitHub release (replacing the previous asset with `--clobber`):
    ```powershell
-   gh release upload v0.1.0 "I:\AI\OrchFlow-build\release\bundle\nsis\Sublayer_0.1.0_x64-setup.exe" --clobber
+   gh release upload v0.1.0 "I:\AI\Sublayer\build\release\bundle\nsis\Sublayer_0.1.0_x64-setup.exe" --clobber
    ```

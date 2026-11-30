@@ -28,6 +28,7 @@
                    "targets":  "nsis",
                    "resources":  {
                                      "../worker/*.py":  "worker/",
+                                     "../worker/motion_algorithms.json":  "worker/motion_algorithms.json",
                                      "../scripts/installer-runtimes.ps1":  "scripts/installer-runtimes.ps1",
                                      "../worker/requirements-ovrtx.txt":  "scripts/requirements-ovrtx.txt",
                                      "../LICENSE":  "LICENSE",

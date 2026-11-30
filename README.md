@@ -16,6 +16,7 @@ Sublayer is an **open-source Windows desktop app** for connecting USD assets, sc
 - **Preview with multiple renderers:** Use Storm for interactive rasterised preview, Aurora for path tracing, or optional NVIDIA Omniverse RTX.
 - **Bridge creative tools:** Use documented Blender handoff and publishing workflows and the Substance 3D Painter bridge.
 - **Author and bind materials:** Work with MaterialX and a UsdPreviewSurface fallback, while checking renderer-specific limits.
+- **Animate USD prims and Scatter points:** Assign Spin, Orbit, Linear, Flock, or trusted Python plugin motion to prim paths and patterns. [Animation node and plugin guide](ANIMATION_NODE_IMPLEMENTATION.md)
 - **Automate USD operations:** Use the local MCP server for headless inspection, composition and rendering.
 
 **New here?** Start with [Source → Transform → Output](docs/QUICKSTART.md) and save a `.sublayer` project. It links external USD, textures and native DCC projects instead of copying them.
@@ -63,7 +64,7 @@ Built with Tauri 2, React/TypeScript (React Flow), Rust and upstream OpenUSD. Li
   - **Marvelous Designer**:
     - **Live MD Bridge** (`scripts/md_bridge/`): Export upstream avatars in millimetres (`0.001 m/unit`) as a **30‑frame Pose Ramp (`.abc`, 0→30f)** from rest pose into the current pose or as a **Static Avatar (`.obj`)**, with one‑click copy of `sublayer_pull_avatar.py` to import directly into an open MD session.
     - **Native projects & Garment Pull**: Reopen `.zprj` / `.zpac` projects directly, and pull simulated garments (`.abc` or `.obj`, including unified PBR maps exported via `sublayer_send_garment.py`) back into the Sublayer scene output combined with the upstream avatar (automatic mm → m conversion).
-- **Local MCP Server**: `orchflow-mcp` exposes headless USD inspection, stage composition, and rendering over stdio.
+- **Local MCP Server**: `sublayer-mcp` exposes headless USD inspection, stage composition, and rendering over stdio.
 
 ---
 
@@ -79,6 +80,12 @@ Built with Tauri 2, React/TypeScript (React Flow), Rust and upstream OpenUSD. Li
    - **NVIDIA Omniverse RTX** (optional, for RTX GPUs — installs `ovrtx` and `ovstage` into an isolated Python 3.12 environment)
 
 ### Option 2: Building from Source (Windows)
+
+Local development assets live under `I:/AI/Sublayer`. The `build`,
+`renderers`, `packages`, and `test-assets` folders hold the build output,
+renderer runtimes, shared Python packages, and test fixtures. The Codex
+stdio server is named `sublayer` and runs `build/debug/sublayer-mcp.exe`.
+Existing `.orchflow` projects and `ORCHFLOW_*` runtime overrides remain supported.
 
 #### Prerequisites
 
@@ -104,7 +111,7 @@ Example (PowerShell):
 
 ```powershell
 $env:ORCHFLOW_PYTHON = "path\\to\\python.exe"
-$env:ORCHFLOW_USD_ROOT = "I:\\AI\\OpenUSD-runtime\\25.08"
+$env:ORCHFLOW_USD_ROOT = "I:\\AI\\Sublayer\\OpenUSD-runtime\\25.08"
 ```
 
 > **Note:** For `.abc` (Alembic) source stages when `usdAbc` is not in the primary OpenUSD build, `worker/usd_graph.py` can invoke an imaging runtime via `ORCHFLOW_IMAGING_PYTHON` or `.venv-imaging\Scripts\python.exe`.
@@ -124,11 +131,11 @@ pip install numpy pillow
 ```
 
 2. Install the `ovrtx`, `ovstage`, and OpenUSD (`pxr`) packages into `.venv-ovrtx` according to your Omniverse RTX SDK distribution.
-3. Point `ORCHFLOW_OVRTX_ROOT` to the external Omniverse RTX runtime directory containing `runtime.json` (defaults to `I:/AI/OrchFlow-renderers/ovrtx`).
+3. Point `ORCHFLOW_OVRTX_ROOT` to the external Omniverse RTX runtime directory containing `runtime.json` (defaults to `I:/AI/Sublayer/renderers/ovrtx`).
 
 #### 4. Build, Launch & Bundle
 
-- **Build and launch debug app** (builds frontend, `sublayer-updated.exe`, and `orchflow-mcp.exe` to `I:/AI/OrchFlow-build/debug/`):
+- **Build and launch debug app** (builds the frontend, `Sublayer.exe`, and `sublayer-mcp.exe` to `I:/AI/Sublayer/build/debug/`):
 
 ```powershell
 .\scripts\build-and-launch.ps1
@@ -179,6 +186,16 @@ Completed embedded‑browser downloads are redirected into the central library, 
 Rescan discovers custom nested folders up to six levels deep. Loose ZIPs are safely extracted beside the archive, which is retained. Existing extraction folders are preserved. Asset folders retain their variations, previews, and shared texture links. No project asset copies are created.
 
 Desktop acceptance remains manual: sign in and download an asset in Fab Browser, confirm library indexing and a selected graph node, drag a Fab listing card onto the canvas, save library settings in Applications, and Rescan an extracted asset in a nested custom folder.
+
+## Procedural Editor
+
+Open **Procedural Editor** from the top bar, or use the **Procedural** tab within MaterialX. The window is draggable by its header and resizable. Canvas nodes and palette cards share category colors.
+
+- Alt-drag a node to detach it and reconnect compatible neighbors. Alt-drop it on a wire to insert it. You can also drag a palette card onto a wire to insert it or onto a node to connect it downstream. Right-click a wire and choose **Remove edge**.
+- Connect **Current Frame** to update a driver as the timeline advances or scrubs. A single branch can feed MaterialX inputs and supported scene parameters. **Parameter Output** supports Transform axes, Light intensity scale, Scatter count and seed, and variables on linked Sublayer Sources. Choose Replace, Multiply, Add or Mix against the inspector's base value. Driven fields are highlighted in green.
+- Create, rename, edit or delete numeric **Project Variables** below the outliner. Drag the dot vertically, or hold Shift for finer adjustments. The **Project Variable** input reads a value. Each Source that links a Sublayer project can override its variables independently, and a parent graph can drive those overrides.
+- **Texture 2D** samples a linked image using the material's default UV coordinates or a connected UV input. Choose sRGB or Raw. Pick a UDIM tile in Texture 2D or in a regular MaterialX texture slot to author the tile pattern in USD or exported MaterialX. Tile files remain external. Tile sampling depends on the render delegate.
+- RTX playback can reuse the populated scene for compatible frame-driven Transform, Light and MaterialX changes in a static scene. Scenes that need time-sampled or structural evaluation use the normal path.
 
 ## Manual instance placement
 

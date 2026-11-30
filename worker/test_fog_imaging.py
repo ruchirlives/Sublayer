@@ -5,6 +5,7 @@ VDB fixture: smoke.vdb from https://www.openvdb.org/download/ (external test ass
 import base64
 import copy
 import io
+import json
 import os
 import pathlib
 import tempfile
@@ -78,6 +79,21 @@ class FogImagingTests(unittest.TestCase):
         diff = abs(smoke-clear).mean(axis=2)
         self.assertGreater((diff > 5).sum(), 100)
         self.assertLess((diff > 5).sum(), diff.size*.5)  # localized smoke, not full-frame fog
+        with tempfile.TemporaryDirectory() as folder:
+            project = pathlib.Path(folder) / 'volume.sublayer'
+            project.write_text(json.dumps({
+                'version': 2,
+                'nodes': [{'id': node['id'], 'data': node} for node in graph['nodes']],
+                'edges': graph['edges'],
+                'dependencies': graph['dependencies'],
+            }), encoding='utf-8')
+            imported = {
+                'targetNodeId': 'import',
+                'nodes': [{'id': 'import', 'operation': 'source', 'inputDependencyId': 'project', 'instanced': False}],
+                'edges': [],
+                'dependencies': [{'id': 'project', 'path': str(project)}],
+            }
+            self.assertLess(abs(self.pixels(imported)-smoke).mean(), 2)
         graph['nodes'].append({'id':'haze','operation':'fog','fog':{'volumesEnabled':False,'atmosphereEnabled':False}})
         graph['edges'].append({'id':'tail','source':'fog','target':'haze'})
         graph['targetNodeId']='haze'

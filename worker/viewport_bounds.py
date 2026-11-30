@@ -37,6 +37,66 @@ def transform_gizmo_translation(graph, node_id=None):
             return target_id, [0.0, 0.0, 0.0]
     return None, None
 
+def transform_gizmo_offset(stage, graph, anchor_target, live_transforms, live_grooms, anchor_center, view_conversion=None, frame=0.0):
+    """Return `[dx, dy, dz]` offset from `anchor_center` to the active gizmo's pivot, or None."""
+    if not anchor_target:
+        return None
+    if isinstance(anchor_target, str) and anchor_target.startswith("groom:"):
+        parts = anchor_target.split(":", 2)
+        if len(parts) == 3:
+            g_entry = (live_grooms or {}).get((parts[1], parts[2]))
+            if g_entry and g_entry.get("head_world_pos"):
+                hp = g_entry["head_world_pos"]
+                return [
+                    float(hp[0] - anchor_center[0]),
+                    float(hp[1] - anchor_center[1]),
+                    float(hp[2] - anchor_center[2]),
+                ]
+        return None
+    if not stage or not isinstance(graph, dict):
+        return None
+    node = next(
+        (
+            n for n in (graph.get("nodes") or [])
+            if isinstance(n, dict) and n.get("id") == anchor_target and n.get("operation") == "transform"
+        ),
+        None,
+    )
+    if not node:
+        return None
+    targets = node.get("transformTargets") or []
+    has_enabled_filter = any(
+        isinstance(r, dict) and r.get("enabled", True) and str(r.get("pattern") or "").strip()
+        for r in targets
+    )
+    if not has_enabled_filter:
+        return None
+    from pxr import Gf, Usd
+    from usd_graph import composed_transform_prim_paths
+
+    attrs = (live_transforms or {}).get(anchor_target) or []
+    cpaths = []
+    for attr in attrs:
+        prim = attr.GetPrim() if (attr and attr.IsValid()) else None
+        if prim and prim.IsValid():
+            for cp in composed_transform_prim_paths(graph, anchor_target, str(prim.GetPath())):
+                if cp not in cpaths:
+                    cpaths.append(cp)
+    if not cpaths:
+        return None
+    sel_range = compute_selection_bounds(stage, cpaths, Usd.TimeCode(float(frame)))
+    if sel_range is None or sel_range.IsEmpty():
+        return None
+    if view_conversion is not None and view_conversion != Gf.Matrix4d(1):
+        sel_range = Gf.BBox3d(sel_range, view_conversion).ComputeAlignedRange()
+    mid = sel_range.GetMidpoint()
+    return [
+        float(mid[0] - anchor_center[0]),
+        float(mid[1] - anchor_center[1]),
+        float(mid[2] - anchor_center[2]),
+    ]
+
+
 def compute_visible_geometry_bounds(stage, time_code):
     """Compute aligned bounding box for all visible renderable geometry.
     
@@ -54,7 +114,7 @@ def compute_visible_geometry_bounds(stage, time_code):
     for prim in stage.Traverse():
         if prim.GetPath().HasPrefix(render_path):
             continue
-        if prim.IsA(UsdGeom.Gprim) or prim.IsA(UsdGeom.PointInstancer):
+        if prim.IsInstance() or prim.IsA(UsdGeom.Gprim) or prim.IsA(UsdGeom.PointInstancer):
             img = UsdGeom.Imageable(prim)
             if img.ComputeVisibility(time_code) != UsdGeom.Tokens.invisible:
                 prim_range = bbox_cache.ComputeWorldBound(prim).ComputeAlignedRange()

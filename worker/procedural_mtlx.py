@@ -2,7 +2,10 @@
 from collections import deque
 import hashlib
 import json
+import math
+import os
 import re
+from functools import lru_cache
 import xml.etree.ElementTree as ET
 
 
@@ -36,6 +39,17 @@ STANDARD_SURFACE_PORTS = {
 # Dynamic-type math/color nodes ('mix', 'multiply', 'add', 'remap', 'clamp', 'contrast')
 # resolve their suffix ('_float' or '_color3') from connected inputs or params['valueType'].
 PROCEDURAL_NODE_SPECS = {
+    'constant': {
+        'mtlx': 'constant',
+        'out_type': 'float',
+        'inputs': {'value': ('float', 1.0)},
+    },
+    'image2d': {
+        'mtlx': 'image',
+        'out_type': 'color3',
+        'auto_coord': 'uv',
+        'inputs': {'texcoord': ('vector2', None)},
+    },
     'uv': {
         'mtlx': 'geompropvalue',
         'out_type': 'vector2',
@@ -402,7 +416,7 @@ def validate_procedural_graph(procedural_graph):
         if not nid or nid in nodes_by_id:
             raise ValueError('Duplicate or empty procedural node ID')
         kind = (n.get('data') or {}).get('kind')
-        if kind != 'output' and kind not in PROCEDURAL_NODE_SPECS:
+        if kind not in ('output', 'parameter_output', 'global_input', 'frame_input') and kind not in PROCEDURAL_NODE_SPECS:
             raise ValueError(f'Unknown procedural node kind: {kind}')
         nodes_by_id[nid] = n
         indegree[nid] = 0
@@ -471,6 +485,294 @@ def collect_rule_subgraph(procedural_graph, mx_node_id, rule_id):
     return {'nodes': sub_nodes, 'edges': sub_edges, 'outputs': outputs}
 
 
+def texture_udim_path(path):
+    """Keep the real tile link in the project and use a template only for sampling."""
+    if not path or '<UDIM>' in path:
+        return path
+    directory = os.path.dirname(path) or '.'
+    try:
+        revision = os.stat(directory).st_mtime_ns
+    except OSError:
+        revision = None
+    return _texture_udim_path(path, revision)
+
+
+@lru_cache(maxsize=256)
+def _texture_udim_path(path, directory_revision):
+    directory, filename = os.path.split(path)
+    stem, _ = os.path.splitext(filename)
+    tiles = [m for m in re.finditer(r'(?<!\d)1\d{3}(?!\d)', stem) if int(m[0]) >= 1001]
+    offset = len(path) - len(filename)
+    for match in reversed(tiles):
+        start, end = match.span()
+        prefix, suffix = filename[:start], filename[end:]
+        template = path[:offset + start] + '<UDIM>' + suffix
+        isolated = (not start or filename[start - 1] in '._- ') and (
+            end == len(stem) or filename[end] in '._- ')
+        if match[0] == '1001' and isolated:
+            return template
+        if match[0] != '1001' and os.path.isfile(os.path.join(directory, prefix + '1001' + suffix)):
+            return template
+        # A valid set can start above 1001. Require a sibling tile before
+        # treating ambiguous numbers such as single-image sizes as tile IDs.
+        pattern = re.compile(re.escape(prefix) + r'(1\d{3})' + re.escape(suffix),
+                             re.IGNORECASE if os.name == 'nt' else 0)
+        if directory_revision is not None:
+            try:
+                with os.scandir(directory or '.') as siblings:
+                    for sibling in siblings:
+                        other = pattern.fullmatch(sibling.name)
+                        if other and other[1] != match[0] and int(other[1]) >= 1001 and sibling.is_file():
+                            return template
+            except OSError:
+                pass
+    return path
+
+
+def bind_texture_files(subgraph, files):
+    if not subgraph:
+        return subgraph
+    nodes = []
+    for node in subgraph['nodes']:
+        data = node['data']
+        if data['kind'] == 'image2d':
+            params = data.get('params') or {}
+            dependency = params.get('textureDependencyId')
+            if dependency and dependency not in files:
+                raise ValueError(f'Texture 2D dependency is missing: {dependency}')
+            node = {**node, 'data': {**data, 'params': {**params, '_texturePath': texture_udim_path(files.get(dependency))}}}
+        nodes.append(node)
+    return {**subgraph, 'nodes': nodes}
+
+
+def substitute_procedural_inputs(pg, global_values, frame):
+    if not pg or not any(n['data']['kind'] in ('global_input', 'frame_input') for n in pg['nodes']):
+        return pg
+    values = global_values or {}
+    if any(n['data']['kind'] == 'frame_input' for n in pg['nodes']):
+        frame = float(frame)
+        if not math.isfinite(frame):
+            raise ValueError('Current Frame requires a finite frame number')
+    return {**pg, 'nodes': [
+        {**node, 'data': {'kind': 'constant', 'params': {'value': values.get(node['data'].get('variableId'), 0.0)}}}
+        if node['data']['kind'] == 'global_input' else
+        {**node, 'data': {'kind': 'constant', 'params': {'value': float(frame)}}}
+        if node['data']['kind'] == 'frame_input' else node
+        for node in pg['nodes']
+    ]}
+
+
+def scene_graph_scope(graph):
+    scene_nodes = {n['id']: n for n in graph['nodes']}
+    upstream = {}
+    for edge in graph.get('edges', []):
+        upstream.setdefault(edge['target'], []).append(edge['source'])
+    needed = set()
+    pending = [graph.get('targetNodeId')]
+    while pending:
+        node_id = pending.pop()
+        if node_id in needed or node_id not in scene_nodes:
+            continue
+        needed.add(node_id)
+        node = scene_nodes[node_id]
+        if node['operation'] != 'application' or node.get('liveAdjustment') or node.get('mdBridgeDependencyId'):
+            pending.extend(upstream.get(node_id, []))
+    return scene_nodes, needed
+
+
+def material_outputs(pg, scene_nodes, needed, incoming):
+    pending = []
+    for n in pg['nodes']:
+        data = n['data']
+        material_id = data.get('materialXNodeId')
+        if (data['kind'] != 'output' or not data.get('enabled', True)
+                or n['id'] not in incoming or material_id not in needed
+                or data.get('parameter') not in STANDARD_SURFACE_PORTS):
+            continue
+        node = scene_nodes[material_id]
+        rules = node.get('materialXRules')
+        if node['operation'] == 'materialx' and (rules is None or any(
+            rule.get('enabled', True) and rule.get('mode') != 'override'
+            and data.get('ruleId') in (None, '*', rule.get('id')) for rule in rules
+        )):
+            pending.append(n['id'])
+    return pending
+
+
+def upstream_procedural_nodes(pending, incoming):
+    used = set()
+    while pending:
+        node_id = pending.pop()
+        if node_id in used:
+            continue
+        used.add(node_id)
+        pending.extend(source for source, _ in incoming.get(node_id, {}).values())
+    return used
+
+
+def uses_current_frame(graph, scene_nodes, needed):
+    pg = graph.get('proceduralGraph') or {}
+    frames = {n['id'] for n in pg.get('nodes', []) if n['data']['kind'] == 'frame_input'}
+    if not frames:
+        return False
+    _, incoming = validate_procedural_graph(pg)
+    outputs = material_outputs(pg, scene_nodes, needed, incoming)
+    outputs.extend(n['id'] for n in pg['nodes']
+                   if n['data']['kind'] == 'parameter_output' and n['data'].get('enabled', True)
+                   and n['data'].get('targetNodeId') in needed and n['data'].get('parameter'))
+    return bool(frames & upstream_procedural_nodes(outputs, incoming))
+
+
+def resolve_scene_parameters(graph, frame=0.0, source_defaults=None):
+    """Resolve scalar outputs into a transient graph before scene evaluation and diffing."""
+    pg = graph.get('proceduralGraph') if graph else None
+    if not pg:
+        return graph
+    pg = substitute_procedural_inputs(pg, graph.get('globalValues'), frame)
+    graph = {k: v for k, v in graph.items() if k != 'globalValues'}
+    graph['proceduralGraph'] = pg
+    outputs = [n for n in pg.get('nodes', []) if n.get('data', {}).get('kind') == 'parameter_output']
+    nodes_by_id, incoming = validate_procedural_graph(pg)
+    scene_nodes, needed = scene_graph_scope(graph)
+
+    active = []
+    for output in outputs:
+        data = output['data']
+        node_id = data.get('targetNodeId')
+        if data.get('enabled', True) and node_id in needed and node_id in scene_nodes:
+            connection = incoming.get(output['id'], {})
+            if connection:
+                if connection.keys() != {'in'}:
+                    raise ValueError('Parameter Output accepts one Value input')
+                active.append((data, connection['in']))
+
+    # Evaluate only scalar nodes reachable from the active scene outputs, once
+    # in topological order even when a branch drives several scene parameters.
+    scalar_kinds = {'constant', 'add', 'multiply', 'clamp', 'remap'}
+    scalar_nodes = set()
+    pending = [source for _, (source, _) in active]
+    while pending:
+        node_id = pending.pop()
+        if node_id in scalar_nodes:
+            continue
+        node = nodes_by_id[node_id]
+        if node['data']['kind'] not in scalar_kinds:
+            raise ValueError('Parameter Output requires Value, Add, Multiply, Clamp or Remap with scalar inputs')
+        scalar_nodes.add(node_id)
+        pending.extend(source for source, _ in incoming.get(node_id, {}).values())
+
+    def scalar(value):
+        if isinstance(value, bool) or not isinstance(value, (float, int)) or not math.isfinite(value):
+            raise ValueError('Parameter Output requires finite scalar values')
+        return float(value)
+
+    values = {}
+    order = _topo_order(pg['nodes'], pg['edges']) if scalar_nodes else []
+    for node_id in order:
+        if node_id not in scalar_nodes:
+            continue
+        data = nodes_by_id[node_id]['data']
+        kind = data['kind']
+        params = data.get('params') or {}
+        connections = incoming.get(node_id, {})
+        inputs = PROCEDURAL_NODE_SPECS[kind]['inputs']
+        if connections.keys() - inputs.keys() or any(port != 'out' for _, port in connections.values()):
+            raise ValueError('Invalid scalar procedural connection')
+        if params.get('valueType') not in (None, 'float'):
+            raise ValueError('Parameter Output requires scalar math')
+        args = {port: values[connections[port][0]] if port in connections else scalar(params.get(port, default))
+                for port, (_, default) in inputs.items()}
+        if kind == 'constant':
+            result = args['value']
+        elif kind == 'add':
+            result = args['in1'] + args['in2']
+        elif kind == 'multiply':
+            result = args['in1'] * args['in2']
+        elif kind == 'clamp':
+            result = min(max(args['in'], args['low']), args['high'])
+        else:
+            span = args['inhigh'] - args['inlow']
+            if not span:
+                raise ValueError('Parameter Output Remap requires distinct input bounds')
+            result = args['outlow'] + (args['in'] - args['inlow']) / span * (args['outhigh'] - args['outlow'])
+        values[node_id] = scalar(result)
+
+    def map_value(data, base, value):
+        mapping = data.get('mappingType') or 'replace'
+        if mapping == 'replace':
+            return value
+        base = scalar(base)
+        if mapping == 'multiply':
+            return scalar(base * value)
+        strength = scalar(data.get('strength', 1.0))
+        if mapping == 'add':
+            return scalar(base + value * strength)
+        if mapping == 'mix':
+            weight = min(1.0, max(0.0, strength))
+            return scalar(base * (1 - weight) + value * weight)
+        raise ValueError(f'Unsupported scene parameter mapping: {mapping}')
+
+    changed = {}
+    for data, (source, port) in active:
+        if port != 'out':
+            raise ValueError('Invalid Parameter Output source port')
+        node_id = data['targetNodeId']
+        original = scene_nodes[node_id]
+        node = changed.setdefault(node_id, dict(original))
+        parameter, value = data.get('parameter'), values[source]
+        if node['operation'] == 'light' and parameter == 'lightIntensityScale':
+            value = map_value(data, original.get(parameter) or 1.0, value)
+            if value < 0:
+                raise ValueError('Driven Light intensity scale must be zero or greater')
+            node[parameter] = value
+        elif node['operation'] == 'source' and isinstance(parameter, str) and parameter.startswith('global:'):
+            variable_id = parameter.removeprefix('global:')
+            if not variable_id:
+                raise ValueError('Missing linked project variable ID')
+            base = (original.get('sourceVariableOverrides') or {}).get(variable_id)
+            if data.get('mappingType') not in (None, 'replace') and base is None:
+                defaults = source_defaults(node_id) if source_defaults else {}
+                if variable_id not in defaults:
+                    continue
+                base = defaults[variable_id]
+            mapped = map_value(data, base, value)
+            node['sourceVariableOverrides'] = {**(node.get('sourceVariableOverrides') or {}), variable_id: mapped}
+        elif node['operation'] == 'scatter' and parameter in ('count', 'seed'):
+            base = (original.get('scatter') or {}).get(parameter, 100 if parameter == 'count' else 42)
+            value = round(map_value(data, base, value))
+            low, high = (1, 1_000_000) if parameter == 'count' else (0, 2**53 - 1)
+            if not low <= value <= high:
+                raise ValueError(f'Driven Scatter {parameter} must be between {low} and {high}')
+            node['scatter'] = {**(node.get('scatter') or {}), parameter: value}
+        elif node['operation'] == 'transform' and isinstance(parameter, str) and re.fullmatch(
+            r'(translation|rotation|scale)\.[012]', parameter
+        ):
+            field, axis = parameter.split('.')
+            transform = dict(node.get('transform') or {})
+            default = 1 if field == 'scale' else 0
+            axes = list(transform.get(field, [default] * 3))
+            base = (original.get('transform') or {}).get(field, [default] * 3)[int(axis)]
+            axes[int(axis)] = map_value(data, base, value)
+            transform[field] = axes
+            node['transform'] = transform
+        else:
+            raise ValueError(f'Unsupported procedural target {node_id}: {parameter}')
+
+    # Remove the scene-only subgraph from material signatures and renderer
+    # comparisons. Keep a shared scalar branch if a material output uses it.
+    used = upstream_procedural_nodes(material_outputs(pg, scene_nodes, needed, incoming), incoming)
+    result = {**graph, 'nodes': [changed.get(n['id'], n) for n in graph['nodes']]}
+    if used:
+        result['proceduralGraph'] = {
+            'nodes': [{'id': n['id'], 'data': {k: v for k, v in n['data'].items() if k != 'label'}}
+                      for n in pg['nodes'] if n['id'] in used],
+            'edges': [e for e in pg['edges'] if e['source'] in used and e['target'] in used],
+        }
+    else:
+        result.pop('proceduralGraph', None)
+    return result
+
+
 def _normalize_ramp_stops(params):
     raw = (params or {}).get('stops')
     if not isinstance(raw, list) or not raw:
@@ -502,6 +804,9 @@ def _node_topo_entry(n):
         'kind': kind,
         'valueType': params.get('valueType'),
     }
+    if kind == 'image2d':
+        entry['textureDependencyId'] = params.get('textureDependencyId')
+        entry['colorSpace'] = params.get('colorSpace', 'srgb_texture')
     if kind == 'colorramp':
         entry['stopCount'] = len(_normalize_ramp_stops(params))
         entry['interpolation'] = params.get('interpolation') or 'linear'
@@ -579,6 +884,15 @@ def subgraph_hash(subgraph):
     return hashlib.sha256(
         json.dumps(topo, sort_keys=True, separators=(',', ':')).encode()
     ).hexdigest()[:16]
+
+
+def subgraph_value_signature(subgraph):
+    if not subgraph:
+        return None
+    return [_subgraph_topology(subgraph), [output['id'] for output in subgraph['outputs']], [
+        (n['id'], n['data'].get('params'), n['data'].get('strength'))
+        for n in subgraph['nodes']
+    ]]
 
 
 def _resolve_node_types(ordered_nodes, nodes_by_id, incoming):
@@ -828,9 +1142,22 @@ def author_procedural_graph_usd(stage, mat_path, surface, subgraph, get_uv_coord
             built[nid] = (cur_api, cur_port, 'color3')
             continue
 
+        image_path = params.get('_texturePath') if kind == 'image2d' else None
+        if kind == 'image2d' and not image_path:
+            shader = UsdShade.Shader.Define(stage, mat_path.AppendChild(f'Proc_{_safe_ident(nid)}'))
+            shader.CreateIdAttr('ND_constant_color3')
+            shader.CreateInput('value', Sdf.ValueTypeNames.Color3f).Set(_sdf_value('color3', [0, 0, 0]))
+            shader.CreateOutput('out', Sdf.ValueTypeNames.Color3f)
+            built[nid] = (shader.ConnectableAPI(), 'out', 'color3')
+            continue
+
         sdr_id = f"ND_{spec['mtlx']}_{out_type}"
         shader = UsdShade.Shader.Define(stage, mat_path.AppendChild(f'Proc_{_safe_ident(nid)}'))
         shader.CreateIdAttr(sdr_id)
+        if image_path:
+            asset = shader.CreateInput('file', Sdf.ValueTypeNames.Asset)
+            asset.Set(Sdf.AssetPath(image_path))
+            asset.GetAttr().SetColorSpace(params.get('colorSpace', 'srgb_texture'))
 
         # Auto-wire coordinate input if unconnected
         auto_coord = spec.get('auto_coord')
@@ -1100,7 +1427,16 @@ def append_procedural_graph_xml(root, surface_el, subgraph, get_uv_doc, get_pos_
             built[nid] = (cur_name, 'color3')
             continue
 
+        image_path = params.get('_texturePath') if kind == 'image2d' else None
+        if kind == 'image2d' and not image_path:
+            el = ET.SubElement(root, 'constant', name=el_name, type='color3')
+            ET.SubElement(el, 'input', name='value', type='color3', value='0, 0, 0')
+            built[nid] = (el_name, 'color3')
+            continue
         el = ET.SubElement(root, spec['mtlx'], name=el_name, type=out_type)
+        if image_path:
+            color_space = 'lin_rec709' if params.get('colorSpace') == 'raw' else 'srgb_texture'
+            ET.SubElement(el, 'input', name='file', type='filename', value=image_path, colorspace=color_space)
 
         auto_coord = spec.get('auto_coord')
         coord_port = 'texcoord' if auto_coord == 'uv' else 'position'

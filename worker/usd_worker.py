@@ -12,6 +12,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sys
 import time
 import functools
@@ -50,7 +51,7 @@ def _configure_aurora_runtime():
     local_app = os.environ.get('LOCALAPPDATA')
     if local_app:
         candidates.append(os.path.join(local_app, 'Sublayer', 'runtimes', 'aurora'))
-    candidates.append('I:/AI/OrchFlow-renderers/aurora')
+    candidates.append('I:/AI/Sublayer/renderers/aurora')
     aurora_root = next((os.path.abspath(c) for c in candidates if c and os.path.isdir(c)), None)
     if not aurora_root:
         return
@@ -181,6 +182,7 @@ def scene_children(request):
     from pxr import Usd
     global _outline_cache, _viewport
     graph=request.get('graph');graph=json.loads(graph) if isinstance(graph,str) else graph
+    graph=usd_graph.resolve_scene_parameters(graph, request.get('frame', 0.0))
     def _outline_norm(g):
         if not isinstance(g, dict) or not isinstance(g.get('nodes'), list):
             return g
@@ -282,7 +284,78 @@ def _define_bbox_mesh(stage, path, box_min, box_max):
     return mesh
 
 
-def _sync_bounds_proxy(stage, session, frame, enable):
+def _viewport_evaluation_graph(graph, bounds, omit_lights=False):
+    """Fold presentation-only nodes at the end of the preview graph."""
+    if not graph:
+        return graph, False
+    nodes, edges = graph.get('nodes', []), graph.get('edges', [])
+    lookup = {node['id']: node for node in nodes}
+    incoming = {nid: [] for nid in lookup}
+    outgoing = {nid: set() for nid in lookup}
+    edge_ids = set()
+    for edge in edges:
+        if edge['id'] in edge_ids or edge['target'] not in lookup or edge['source'] not in lookup:
+            return graph, False
+        edge_ids.add(edge['id'])
+        incoming[edge['target']].append(edge['source'])
+        outgoing[edge['source']].add(edge['target'])
+    target = graph.get('targetNodeId')
+    if target not in lookup or len(lookup) != len(nodes):
+        return graph, False
+
+    removed = set()
+    omitted_lights = False
+    while outgoing[target] <= removed:
+        # Once a terminal node is removed, its input can still feed a different branch.
+        if len(incoming[target]) != 1:
+            break
+        op = lookup[target]['operation']
+        overrides = lookup[target].get('lightOverrides') or []
+        light_only = bounds and omit_lights and op == 'light' and isinstance(overrides, list) and all(
+            isinstance(item, dict) and item.get('mode') == 'create'
+            and isinstance(item.get('lightPath'), str)
+            and re.fullmatch(r'/Scene/Lights/(?:[A-Za-z_][A-Za-z_0-9]*/)*[A-Za-z_][A-Za-z_0-9]*', item['lightPath'])
+            for item in overrides
+        )
+        if op != 'camera' and not (bounds and op == 'materialx') and not light_only:
+            break
+        omitted_lights |= light_only
+        removed.add(target)
+        target = incoming[target][0]
+
+    nodes = [node for node in nodes if node['id'] not in removed]
+    shade_merge = bounds and lookup[target]['operation'] == 'materialx' and len(incoming[target]) > 1
+    if shade_merge:
+        # Output uses the same multi-input composition and stable branch names.
+        nodes = [
+            {**{k: v for k, v in node.items() if k not in ('materialX', 'materialXRules')}, 'operation': 'output'}
+            if node['id'] == target else node for node in nodes
+        ]
+    if not removed and not shade_merge:
+        return graph, False
+    result = {**graph, 'targetNodeId': target, 'nodes': nodes,
+              'edges': [edge for edge in edges if edge['target'] not in removed]}
+    if bounds:
+        if not any(node['operation'] == 'materialx' for node in nodes):
+            result.pop('proceduralGraph', None)
+        def strings(value):
+            if isinstance(value, dict):
+                for item in value.values():
+                    yield from strings(item)
+            elif isinstance(value, list):
+                for item in value:
+                    yield from strings(item)
+            elif isinstance(value, str):
+                yield value
+        referenced = set(strings(nodes)) | set(strings(result.get('proceduralGraph')))
+        deps = graph.get('dependencies', [])
+        if len({dep['id'] for dep in deps}) != len(deps):
+            return graph, False
+        result['dependencies'] = [dep for dep in deps if dep['id'] in referenced]
+    return result, omitted_lights
+
+
+def _sync_bounds_proxy(stage, session, frame, enable, refresh=False):
     from pxr import Sdf, Usd, UsdGeom
     proxy_path = Sdf.Path('/Render/BoundsProxy')
     scene_prim = stage.GetPrimAtPath('/Scene')
@@ -293,7 +366,7 @@ def _sync_bounds_proxy(stage, session, frame, enable):
                 stage.RemovePrim(proxy_path)
         return
 
-    if has_proxy:
+    if has_proxy and not refresh:
         return
 
     bbox_cache = UsdGeom.BBoxCache(
@@ -301,13 +374,18 @@ def _sync_bounds_proxy(stage, session, frame, enable):
         [UsdGeom.Tokens.default_, UsdGeom.Tokens.render, UsdGeom.Tokens.proxy],
         useExtentsHint=True,
     )
+    xforms = UsdGeom.XformCache(Usd.TimeCode(frame))
     with Usd.EditContext(stage, session):
+        if has_proxy:
+            stage.RemovePrim(proxy_path)
         UsdGeom.Scope.Define(stage, '/Render')
         UsdGeom.Scope.Define(stage, proxy_path)
         targets = list(scene_prim.GetChildren()) if (scene_prim and scene_prim.IsValid()) else list(stage.GetPseudoRoot().GetChildren())
         box_idx = 0
         for child in targets:
             if child.GetPath() == Sdf.Path('/Render'):
+                continue
+            if child.IsA(UsdGeom.Imageable) and UsdGeom.Imageable(child).ComputeVisibility(Usd.TimeCode(frame)) == UsdGeom.Tokens.invisible:
                 continue
             if child.IsA(UsdGeom.PointInstancer):
                 src_inst = UsdGeom.PointInstancer(child)
@@ -317,6 +395,7 @@ def _sync_bounds_proxy(stage, session, frame, enable):
                 dst_inst_path = proxy_path.AppendChild(f'Inst_{box_idx}')
                 box_idx += 1
                 dst_inst = UsdGeom.PointInstancer.Define(stage, dst_inst_path)
+                dst_inst.MakeMatrixXform().Set(xforms.GetLocalToWorldTransform(child))
                 proto_scope = dst_inst_path.AppendChild('Prototypes')
                 UsdGeom.Scope.Define(stage, proto_scope)
                 dst_protos = []
@@ -331,7 +410,7 @@ def _sync_bounds_proxy(stage, session, frame, enable):
                     _define_bbox_mesh(stage, bp_path, b_min, b_max)
                     dst_protos.append(bp_path)
                 dst_inst.CreatePrototypesRel().SetTargets(dst_protos)
-                for attr_name in ('protoIndices', 'positions', 'orientations', 'scales'):
+                for attr_name in ('protoIndices', 'positions', 'orientations', 'scales', 'ids', 'invisibleIds'):
                     val = child.GetAttribute(attr_name).Get(Usd.TimeCode(frame))
                     if val is not None:
                         dst_inst.GetPrim().GetAttribute(attr_name).Set(val)
@@ -382,7 +461,7 @@ class Viewport:
         from OpenGL import GL
         from pxr import UsdImagingGL, Glf
         self.QtCore, self.QtGui, self.QtOpenGL, self.GL = QtCore, QtGui, QtOpenGL, GL
-        self.app = QtGui.QGuiApplication.instance() or QtGui.QGuiApplication(['OrchFlow USD Worker'])
+        self.app = QtGui.QGuiApplication.instance() or QtGui.QGuiApplication(['Sublayer USD Worker'])
         fmt = QtGui.QSurfaceFormat()
         fmt.setVersion(4, 5)
         fmt.setProfile(QtGui.QSurfaceFormat.OpenGLContextProfile.CompatibilityProfile)
@@ -459,7 +538,7 @@ class Viewport:
         out_dir.mkdir(parents=True, exist_ok=True)
 
         if mode == 'single':
-            fnum = float(request.get('frame') or 1.0)
+            fnum = float(request.get('frame', 1.0))
             target_path = str(out_dir / f'{name}.{fmt}')
             is_update = os.path.exists(target_path)
             tasks = [(fnum, target_path, is_update)]
@@ -490,7 +569,7 @@ class Viewport:
             frame_req['pick'] = None
             samples = max(1, int(settings.get('samples') or request.get('samples') or 64))
             frame_req['samples'] = samples
-            self.render(frame_req)
+            self.render(frame_req, preview=False)
 
             if fmt in ('png', 'jpg'):
                 image = self.fbo.toImage()
@@ -552,8 +631,8 @@ class Viewport:
             'passes': exr_passes if fmt == 'exr' else ['color'],
         }
 
-    def render(self, request):
-        from pxr import Usd, UsdGeom, UsdImagingGL, Gf, Glf, CameraUtil, UsdLux, Sdf
+    def render(self, request, *, preview=True, omit_bounds_lights=True):
+        from pxr import Usd, UsdGeom, UsdImagingGL, Gf, Glf, CameraUtil, UsdLux, Sdf, Plug, Tf, UsdVol
         started = time.perf_counter()
         width = int(finite_number(request.get('width', 960), 'width', 64, 2048))
         height = int(finite_number(request.get('height', 640), 'height', 64, 2048))
@@ -572,7 +651,10 @@ class Viewport:
         draw_mode = request.get('drawMode', 'shaded')
         if draw_mode not in ('shaded', 'solid', 'wireframe', 'points', 'bounds'):
             draw_mode = 'shaded'
-        if draw_mode == 'solid':
+        bounds_mode = draw_mode == 'bounds'
+        preview = preview and request.get('preparedPreview') is not False
+        preview_bounds = bounds_mode and preview
+        if draw_mode == 'solid' or bounds_mode:
             materials = 'solid'
         interactive = request.get('interactive', False)
         if not isinstance(interactive, bool):
@@ -590,11 +672,29 @@ class Viewport:
             else:
                 graph=self.render_graphs.get(graph_key)
                 if graph is None:raise ValueError('Unknown render graph handle; register graph again')
-            path='graph:'+graph_key
         elif graph:
             if isinstance(graph, str):
                 graph = json.loads(graph)
-            path = 'graph:' + hashlib.sha256(json.dumps(graph, sort_keys=True).encode()).hexdigest()
+        graph = usd_graph.resolve_scene_parameters(graph, request.get('frame', 0.0))
+        evaluation_graph = graph
+        omitted_lights = False
+        if graph:
+            def evaluation_path(spec):
+                return 'graph:' + usd_graph.graph_digest(spec) + usd_graph.animation_environment_revision(spec) + (':bounds' if preview_bounds else '')
+            if preview:
+                evaluation_graph, omitted_lights = _viewport_evaluation_graph(graph, preview_bounds, omit_lights=omit_bounds_lights)
+            path = evaluation_path(evaluation_graph)
+            if omitted_lights:
+                # Check the geometry stage before omitting light creation. A source may
+                # already use that namespace for geometry, including a light target path.
+                cached = self.stage_cache.get(path)
+                base = self.stage if self.path == path else cached[0] if cached else None
+                light_scope = '/Scene/Lights'
+                visibility_paths = [request.get('isolatedPrim'), *(request.get('hiddenPrims') or [])]
+                if ((base is not None and base.GetPrimAtPath(light_scope))
+                        or any(isinstance(p, str) and (p == light_scope or p.startswith(light_scope + '/')) for p in visibility_paths)):
+                    evaluation_graph, omitted_lights = _viewport_evaluation_graph(graph, preview_bounds)
+                    path = evaluation_path(evaluation_graph)
         if not isinstance(path, str) or not path.strip():
             raise ValueError('A USD root layer path is required')
         renderer = request.get('renderer')
@@ -612,6 +712,7 @@ class Viewport:
                 self.renderer = None
                 raise RuntimeError(f'Hydra delegate {renderer} cannot run in this GPU context')
             self.renderer = renderer
+            self.render_stage_id = None
             self.renderer_capabilities = {
                 'aovs': [str(aov) for aov in self.engine.GetRendererAovs()],
                 'pause': self.engine.IsPauseRendererSupported(),
@@ -635,7 +736,7 @@ class Viewport:
         transform_only_node = None
         pose_only = None
         groom_only = None
-        if stage_changed and not groom_committed and not needs_hair_session and graph and self.stage is not None and self.current_graph is not None and not request.get('reload') and self.renderer == renderer:
+        if stage_changed and not bounds_mode and not getattr(self, 'bounds_mode', False) and not groom_committed and not needs_hair_session and graph and self.stage is not None and self.current_graph is not None and not request.get('reload') and self.renderer == renderer:
             transform_only_node = _transform_only_node(self.current_graph, graph, self.live_transforms)
             if transform_only_node is None:
                 from usd_graph import pose_only_node as _pose_only_node, groom_xform_only_changes as _groom_xform_only
@@ -654,11 +755,10 @@ class Viewport:
                     'totalMs': round((time.perf_counter() - started) * 1000, 2),
                 }
         elif transform_only_node is not None:
-            matrix = _build_transform_matrix(transform_only_node.get('transform'))
+            from usd_graph import apply_live_transform_node as _apply_live_transform_node
             # The stage is mutable and can no longer serve its previous cache key.
             self.stage_cache.pop(self.path, None)
-            for attr in self.live_transforms[transform_only_node['id']]:
-                attr.Set(matrix)
+            _apply_live_transform_node(transform_only_node, self.live_transforms[transform_only_node['id']])
             if self.auto_preview is not None and self.auto_preview[0] != self.stage:
                 self.auto_preview = None
             self.path = path
@@ -681,15 +781,18 @@ class Viewport:
             self.current_graph = copy.deepcopy(graph)
             self.outline_key = json.dumps(graph, sort_keys=True)
         elif stage_changed:
-            # New engine prevents stale prims from a previously selected stage.
-            if self.path is not None:
-                self.engine = None
-                self.engine = UsdImagingGL.Engine(engine_params)
-                if not self.engine.SetRendererPlugin(renderer):
-                    raise RuntimeError('Unable to reinitialize selected delegate')
-            cached = None if request.get('reload') or editable_hair_id is not None else self.stage_cache.get(path)
+            cached = self.stage_cache.get(path) if preview and not request.get('reload') and editable_hair_id is None else None
+            dependencies_changed = False
             if cached is not None:
-                stage, self.graph_stages, self.graph_stats, self.outline_key, self.has_scene_lights, self.live_transforms, self.live_poses, self.live_grooms = cached
+                revisions = cached[-1]
+                current_revisions = usd_graph.preview_dependency_revisions(extra_paths=(item[0] for item in revisions))
+                dependencies_changed = revisions != current_revisions
+                if dependencies_changed:
+                    usd_graph.reload_changed_preview_layers(revisions, current_revisions)
+                    self.stage_cache.pop(path)
+                    cached = None
+            if cached is not None:
+                stage, self.graph_stages, self.graph_stats, self.outline_key, self.has_scene_lights, self.live_transforms, self.live_poses, self.live_grooms, _ = cached
             else:
                 self.live_transforms = {}
                 self.live_poses = {}
@@ -701,9 +804,9 @@ class Viewport:
                     _ug._INTERACTIVE_MANUAL_SIM = True
                     try:
                         stage, self.graph_stages, self.graph_stats = compile_graph(
-                            graph, request.get('reload', False), live_transforms=self.live_transforms,
+                            evaluation_graph, request.get('reload', False) or dependencies_changed, live_transforms=self.live_transforms,
                             live_poses=self.live_poses, live_grooms=self.live_grooms,
-                            interactive_hair=editable_hair_id is not None,
+                            interactive_hair=editable_hair_id is not None, bounds_preview=preview_bounds,
                         )
                     finally:
                         _ug._INTERACTIVE_MANUAL_SIM = _prev_manual
@@ -719,13 +822,16 @@ class Viewport:
                     self.outline_key = None
                 if stage is None:
                     raise RuntimeError('Unable to open USD stage')
-                if request.get('reload') and not graph:
+                if omitted_lights and stage.GetPrimAtPath('/Scene/Lights'):
+                    return self.render(request, preview=preview, omit_bounds_lights=False)
+                if (request.get('reload') or dependencies_changed) and not graph:
                     stage.Reload()
                 self.has_scene_lights = None
-                if editable_hair_id is None:
+                if preview and editable_hair_id is None:
                     if len(self.stage_cache) >= 4:
                         self.stage_cache.pop(next(iter(self.stage_cache)))
-                    self.stage_cache[path] = (stage, self.graph_stages, self.graph_stats, self.outline_key, None, self.live_transforms, self.live_poses, self.live_grooms)
+                    revisions = usd_graph.preview_dependency_revisions(evaluation_graph, stage, [path] if not graph else ())
+                    self.stage_cache[path] = (stage, self.graph_stages, self.graph_stats, self.outline_key, None, self.live_transforms, self.live_poses, self.live_grooms, revisions)
             self.stage, self.path = stage, path
             self.prepared_hair_node_id = editable_hair_id
             self.current_graph = copy.deepcopy(graph) if graph else None
@@ -735,6 +841,10 @@ class Viewport:
             self.auto_preview = None
             self.bounds = None
             self._normalized_lights_key = None
+        if graph != self.current_graph:
+            self.current_graph = copy.deepcopy(graph)
+        self.outline_key = json.dumps(graph, sort_keys=True) if graph else None
+        self.bounds_mode = bounds_mode
         stage = self.stage
         frame = finite_number(request.get('frame', stage.GetStartTimeCode()), 'frame', -1e12, 1e12)
         live_pose = request.get('livePose')
@@ -881,7 +991,7 @@ class Viewport:
                             )
         if materials == 'solid':
             missing_assets = []
-            self.shader_issues = []
+            shader_issues = []
             self.auto_preview = None
         else:
             if self.texture_diagnostics is None or self.texture_frame != frame:
@@ -890,21 +1000,42 @@ class Viewport:
                 self.shader_issues = invalid_shader_inputs(stage,frame)
                 self.auto_preview = None
             missing_assets = self.texture_diagnostics
+            shader_issues = self.shader_issues
         fallback_materials=[]
-        if materials=='scene' and self.shader_issues:
-            raise ValueError('Cannot render source materials: '+self.shader_issues[0]['reason']+' at '+self.shader_issues[0]['path']+'. Use Auto or Solid preview, or explicitly repair the original shader UV binding.')
-        if materials=='auto' and (missing_assets or self.shader_issues):
-            if self.auto_preview is None:self.auto_preview=selective_material_preview(stage,missing_assets,frame,self.shader_issues)
+        if materials=='scene' and shader_issues:
+            raise ValueError('Cannot render source materials: '+shader_issues[0]['reason']+' at '+shader_issues[0]['path']+'. Use Auto or Solid preview, or explicitly repair the original shader UV binding.')
+        if materials=='auto' and (missing_assets or shader_issues):
+            if self.auto_preview is None:self.auto_preview=selective_material_preview(stage,missing_assets,frame,shader_issues)
             stage,preview_alive,fallback_materials=self.auto_preview
         scene_materials = materials != 'solid'
         material_mode='mixed' if fallback_materials else 'scene' if scene_materials else 'solid'
-        if self.render_stage_id != stage.GetRootLayer().identifier:
+        stage_identity = (stage.GetRootLayer().identifier, stage.GetSessionLayer().identifier)
+        stage_replaced = self.render_stage_id != stage_identity or request.get('reload')
+        if stage_replaced:
+            self.excluded_vdb_volumes = []
+            if renderer == 'HdStormRendererPlugin':
+                plugin = Plug.Registry().GetPluginWithName('hioOpenVDB')
+                try:
+                    vdb_available = bool(plugin and plugin.Load())
+                except Tf.ErrorException:
+                    vdb_available = False
+                if not vdb_available:
+                    self.excluded_vdb_volumes = [
+                        prim.GetPath() for prim in stage.Traverse(Usd.TraverseInstanceProxies())
+                        if prim.IsA(UsdVol.Volume) and any(
+                            stage.GetPrimAtPath(field).IsA(UsdVol.OpenVDBAsset)
+                            for field in UsdVol.Volume(prim).GetFieldPaths().values())
+                    ]
+        if stage_replaced and (self.render_stage_id is not None or self.excluded_vdb_volumes):
+            engine_params.excludedPaths = self.excluded_vdb_volumes
             self.engine=None;self.engine=UsdImagingGL.Engine(engine_params)
             if not self.engine.SetRendererPlugin(renderer):raise RuntimeError('Unable to initialize selected delegate for material preview')
-            self.render_stage_id=stage.GetRootLayer().identifier
+        self.render_stage_id = stage_identity
+        if self.excluded_vdb_volumes and not preview:
+            raise ValueError('Storm output cannot render OpenVDB volumes because its VDB plugin is unavailable. Use RTX Path Tracing for VDB output.')
         isolated_prim = request.get('isolatedPrim')
         hidden_prims = sorted(set(request.get('hiddenPrims') or []))
-        if (isolated_prim != getattr(self, 'active_isolated_prim', None)
+        if (stage_changed or isolated_prim != getattr(self, 'active_isolated_prim', None)
                 or hidden_prims != getattr(self, 'active_hidden_prims', [])
                 or self.path != path or request.get('reload')):
             apply_viewport_visibility(stage, isolated_prim, hidden_prims)
@@ -1360,7 +1491,14 @@ class Viewport:
             'points': UsdImagingGL.DrawMode.DRAW_POINTS,
             'bounds': UsdImagingGL.DrawMode.DRAW_WIREFRAME,
         }
-        _sync_bounds_proxy(stage, session, frame, draw_mode == 'bounds')
+        proxy_key = (stage_identity, frame, isolated_prim, tuple(hidden_prims)) if bounds_mode else None
+        mutable_geometry = bounds_mode and graph and any(
+            n.get('operation') in ('hair', 'pose', 'character', 'cache_edit')
+            for n in graph.get('nodes', [])
+        )
+        refresh_proxy = stage_changed or mutable_geometry or proxy_key != getattr(self, '_bounds_proxy_key', None)
+        _sync_bounds_proxy(stage, session, frame, bounds_mode, refresh=refresh_proxy)
+        self._bounds_proxy_key = proxy_key
         params = UsdImagingGL.RenderParams()
         params.frame = Usd.TimeCode(frame + getattr(self, '_pose_time_bump', 0.0))
         params.clearColor = Gf.Vec4f(0.055, 0.08, 0.09, 1)
@@ -1498,13 +1636,14 @@ class Viewport:
                 'cacheEditMasks': committed_cache_masks,
                 'cacheSimMs': cache_sim_ms,
                 'updateKind': 'groom-commit' if groom_committed else None,
-                'invalidShaderInputs':self.shader_issues,
+                'invalidShaderInputs':shader_issues,
                 'missingAssets': missing_assets,
-                'warnings': ([f'{len(missing_assets)} shader asset(s) could not be resolved. '
+                'warnings': (['Storm skipped OpenVDB volumes because its VDB plugin is unavailable. Connect the VDB Source to Fog and use RTX Path Tracing.']
+                             if self.excluded_vdb_volumes and draw_mode != 'bounds' and preview else []) + ([f'{len(missing_assets)} shader asset(s) could not be resolved. '
                               + ((f'Solid fallback applied to {len(fallback_materials)} material(s); other materials remain enabled and source USD is unchanged.' if fallback_materials else 'No connected materials affected; scene shading is retained and source USD is unchanged.') if materials == 'auto' else
                                  'Scene materials may render incorrectly or transparently.' if scene_materials else
                                  'Solid preview does not use scene materials.')]
-                             if missing_assets else []) + ([f'{len(self.shader_issues)} invalid shader primvar input(s). '+ ('Affected materials use solid fallback; no UV set was guessed or source USD changed.' if materials=='auto' else 'Solid preview ignores these materials.')] if self.shader_issues else []) + fog.warnings(graph, renderer),
+                             if missing_assets else []) + ([f'{len(shader_issues)} invalid shader primvar input(s). '+ ('Affected materials use solid fallback; no UV set was guessed or source USD changed.' if materials=='auto' else 'Solid preview ignores these materials.')] if shader_issues else []) + fog.warnings(graph, renderer),
                 'rendererCapabilities': self.renderer_capabilities or {
                     'aovs': [str(aov) for aov in engine.GetRendererAovs()],
                     'pause': engine.IsPauseRendererSupported(),
@@ -1518,18 +1657,15 @@ class Viewport:
                     'radius': float(self.camera_anchor[1]),
                     'translation': list(self.camera_anchor_translation or [0.0, 0.0, 0.0]),
                     'transformTarget': self.camera_anchor_target,
-                    'gizmoOffset': (
-                        [
-                            float(g_entry['head_world_pos'][0] - self.camera_anchor[0][0]),
-                            float(g_entry['head_world_pos'][1] - self.camera_anchor[0][1]),
-                            float(g_entry['head_world_pos'][2] - self.camera_anchor[0][2]),
-                        ]
-                        if isinstance(self.camera_anchor_target, str)
-                        and self.camera_anchor_target.startswith('groom:')
-                        and len(self.camera_anchor_target.split(':', 2)) == 3
-                        and (g_entry := getattr(self, 'live_grooms', {}).get(tuple(self.camera_anchor_target.split(':', 2)[1:])))
-                        and g_entry.get('head_world_pos')
-                        else None
+                    'gizmoOffset': __import__('viewport_bounds').transform_gizmo_offset(
+                        stage,
+                        graph,
+                        self.camera_anchor_target,
+                        getattr(self, 'live_transforms', None),
+                        getattr(self, 'live_grooms', None),
+                        self.camera_anchor[0],
+                        view_conversion=view_conversion,
+                        frame=frame,
                     ),
                 },
                 'renderMs': round(render_ms, 2), 'captureMs': round(capture_ms, 2),
@@ -1701,6 +1837,15 @@ def dispatch(request):
         return inspect_stage_lights(request)
     if operation == 'inspect_stage_curves':
         return inspect_stage_curves(request)
+    if operation == 'inspect_animation':
+        graph = request.get("graph")
+        graph = json.loads(graph) if isinstance(graph, str) else graph
+        stage, alive, _ = compile_graph(graph)
+        value = stage.GetRootLayer().customLayerData.get("sublayerAnimationDiagnostics", {})
+        return {"matches": value.get("matches", {}), "messages": list(value.get("messages", [])),
+                "skippedCount": value.get("skippedCount", 0),
+                "regions": {key: {field: list(vector) for field, vector in region.items()}
+                            for key, region in value.get("regions", {}).items()}}
     if operation == 'inspect_stage_skeletons':
         return inspect_stage_skeletons(request)
     if operation == 'export_character_body':
@@ -1827,7 +1972,7 @@ def _log_worker_error(request, exc):
     try:
         import datetime, traceback
         base = os.environ.get('LOCALAPPDATA') or os.path.expanduser('~')
-        log_dir = os.path.join(base, 'OrchFlow')
+        log_dir = os.path.join(base, 'Sublayer')
         os.makedirs(log_dir, exist_ok=True)
         log_path = os.path.join(log_dir, 'worker-errors.log')
         if os.path.isfile(log_path) and os.path.getsize(log_path) > 2 * 1024 * 1024:

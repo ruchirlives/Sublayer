@@ -1,4 +1,4 @@
-param([string]$UsdRoot = 'I:\AI\OpenUSD-runtime\25.08')
+param([string]$UsdRoot = 'I:\AI\Sublayer\OpenUSD-runtime\25.08')
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $downloadUrl = 'https://developer.nvidia.com/downloads/usd/usd_binaries/25.08/usd.py312.windows-x86_64.usdview.release-v25.08.71e038c1.zip'

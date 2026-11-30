@@ -1,7 +1,9 @@
+import { CanvasPickButton, ReferenceChoice, appendPrimReference } from "./CanvasReferencePicker";
 import { OperationProgress } from "./OperationProgress";
 import { NumberInput } from "./NumberInput";
 import { ProceduralEditor } from "./ProceduralEditor";
-import { useEffect, useRef, useState, type PointerEvent } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useFloatingWindow } from "./useFloatingWindow";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import {
   defaultMaterialX,
@@ -11,6 +13,7 @@ import {
   type MaterialXSettings,
   type ProceduralConfig,
   type ProceduralGraph,
+  type SourceVariables,
   type ProceduralGraphNode,
   type StoredProject,
 } from "./fileRegistry";
@@ -74,13 +77,19 @@ function hexToRgb(hex: string): [number, number, number] {
 export function MaterialXPanel({
   project,
   nodeId,
+  frame,
   pendingPrimDrop,
+  sourceVariables,
+  proceduralTabRequest,
   onProjectChange,
   onClose,
 }: {
   project: StoredProject;
   nodeId: string;
+  frame: number;
   pendingPrimDrop?: { primPath: string; seq: number } | null;
+  proceduralTabRequest: number;
+  sourceVariables?: SourceVariables;
   onProjectChange: (project: StoredProject) => void;
   onClose: () => void;
 }) {
@@ -99,6 +108,13 @@ export function MaterialXPanel({
   );
   const [selectedId, setSelectedId] = useState<string>(() => rows[0]?.id || "");
   const [panelView, setPanelView] = useState<"material" | "procedural">("material");
+  const lastProceduralTabRequest = useRef(proceduralTabRequest);
+  useEffect(() => {
+    if (lastProceduralTabRequest.current !== proceduralTabRequest) {
+      lastProceduralTabRequest.current = proceduralTabRequest;
+      setPanelView("procedural");
+    }
+  }, [proceduralTabRequest]);
   const [procGraph, setProcGraph] = useState<ProceduralGraph>(() =>
     structuredClone(project.proceduralGraph ?? { nodes: [], edges: [] }),
   );
@@ -108,7 +124,7 @@ export function MaterialXPanel({
   const [tableView, setTableView] = useState<"levels" | "pbr" | "coat" | "trans" | "sss" | "textures">("levels");
   const [focusOutputNodeId, setFocusOutputNodeId] = useState<string | null>(null);
   const [highlightedCell, setHighlightedCell] = useState<{ ruleId: string; parameter: string } | null>(null);
-  const [position, setPosition] = useState(() => ({
+  const floatingWindow = useFloatingWindow(() => ({
     x: Math.max(16, Math.min(60, Math.floor((window.innerWidth - 1000) / 2))),
     y: Math.max(20, Math.min(50, Math.floor((window.innerHeight - 660) / 2))),
   }));
@@ -154,12 +170,37 @@ export function MaterialXPanel({
   } | null>(null);
   const lastHandledDropSeq = useRef(pendingPrimDrop?.seq ?? 0);
 
+  function exactPrimRegex(path: string) {
+    const escaped = [...path].map(char => "\\^$.*+?()[]{}|".includes(char) ? "\\" + char : char).join("");
+    return "^" + escaped + "$";
+  }
+
+  function applyPickedQuery(add: boolean) {
+    if (!dropPrompt) return;
+    const row = draft.current.find(item => item.id === dropPrompt.rowId);
+    if (row) {
+      const path = row.searchType === "regex" ? exactPrimRegex(dropPrompt.primPath) : dropPrompt.primPath;
+      const current = row.query.trim();
+      let query = path;
+      if (add && current) {
+        if (row.searchType === "regex") {
+          const flags = current.match(/^\(\?[aiLmsux]+\)/)?.[0] ?? "";
+          query = flags + "(?:" + current.slice(flags.length) + ")|(?:" + path + ")";
+        } else {
+          query = appendPrimReference(current, path);
+        }
+      }
+      patch(row.id, { query });
+    }
+    setDropPrompt(null);
+  }
+
   function handlePrimDrop(rowId: string, droppedPath: string) {
     const row = draft.current.find((r) => r.id === rowId);
     if (!row) return;
     const current = (row.query || "").trim();
     if (!current || current === "*") {
-      patch(rowId, { query: droppedPath });
+      patch(rowId, { query: row.searchType === "regex" ? exactPrimRegex(droppedPath) : droppedPath });
     } else {
       setDropPrompt({
         rowId,
@@ -215,6 +256,7 @@ export function MaterialXPanel({
       const result = await invoke<{ rows: Matches[]; note: string }>("materialx_rule_matches", {
         project: snapshot,
         nodeId,
+        frame,
       });
       if (graphPreview(candidate(latest.current), nodeId) !== signature) {
         if (!apply) throw new Error("Inputs changed. Preview or apply again.");
@@ -268,7 +310,7 @@ export function MaterialXPanel({
         ),
         proceduralGraph: pg.nodes.length > 0 || pg.edges.length > 0 ? pg : undefined,
       };
-      await invoke("export_materialx", { project: exportProject, nodeId, destination });
+      await invoke("export_materialx", { project: exportProject, nodeId, destination, frame });
       setMessage("Exported material document; textures remain linked.");
     } catch (e) {
       setMessage(String(e));
@@ -277,35 +319,11 @@ export function MaterialXPanel({
     }
   }
 
-  const windowRef = useRef<HTMLElement>(null);
-
-  function startDrag(e: PointerEvent<HTMLElement>) {
-    if ((e.target as HTMLElement).closest("button, input, select, textarea")) return;
-    drag.current = { x: e.clientX, y: e.clientY, left: position.x, top: position.y };
-    e.currentTarget.setPointerCapture(e.pointerId);
-    e.preventDefault();
-  }
-
-  function moveDrag(e: PointerEvent<HTMLElement>) {
-    if (drag.current) {
-      const winW = windowRef.current ? windowRef.current.offsetWidth : 800;
-      const winH = windowRef.current ? windowRef.current.offsetHeight : 500;
-      const maxX = Math.max(0, window.innerWidth - winW - 10);
-      const maxY = Math.max(0, window.innerHeight - winH - 10);
-      setPosition({
-        x: Math.max(8, Math.min(maxX, drag.current.left + e.clientX - drag.current.x)),
-        y: Math.max(8, Math.min(maxY, drag.current.top + e.clientY - drag.current.y)),
-      });
-    }
-  }
-
   function move(index: number, offset: number) {
     const next = [...draft.current];
     [next[index], next[index + offset]] = [next[index + offset], next[index]];
     change(next);
   }
-
-  const drag = useRef<{ x: number; y: number; left: number; top: number } | null>(null);
 
   const activeRow = rows.find((r) => r.id === selectedId) || rows[0];
   void _defaultProceduralColor;
@@ -413,18 +431,13 @@ export function MaterialXPanel({
 
   return (
     <section
-      ref={windowRef}
+      ref={floatingWindow.windowRef}
       className="materialx-window"
-      style={{ left: position.x, top: position.y }}
+      style={floatingWindow.style}
       role="dialog"
       aria-label={`${node.data.label} shading rules`}
     >
-      <header
-        onPointerDown={startDrag}
-        onPointerMove={moveDrag}
-        onPointerUp={() => (drag.current = null)}
-        onPointerCancel={() => (drag.current = null)}
-      >
+      <header {...floatingWindow.headerDrag}>
         <strong>
           {node.data.label} - MaterialX Authoring & Rules{dirty ? " (unapplied edits)" : ""}
         </strong>
@@ -450,10 +463,12 @@ export function MaterialXPanel({
       {panelView === "procedural" ? (
         <ProceduralEditor
           project={candidate(latest.current)}
+          sourceVariables={sourceVariables}
           activeMaterialXNodeId={nodeId}
           activeRuleId={activeRow?.id}
           graph={procGraph}
-          onGraphChange={(next) => {
+          onGraphChange={(next, dependencies) => {
+            if (dependencies) onProjectChange({ ...latest.current, dependencies });
             setProcGraph(next);
             setDirty(true);
           }}
@@ -600,12 +615,13 @@ export function MaterialXPanel({
                       }
                     }}
                   >
+                    <div className="canvas-reference-field">
                     <input
                       aria-label={`Prim search row ${index + 1}`}
                       disabled={busy}
                       value={row.query}
                       placeholder="e.g. * or /Mesh, /Body"
-                      title="Drag and drop prim from Scene Overview or enter comma-separated terms"
+                      title={row.query || "Drag a prim from Scene Overview or type a query"}
                       onChange={(e) => patch(row.id, { query: e.target.value })}
                       onDragOver={(e) => {
                         e.preventDefault();
@@ -620,6 +636,8 @@ export function MaterialXPanel({
                         }
                       }}
                     />
+                    {!busy && <CanvasPickButton onPick={path => handlePrimDrop(row.id, path)} />}
+                    </div>
                   </td>
                   <td>
                     <input
@@ -1005,60 +1023,8 @@ export function MaterialXPanel({
         </details>
       )}
 
-      {dropPrompt && (
-        <div
-          className="override-backdrop"
-          style={{ zIndex: 9999 }}
-          onClick={() => setDropPrompt(null)}
-        >
-          <div
-            className="override-modal"
-            style={{ maxWidth: 440, padding: "16px 20px" }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <h3>Update Prim Query</h3>
-            <p style={{ margin: "10px 0", fontSize: "0.9em", color: "#ccc" }}>
-              Add <code>{dropPrompt.primPath}</code> to existing query or replace it?
-            </p>
-            <p style={{ margin: "6px 0 16px", fontSize: "0.85em", color: "#888", fontFamily: "monospace" }}>
-              Current: {dropPrompt.currentQuery}
-            </p>
-            <div style={{ display: "flex", gap: "10px", justifyContent: "flex-end" }}>
-              <button
-                type="button"
-                className="secondary"
-                onClick={() => setDropPrompt(null)}
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                className="secondary"
-                onClick={() => {
-                  patch(dropPrompt.rowId, { query: dropPrompt.primPath });
-                  setDropPrompt(null);
-                }}
-              >
-                Replace
-              </button>
-              <button
-                type="button"
-                className="primary"
-                onClick={() => {
-                  const terms = dropPrompt.currentQuery.split(",").map((s) => s.trim()).filter(Boolean);
-                  if (!terms.includes(dropPrompt.primPath)) {
-                    terms.push(dropPrompt.primPath);
-                  }
-                  patch(dropPrompt.rowId, { query: terms.join(", ") });
-                  setDropPrompt(null);
-                }}
-              >
-                Add (comma-separated)
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      {dropPrompt && <ReferenceChoice path={dropPrompt.primPath} current={dropPrompt.currentQuery}
+        onCancel={() => setDropPrompt(null)} onReplace={() => applyPickedQuery(false)} onAdd={() => applyPickedQuery(true)} />}
 
       {busy && <OperationProgress label="Evaluating or exporting MaterialX rules..." />}
       <p role="status">{message}</p>

@@ -149,13 +149,13 @@ def apply_volumes(stage, node):
         prim.CreateAttribute('sublayer:fog:boundarySize', Sdf.ValueTypeNames.Float3).Set(Gf.Vec3f(*c['volumeSize']))
 
 
-def warnings(graph, renderer):
+def warnings(graph, renderer, render_mode=None):
     configs = [settings(n.get('fog')) for n in active_nodes(graph)]
     if not any(c['enabled'] for c in configs):
         return []
     if renderer != 'OmniverseRTX':
         return ['Fog atmosphere and MDL VDB shading require NVIDIA RTX; this renderer does not preview Fog effects.']
-    if any(c['enabled'] and c['volumesEnabled'] for c in configs):
+    if render_mode != 'pathTracing' and any(c['enabled'] and c['volumesEnabled'] for c in configs):
         return ['Fog VDB shading requires RTX Path Tracing and a static density grid.']
     return []
 
@@ -219,6 +219,16 @@ def sync_preview_visibility(stage, frame=0):
             volume = stage.GetPrimAtPath(source.Get())
             visibility = UsdGeom.Imageable(volume).ComputeVisibility(Usd.TimeCode(frame)) if volume else UsdGeom.Tokens.invisible
             UsdGeom.Imageable(prim).CreateVisibilityAttr().Set(visibility)
+
+
+def exclude_replaced_volumes_from_rtx_snapshot(stage, snapshot):
+    """Populate only the Fog boundary for volumes RTX would also draw directly."""
+    for prim in stage.GetPseudoRoot().GetChildren():
+        source = prim.GetAttribute('sublayer:fog:sourceVolume')
+        if source and source.Get():
+            volume = snapshot.GetPrimAtPath(source.Get())
+            if volume is not None:
+                volume.active = False
 
 
 def source_pick(stage, path):

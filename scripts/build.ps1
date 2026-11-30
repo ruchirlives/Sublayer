@@ -1,6 +1,6 @@
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
-$buildRoot = 'I:/AI/OrchFlow-build'
+$buildRoot = 'I:/AI/Sublayer/build'
 Push-Location $projectRoot
 try {
     & npm.cmd run build
@@ -17,12 +17,12 @@ try {
     if (Test-Path -LiteralPath $staleWorker) {
         Remove-Item -LiteralPath $staleWorker -Recurse -Force -ErrorAction SilentlyContinue
     }
-    $mcpRunning = Get-Process -Name 'orchflow-mcp*' -ErrorAction SilentlyContinue
+    $mcpRunning = Get-Process -Name 'sublayer-mcp*' -ErrorAction SilentlyContinue
     if ($mcpRunning) {
-        Write-Warning 'orchflow-mcp is running (held by IDE/MCP client); skipping MCP binary rebuild. Refresh/disconnect the MCP server if you need to rebuild orchflow-mcp.exe.'
+        Write-Warning 'sublayer-mcp is running (held by IDE/MCP client); skipping MCP binary rebuild. Refresh/disconnect the MCP server if you need to rebuild sublayer-mcp.exe.'
     } else {
-        & cargo rustc --manifest-path src-tauri/Cargo.toml --target-dir $buildRoot --bin orchflow-mcp -- -o "$buildRoot/debug/orchflow-mcp-updated.exe"
+        & cargo rustc --manifest-path src-tauri/Cargo.toml --target-dir $buildRoot --bin sublayer-mcp -- -o "$buildRoot/debug/sublayer-mcp-updated.exe"
         if ($LASTEXITCODE -ne 0) { throw 'MCP build failed; stop the existing MCP process if its executable is locked' }
-        Copy-Item "$buildRoot/debug/orchflow-mcp-updated.exe" "$buildRoot/debug/orchflow-mcp.exe" -Force
+        Copy-Item "$buildRoot/debug/sublayer-mcp-updated.exe" "$buildRoot/debug/sublayer-mcp.exe" -Force
     }
 } finally { Pop-Location }

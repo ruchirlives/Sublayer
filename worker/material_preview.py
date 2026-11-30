@@ -12,7 +12,7 @@ def iter_scene_and_prototype_prims(stage):
             yield prim
 
 
-def missing_shader_assets(stage, frame, mdl_search_paths=()):
+def missing_shader_assets(stage, frame, mdl_search_paths=(), *, referenced_files=None):
     """Audit composed shader input assets without changing layers or guessing paths."""
     from pathlib import PurePosixPath
     from pxr import Ar, Sdf, Usd, UsdShade
@@ -29,6 +29,10 @@ def missing_shader_assets(stage, frame, mdl_search_paths=()):
                 value = attr.Get(Usd.TimeCode(frame))
                 assets = [value] if isinstance(value, Sdf.AssetPath) else value or []
                 for asset in assets:
+                    if referenced_files is not None and asset.path:
+                        path = asset.resolvedPath or asset.path
+                        if os.path.isabs(path):
+                            referenced_files.add(path)
                     if not asset.path or asset.resolvedPath or (os.path.isabs(asset.path) and os.path.isfile(asset.path)):
                         continue
                     if mdl_search_paths and attr.GetName() == 'info:mdl:sourceAsset':
@@ -41,7 +45,10 @@ def missing_shader_assets(stage, frame, mdl_search_paths=()):
                         # Resolve tile patterns relative to the layer that authored the value.
                         stack = attr.GetPropertyStack(Usd.TimeCode(frame))
                         layer = next((spec.layer for spec in stack if spec.HasInfo('default') or spec.HasInfo('timeSamples')), stage.GetRootLayer())
-                        if UsdShade.UdimUtils.ResolveUdimTilePaths(asset.path, layer):
+                        tiles = UsdShade.UdimUtils.ResolveUdimTilePaths(asset.path, layer)
+                        if tiles:
+                            if referenced_files is not None:
+                                referenced_files.update(path for path, _ in tiles if os.path.isabs(path))
                             continue
                     missing.setdefault(asset.path, []).append(str(attr.GetPath()))
     return [{'path': path, 'usedBy': properties} for path, properties in sorted(missing.items())]
@@ -142,14 +149,71 @@ def preserve_mdl_preview(stage, missing, invalid):
                 layer.EraseTimeSample(spec.path, time)
 
 
-def selective_material_preview(stage,missing,frame,invalid=None):
+def _author_fallback_material(stage, path, outputs):
+    from pxr import Gf, Sdf, Sdr, UsdShade
+
+    material = UsdShade.Material.Define(stage, path)
+
+    def shader_at(name):
+        candidate = path.AppendChild(name)
+        while stage.GetPrimAtPath(candidate):
+            candidate = path.AppendChild(candidate.name + "_")
+        return UsdShade.Shader.Define(stage, candidate)
+
+    shader = shader_at("Solid")
+    shader.CreateIdAttr('UsdPreviewSurface')
+    shader.CreateInput('diffuseColor', Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(.55))
+    shader.CreateInput('roughness', Sdf.ValueTypeNames.Float).Set(.7)
+    shader.CreateInput('opacity', Sdf.ValueTypeNames.Float).Set(1)
+    shader.CreateOutput('surface', Sdf.ValueTypeNames.Token)
+    material.CreateSurfaceOutput().ConnectToSource(shader.ConnectableAPI(), 'surface')
+    for name in outputs:
+        if name.endswith(':surface'):
+            context = name[len('outputs:'):-len(':surface')] if name != 'outputs:surface' else ''
+            target, port = shader, 'surface'
+            if context == 'mtlx' and Sdr.Registry().GetShaderNodeByIdentifier('ND_standard_surface_surfaceshader'):
+                target, port = shader_at("SolidMaterialX"), "out"
+                target.CreateIdAttr('ND_standard_surface_surfaceshader')
+                target.CreateInput('base_color', Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(.55))
+                target.CreateInput('specular_roughness', Sdf.ValueTypeNames.Float).Set(.7)
+                target.CreateOutput(port, Sdf.ValueTypeNames.Token)
+            material.CreateSurfaceOutput(context).ConnectToSource(target.ConnectableAPI(), port)
+        else:
+            material.GetPrim().CreateAttribute(name, Sdf.ValueTypeNames.Token).SetConnections([])
+
+
+def selective_material_preview(stage,missing,frame,invalid=None,*,sparse=False):
     """Private material-network replacements; preserve geometry, bindings and instances."""
-    from pxr import Usd,UsdShade,Sdf,UsdUtils,Gf,Sdr
+    from pxr import Usd,UsdShade,Sdf,UsdUtils
     broken={prop for item in missing for prop in item['usedBy']}|{item['path'] for item in invalid or []}
     affected=[]
     for prim in iter_scene_and_prototype_prims(stage):
         if prim.IsA(UsdShade.Material) and any(shader_depends_on(stage, output.GetAttr(),broken,set()) for output in UsdShade.Material(prim).GetOutputs()):affected.append(prim)
     if not affected:return stage,[],[]
+    if sparse and not any(prim.IsInPrototype() for prim in affected) and not any(
+        path.startswith('/__Prototype_') for path in broken
+    ):
+        # RTX flattens this stage later. Express the changes in a private session
+        # so missing assets and output bindings never copy the animated source layers.
+        overlay = Sdf.Layer.CreateAnonymous('auto-material-preview-overrides.usda')
+        overlay.subLayerPaths = [stage.GetSessionLayer().identifier]
+        preview = Usd.Stage.OpenMasked(
+            stage.GetRootLayer(), overlay, stage.GetPathResolverContext(), stage.GetPopulationMask(), Usd.Stage.LoadNone,
+        )
+        if not preview:
+            raise ValueError('Unable to compose selective material preview')
+        preview.SetLoadRules(stage.GetLoadRules())
+        preview.SetInterpolationType(stage.GetInterpolationType())
+        preview.SetEditTarget(overlay)
+        for prim in affected:
+            outputs = [output.GetFullName() for output in UsdShade.Material(prim).GetOutputs()]
+            _author_fallback_material(preview, prim.GetPath(), outputs)
+        for item in missing:
+            for path in item['usedBy']:
+                attr = preview.GetAttributeAtPath(path)
+                if attr:
+                    attr.Block()
+        return preview, [stage, overlay, preview], [str(prim.GetPath()) for prim in affected]
     # One replacement template per render context set, not one geometry copy
     # per binding/face/instance. Copy only affected source layers and ancestors,
     # memoizing each layer to retain shared reference/prototype identity.
@@ -189,18 +253,8 @@ def selective_material_preview(stage,missing,frame,invalid=None):
             return clones[child.identifier].identifier if child and child.identifier in clones else anchored
         UsdUtils.ModifyAssetPaths(clone,anchor)
         for path,outputs in edits.get(key,{}).items():
-            template=Usd.Stage.CreateInMemory();mat=UsdShade.Material.Define(template,'/Fallback')
-            shader=UsdShade.Shader.Define(template,'/Fallback/Solid');shader.CreateIdAttr('UsdPreviewSurface');shader.CreateInput('diffuseColor',Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(.55));shader.CreateInput('roughness',Sdf.ValueTypeNames.Float).Set(.7);shader.CreateInput('opacity',Sdf.ValueTypeNames.Float).Set(1)
-            shader.CreateOutput('surface',Sdf.ValueTypeNames.Token)
-            mat.CreateSurfaceOutput().ConnectToSource(shader.ConnectableAPI(),'surface')
-            for name in outputs:
-                if name.endswith(':surface'):
-                    context=name[len('outputs:'):-len(':surface')] if name!='outputs:surface' else ''
-                    target=shader;port='surface'
-                    if context=='mtlx' and Sdr.Registry().GetShaderNodeByIdentifier('ND_standard_surface_surfaceshader'):
-                        target=UsdShade.Shader.Define(template,'/Fallback/SolidMaterialX');target.CreateIdAttr('ND_standard_surface_surfaceshader');target.CreateInput('base_color',Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(.55));target.CreateInput('specular_roughness',Sdf.ValueTypeNames.Float).Set(.7);target.CreateOutput('out',Sdf.ValueTypeNames.Token);port='out'
-                    mat.CreateSurfaceOutput(context).ConnectToSource(target.ConnectableAPI(),port)
-                else:mat.GetPrim().CreateAttribute(name,Sdf.ValueTypeNames.Token).SetConnections([])
+            template=Usd.Stage.CreateInMemory()
+            _author_fallback_material(template, Sdf.Path('/Fallback'), outputs)
             Sdf.CopySpec(template.GetRootLayer(),'/Fallback',clone,Sdf.Path(path))
             keepalive.append(template)
     session=stage.GetSessionLayer();session=clones.get(session.identifier,session)

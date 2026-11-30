@@ -21,7 +21,7 @@ def _sdk():
                 break
     else:
         candidates = [Path(os.environ.get('LOCALAPPDATA', '')) / 'Sublayer' / 'runtimes' / 'dna' / version / 'lib',
-                      Path('I:/AI/OpenRigLogic-runtime') / version / 'lib']
+                      Path('I:/AI/Sublayer/OpenRigLogic-runtime') / version / 'lib']
         root = next((str(p) for p in candidates if (p / 'dna.py').is_file()), None)
     if root:
         if not os.path.isdir(root):

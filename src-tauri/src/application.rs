@@ -427,6 +427,9 @@ pub fn evaluation_graph(
         if let Some(id) = &n.data.metahuman_body_dependency_id { used.insert(id); }
         let mut value=serde_json::json!({"id":n.id,"operation":operation,"inputDependencyId":n.data.input_dependency_id,"publishedDependencyId":published,"nativeProjectDependencyId":if n.id == node_id && application_input { None } else { n.data.native_project_dependency_id.as_ref() },"instanced":n.data.instanced.unwrap_or(false),"axis":n.data.axis,"frontAxis":n.data.front_axis,"scale":n.data.scale,"transform":n.data.transform,"assetOverrides":n.data.asset_overrides,"publication":if n.id == node_id && application_input {None} else {n.data.publication.as_ref().map(|p|serde_json::json!({"sourceRevisions":p.source_revisions}))}});
         if n.data.operation == "source" {
+            if !n.data.source_variable_overrides.is_empty() {
+                value["sourceVariableOverrides"] = serde_json::to_value(&n.data.source_variable_overrides).unwrap();
+            }
             value["loadPayloads"] = serde_json::json!(n.data.load_payloads);
             value["useAsPayload"] = serde_json::json!(n.data.use_as_payload);
             if let Some(lod) = n.data.megascans_lod {
@@ -449,6 +452,14 @@ pub fn evaluation_graph(
         if n.data.operation=="blender"{if let Some(scene)=&n.data.blender_scene{value["blenderScene"]=serde_json::to_value(scene).unwrap();}if let Some(sel)=&n.data.blender_selections{value["blenderSelections"]=serde_json::to_value(sel).unwrap();}if let Some(mode)=&n.data.blender_material_mode{value["blenderMaterialMode"]=serde_json::to_value(mode).unwrap();}if let Some(cp)=n.data.blender_convert_procedurals{value["blenderConvertProcedurals"]=serde_json::to_value(cp).unwrap();}if let Some(es)=n.data.blender_export_skeletons{value["blenderExportSkeletons"]=serde_json::to_value(es).unwrap();}if let Some(secs)=n.data.last_extraction_seconds{value["lastExtractionSeconds"]=serde_json::to_value(secs).unwrap();}}
 if n.data.operation=="camera"{if let Some(cam)=&n.data.camera{value["camera"]=serde_json::to_value(cam).unwrap();}if let Some(views)=&n.data.camera_views{value["cameraViews"]=serde_json::to_value(views).unwrap();}}
         if !(n.id==node_id && application_input) {if let Some(live)=&n.data.live_adjustment {value["liveAdjustment"]=serde_json::to_value(live).unwrap();value["publishedDependencyId"]=serde_json::Value::Null;value["publication"]=serde_json::Value::Null;}}
+        if n.data.operation == "scatter" {
+            value["scatter"] = serde_json::to_value(&n.data.scatter).unwrap();
+        }
+        if n.data.operation == "transform" {
+            if let Some(targets) = &n.data.transform_targets {
+                value["transformTargets"] = serde_json::to_value(targets).unwrap();
+            }
+        }
         if n.data.operation=="instancer" {value["instancer"]=serde_json::to_value(&n.data.instancer).unwrap();}
         if n.data.operation=="delete" {value["deletePaths"]=serde_json::to_value(&n.data.delete_paths).unwrap();}
         if n.data.operation=="group"{if let Some(gn)=&n.data.group_name {value["groupName"]=serde_json::to_value(gn).unwrap();}}
@@ -462,6 +473,7 @@ if n.data.operation=="camera"{if let Some(cam)=&n.data.camera{value["camera"]=se
         if n.data.operation=="fur"{if let Some(fur)=&n.data.fur {value["fur"]=serde_json::to_value(fur).unwrap();}}
         if n.data.operation=="cache_edit"{if let Some(ce)=&n.data.cache_edit {value["cacheEdit"]=serde_json::to_value(ce).unwrap();}}
         if n.data.operation=="pose" { value["pose"]=serde_json::to_value(&n.data.pose).unwrap(); }
+        if n.data.operation=="animation" { value["animation"]=serde_json::to_value(&n.data.animation).unwrap(); }
         if n.data.operation=="character"{if let Some(ch)=&n.data.character {value["character"]=serde_json::to_value(ch).unwrap();}}
         if !(n.id == node_id && application_input) {
             if let Some(publication)=&n.data.publication {if !publication.revision.is_empty(){value["publication"]["revision"]=publication.revision.clone().into();}}
@@ -483,15 +495,38 @@ if n.data.operation=="camera"{if let Some(cam)=&n.data.camera{value["camera"]=se
             serde_json::json!({"id":id,"source":e.source,"target":e.target})
         })
         .collect();
+    let procedural_textures: HashSet<_> = project
+        .procedural_graph
+        .iter()
+        .flat_map(|graph| &graph.nodes)
+        .filter(|node| node.data.kind == "image2d")
+        .filter_map(|node| {
+            node.data
+                .params
+                .as_ref()?
+                .get("textureDependencyId")?
+                .as_str()
+        })
+        .collect();
     let dependencies: Vec<_> = project
         .dependencies
         .iter()
-        .filter(|d| used.contains(&d.id))
+        .filter(|d| used.contains(&d.id) || procedural_textures.contains(d.id.as_str()))
         .map(|d| serde_json::json!({"id":d.id,"path":d.path}))
         .collect();
-    Ok(
-        serde_json::json!({"namespaceVersion":2,"targetNodeId":node_id,"nodes":nodes,"edges":edges,"dependencies":dependencies}),
-    )
+    let mut graph = serde_json::json!({"namespaceVersion":2,"targetNodeId":node_id,"nodes":nodes,"edges":edges,"dependencies":dependencies});
+    if let Some(procedural) = &project.procedural_graph {
+        graph["proceduralGraph"] = serde_json::to_value(procedural).unwrap();
+        if !project.global_variables.is_empty() {
+            graph["globalValues"] = project
+                .global_variables
+                .iter()
+                .map(|variable| (variable.id.clone(), serde_json::json!(variable.value)))
+                .collect::<serde_json::Map<_, _>>()
+                .into();
+        }
+    }
+    Ok(graph)
 }
 
 /// Build the input graph from validated project data, never from a client-supplied output graph.
@@ -1175,6 +1210,7 @@ pub fn export_materialx(
     project: &Project,
     node_id: &str,
     destination: &str,
+    frame: f64,
     service: &crate::usd::UsdService,
 ) -> Result<serde_json::Value, String> {
     project.validate()?;
@@ -1201,9 +1237,11 @@ pub fn export_materialx(
         .map(|r| r.id.as_str());
     let doc = service.request(serde_json::json!({
         "operation": "materialx_document",
+        "frame": frame,
         "materialX": node.data.material_x,
         "dependencies": project.dependencies,
         "proceduralGraph": project.procedural_graph,
+        "globalValues": project.global_variables.iter().map(|v| (&v.id, v.value)).collect::<std::collections::BTreeMap<_, _>>(),
         "materialXNodeId": node_id,
         "ruleId": rule_id,
     }))?;
