@@ -4,7 +4,7 @@
 
 Sublayer is an **open-source Windows desktop app** for connecting USD assets, scene layouts, materials and creative tools. Keep your original files in place, preview scenes with Hydra renderers, and use explicit workflows to move between Blender, Substance 3D Painter and USD.
 
-[**Download for Windows**](https://github.com/ruchirlives/Sublayer/releases) · [**15-minute quickstart**](docs/QUICKSTART.md) · [**Report a problem**](https://github.com/ruchirlives/Sublayer/issues/new/choose) · [**Contribute**](CONTRIBUTING.md)
+[**Download for Windows**](https://github.com/ruchirlives/Sublayer/releases) · [**15-minute quickstart**](docs/QUICKSTART.md) · [**Node & feature guide**](features.md) · [**Report a problem**](https://github.com/ruchirlives/Sublayer/issues/new/choose) · [**Contribute**](CONTRIBUTING.md)
 
 > **Before installing:** Check the latest release for an attached Windows installer. First-run setup downloads the OpenUSD/Storm runtime separately; NVIDIA Omniverse RTX is optional. Sublayer is evolving, and some advanced workflows are experimental or headless-tested rather than fully desktop-verified. [Read setup and limitations](#installation).
 
@@ -38,6 +38,8 @@ Built with Tauri 2, React/TypeScript (React Flow), Rust and upstream OpenUSD. Li
 ![Sublayer screenshot 3](Screenshot%202026-11-28%20141847.jpg)
 
 ## Features
+
+> See the [**Complete Node Catalogue & Feature Guide**](features.md) for a full table of all 27 nodes, what they can do, and common use cases.
 
 - **Non-Destructive USD Node Graph**: Compose scenes with `Source`, `Transform`, `Group`, `Restructure` (non-destructively move/reorganize prims into target `Scope` or `Xform` subfolders via anonymous references and wildcard queries), `Delete`, `Scatter`, `Asset Override`, and `Output` nodes. Projects save to a single `.sublayer` / `.orchflow` JSON file that links external USD, texture, and DCC files in place without copying or mutating originals.
 - **Instancer node**: Place multiple instances of a source USD asset with per‑instance transforms, selection, duplicate, delete, and undo/redo. Supports viewport drag‑and‑drop and numeric entry.
