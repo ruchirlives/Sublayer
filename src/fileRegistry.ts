@@ -56,6 +56,8 @@ export type ProceduralNodeKind =
   | "mix"
   | "multiply"
   | "add"
+  | "combine3"
+  | "split3"
   | "remap"
   | "clamp"
   | "contrast"
@@ -641,6 +643,8 @@ export type PoseJoint = { name:string; translation:[number,number,number]; rotat
 export type PoseEntry = { id: string; name: string; dependencyId?: string | null; animationPath: string; mode: "pose" | "clip"; poseTime: number; joints?: PoseJoint[]; blendShapes?:string[]; blendShapeWeights?:number[] };
 export type PoseSettings = { mappings: {id: string; enabled?: boolean; skeletonPath: string; entryId: string | null}[]; entries: PoseEntry[] };
 export type CharacterSettings = {
+  clothingBodyPath?: string;
+  skinnedClothing?: { id: string; primPath: string; transferWeights: boolean }[];
   baseSkeletonPath: string;
   animationOverrides: CharacterAnimationOverride[];
   jointAttachments: CharacterJointAttachment[];
@@ -650,6 +654,8 @@ export type CharacterSettings = {
 };
 
 export const defaultCharacterSettings: CharacterSettings = {
+  clothingBodyPath: "",
+  skinnedClothing: [],
   baseSkeletonPath: "",
   animationOverrides: [],
   jointAttachments: [],
@@ -911,7 +917,22 @@ export type AnimationSettings = {
   objects: AnimationObject[];
 };
 
+export type MagiSettings = { prompt: string; duration: number; ratio: string; generateAudio: boolean };
+export type ComfyInputTarget = { nodeId: string; input: string };
+
 export type Data = {
+  magiSettings?: MagiSettings;
+  magiFirstFramePath?: string;
+  magiLastFramePath?: string;
+  magiVideoPath?: string;
+  comfyApiUrl?: string;
+  comfyWorkflowPath?: string;
+  comfyFirstFramePath?: string;
+  comfyLastFramePath?: string;
+  comfyFirstFrameTarget?: ComfyInputTarget | null;
+  comfyLastFrameTarget?: ComfyInputTarget | null;
+  comfyPrompt?: string;
+  comfyPromptTarget?: ComfyInputTarget | null;
   animation?: AnimationSettings;
   blenderSelections?: string[];
   blenderScene?: string | null;
@@ -953,6 +974,7 @@ export type Data = {
   scatter?: ScatterSettings | null;
   instancer?: InstancerSettings | null;
   groupName?: string;
+  restructureRules?: RestructureRule[];
   loadPayloads?: boolean;
   useAsPayload?: boolean;
   handoff?: Handoff | null;
@@ -979,8 +1001,14 @@ export type Data = {
 export type StageNode = Node<Data, "stage">;
 export type StoredData = Omit<
   Data,
-  "path" | "metahumanBodyPath" | "nativeProject" | "mdBridgePath" | "publishedPath" | "appExecutable"
+  "path" | "metahumanBodyPath" | "nativeProject" | "mdBridgePath" | "publishedPath" | "appExecutable" | "comfyWorkflowPath" | "comfyFirstFramePath" | "comfyLastFramePath" | "magiFirstFramePath" | "magiLastFramePath" | "magiVideoPath"
 > & {
+  comfyWorkflowDependencyId?: string | null;
+  comfyFirstFrameDependencyId?: string | null;
+  comfyLastFrameDependencyId?: string | null;
+  magiFirstFrameDependencyId?: string | null;
+  magiLastFrameDependencyId?: string | null;
+  magiVideoDependencyId?: string | null;
   appExecutableDependencyId?: string | null;
   inputDependencyId: string | null;
   metahumanBodyDependencyId?: string | null;
@@ -1001,6 +1029,8 @@ export type ViewportCamera = {
   dofEnabled?: boolean;
   focusDistance?: number;
   fStop?: number;
+  anchorCenter?: [number, number, number];
+  anchorRadius?: number;
 };
 
 export type CameraView = {
@@ -1018,6 +1048,15 @@ export type ViewportSettings = {
   camera?: ViewportCamera | null;
   activeCameraViewId?: string | null;
 };
+export type RestructureRule = {
+  id: string;
+  enabled: boolean;
+  sourceQuery: string;
+  targetParent: string;
+  containerType: "Scope" | "Xform";
+  newName?: string | null;
+};
+
 export type StoredProject = {
   version: 2;
   nodes: (Omit<StageNode, "data"> & { data: StoredData })[];
@@ -1093,7 +1132,7 @@ export function storeProject(
     return result.ids[0] || null;
   }
   const stored = nodes.map((node) => {
-    const { path, metahumanBodyPath, nativeProject, mdBridgePath, publishedPath, appExecutable, ...data } = node.data;
+    const { path, metahumanBodyPath, nativeProject, mdBridgePath, publishedPath, appExecutable, comfyWorkflowPath, comfyFirstFramePath, comfyLastFramePath, magiFirstFramePath, magiLastFramePath, magiVideoPath, ...data } = node.data;
     return {
       ...node,
       data: {
@@ -1107,6 +1146,12 @@ export function storeProject(
         nativeProjectDependencyId: register(nativeProject, "nativeProject"),
         mdBridgeDependencyId: register(mdBridgePath || "", "asset"),
         publishedDependencyId: register(publishedPath, "usd"),
+        ...(comfyWorkflowPath ? { comfyWorkflowDependencyId: register(comfyWorkflowPath, "asset") } : {}),
+        ...(comfyFirstFramePath ? { comfyFirstFrameDependencyId: register(comfyFirstFramePath, "asset") } : {}),
+        ...(comfyLastFramePath ? { comfyLastFrameDependencyId: register(comfyLastFramePath, "asset") } : {}),
+        ...(magiFirstFramePath ? { magiFirstFrameDependencyId: register(magiFirstFramePath, "asset") } : {}),
+        ...(magiLastFramePath ? { magiLastFrameDependencyId: register(magiLastFramePath, "asset") } : {}),
+        ...(magiVideoPath ? { magiVideoDependencyId: register(magiVideoPath, "asset") } : {}),
       },
     };
   });
@@ -1127,6 +1172,12 @@ export function expandProject(project: StoredProject): {
         nativeProjectDependencyId,
         mdBridgeDependencyId,
         publishedDependencyId,
+        comfyWorkflowDependencyId,
+        comfyFirstFrameDependencyId,
+        comfyLastFrameDependencyId,
+        magiFirstFrameDependencyId,
+        magiLastFrameDependencyId,
+        magiVideoDependencyId,
         ...data
       } = node.data;
       return {
@@ -1139,6 +1190,12 @@ export function expandProject(project: StoredProject): {
           nativeProject: path(nativeProjectDependencyId),
           mdBridgePath: path(mdBridgeDependencyId),
           publishedPath: path(publishedDependencyId),
+          ...(comfyWorkflowDependencyId ? { comfyWorkflowPath: path(comfyWorkflowDependencyId) } : {}),
+          ...(comfyFirstFrameDependencyId ? { comfyFirstFramePath: path(comfyFirstFrameDependencyId) } : {}),
+          ...(comfyLastFrameDependencyId ? { comfyLastFramePath: path(comfyLastFrameDependencyId) } : {}),
+          ...(magiFirstFrameDependencyId ? { magiFirstFramePath: path(magiFirstFrameDependencyId) } : {}),
+          ...(magiLastFrameDependencyId ? { magiLastFramePath: path(magiLastFrameDependencyId) } : {}),
+          ...(magiVideoDependencyId ? { magiVideoPath: path(magiVideoDependencyId) } : {}),
         },
       };
     }),
@@ -1165,6 +1222,12 @@ export function referencedBy(project: StoredProject, dependencyId: string) {
           n.data.nativeProjectDependencyId,
           n.data.appExecutableDependencyId,
           n.data.publishedDependencyId,
+          n.data.comfyWorkflowDependencyId,
+          n.data.comfyFirstFrameDependencyId,
+          n.data.comfyLastFrameDependencyId,
+          n.data.magiFirstFrameDependencyId,
+          n.data.magiLastFrameDependencyId,
+          n.data.magiVideoDependencyId,
           ...(n.data.assetDependencyIds || []),
           ...(n.data.assetOverrides || []).map(o => o.replacementDependencyId),
           n.data.handoff?.dependencyId, ...(n.data.handoff?.layerDependencyIds || []),
@@ -1287,6 +1350,17 @@ export function relinkDependency(
         materialX: relinkMaterialTextures(n.data.materialX, id, target),
         inputDependencyId:
           n.data.inputDependencyId === id ? target : n.data.inputDependencyId,
+        ...(n.data.comfyWorkflowDependencyId === id ? {
+          comfyWorkflowDependencyId: target,
+          ...(fileKey(dependency.path) !== fileKey(replacement)
+            ? { comfyFirstFrameTarget: null, comfyLastFrameTarget: null, comfyPromptTarget: null }
+            : {}),
+        } : {}),
+        ...(n.data.comfyFirstFrameDependencyId === id ? { comfyFirstFrameDependencyId: target } : {}),
+        ...(n.data.comfyLastFrameDependencyId === id ? { comfyLastFrameDependencyId: target } : {}),
+        ...(n.data.magiFirstFrameDependencyId === id ? { magiFirstFrameDependencyId: target } : {}),
+        ...(n.data.magiLastFrameDependencyId === id ? { magiLastFrameDependencyId: target } : {}),
+        ...(n.data.magiVideoDependencyId === id ? { magiVideoDependencyId: target } : {}),
         ...(n.data.metahumanBodyDependencyId !== undefined
           ? {
               metahumanBodyDependencyId:
@@ -1390,6 +1464,12 @@ export function editNodeData(
     ["nativeProject", "nativeProjectDependencyId", "nativeProject"],
     ["mdBridgePath", "mdBridgeDependencyId", "asset"],
     ["publishedPath", "publishedDependencyId", "usd"],
+    ["comfyWorkflowPath", "comfyWorkflowDependencyId", "asset"],
+    ["comfyFirstFramePath", "comfyFirstFrameDependencyId", "asset"],
+    ["comfyLastFramePath", "comfyLastFrameDependencyId", "asset"],
+    ["magiFirstFramePath", "magiFirstFrameDependencyId", "asset"],
+    ["magiLastFramePath", "magiLastFrameDependencyId", "asset"],
+    ["magiVideoPath", "magiVideoDependencyId", "asset"],
   ] as const) {
     if (!(view in patch)) continue;
     const path = patch[view] || "";
@@ -1416,6 +1496,12 @@ export function editNodeData(
               n.data.mdBridgeDependencyId,
           n.data.appExecutableDependencyId,
               n.data.publishedDependencyId,
+              n.data.comfyWorkflowDependencyId,
+              n.data.comfyFirstFrameDependencyId,
+              n.data.comfyLastFrameDependencyId,
+              n.data.magiFirstFrameDependencyId,
+              n.data.magiLastFrameDependencyId,
+              n.data.magiVideoDependencyId,
               ...(n.data.assetDependencyIds || []),
               n.data.handoff?.dependencyId, ...(n.data.handoff?.layerDependencyIds || []),
           n.data.liveAdjustment?.editedDependencyId,n.data.liveAdjustment?.baselineDependencyId,n.data.liveAdjustment?.handoffDependencyId,
@@ -1455,6 +1541,12 @@ export function editNodeData(
     nativeProject: _native,
     mdBridgePath: _mdBridge,
     publishedPath: _published,
+    comfyWorkflowPath: _comfyWorkflow,
+    comfyFirstFramePath: _comfyFirstFrame,
+    comfyLastFramePath: _comfyLastFrame,
+    magiFirstFramePath: _magiFirstFrame,
+    magiLastFramePath: _magiLastFrame,
+    magiVideoPath: _magiVideo,
     ...settings
   } = patch;
   return {
@@ -1583,6 +1675,7 @@ export function graphPreview(
       ...(n.data.operation==="scatter" ? {scatter: n.data.scatter || defaultScatter}:{}),
       ...(n.data.operation==="instancer" ? {instancer: n.data.instancer || defaultInstancer}:{}),
       ...(n.data.operation==="group" && n.data.groupName ? {groupName: n.data.groupName}:{}),
+      ...(n.data.operation==="restructure" && n.data.restructureRules ? {restructureRules: n.data.restructureRules}:{}),
       ...(n.data.operation==="material_bind" ? {materialBindings:n.data.materialBindings || []}:{}),
       ...(n.data.operation==="light" ? {lightOverrides:n.data.lightOverrides || [], ...(typeof n.data.lightIntensityScale === "number" && n.data.lightIntensityScale > 0 ? {lightIntensityScale: n.data.lightIntensityScale} : {})}:{}),
       ...(n.data.operation==="hdri" && n.data.hdri ? {hdri: n.data.hdri}:{}),

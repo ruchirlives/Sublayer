@@ -409,7 +409,7 @@ export function LightInspector({
     }
     const id = crypto.randomUUID();
     const path = nextUniqueLightPath(list, discoveredLights, fromView ? "/Scene/Lights/ViewLight" : "/Scene/Lights/Light");
-    const defaultSize = roundUnitValue(1.0 * unitScale);
+    const defaultSize = roundUnitValue((1.0 * unitScale) / activeGlobalScale);
     const created: LightOverride = {
       id,
       mode: "create",
@@ -967,11 +967,12 @@ export function LightInspector({
                             onChange={(e) => {
                               const nextType = e.target.value;
                               const patch: Partial<LightOverride> = { lightType: nextType };
+                              const activeGlobalScale = typeof globalScale === "number" && Number.isFinite(globalScale) && globalScale > 0 ? globalScale : 1;
                               if (nextType === "RectLight") {
-                                if (item.width === undefined) patch.width = roundUnitValue(1.0 * unitScale);
-                                if (item.height === undefined) patch.height = roundUnitValue(1.0 * unitScale);
+                                if (item.width === undefined) patch.width = roundUnitValue((1.0 * unitScale) / activeGlobalScale);
+                                if (item.height === undefined) patch.height = roundUnitValue((1.0 * unitScale) / activeGlobalScale);
                               } else if (nextType === "SphereLight" || nextType === "DiskLight" || nextType === "CylinderLight") {
-                                if (item.radius === undefined) patch.radius = roundUnitValue(0.5 * unitScale);
+                                if (item.radius === undefined) patch.radius = roundUnitValue((0.5 * unitScale) / activeGlobalScale);
                               } else if (nextType === "DistantLight") {
                                 if (item.angle === undefined) patch.angle = 0.53;
                               }

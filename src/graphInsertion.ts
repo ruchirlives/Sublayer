@@ -1,8 +1,44 @@
 import type { StoredProject } from "./fileRegistry.ts";
-export const toolbarOperations = ["source","metahuman","blender","transform","group","delete","scatter","instancer","assetOverride","materialx","material_bind","light","hdri","fog","postfx","hair","fur","cache_edit","character","pose","animation","camera","output","application"];
+export const toolbarOperations = ["source","metahuman","blender","transform","group","restructure","delete","scatter","instancer","assetOverride","materialx","material_bind","light","hdri","fog","postfx","hair","fur","cache_edit","character","pose","animation","camera","output","application","comfyui","magi2"];
+
+export function isMediaNode(operation: string) {
+  return operation === "comfyui" || operation === "magi2";
+}
 export type DropTarget = {kind:"edge"|"node";id:string} | null;
+
+export function groupOutputs(
+  project: StoredProject,
+  group: StoredProject["nodes"][number],
+  sourceId: string,
+  otherId: string,
+  makeId = () => crypto.randomUUID(),
+): StoredProject {
+  const source = project.nodes.find(node => node.id === sourceId);
+  const other = project.nodes.find(node => node.id === otherId);
+  if (!source || !other || source === other ||
+      isMediaNode(source.data.operation) || isMediaNode(other.data.operation)) return project;
+
+  const right = (node: StoredProject["nodes"][number]) =>
+    node.position.x + (node.measured?.width || node.width || 266);
+  const position = {
+    x: Math.max(right(source), right(other)) + 80,
+    y: (source.position.y + other.position.y) / 2,
+  };
+  const added = insertToolbarNode(project, { ...group, position }, null);
+  return {
+    ...added,
+    edges: [...added.edges, ...[sourceId, otherId].map(source => ({
+      id: makeId(), source, target: group.id,
+    }))],
+  };
+}
+
 export function insertToolbarNode(project:StoredProject, node:StoredProject["nodes"][number], target:DropTarget, makeId=()=>crypto.randomUUID()):StoredProject {
   if(!toolbarOperations.includes(node.data.operation) || project.nodes.some(n=>n.id===node.id))throw new Error("Invalid or duplicate inserted node");
+  if (isMediaNode(node.data.operation) || (target?.kind === "node" &&
+    project.nodes.some(n => n.id === target.id && isMediaNode(n.data.operation)))) {
+    return { ...project, nodes: [...project.nodes.map(n => ({ ...n, selected: false })), { ...node, selected: true }] };
+  }
   let position={...node.position};
   let edges=[...project.edges];
   const shifted=new Set<string>();
@@ -118,6 +154,7 @@ export function insertExistingNodeOnEdge(
   edgeId: string,
   makeId = () => crypto.randomUUID(),
 ): StoredProject {
+  if (project.nodes.some(node => node.id === nodeId && isMediaNode(node.data.operation))) return project;
   const targetEdge = project.edges.find((e) => e.id === edgeId);
   if (!targetEdge || targetEdge.source === nodeId || targetEdge.target === nodeId) {
     return project;

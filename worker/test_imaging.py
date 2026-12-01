@@ -4,7 +4,7 @@ import os
 import pathlib
 import tempfile
 import unittest
-from usd_worker import dispatch, close_viewport, finite_number
+from usd_worker import dispatch, close_viewport, finite_number, _storm_shader_failure_paths
 
 
 class RequestValidationTests(unittest.TestCase):
@@ -12,6 +12,24 @@ class RequestValidationTests(unittest.TestCase):
         for value in (float('nan'), float('inf'), -1, True, '64'):
             with self.assertRaises(ValueError):
                 finite_number(value, 'width', 64, 2048)
+
+    def test_storm_shader_handler_does_not_swallow_unrelated_errors(self):
+        from types import SimpleNamespace
+        compile_error = SimpleNamespace(
+            sourceFunction='HdSt_DrawBatch::_GetDrawingProgram',
+            commentary='Failed to compile shader for prim /Scene/B\u00e9zierCircle.',
+        )
+        skipped_batch = SimpleNamespace(
+            sourceFunction='HdSt_PipelineDrawBatch::_ExecuteDraw',
+            commentary="Failed verification: 'program.IsValid()'",
+        )
+        unrelated = SimpleNamespace(sourceFunction='HgiGLDevice', commentary='Lost GPU context')
+        self.assertEqual(
+            _storm_shader_failure_paths(RuntimeError(compile_error, skipped_batch), set()),
+            {'/Scene/B\u00e9zierCircle'},
+        )
+        self.assertIsNone(_storm_shader_failure_paths(RuntimeError(skipped_batch), set()))
+        self.assertIsNone(_storm_shader_failure_paths(RuntimeError(compile_error, unrelated), set()))
 
 
 @unittest.skipUnless(os.environ.get('ORCHFLOW_USD_ROOT'), 'Full OpenUSD imaging runtime not configured')
@@ -78,6 +96,56 @@ class ImagingTests(unittest.TestCase):
     def test_missing_renderer_does_not_fallback(self):
         with self.assertRaisesRegex(ValueError, 'no fallback'):
             self.request(renderer='not-installed')
+
+    def test_storm_preview_keeps_rendering_after_native_shader_compile_error(self):
+        from pxr import Sdf, Usd, UsdGeom, UsdShade
+        from PySide6.QtGui import QImage
+        with tempfile.TemporaryDirectory() as folder:
+            root = pathlib.Path(folder)
+            shader_path = root / 'bad.glslfx'
+            shader_path.write_text(
+                '-- glslfx version 0.1\n-- configuration\n'
+                '{"techniques":{"default":{"surfaceShader":{"source":["Bad.Surface"]}}}}\n'
+                '-- glsl Bad.Surface\n'
+                'vec4 surfaceShader(vec4 Peye, vec3 Neye, vec4 color, vec4 patchCoord) '
+                '{ return impossible_symbol; }\n',
+                encoding='utf-8',
+            )
+            path = root / 'scene.usda'
+            stage = Usd.Stage.CreateNew(str(path))
+            for name, x in (('Healthy', -1.3), ('Broken', 1.3)):
+                sphere = UsdGeom.Sphere.Define(stage, '/' + name)
+                sphere.AddTranslateOp().Set((x, 0, 0))
+                material = UsdShade.Material.Define(stage, f'/{name}Material')
+                shader = UsdShade.Shader.Define(stage, f'/{name}Material/Surface')
+                if name == 'Broken':
+                    shader.SetSourceAsset(Sdf.AssetPath('./bad.glslfx'), 'glslfx')
+                    material.CreateSurfaceOutput('glslfx').ConnectToSource(
+                        shader.CreateOutput('surface', Sdf.ValueTypeNames.Token))
+                else:
+                    shader.CreateIdAttr('UsdPreviewSurface')
+                    shader.CreateInput('diffuseColor', Sdf.ValueTypeNames.Color3f).Set((1, 0.01, 0.01))
+                material.CreateSurfaceOutput().ConnectToSource(
+                    shader.CreateOutput('surface', Sdf.ValueTypeNames.Token))
+                UsdShade.MaterialBindingAPI.Apply(sphere.GetPrim()).Bind(material)
+            stage.GetRootLayer().Save()
+            before = (path.read_bytes(), shader_path.read_bytes())
+            preview = self.request(path=str(path), materials='scene', yaw=0, pitch=0, reload=True)
+            self.assertTrue(any('/Broken' in warning for warning in preview['warnings']))
+            image = QImage.fromData(base64.b64decode(preview['image'].split(',')[1]))
+            self.assertFalse(image.isNull())
+            self.assertTrue(any(
+                color.red() > 80 and color.red() > 2 * max(color.green(), color.blue())
+                for y in range(50, 270, 8) for x in range(40, 440, 8)
+                if (color := image.pixelColor(x, y)).isValid()
+            ), 'The healthy red material must still render')
+            warm = self.request(path=str(path), materials='scene', yaw=0, pitch=0)
+            self.assertEqual(warm['warnings'], preview['warnings'])
+            with self.assertRaisesRegex(ValueError, 'Storm could not compile shaders for this output'):
+                self.request(path=str(path), materials='scene', preparedPreview=False)
+            solid = self.request(path=str(path), materials='solid')
+            self.assertFalse(any('/Broken' in warning for warning in solid['warnings']))
+            self.assertEqual((path.read_bytes(), shader_path.read_bytes()), before)
 
     def test_graph_output_renders_shared_instances_and_motion_frames(self):
         from test_graph import graph

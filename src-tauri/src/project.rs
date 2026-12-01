@@ -76,6 +76,8 @@ const PROCEDURAL_NODE_KINDS: &[&str] = &[
     "mix",
     "multiply",
     "add",
+    "combine3",
+    "split3",
     "remap",
     "clamp",
     "contrast",
@@ -162,6 +164,10 @@ pub struct ViewportCamera {
     pub focus_distance: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub f_stop: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_center: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_radius: Option<f64>,
 }
 
 fn validate_viewport_camera(cam: &ViewportCamera) -> Result<(), String> {
@@ -193,6 +199,18 @@ fn validate_viewport_camera(cam: &ViewportCamera) -> Result<(), String> {
     }
     if cam.f_stop.is_some_and(|v| !v.is_finite() || v <= 0.0) {
         return Err("Camera fStop must be positive and finite".into());
+    }
+    if cam
+        .anchor_center
+        .is_some_and(|c| c.iter().any(|v| !v.is_finite()))
+    {
+        return Err("Camera anchorCenter coordinates must be finite".into());
+    }
+    if cam
+        .anchor_radius
+        .is_some_and(|v| !v.is_finite() || v <= 0.0)
+    {
+        return Err("Camera anchorRadius must be positive and finite".into());
     }
     Ok(())
 }
@@ -247,6 +265,25 @@ pub struct UsdReference {
     pub source_dependency_id: String,
     pub path: String,
 }
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RestructureRule {
+    pub id: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub source_query: String,
+    #[serde(default)]
+    pub target_parent: String,
+    #[serde(default = "default_restructure_container")]
+    pub container_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_name: Option<String>,
+}
+fn default_restructure_container() -> String {
+    "Scope".into()
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Node {
     pub id: String,
@@ -531,9 +568,82 @@ fn default_instancer_movement() -> String {
     "ground".into()
 }
 
+pub fn is_media_node(operation: &str) -> bool {
+    matches!(operation, "comfyui" | "magi2")
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct MagiSettings {
+    pub prompt: String,
+    pub duration: u8,
+    pub ratio: String,
+    pub generate_audio: bool,
+}
+
+impl Default for MagiSettings {
+    fn default() -> Self {
+        Self {
+            prompt: String::new(),
+            duration: 5,
+            ratio: "16:9".into(),
+            generate_audio: true,
+        }
+    }
+}
+
+impl MagiSettings {
+    pub fn validate(&self) -> Result<(), String> {
+        if !(4..=30).contains(&self.duration) {
+            return Err("MAGI-2 duration must be between 4 and 30 seconds".into());
+        }
+        if !matches!(
+            self.ratio.as_str(),
+            "21:9" | "16:9" | "4:3" | "1:1" | "3:4" | "9:16"
+        ) {
+            return Err("Unsupported MAGI-2 aspect ratio".into());
+        }
+        if self.prompt.chars().count() > 15_000 {
+            return Err("MAGI-2 prompts can have up to 15,000 characters".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ComfyInputTarget {
+    pub node_id: String,
+    pub input: String,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NodeData {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub magi_settings: Option<MagiSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub magi_first_frame_dependency_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub magi_last_frame_dependency_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub magi_video_dependency_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comfy_api_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comfy_workflow_dependency_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comfy_first_frame_dependency_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comfy_last_frame_dependency_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comfy_first_frame_target: Option<ComfyInputTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comfy_last_frame_target: Option<ComfyInputTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comfy_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comfy_prompt_target: Option<ComfyInputTarget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_settings: Option<OutputSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -558,6 +668,8 @@ pub struct NodeData {
     pub scatter: Option<ScatterSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restructure_rules: Option<Vec<RestructureRule>>,
     #[serde(default)]
     pub publication_policy: Option<crate::application_profiles::PolicySnapshot>,
     #[serde(default)]
@@ -875,7 +987,20 @@ pub struct CharacterHeadGroom {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CharacterClothing {
+    pub id: String,
+    pub prim_path: String,
+    #[serde(default)]
+    pub transfer_weights: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CharacterSettings {
+    #[serde(default)]
+    pub clothing_body_path: String,
+    #[serde(default)]
+    pub skinned_clothing: Vec<CharacterClothing>,
     #[serde(default)]
     pub base_skeleton_path: String,
     #[serde(default)]
@@ -2130,6 +2255,7 @@ impl Project {
             Ok(())
         };
         let mut ids = HashSet::new();
+        let mut media_nodes = HashSet::new();
         let mut indegree = HashMap::new();
         let mut outgoing: HashMap<&str, Vec<&str>> = HashMap::new();
         for n in &self.nodes {
@@ -2168,6 +2294,8 @@ impl Project {
                     "application",
                     "transform",
                     "output",
+                    "comfyui",
+                    "magi2",
                     "assetOverride",
                     "materialx",
                     "material_bind",
@@ -2181,6 +2309,7 @@ impl Project {
                     "camera",
                     "delete",
                     "group",
+                    "restructure",
                     "scatter",
                     "instancer",
                     "character",
@@ -2190,6 +2319,36 @@ impl Project {
                 .contains(&n.data.operation.as_str())
             {
                 return Err("Unknown node type or operation".into());
+            }
+            if is_media_node(&n.data.operation) {
+                media_nodes.insert(n.id.as_str());
+            }
+            if n.data.operation == "magi2" {
+                if let Some(settings) = &n.data.magi_settings {
+                    settings.validate()?;
+                }
+                for id in [
+                    &n.data.magi_first_frame_dependency_id,
+                    &n.data.magi_last_frame_dependency_id,
+                    &n.data.magi_video_dependency_id,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    check(id, &DependencyKind::Asset)?;
+                }
+            }
+            if n.data.operation == "comfyui" {
+                for id in [
+                    &n.data.comfy_workflow_dependency_id,
+                    &n.data.comfy_first_frame_dependency_id,
+                    &n.data.comfy_last_frame_dependency_id,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    check(id, &DependencyKind::Asset)?;
+                }
             }
             if !n.data.scale.is_finite()
                 || n.data.scale <= 0.0
@@ -2595,6 +2754,27 @@ impl Project {
                     "Delete targets must be absolute USD prim paths or search patterns".into(),
                 );
             }
+            if let Some(rules) = &n.data.restructure_rules {
+                if rules.len() > 512 {
+                    return Err("Restructure supports up to 512 rules".into());
+                }
+                for r in rules {
+                    if r.id.is_empty()
+                        || r.source_query.len() > 512
+                        || !matches!(r.container_type.as_str(), "Scope" | "Xform")
+                    {
+                        return Err("Invalid Restructure rule".into());
+                    }
+                    let tp = r.target_parent.trim();
+                    if !tp.is_empty()
+                        && (!tp.starts_with('/')
+                            || tp.contains("//")
+                            || tp.contains(['.', '{', '}', '[', ']']))
+                    {
+                        return Err("Restructure targetParent must be an absolute USD prim path".into());
+                    }
+                }
+            }
             if let Some(pose) = &n.data.pose {
                 let mut entry_ids = HashSet::new();
                 let mut mapping_ids = HashSet::new();
@@ -2678,6 +2858,34 @@ impl Project {
                         })
                     {
                         return Err("Invalid character joint attachment rules".into());
+                    }
+                    let mut clothing_ids = HashSet::new();
+                    let mut clothing_paths = HashSet::new();
+                    let prim_path = |path: &str| {
+                        path.len() <= 4096
+                            && path.starts_with('/')
+                            && path[1..].split('/').all(|part| {
+                                !part.is_empty()
+                                    && part.chars().all(|c| c == '_' || c.is_alphanumeric())
+                            })
+                    };
+                    if (!ch.clothing_body_path.is_empty() && !prim_path(&ch.clothing_body_path))
+                        || ch.skinned_clothing.len() > 256
+                        || ch.skinned_clothing.iter().any(|row| {
+                            row.id.is_empty()
+                                || !clothing_ids.insert(&row.id)
+                                || (!row.prim_path.is_empty()
+                                    && (!prim_path(&row.prim_path)
+                                        || !clothing_paths.insert(&row.prim_path)))
+                                || (row.transfer_weights
+                                    && (row.prim_path.is_empty()
+                                        || ch.clothing_body_path.is_empty()
+                                        || row.prim_path == ch.clothing_body_path))
+                        })
+                    {
+                        return Err(
+                            "Invalid Character clothing assignment or body mesh path".into()
+                        );
                     }
                     let mut sb_ids = HashSet::new();
                     if ch.skeleton_bindings.len() > 256
@@ -3145,6 +3353,9 @@ impl Project {
             if !ids.contains(id.as_str()) {
                 return Err("Pinned viewport node does not exist".into());
             }
+            if media_nodes.contains(id.as_str()) {
+                return Err("This media node has no USD output to pin".into());
+            }
         }
         if let Some(axis) = &self.viewport.up_axis {
             if axis != "Y" && axis != "Z" {
@@ -3166,6 +3377,9 @@ impl Project {
         }
         let mut edge_ids = HashSet::new();
         for e in &self.edges {
+            if media_nodes.contains(e.source.as_str()) || media_nodes.contains(e.target.as_str()) {
+                return Err("Media nodes do not accept USD connections".into());
+            }
             if e.id.is_empty()
                 || !edge_ids.insert(&e.id)
                 || !ids.contains(e.source.as_str())
@@ -3368,11 +3582,11 @@ fn validate_procedural_graph(pg: &ProceduralGraph) -> Result<(), String> {
     if pg.nodes.len() > 2_000 || pg.edges.len() > 10_000 {
         return Err("Procedural graph exceeds node/edge limits".into());
     }
-    let mut ids = HashSet::new();
+    let mut kinds = HashMap::new();
     let mut indegree = HashMap::new();
     let mut outgoing: HashMap<&str, Vec<&str>> = HashMap::new();
     for n in &pg.nodes {
-        if n.id.is_empty() || !ids.insert(n.id.as_str()) {
+        if n.id.is_empty() || kinds.insert(n.id.as_str(), n.data.kind.as_str()).is_some() {
             return Err("Duplicate or empty procedural node ID".into());
         }
         if !n.position.x.is_finite() || !n.position.y.is_finite() {
@@ -3404,10 +3618,20 @@ fn validate_procedural_graph(pg: &ProceduralGraph) -> Result<(), String> {
         if e.id.is_empty()
             || !edge_ids.insert(e.id.as_str())
             || e.source == e.target
-            || !ids.contains(e.source.as_str())
-            || !ids.contains(e.target.as_str())
+            || !kinds.contains_key(e.source.as_str())
+            || !kinds.contains_key(e.target.as_str())
         {
             return Err("Duplicate, self-looping, or dangling procedural edge".into());
+        }
+        if kinds[e.source.as_str()] == "split3"
+            && !matches!(e.source_handle.as_deref(), Some("x" | "y" | "z"))
+        {
+            return Err("Split Vector 3 requires an X, Y or Z output".into());
+        }
+        if kinds[e.target.as_str()] == "split3"
+            && !matches!(e.target_handle.as_deref(), None | Some("" | "in"))
+        {
+            return Err("Split Vector 3 accepts only its Vector input".into());
         }
         *indegree.get_mut(e.target.as_str()).unwrap() += 1;
         outgoing
@@ -4057,6 +4281,8 @@ mod tests {
             animation_overrides: vec![],
             joint_attachments: vec![],
             skeleton_bindings: vec![],
+            clothing_body_path: String::new(),
+            skinned_clothing: vec![],
             cloth_caches: vec![],
             head_grooms: vec![
                 CharacterHeadGroom {
@@ -4132,6 +4358,8 @@ mod tests {
             dof_enabled: Some(false),
             focus_distance: Some(5.0),
             f_stop: Some(5.6),
+            anchor_center: None,
+            anchor_radius: None,
         });
         p.nodes[0].data.operation = "camera".into();
         p.nodes[0].data.camera_views = Some(vec![
@@ -4149,6 +4377,8 @@ mod tests {
                     dof_enabled: None,
                     focus_distance: None,
                     f_stop: None,
+                    anchor_center: None,
+                    anchor_radius: None,
                 },
             },
             CameraView {
@@ -4165,6 +4395,8 @@ mod tests {
                     dof_enabled: Some(true),
                     focus_distance: Some(3.0),
                     f_stop: Some(2.8),
+                    anchor_center: Some([1.0, 2.0, 3.0]),
+                    anchor_radius: Some(1.5),
                 },
             },
         ]);

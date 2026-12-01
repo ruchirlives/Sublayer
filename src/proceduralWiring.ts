@@ -4,13 +4,18 @@ export type SocketType = "float" | "vector2" | "vector3" | "color3" | "dynamic" 
 
 type Ports = {
   outType?: SocketType;
+  outputs?: readonly { name: string; type: SocketType }[];
   inputs: readonly { name: string; type: SocketType; connectable?: boolean }[];
 };
 export type ProceduralPorts = (kind: ProceduralNodeKind) => Ports;
 type WiringResult = { graph: ProceduralGraph; error?: never } | { graph?: never; error: string };
 
-const scalarKinds = new Set<ProceduralNodeKind>(["constant", "global_input", "frame_input", "add", "multiply", "clamp", "remap"]);
+const scalarKinds = new Set<ProceduralNodeKind>(["constant", "global_input", "frame_input", "add", "multiply", "clamp", "remap", "combine3", "split3"]);
 const scalarOrColor = new Set<SocketType>(["float", "color3", "integer"]);
+
+function outputPorts(spec: Ports): readonly { name: string; type: SocketType }[] {
+  return spec.outputs ?? (spec.outType ? [{ name: "out", type: spec.outType }] : []);
+}
 
 function compatible(source: SocketType | undefined, target: SocketType | undefined) {
   if (!source || !target) return false;
@@ -60,7 +65,8 @@ export function connectProceduralEdge(
   const source = graph.nodes.find((node) => node.id === edge.source);
   const target = graph.nodes.find((node) => node.id === edge.target);
   if (!source || !target) return { error: "The connection endpoints no longer exist." };
-  const sourceType = ports(source.data.kind).outType;
+  const sourceHandle = edge.sourceHandle || "out";
+  const sourceType = outputPorts(ports(source.data.kind)).find((port) => port.name === sourceHandle)?.type;
   const targetHandle = edge.targetHandle || "in";
   const targetType = ports(target.data.kind).inputs.find((port) =>
     port.name === targetHandle && port.connectable !== false)?.type;
@@ -69,9 +75,9 @@ export function connectProceduralEdge(
   const edges = graph.edges.filter((item) => item.id !== edge.id &&
     !(item.target === edge.target && (item.targetHandle || "in") === targetHandle));
   if (createsCycle(edges, edge.source, edge.target)) return { error: "This connection would create a cycle." };
-  edges.push({ ...edge, sourceHandle: edge.sourceHandle || "out", targetHandle });
+  edges.push({ ...edge, sourceHandle, targetHandle });
   if (hasNonScalarParameterInput(graph.nodes, edges)) {
-    return { error: "Parameter Output accepts scalar inputs from Value, Project Variable, Current Frame, Add, Multiply, Clamp and Remap." };
+    return { error: "Parameter Output accepts scalar inputs from Value, Project Variable, Current Frame, Add, Multiply, Clamp, Remap, Combine Vector 3 and Split Vector 3." };
   }
   return { graph: { ...graph, edges } };
 }
@@ -127,11 +133,28 @@ export function insertProceduralNodeOnEdge(
     id: makeId(), source: edge.source, sourceHandle: edge.sourceHandle, target: nodeId,
   }, ports);
   if (!upstream.graph) return upstream;
-  return connectProceduralEdge(upstream.graph, { ...edge, source: nodeId, sourceHandle: "out" }, ports);
+  const node = graph.nodes.find((item) => item.id === nodeId);
+  if (!node) return { error: "The inserted node no longer exists." };
+  let error = "The inserted node has no compatible output socket.";
+  for (const port of outputPorts(ports(node.data.kind))) {
+    const result = connectProceduralEdge(upstream.graph, { ...edge, source: nodeId, sourceHandle: port.name }, ports);
+    if (result.graph) return result;
+    error = result.error;
+  }
+  return { error };
 }
 
 export function postConnectProceduralNode(
   graph: ProceduralGraph, nodeId: string, upstreamId: string, ports: ProceduralPorts, makeId: () => string,
 ): WiringResult {
-  return connectToNode(graph, { id: makeId(), source: upstreamId, target: nodeId }, ports);
+  const source = graph.nodes.find((item) => item.id === upstreamId);
+  if (!source) return { error: "The connection source no longer exists." };
+  const id = makeId();
+  let error = "This node has no compatible output socket.";
+  for (const port of outputPorts(ports(source.data.kind))) {
+    const result = connectToNode(graph, { id, source: upstreamId, sourceHandle: port.name, target: nodeId }, ports);
+    if (result.graph) return result;
+    error = result.error;
+  }
+  return { error };
 }

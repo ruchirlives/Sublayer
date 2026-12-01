@@ -44,7 +44,7 @@ Built with Tauri 2, React/TypeScript (React Flow), Rust and upstream OpenUSD. Li
 - **Scatter node**: Generate large numbers of instances automatically using grid, radial, or custom distributions, with optional randomization of position, rotation, scale, and seed. Ideal for foliage, crowds, and debris.
 - **Megascans / Fab integration**: Browse, download, and import assets from Quixel Megascans/Fab Library directly into the central library. Drag assets onto the canvas to create Instancer or Scatter nodes, with automatic texture/material linking via MaterialX.
 - **Multi-Renderer Hydra Viewport**:
-  - **OpenUSD Storm**: Upstream Hydra Storm rasterized viewport.
+  - **OpenUSD Storm**: Upstream Hydra Storm rasterized viewport. The preview keeps drawing supported parts of the scene when a shader fails and reports the affected prims. Storm uses fallback shading where possible and skips draw batches that still fail.
   - **Autodesk Aurora (`hdAurora`)**: Open-source DirectX 12 DXR / Slang path-traced Hydra delegate (bundled in the Windows installer).
   - **NVIDIA Omniverse RTX (`ovrtx` / `ovstage`)**: Optional isolated RTX path-traced renderer.
   - Interactive orbit/pan/dolly, transform & camera gizmos, prim selection/isolation, scene overview, and GPU cache controls (`Reload stage`, `Flush GPU`).
@@ -189,13 +189,40 @@ Desktop acceptance remains manual: sign in and download an asset in Fab Browser,
 
 ## Procedural Editor
 
-Open **Procedural Editor** from the top bar, or use the **Procedural** tab within MaterialX. The window is draggable by its header and resizable. Canvas nodes and palette cards share category colors.
+Open **Procedural Editor** from the top bar, or use the **Procedural** tab within MaterialX. The window is draggable by its header and resizable. Canvas nodes and palette cards share category colors. In **Math & Color**, use **Combine Vector 3** to assemble scalar X, Y, and Z inputs and **Split Vector 3** to expose the three components as separate scalar outputs. Both nodes work in material graphs and in scalar parameter drivers built from uniform inputs.
 
 - Alt-drag a node to detach it and reconnect compatible neighbors. Alt-drop it on a wire to insert it. You can also drag a palette card onto a wire to insert it or onto a node to connect it downstream. Right-click a wire and choose **Remove edge**.
 - Connect **Current Frame** to update a driver as the timeline advances or scrubs. A single branch can feed MaterialX inputs and supported scene parameters. **Parameter Output** supports Transform axes, Light intensity scale, Scatter count and seed, and variables on linked Sublayer Sources. Choose Replace, Multiply, Add or Mix against the inspector's base value. Driven fields are highlighted in green.
 - Create, rename, edit or delete numeric **Project Variables** below the outliner. Drag the dot vertically, or hold Shift for finer adjustments. The **Project Variable** input reads a value. Each Source that links a Sublayer project can override its variables independently, and a parent graph can drive those overrides.
 - **Texture 2D** samples a linked image using the material's default UV coordinates or a connected UV input. Choose sRGB or Raw. Pick a UDIM tile in Texture 2D or in a regular MaterialX texture slot to author the tile pattern in USD or exported MaterialX. Tile files remain external. Tile sampling depends on the render delegate.
 - RTX playback can reuse the populated scene for compatible frame-driven Transform, Light and MaterialX changes in a static scene. Scenes that need time-sampled or structural evaluation use the normal path.
+
+## ComfyUI workflows
+
+Add **ComfyUI** from the graph toolbar. Enter the API URL and browse for a workflow exported with **Export (API)**. The project links the original JSON through its file registry. Set model options and any server-side media references in ComfyUI before exporting.
+
+Enter a **Prompt** in Sublayer to override a detected workflow prompt. A single editable input is selected automatically. If the workflow exposes several, choose one under **Prompt workflow input**. Leave the field blank to use the prompt from the JSON. Sublayer applies the override when it submits the workflow.
+
+- For prompt-only image or video generation, leave the frame slots empty. Include **Save Image** or **Save Video** for the result you want to display.
+- For image-to-image, link or capture a **First frame**. Sublayer can use a single **Load Image** node automatically. For workflows with several image inputs, select the target using **First-frame workflow input**. You can assign a second image with **Last-frame workflow input**.
+
+- For a running ComfyUI server, enter its base URL, such as `http://127.0.0.1:8188`.
+- For Comfy Cloud, enter `https://cloud.comfy.org`. The node uses Comfy API v2. Set `COMFY_API_KEY` in the environment used to launch Sublayer. Local Partner workflows can also use this environment variable through a loopback server. Keep the key out of project and workflow files. [Comfy API v2](https://docs.comfy.org/api-reference/v2/overview)
+- For MAGI‑2, use a server with the MAGI‑2 Partner nodes and available credits. Include a **Save Video** node and ensure referenced media is available on that server. [MAGI‑2 workflow](https://comfy.org/hub/workflows/magi-2-image-to-video/)
+
+**Queue workflow** submits one job and checks its status automatically. Sublayer creates a unique name from the node name and uses it for supported workflow save nodes. When the job finishes, its supported videos, images, and audio appear in the inspector. Selecting the ComfyUI node also shows its generated image in the canvas, preferring a saved image. Use **Camera view** to return to the pinned or last viewed USD scene. That scene stays visible while the selected ComfyUI node has no completed image. Media stays on the Comfy server, and the latest job is available during the project session. **Check status** refreshes the job manually.
+
+## MAGI-2 via Sand.ai
+
+Add **MAGI-2** from the graph toolbar. Set `SAND_API_KEY` in the environment used to launch Sublayer. The node calls Sand.ai directly. Enter a prompt, or browse for a first frame and optionally a last frame. PNG and JPEG frames appear in the inspector and stay linked at their original paths. Choose a duration, aspect ratio, and whether to generate audio. [Sand.ai API](https://platform.sand.ai/docs/ark-generations/)
+
+**Generate 1080p video** submits one paid generation and shows the task ID. **Check status** loads the video in the inspector when it is ready. You can also paste a previous task ID to resume checking or refresh an expired playback link. **Save MP4** downloads to a new filename you choose and links the result in the project. The price estimate uses Sand.ai's listed US$0.08 per output second. [Sand.ai pricing](https://platform.sand.ai/docs/model-pricing/)
+
+### Capture first and last frames from the camera
+
+Open the scene in the Sublayer viewport and choose the camera and timeline frame. Select **ComfyUI** or **MAGI-2** and click **Capture** under **First frame** or **Last frame**. Capture saves the current camera render at its viewport resolution as a PNG at the path you choose. To reuse a filename, confirm replacement in the Save dialog. The linked image in the inspector updates after the save.
+
+ComfyUI uploads linked frames when you queue the workflow. Sublayer can connect an image to a named first- or last-frame input in a video workflow, including MAGI-2 Image to Video, or replace the image in a selected **Load Image** node. If more than one input could match, choose the intended input in the inspector. Sublayer applies the changes to the submitted graph and keeps the linked workflow JSON at its original path.
 
 ## Manual instance placement
 

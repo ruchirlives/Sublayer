@@ -20,6 +20,31 @@ class BlenderNodeTests(unittest.TestCase):
         usd_graph.clear_graph_caches()
         self._tmp.cleanup()
 
+    def test_material_conversion_preserves_udim_shader_assets(self):
+        from pxr import UsdShade
+
+        stage = Usd.Stage.Open(self.test_usd)
+        mesh = stage.GetPrimAtPath('/root/ImportedMesh')
+        material = UsdShade.Material.Define(stage, '/root/Skin')
+        UsdShade.MaterialBindingAPI.Apply(mesh).Bind(material)
+        directory = os.path.dirname(self.test_usd)
+        pattern = os.path.join(directory, 'skin.<UDIM>.png')
+        for tile in (1001, 1002):
+            with open(pattern.replace('<UDIM>', str(tile)), 'wb') as f:
+                f.write(b'fixture')
+
+        usd_graph._apply_blender_materialx_to_layer(
+            stage.GetRootLayer(), {'Skin': {'baseColorTexture': pattern}},
+        )
+        bound, _ = UsdShade.MaterialBindingAPI(mesh).ComputeBoundMaterial()
+        assets = {
+            shader.GetIdAttr().Get(): shader.GetInput('file').Get().path
+            for shader in map(UsdShade.Shader, bound.GetPrim().GetChildren())
+            if shader and shader.GetInput('file')
+        }
+        self.assertEqual(assets, {'ND_image_color3': pattern, 'UsdUVTexture': pattern})
+        self.assertEqual(len(UsdShade.UdimUtils.ResolveUdimTilePaths(pattern, stage.GetRootLayer())), 2)
+
     def test_blender_node_compilation_with_exported_usd(self):
         graph = {
             'targetNodeId': 'blender1',

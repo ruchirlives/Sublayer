@@ -844,6 +844,49 @@ export function CharacterInspector({
         })}
       </div>
 
+      <section className="inspector-section inspector-stack">
+        <div className="handoff-tree-heading">
+          <strong>Skinned Clothing</strong>
+          <button type="button" onClick={() => commitNow({
+            skinnedClothing: [...(draft.skinnedClothing ?? []), { id: makeRuleId("clothing"), primPath: "", transferWeights: false }],
+          })}>Add clothing</button>
+        </div>
+        <label>
+          Body mesh
+          <CanvasReferenceInput value={draft.clothingBodyPath ?? ""} placeholder="/Scene/…/Body"
+            onValueChange={path => commitNow({
+              clothingBodyPath: path,
+              skinnedClothing: draft.skinnedClothing?.map(row => ({ ...row, transferWeights: false })),
+            })} />
+        </label>
+        <p className="hint">Use the weighted body mesh and clothing in the same rest pose. Transfer Weights projects each clothing vertex onto the body surface and blends nearby joint weights.</p>
+        {!!draft.skinnedClothing?.length && <div className="inspector-table-scroll">
+          <table className="inspector-table">
+            <thead><tr><th>Clothing mesh</th><th>Weights</th><th>Actions</th></tr></thead>
+            <tbody>{draft.skinnedClothing.map(row => {
+              const rows = draft.skinnedClothing ?? [];
+              const update = (patch: Partial<typeof row>) => commitNow({
+                skinnedClothing: rows.map(item => item.id === row.id ? { ...item, ...patch } : item),
+              });
+              return <tr key={row.id}>
+                <td><CanvasReferenceInput aria-label="Clothing mesh prim" value={row.primPath}
+                  placeholder="/Scene/…/Garment" onValueChange={path => update({ primPath: path, transferWeights: false })} /></td>
+                <td>{row.transferWeights ? "From body" : "Source"}</td>
+                <td>
+                  <button type="button" disabled={!draft.clothingBodyPath?.trim() || !row.primPath.trim() ||
+                    row.primPath === draft.clothingBodyPath || row.transferWeights ||
+                    rows.some(item => item.id !== row.id && item.primPath === row.primPath)}
+                    onClick={() => update({ transferWeights: true })}>Transfer Weights</button>
+                  {row.transferWeights && <button type="button" onClick={() => update({ transferWeights: false })}>Use source weights</button>}
+                  <button type="button" aria-label={`Remove clothing ${row.primPath || "row"}`}
+                    onClick={() => commitNow({ skinnedClothing: rows.filter(item => item.id !== row.id) })}>Remove</button>
+                </td>
+              </tr>;
+            })}</tbody>
+          </table>
+        </div>}
+      </section>
+
       {/* Section 4: Animated Cloth Caches */}
       <div className="inspector-section inspector-stack">
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>

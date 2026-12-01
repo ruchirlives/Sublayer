@@ -396,3 +396,118 @@ class DeleteNodeTests(unittest.TestCase):
             apply_delete(stage,['/World/A']);self.assertFalse(stage.GetPrimAtPath('/World/A').IsActive());self.assertTrue(stage.GetPrimAtPath('/World/B').IsActive());self.assertTrue(source.GetPrimAtPath('/World/A').IsActive());self.assertEqual(path.read_bytes(),before)
             with self.assertRaises(ValueError):apply_delete(stage,['/World/Missing'])
             with self.assertRaises(ValueError):apply_delete(stage,['/'])
+
+
+class RestructureNodeTests(unittest.TestCase):
+    def test_restructure_moves_prims_into_target_container_single_and_multi_input(self):
+        with tempfile.TemporaryDirectory() as folder:
+            p1 = pathlib.Path(folder) / 'mega.usda'
+            s1 = Usd.Stage.CreateNew(str(p1))
+            r1 = UsdGeom.Xform.Define(s1, '/Mega_Rock_01')
+            UsdGeom.Mesh.Define(s1, '/Mega_Rock_01/Mesh')
+            s1.SetDefaultPrim(r1.GetPrim())
+            s1.GetRootLayer().Save()
+
+            p2 = pathlib.Path(folder) / 'other.usda'
+            s2 = Usd.Stage.CreateNew(str(p2))
+            r2 = UsdGeom.Xform.Define(s2, '/Other_Tree')
+            UsdGeom.Mesh.Define(s2, '/Other_Tree/Mesh')
+            s2.SetDefaultPrim(r2.GetPrim())
+            s2.GetRootLayer().Save()
+
+            rule = {'sourceQuery': 'Mega', 'targetParent': '/Scene/Megascans', 'containerType': 'Scope', 'enabled': True}
+
+            g1 = {
+                'targetNodeId': 'rest',
+                'dependencies': [{'id': 'd1', 'path': str(p1)}],
+                'nodes': [
+                    {'id': 's1', 'operation': 'source', 'inputDependencyId': 'd1'},
+                    {'id': 'rest', 'operation': 'restructure', 'restructureRules': [rule]},
+                ],
+                'edges': [{'id': 'e1', 'source': 's1', 'target': 'rest'}],
+            }
+            st1, *_ = compile_graph(g1)
+            prims1 = [str(p.GetPath()) for p in st1.Traverse(Usd.TraverseInstanceProxies())]
+            self.assertIn('/Scene/Megascans/Mega_Rock_01', prims1)
+            self.assertIn('/Scene/Megascans/Mega_Rock_01/Mesh', prims1)
+            self.assertNotIn('/Scene/Mega_Rock_01', prims1)
+
+            g2 = {
+                'targetNodeId': 'rest',
+                'dependencies': [{'id': 'd1', 'path': str(p1)}, {'id': 'd2', 'path': str(p2)}],
+                'nodes': [
+                    {'id': 's1', 'operation': 'source', 'inputDependencyId': 'd1'},
+                    {'id': 's2', 'operation': 'source', 'inputDependencyId': 'd2'},
+                    {'id': 'rest', 'operation': 'restructure', 'restructureRules': [rule]},
+                ],
+                'edges': [
+                    {'id': 'e1', 'source': 's1', 'target': 'rest'},
+                    {'id': 'e2', 'source': 's2', 'target': 'rest'},
+                ],
+            }
+            st2, *_ = compile_graph(g2)
+            prims2 = [str(p.GetPath()) for p in st2.Traverse(Usd.TraverseInstanceProxies())]
+            self.assertIn('/Scene/Megascans/Mega_Rock_01', prims2)
+            self.assertIn('/Scene/Megascans/Mega_Rock_01/Mesh', prims2)
+            self.assertFalse(any(p.endswith('/Mega_Rock_01') and not p.startswith('/Scene/Megascans/') for p in prims2))
+            self.assertTrue(any(p.endswith('/Other_Tree/Mesh') for p in prims2))
+
+    def test_restructure_preserves_parent_world_transform(self):
+        from pxr import Gf
+        with tempfile.TemporaryDirectory() as folder:
+            p1 = pathlib.Path(folder) / 'mega.usda'
+            s1 = Usd.Stage.CreateNew(str(p1))
+            r1 = UsdGeom.Xform.Define(s1, '/Mega_Rock_01')
+            r1.AddTranslateOp().Set(Gf.Vec3d(1, 2, 3))
+            UsdGeom.Cube.Define(s1, '/Mega_Rock_01/Mesh')
+            s1.SetDefaultPrim(r1.GetPrim())
+            s1.GetRootLayer().Save()
+
+            g = {
+                'targetNodeId': 'rest',
+                'dependencies': [{'id': 'd1', 'path': str(p1)}],
+                'nodes': [
+                    {'id': 's1', 'operation': 'source', 'inputDependencyId': 'd1'},
+                    {'id': 'xform', 'operation': 'transform', 'transform': {'translation': [100, 20, 30], 'rotation': [0, 90, 0]}},
+                    {'id': 'rest', 'operation': 'restructure', 'restructureRules': [
+                        {'sourceQuery': 'Mega_Rock_01', 'targetParent': '/Scene/Megascans', 'containerType': 'Scope', 'enabled': True}
+                    ]},
+                ],
+                'edges': [
+                    {'id': 'e1', 'source': 's1', 'target': 'xform'},
+                    {'id': 'e2', 'source': 'xform', 'target': 'rest'},
+                ],
+            }
+            st_before, *_ = compile_graph(dict(g, targetNodeId='xform'))
+            st_after, *_ = compile_graph(g)
+            mesh_before = [p for p in st_before.Traverse(Usd.TraverseInstanceProxies()) if p.GetName() == 'Mesh'][0]
+            mesh_after = [p for p in st_after.Traverse(Usd.TraverseInstanceProxies()) if p.GetName() == 'Mesh'][0]
+            self.assertEqual(str(mesh_after.GetPath()), '/Scene/Megascans/Mega_Rock_01/Mesh')
+            w_before = UsdGeom.XformCache().GetLocalToWorldTransform(mesh_before).ExtractTranslation()
+            w_after = UsdGeom.XformCache().GetLocalToWorldTransform(mesh_after).ExtractTranslation()
+            self.assertTrue(Gf.IsClose(w_before, w_after, 1e-6))
+
+    def test_restructure_preserves_external_and_moved_material_bindings(self):
+        from usd_graph import apply_restructure
+        up = Usd.Stage.CreateInMemory()
+        scene = UsdGeom.Xform.Define(up, '/Scene')
+        up.SetDefaultPrim(scene.GetPrim())
+        mat1 = UsdShade.Material.Define(up, '/Scene/Materials/RockMat')
+        mat2 = UsdShade.Material.Define(up, '/Scene/Materials/Mega_Mat')
+        UsdGeom.Xform.Define(up, '/Scene/Mega_Rock')
+        mesh1 = UsdGeom.Cube.Define(up, '/Scene/Mega_Rock/Mesh1')
+        mesh2 = UsdGeom.Cube.Define(up, '/Scene/Mega_Rock/Mesh2')
+        UsdShade.MaterialBindingAPI.Apply(mesh1.GetPrim()).Bind(mat1)
+        UsdShade.MaterialBindingAPI.Apply(mesh2.GetPrim()).Bind(mat2)
+
+        overlay = Sdf.Layer.CreateAnonymous('restructure.usda')
+        overlay.subLayerPaths = [up.GetRootLayer().identifier]
+        st = Usd.Stage.Open(overlay)
+
+        apply_restructure(st, up, [{'sourceQuery': 'Mega', 'targetParent': '/Scene/Megascans', 'containerType': 'Scope', 'enabled': True}])
+
+        b1 = UsdShade.MaterialBindingAPI(st.GetPrimAtPath('/Scene/Megascans/Mega_Rock/Mesh1')).ComputeBoundMaterial()[0]
+        b2 = UsdShade.MaterialBindingAPI(st.GetPrimAtPath('/Scene/Megascans/Mega_Rock/Mesh2')).ComputeBoundMaterial()[0]
+        self.assertEqual(str(b1.GetPath()), '/Scene/Materials/RockMat')
+        self.assertEqual(str(b2.GetPath()), '/Scene/Megascans/Mega_Mat')
+

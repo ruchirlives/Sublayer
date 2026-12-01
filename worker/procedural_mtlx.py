@@ -38,7 +38,17 @@ STANDARD_SURFACE_PORTS = {
 # Maps procedural node kind -> spec.
 # Dynamic-type math/color nodes ('mix', 'multiply', 'add', 'remap', 'clamp', 'contrast')
 # resolve their suffix ('_float' or '_color3') from connected inputs or params['valueType'].
+VECTOR_AXES = ('x', 'y', 'z')
+
 PROCEDURAL_NODE_SPECS = {
+    'combine3': {
+        'mtlx': 'combine3', 'out_type': 'vector3',
+        'inputs': {port: ('float', 0.0) for port in ('in1', 'in2', 'in3')},
+    },
+    'split3': {
+        'mtlx': 'extract', 'out_type': 'float',
+        'inputs': {'in': ('vector3', (0.0, 0.0, 0.0)), 'index': ('integer', 0)},
+    },
     'constant': {
         'mtlx': 'constant',
         'out_type': 'float',
@@ -427,6 +437,10 @@ def validate_procedural_graph(procedural_graph):
         src, dst = e.get('source'), e.get('target')
         if not src or not dst or src == dst or src not in nodes_by_id or dst not in nodes_by_id:
             raise ValueError('Invalid or dangling procedural edge')
+        if nodes_by_id[src]['data']['kind'] == 'split3' and e.get('sourceHandle') not in VECTOR_AXES:
+            raise ValueError('Split Vector 3 requires an X, Y or Z output')
+        if nodes_by_id[dst]['data']['kind'] == 'split3' and (e.get('targetHandle') or 'in') != 'in':
+            raise ValueError('Split Vector 3 accepts only its Vector input')
         indegree[dst] += 1
         outgoing[src].append(dst)
         handle = e.get('targetHandle') or 'in'
@@ -646,9 +660,9 @@ def resolve_scene_parameters(graph, frame=0.0, source_defaults=None):
                     raise ValueError('Parameter Output accepts one Value input')
                 active.append((data, connection['in']))
 
-    # Evaluate only scalar nodes reachable from the active scene outputs, once
+    # Evaluate only uniform nodes reachable from the active scene outputs, once
     # in topological order even when a branch drives several scene parameters.
-    scalar_kinds = {'constant', 'add', 'multiply', 'clamp', 'remap'}
+    uniform_kinds = {'constant', 'add', 'multiply', 'clamp', 'remap', 'combine3', 'split3'}
     scalar_nodes = set()
     pending = [source for _, (source, _) in active]
     while pending:
@@ -656,8 +670,8 @@ def resolve_scene_parameters(graph, frame=0.0, source_defaults=None):
         if node_id in scalar_nodes:
             continue
         node = nodes_by_id[node_id]
-        if node['data']['kind'] not in scalar_kinds:
-            raise ValueError('Parameter Output requires Value, Add, Multiply, Clamp or Remap with scalar inputs')
+        if node['data']['kind'] not in uniform_kinds:
+            raise ValueError('Parameter Output requires uniform inputs, such as Value, scalar math, or Combine and Split Vector 3')
         scalar_nodes.add(node_id)
         pending.extend(source for source, _ in incoming.get(node_id, {}).values())
 
@@ -666,7 +680,18 @@ def resolve_scene_parameters(graph, frame=0.0, source_defaults=None):
             raise ValueError('Parameter Output requires finite scalar values')
         return float(value)
 
+    def vector(value):
+        if isinstance(value, (tuple, list)) and len(value) == 3:
+            return tuple(map(scalar, value))
+        return (scalar(value),) * 3
+
     values = {}
+
+    def read_output(connection):
+        if connection not in values:
+            raise ValueError('Invalid scene parameter driver output socket')
+        return values[connection]
+
     order = _topo_order(pg['nodes'], pg['edges']) if scalar_nodes else []
     for node_id in order:
         if node_id not in scalar_nodes:
@@ -676,12 +701,21 @@ def resolve_scene_parameters(graph, frame=0.0, source_defaults=None):
         params = data.get('params') or {}
         connections = incoming.get(node_id, {})
         inputs = PROCEDURAL_NODE_SPECS[kind]['inputs']
-        if connections.keys() - inputs.keys() or any(port != 'out' for _, port in connections.values()):
+        if connections.keys() - inputs.keys():
             raise ValueError('Invalid scalar procedural connection')
         if params.get('valueType') not in (None, 'float'):
             raise ValueError('Parameter Output requires scalar math')
-        args = {port: values[connections[port][0]] if port in connections else scalar(params.get(port, default))
-                for port, (_, default) in inputs.items()}
+        args = {}
+        for port, (port_type, default) in inputs.items():
+            value = read_output(connections[port]) if port in connections else params.get(port, default)
+            args[port] = vector(value) if port_type == 'vector3' else scalar(value)
+        if kind == 'combine3':
+            values[node_id, 'out'] = (args['in1'], args['in2'], args['in3'])
+            continue
+        if kind == 'split3':
+            for axis, component in zip(VECTOR_AXES, args['in']):
+                values[node_id, axis] = component
+            continue
         if kind == 'constant':
             result = args['value']
         elif kind == 'add':
@@ -695,7 +729,7 @@ def resolve_scene_parameters(graph, frame=0.0, source_defaults=None):
             if not span:
                 raise ValueError('Parameter Output Remap requires distinct input bounds')
             result = args['outlow'] + (args['in'] - args['inlow']) / span * (args['outhigh'] - args['outlow'])
-        values[node_id] = scalar(result)
+        values[node_id, 'out'] = scalar(result)
 
     def map_value(data, base, value):
         mapping = data.get('mappingType') or 'replace'
@@ -714,12 +748,10 @@ def resolve_scene_parameters(graph, frame=0.0, source_defaults=None):
 
     changed = {}
     for data, (source, port) in active:
-        if port != 'out':
-            raise ValueError('Invalid Parameter Output source port')
         node_id = data['targetNodeId']
         original = scene_nodes[node_id]
         node = changed.setdefault(node_id, dict(original))
-        parameter, value = data.get('parameter'), values[source]
+        parameter, value = data.get('parameter'), scalar(read_output((source, port)))
         if node['operation'] == 'light' and parameter == 'lightIntensityScale':
             value = map_value(data, original.get(parameter) or 1.0, value)
             if value < 0:
@@ -988,11 +1020,56 @@ def _convert_usd(stage, mat_path, suffix, src_api, src_port, src_type, target_ty
     return src_api, src_port
 
 
+def _expand_vector_splits(subgraph):
+    """Lower each used Split output to a standard MaterialX extract node."""
+    split_nodes = {node['id']: node for node in subgraph['nodes'] if node['data']['kind'] == 'split3'}
+    if not split_nodes:
+        return subgraph
+
+    nodes = [node for node in subgraph['nodes'] if node['id'] not in split_nodes]
+    occupied = {_safe_ident(node['id']) for node in subgraph['nodes']}
+    extracts = {}
+    for edge in subgraph['edges']:
+        source = edge['source']
+        if source not in split_nodes:
+            continue
+        channel = edge.get('sourceHandle')
+        key = source, channel
+        if key in extracts:
+            continue
+        stem = f'{_safe_ident(source)[:48]}_extract_{channel}'
+        ident = stem
+        suffix = 1
+        while ident in occupied:
+            ident = f'{stem}_{suffix}'
+            suffix += 1
+        occupied.add(ident)
+        extracts[key] = ident
+        params = {**(split_nodes[source]['data'].get('params') or {}), 'index': VECTOR_AXES.index(channel)}
+        nodes.append({'id': ident, 'data': {'kind': 'split3', 'params': params}})
+
+    extracts_by_source = {}
+    for (source, _), ident in extracts.items():
+        extracts_by_source.setdefault(source, []).append(ident)
+
+    edges = []
+    for edge in subgraph['edges']:
+        if edge['source'] in split_nodes:
+            key = edge['source'], edge.get('sourceHandle')
+            edge = {**edge, 'source': extracts[key], 'sourceHandle': 'out'}
+        if edge['target'] in split_nodes:
+            edges.extend({**edge, 'target': ident} for ident in extracts_by_source.get(edge['target'], ()))
+        else:
+            edges.append(edge)
+    return {**subgraph, 'nodes': nodes, 'edges': edges}
+
+
 def author_procedural_graph_usd(stage, mat_path, surface, subgraph, get_uv_coord, base_values):
     """Author a proceduralGraph subgraph into USD MaterialX shaders and bind to StandardSurface."""
     from pxr import UsdShade, Sdf
     if not subgraph:
         return
+    subgraph = _expand_vector_splits(subgraph)
     nodes_by_id = {n['id']: n for n in subgraph['nodes']}
     incoming = {}
     for e in subgraph['edges']:
@@ -1151,7 +1228,7 @@ def author_procedural_graph_usd(stage, mat_path, surface, subgraph, get_uv_coord
             built[nid] = (shader.ConnectableAPI(), 'out', 'color3')
             continue
 
-        sdr_id = f"ND_{spec['mtlx']}_{out_type}"
+        sdr_id = "ND_extract_vector3" if kind == "split3" else f"ND_{spec['mtlx']}_{out_type}"
         shader = UsdShade.Shader.Define(stage, mat_path.AppendChild(f'Proc_{_safe_ident(nid)}'))
         shader.CreateIdAttr(sdr_id)
         if image_path:
@@ -1301,6 +1378,7 @@ def append_procedural_graph_xml(root, surface_el, subgraph, get_uv_doc, get_pos_
     """Append proceduralGraph nodes to a MaterialX 1.38 XML document."""
     if not subgraph:
         return
+    subgraph = _expand_vector_splits(subgraph)
     nodes_by_id = {n['id']: n for n in subgraph['nodes']}
     incoming = {}
     for e in subgraph['edges']:

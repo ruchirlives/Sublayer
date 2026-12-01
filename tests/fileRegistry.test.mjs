@@ -11,6 +11,74 @@ import {
   overrideDependency,
   overrideInputs,
 } from "../src/fileRegistry.ts";
+
+test("MAGI-2 keeps first frame, last frame and saved video in the shared registry", () => {
+  const entry = node("magi");
+  entry.data.operation = "magi2";
+  entry.data.magiFirstFramePath = "I:/frames/start.png";
+  entry.data.magiLastFramePath = "I:/frames/end.png";
+  entry.data.magiVideoPath = "I:/clips/video.mp4";
+  const ids = ["first", "last", "video"];
+  const project = storeProject([entry], [], [], () => ids.shift());
+  assert.equal(project.nodes[0].data.magiVideoDependencyId, "video");
+  assert.equal(project.nodes[0].data.magiFirstFramePath, undefined);
+  assert.deepEqual(referencedBy(project, "last").map(entry => entry.id), ["magi"]);
+  const merged = relinkDependency(project, "first", "I:/frames/end.png");
+  assert.equal(merged.nodes[0].data.magiFirstFrameDependencyId, "last");
+  const expanded = expandProject(merged).nodes[0].data;
+  assert.equal(expanded.magiFirstFramePath, "I:/frames/end.png");
+  assert.equal(expanded.magiVideoPath, "I:/clips/video.mp4");
+});
+
+test("ComfyUI links the original JSON and reuses it across nodes", () => {
+  const a = node("comfy-a");
+  const b = node("comfy-b");
+  for (const entry of [a, b]) {
+    entry.data.operation = "comfyui";
+    entry.data.comfyApiUrl = "http://127.0.0.1:8188";
+    entry.data.comfyWorkflowPath = "I:/AI/workflows/magi.json";
+  }
+  const project = storeProject([a, b], [], [], () => "workflow");
+  assert.deepEqual(project.dependencies, [{ id: "workflow", kind: "asset", path: "I:/AI/workflows/magi.json" }]);
+  assert.equal(project.nodes[0].data.comfyWorkflowDependencyId, "workflow");
+  assert.equal(project.nodes[0].data.comfyWorkflowPath, undefined);
+  assert.deepEqual(referencedBy(project, "workflow").map(entry => entry.id), ["comfy-a", "comfy-b"]);
+  const updated = editNodeData(project, "comfy-a", { comfyWorkflowPath: "I:/AI/workflows/other.json" });
+  assert.equal(expandProject(updated).nodes[1].data.comfyWorkflowPath, "I:/AI/workflows/magi.json");
+  assert.equal(expandProject(updated).nodes[0].data.comfyWorkflowPath, "I:/AI/workflows/other.json");
+  const merged = relinkDependency(updated, "workflow", "I:/AI/workflows/other.json");
+  assert.equal(merged.nodes[0].data.comfyWorkflowDependencyId, merged.nodes[1].data.comfyWorkflowDependencyId);
+});
+
+test("ComfyUI capture slots survive project save and dependency relinks", () => {
+  const entry = node("comfy");
+  entry.data.operation = "comfyui";
+  const project = storeProject([entry], [], []);
+  const first = editNodeData(project, "comfy", { comfyFirstFramePath: "I:/shots/first.png" });
+  const both = editNodeData(first, "comfy", { comfyLastFramePath: "I:/shots/last.png" });
+  const linked = expandProject(JSON.parse(JSON.stringify(both))).nodes[0].data;
+  assert.equal(linked.comfyFirstFramePath, "I:/shots/first.png");
+  assert.equal(linked.comfyLastFramePath, "I:/shots/last.png");
+  const resized = relinkDependency(both, both.nodes[0].data.comfyLastFrameDependencyId, "I:/shots/last2.png");
+  assert.equal(expandProject(resized).nodes[0].data.comfyLastFramePath, "I:/shots/last2.png");
+});
+
+test("ComfyUI preserves prompt and input selections until the workflow is relinked", () => {
+  const entry = node("comfy");
+  entry.data.operation = "comfyui";
+  entry.data.comfyWorkflowPath = "I:/workflows/image.json";
+  entry.data.comfyFirstFrameTarget = { nodeId: "2", input: "image" };
+  entry.data.comfyPrompt = "Overcast afternoon";
+  entry.data.comfyPromptTarget = { nodeId: "70:45", input: "text" };
+  const project = storeProject([entry], [], [], () => "workflow");
+  const reopened = expandProject(JSON.parse(JSON.stringify(project)));
+  assert.deepEqual(reopened.nodes[0].data.comfyFirstFrameTarget, { nodeId: "2", input: "image" });
+  assert.deepEqual(reopened.nodes[0].data.comfyPromptTarget, { nodeId: "70:45", input: "text" });
+  const relinked = relinkDependency(project, "workflow", "I:/workflows/video.json");
+  assert.equal(relinked.nodes[0].data.comfyFirstFrameTarget, null);
+  assert.equal(relinked.nodes[0].data.comfyPromptTarget, null);
+  assert.equal(relinked.nodes[0].data.comfyPrompt, "Overcast afternoon");
+});
 const node = (id, path = "", nativeProject = "", publishedPath = "") => ({
   id,
   type: "stage",

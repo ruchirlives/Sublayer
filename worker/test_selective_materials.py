@@ -81,5 +81,8 @@ class SelectiveMaterialTests(unittest.TestCase):
    if usd_worker.dispatch({'operation':'capabilities'})['viewport']:
     request={'operation':'render','path':str(path),'renderer':'HdStormRendererPlugin','width':320,'height':240}
     result=usd_worker.dispatch({**request,'materials':'auto'});self.assertEqual(result['materialMode'],'mixed');self.assertEqual(len(result['invalidShaderInputs']),1)
-    with self.assertRaisesRegex(ValueError,'no|Cannot render source materials'):usd_worker.dispatch({**request,'materials':'scene'})
+    scene=usd_worker.dispatch({**request,'materials':'scene'})
+    self.assertEqual(scene['fallbackMaterials'],['/Asset/Good'])
+    with self.assertRaisesRegex(ValueError,'Cannot render source materials'):
+     usd_worker.dispatch({**request,'materials':'scene','preparedPreview':False})
     self.assertEqual(usd_worker.dispatch({**request,'materials':'solid'})['materialMode'],'solid')

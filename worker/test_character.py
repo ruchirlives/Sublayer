@@ -7,11 +7,47 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from pxr import Gf, Usd, UsdGeom, UsdSkel
 
-from usd_graph import compile_graph, export_character_body, inspect_stage_skeletons
+from usd_graph import compile_graph, compose_character_node, export_character_body, inspect_stage_skeletons
 from hair_sim import _build_skel_context, _triangulate_mesh
 
 
 class CharacterNodeTests(unittest.TestCase):
+    def test_clothing_weights_project_across_a_body_triangle(self):
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "body.usda")
+            self._create_base_character(path)
+            source = Usd.Stage.Open(path)
+            body = source.GetPrimAtPath("/CharRoot/BodyMesh")
+            UsdSkel.BindingAPI(body).GetJointIndicesPrimvar().Set([0, 1, 1])
+            garment_stage = Usd.Stage.CreateInMemory()
+            garment = UsdGeom.Mesh.Define(garment_stage, "/Garment")
+            garment_stage.SetDefaultPrim(garment.GetPrim())
+            garment.CreatePointsAttr([(0.5, 1.0, 0.1), (0.75, 1.0, 0.1), (1.0, 1.5, 0.1)])
+            garment.CreateFaceVertexCountsAttr([3])
+            garment.CreateFaceVertexIndicesAttr([0, 1, 2])
+            garment.AddTranslateOp().Set(Gf.Vec3d(0, 0, 0.25))
+            branch = lambda edge: "/Scene/Branch_" + hashlib.sha256(edge.encode()).hexdigest()[:16]
+            stage, alive = compose_character_node([("body", source), ("cloth", garment_stage)], {
+                "character": {
+                    "clothingBodyPath": branch("body") + "/BodyMesh",
+                    "skinnedClothing": [{"primPath": branch("cloth"), "transferWeights": True}],
+                },
+            })
+            bound = UsdSkel.BindingAPI(stage.GetPrimAtPath(branch("cloth")))
+            self.assertEqual(bound.GetInheritedSkeleton().GetPath().pathString, branch("body") + "/Skeleton")
+            joints = bound.GetJointIndicesPrimvar().Get()[:2]
+            weights = bound.GetJointWeightsPrimvar().Get()[:2]
+            self.assertEqual(set(joints), {0, 1})
+            for weight in weights:
+                self.assertAlmostEqual(weight, 0.5)
+            self.assertEqual(bound.GetGeomBindTransformAttr().Get().ExtractTranslation(), Gf.Vec3d(0, 0, 0.25))
+            cache = UsdSkel.Cache()
+            cache.Populate(UsdSkel.Root(stage.GetDefaultPrim()), Usd.TraverseInstanceProxies())
+            self.assertTrue(cache.GetSkinningQuery(bound.GetPrim()).HasJointInfluences())
+            self.assertFalse(garment.GetPrim().HasAPI(UsdSkel.BindingAPI))
+
     def _create_base_character(self, path):
         stage = Usd.Stage.CreateNew(path)
         UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.y)

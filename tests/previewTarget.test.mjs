@@ -1,6 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {previewTarget, sceneHierarchyKey} from "../src/previewTarget.ts";
+import {comfyCanvasOutput, previewTarget, sceneHierarchyKey} from "../src/previewTarget.ts";
+
+test("ComfyUI canvas uses the saved image after completion and otherwise keeps the scene", () => {
+  const preview = { name: "temp.png", mime: "image/png", url: "/view?type=temp", temporary: true };
+  const saved = { name: "result.png", mime: "image/png", url: "/view?type=output", temporary: false };
+  const video = { name: "result.mp4", mime: "video/mp4", url: "/view?type=output", temporary: false };
+  assert.equal(comfyCanvasOutput(), undefined);
+  assert.equal(comfyCanvasOutput({ status: "Running", outputs: [preview] }), undefined);
+  assert.equal(comfyCanvasOutput({ status: "Completed", outputs: [video] }), undefined);
+  assert.equal(comfyCanvasOutput({ status: "Completed", outputs: [preview, video, saved] }), saved);
+  assert.equal(comfyCanvasOutput({ status: "Completed", outputs: [preview] }), preview);
+});
 
 test("groom point and strand edits keep the same scene hierarchy", () => {
   const graph = {

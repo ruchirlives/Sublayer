@@ -2,8 +2,10 @@ mod application_profiles;
 use tauri::{Emitter, Manager};
 mod application;
 pub mod blender_node;
+mod comfyui;
 mod dependency_search;
 mod desktop_bridge;
+mod magi;
 pub mod megascans;
 mod motion_plugins;
 mod project;
@@ -11,6 +13,84 @@ mod runtime_setup;
 pub mod substance_painter;
 mod usd;
 use project::Project;
+
+#[tauri::command]
+async fn save_media_frame_capture(destination: String, png: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        magi::save_frame_capture(std::path::Path::new(&destination), &png)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn preview_magi_frame(path: String) -> Result<tauri::ipc::Response, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        magi::read_frame(std::path::Path::new(&path))
+            .map(|(_, bytes)| tauri::ipc::Response::new(bytes))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn generate_magi_video(project: Project, node_id: String) -> Result<magi::Job, String> {
+    let api = magi::SandApi::from_environment()?;
+    let request = tauri::async_runtime::spawn_blocking(move || magi::prepare(project, &node_id))
+        .await
+        .map_err(|e| e.to_string())??;
+    api.generate(request).await
+}
+
+#[tauri::command]
+async fn check_magi_video(job_id: String) -> Result<magi::Job, String> {
+    magi::SandApi::from_environment()?.status(&job_id).await
+}
+
+#[tauri::command]
+async fn download_magi_video(job_id: String, destination: String) -> Result<(), String> {
+    magi::SandApi::from_environment()?
+        .download(&job_id, std::path::Path::new(&destination))
+        .await
+}
+
+#[tauri::command]
+async fn inspect_comfy_workflow(path: String) -> Result<comfyui::WorkflowInputs, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        comfyui::inspect_workflow(std::path::Path::new(&path))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn queue_comfy_workflow(project: Project, node_id: String) -> Result<comfyui::Job, String> {
+    let workflow =
+        tauri::async_runtime::spawn_blocking(move || comfyui::prepare(project, &node_id))
+            .await
+            .map_err(|e| e.to_string())??;
+    comfyui::queue(workflow).await
+}
+
+#[tauri::command]
+async fn check_comfy_workflow(job: comfyui::Job) -> Result<comfyui::Job, String> {
+    comfyui::status(job).await
+}
+
+#[tauri::command]
+async fn preview_comfy_output(
+    api_url: String,
+    url: String,
+) -> Result<tauri::ipc::Response, String> {
+    let (kind, payload) = match comfyui::resolve_preview(&api_url, &url).await? {
+        comfyui::MediaPreview::Url(url) => (0, url.into_bytes()),
+        comfyui::MediaPreview::Bytes(bytes) => (1, bytes),
+    };
+    let mut response = Vec::with_capacity(payload.len() + 1);
+    response.push(kind);
+    response.extend(payload);
+    Ok(tauri::ipc::Response::new(response))
+}
 
 fn catalog_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
     app.path()
@@ -1682,6 +1762,15 @@ pub fn run() {
             apply_live_adjustment,
             export_live_output,
             render_output,
+            inspect_comfy_workflow,
+            queue_comfy_workflow,
+            check_comfy_workflow,
+            preview_comfy_output,
+            preview_magi_frame,
+            save_media_frame_capture,
+            generate_magi_video,
+            check_magi_video,
+            download_magi_video,
             validate_manual_baseline,
             motion_plugins::list_motion_plugins,
             motion_plugins::install_motion_plugin,

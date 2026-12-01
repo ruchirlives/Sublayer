@@ -152,7 +152,7 @@ class MaterialBindingAndLightTests(unittest.TestCase):
             self.assertTrue(prim and prim.IsValid(), lt)
             self.assertTrue(prim.HasAPI(UsdLux.ShadowAPI), lt)
             self.assertIs(prim.GetAttribute('inputs:shadow:enable').Get(), True, lt)
-        hdri_prim = stage.GetPrimAtPath('/OrchFlowHDRI')
+        hdri_prim = stage.GetPrimAtPath('/Scene/OrchFlowHDRI')
         self.assertTrue(hdri_prim and hdri_prim.IsValid())
         self.assertTrue(hdri_prim.HasAPI(UsdLux.ShadowAPI))
         self.assertIs(hdri_prim.GetAttribute('inputs:shadow:enable').Get(), True)

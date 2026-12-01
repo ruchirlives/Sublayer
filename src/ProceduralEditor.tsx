@@ -55,10 +55,33 @@ export interface ProceduralNodeSpec {
   label: string;
   category: "Coordinates" | "Generators" | "Math & Color" | "Output";
   outType?: SocketType;
+  outputs?: readonly { name: string; label: string; type: SocketType }[];
   inputs: ProceduralPortSpec[];
 }
 
 export const PROCEDURAL_NODE_SPECS: Record<Exclude<ProceduralNodeKind, "triplanar">, ProceduralNodeSpec> = {
+  combine3: {
+    kind: "combine3",
+    label: "Combine Vector 3",
+    category: "Math & Color",
+    outType: "vector3",
+    inputs: [
+      { name: "in1", label: "X", type: "float", defaultValue: 0 },
+      { name: "in2", label: "Y", type: "float", defaultValue: 0 },
+      { name: "in3", label: "Z", type: "float", defaultValue: 0 },
+    ],
+  },
+  split3: {
+    kind: "split3",
+    label: "Split Vector 3",
+    category: "Math & Color",
+    inputs: [{ name: "in", label: "Vector", type: "vector3", defaultValue: [0, 0, 0] }],
+    outputs: [
+      { name: "x", label: "X", type: "float" },
+      { name: "y", label: "Y", type: "float" },
+      { name: "z", label: "Z", type: "float" },
+    ],
+  },
   uv: {
     kind: "uv",
     label: "UV Coords",
@@ -572,7 +595,7 @@ const PALETTE_GROUPS: { category: ProceduralNodeSpec["category"]; kinds: (Exclud
   },
   {
     category: "Math & Color",
-    kinds: ["constant", "global_input", "frame_input", "colorramp", "mix", "multiply", "add", "remap", "clamp", "contrast", "saturate", "hsvadjust", "bump"],
+    kinds: ["constant", "global_input", "frame_input", "combine3", "split3", "colorramp", "mix", "multiply", "add", "remap", "clamp", "contrast", "saturate", "hsvadjust", "bump"],
   },
   { category: "Output", kinds: ["output", "parameter_output"] },
 ];
@@ -816,18 +839,18 @@ function ProceduralNodeCard({ id, data }: NodeProps<Node<FlowNodeData>>) {
         </button>
       </div>
       <div className="proc-node-body">
-        {spec.outType && (
-          <div className="proc-out-row">
-            <span className="proc-port-label">out ({spec.outType})</span>
+        {(spec.outputs ?? (spec.outType ? [{ name: "out", label: "out", type: spec.outType }] : [])).map((port) => (
+          <div key={port.name} className="proc-out-row">
+            <span className="proc-port-label">{port.label} ({port.type})</span>
             <Handle
               type="source"
               position={Position.Right}
-              id="out"
+              id={port.name}
               className="proc-handle"
-              style={{ background: SOCKET_COLORS[spec.outType] }}
+              style={{ color: SOCKET_COLORS[port.type] }}
             />
           </div>
-        )}
+        ))}
 
         {spec.inputs.map((port) => {
           const isConnectable = port.connectable !== false;
@@ -840,7 +863,7 @@ function ProceduralNodeCard({ id, data }: NodeProps<Node<FlowNodeData>>) {
                   position={Position.Left}
                   id={port.name}
                   className="proc-handle"
-                  style={{ background: SOCKET_COLORS[port.type] }}
+                  style={{ color: SOCKET_COLORS[port.type] }}
                 />
               )}
               <span className="proc-port-label">{port.label}</span>

@@ -8,6 +8,42 @@ from unittest.mock import Mock, call
 
 @unittest.skipUnless(importlib.util.find_spec("ovrtx"), "Requires the isolated RTX Python runtime")
 class PreparedPreviewTests(unittest.TestCase):
+    def test_closed_blender_mesh_uses_generated_normals_only_in_rtx_snapshot(self):
+        from ovrtx_worker import _use_generated_normals_for_closed_blender_meshes
+        from pxr import Sdf, Usd, UsdGeom, UsdShade
+
+        stage = Usd.Stage.CreateInMemory()
+        for name in ("Closed", "Open", "Transparent", "OtherSource"):
+            mesh = UsdGeom.Mesh.Define(stage, "/" + name)
+            mesh.CreateDoubleSidedAttr(True)
+            mesh.CreateSubdivisionSchemeAttr("none")
+            mesh.CreatePointsAttr([(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1)])
+            mesh.CreateNormalsAttr([(0, 0, 1)] * 4)
+            mesh.SetNormalsInterpolation("vertex")
+            faces = [0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3]
+            if name == "Open":
+                faces = faces[:9]
+            mesh.CreateFaceVertexIndicesAttr(faces)
+            mesh.CreateFaceVertexCountsAttr([3] * (len(faces) // 3))
+            if name != "OtherSource":
+                mesh.GetPrim().CreateAttribute("userProperties:blender:data_name", Sdf.ValueTypeNames.String).Set(name)
+            if name == "Transparent":
+                material = UsdShade.Material.Define(stage, "/Glass")
+                shader = UsdShade.Shader.Define(stage, "/Glass/Surface")
+                shader.CreateIdAttr("UsdPreviewSurface")
+                shader.CreateInput("opacity", Sdf.ValueTypeNames.Float).Set(0.5)
+                material.CreateSurfaceOutput().ConnectToSource(shader.ConnectableAPI(), "surface")
+                UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim()).Bind(material)
+
+        preview = stage.Flatten()
+        _use_generated_normals_for_closed_blender_meshes(preview)
+        rendered = Usd.Stage.Open(preview)
+        self.assertIsNone(UsdGeom.Mesh.Get(rendered, "/Closed").GetNormalsAttr().Get())
+        self.assertTrue(UsdGeom.Mesh.Get(rendered, "/Closed").GetDoubleSidedAttr().Get())
+        self.assertEqual(len(UsdGeom.Mesh.Get(stage, "/Closed").GetNormalsAttr().Get()), 4)
+        for name in ("Open", "Transparent", "OtherSource"):
+            self.assertEqual(len(UsdGeom.Mesh.Get(rendered, "/" + name).GetNormalsAttr().Get()), 4, name)
+
     def test_resize_updates_the_retained_stage_between_renderers(self):
         from ovrtx_worker import OvrtxViewport
 
@@ -164,6 +200,55 @@ class PreparedPreviewTests(unittest.TestCase):
         wrong_view_distance = np.abs(pixels(base) - reference).mean()
         self.assertGreater(wrong_view_distance, 1)
         self.assertLess(np.abs(pixels(edited) - reference).mean(), wrong_view_distance * 0.25)
+
+    @unittest.skipUnless(os.environ.get("ORCHFLOW_TEST_RTX_CAMERA") == "1", "Requires a working RTX renderer")
+    def test_hdri_edits_after_accumulation_recovery(self):
+        from copy import deepcopy
+        from ovrtx_worker import OvrtxViewport
+        from pxr import Sdf, Usd, UsdGeom, Vt
+
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        sample = Path(directory) / "animated.usda"
+        source_stage = Usd.Stage.CreateNew(sample.as_posix())
+        cube = UsdGeom.Cube.Define(source_stage, "/Cube")
+        source_stage.SetDefaultPrim(cube.GetPrim())
+        translate = cube.AddTranslateOp()
+        translate.Set((0, 0, 0), 0)
+        translate.Set((1, 0, 0), 1)
+        source_stage.GetRootLayer().Save()
+        hdri = {"id": "hdri", "operation": "hdri", "hdri": {"intensity": 1.0}}
+        graph = {
+            "targetNodeId": "hdri",
+            "nodes": [{"id": "source", "operation": "source", "inputDependencyId": "asset"}, hdri],
+            "edges": [{"id": "scene", "source": "source", "target": "hdri"}],
+            "dependencies": [{"id": "asset", "path": sample.as_posix()}],
+        }
+        request = {
+            "graph": graph, "width": 160, "height": 120, "ovrtxMode": "pathTracing",
+            "maxSamples": 2, "materials": "scene",
+        }
+        viewport = OvrtxViewport()
+        self.addCleanup(viewport.close)
+        viewport.render(deepcopy(request))
+        # A point overlay uses the same population reference lifecycle as
+        # skeletal previews, without needing a rigged fixture.
+        points = [("/Scene/Cube", Vt.Vec3fArray([(0, 0, 0)]))]
+        viewport._swap_pose_overlay(points)
+        hdri["hdri"]["intensity"] = 2.0
+        self.assertEqual(viewport.render(deepcopy(request))["updateKind"], "light-delta-fast")
+        viewport._swap_pose_overlay(points)
+        self.assertTrue(viewport._recover_stalled_ovstage(request, "pathTracing", 2))
+        viewport.render(deepcopy(request))
+        request["frame"] = 1
+        self.assertEqual(viewport.render(deepcopy(request))["updateKind"], "frame-reopen")
+        recovered_stage = viewport.stage
+
+        for intensity, kind in ((4.0, "light-delta-fast"), (0.5, "light-delta-fast"), (4.0, "cache-hit")):
+            hdri["hdri"]["intensity"] = intensity
+            self.assertEqual(viewport.render(deepcopy(request))["updateKind"], kind)
+            self.assertIs(viewport.stage, recovered_stage)
+            layer = Sdf.Layer.FindOrOpen(viewport.overlay_path)
+            self.assertEqual(layer.GetAttributeAtPath("/Scene/OrchFlowHDRI.inputs:intensity").default, intensity)
 
     def test_procedural_frame_reuse_requires_static_stage_and_matching_render_settings(self):
         from ovrtx_worker import OvrtxViewport

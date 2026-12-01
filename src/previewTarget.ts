@@ -1,5 +1,14 @@
 import { graphPreview, usedProceduralNodes, type ProceduralGraph, type StoredProject } from "./fileRegistry.ts";
 
+import { isMediaNode } from "./graphInsertion.ts";
+import type { ComfyJob } from "./ComfyUIInspector.tsx";
+
+export function comfyCanvasOutput(job?: ComfyJob) {
+  if (job?.status !== "Completed") return undefined;
+  const images = job.outputs.filter(output => output.url && output.mime?.startsWith("image/"));
+  return images.find(output => !output.temporary) ?? images[0];
+}
+
 export function sceneHierarchyKey(graph?: string): string {
   if (!graph) return "";
   try {
@@ -66,6 +75,11 @@ export function sceneHierarchyKey(graph?: string): string {
 export function previewTarget(project: StoredProject, id: string, mode: "handoff"|"published"|"input" = "published") {
   const node = project.nodes.find(n=>n.id===id);
   if(!node) return {path:"",graph:undefined,title:"Select a node",message:"Choose a node to preview its USD scene.",label:""};
+  if (isMediaNode(node.data.operation)) return {
+    path: "", graph: undefined, title: node.data.label,
+    message: node.data.operation === "magi2" ? "View reference frames and generated video in the node inspector." : "Queue the linked workflow from the node inspector.",
+    label: node.data.label,
+  };
   const input = mode === "input";
   const app = node.data.operation === "application";
   if(app && mode === "handoff") {

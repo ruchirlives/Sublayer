@@ -1970,3 +1970,84 @@ Runtime note: rebuilt `I:/AI/Sublayer/build/debug/Sublayer.exe` without launchin
 - [x] Detect UDIM sets in regular MaterialX texture slots. Resolve the linked tile to the same template for USD shader inputs and MaterialX export, including normal and bump maps. Regression tests cover shader and export path authoring and same-ID registry relinks. Desktop tile rendering remains unverified.
 - [x] Color-code procedural canvas nodes and palette drag cards by category. The standalone Procedural Editor and MaterialX windows share header dragging, and both retain CSS resizing. Frontend build and six focused graph tests passed. Desktop appearance and dragging remain to be verified.
 - [x] Document procedural authoring, project variables, UDIM textures and RTX playback in the README. Windows NSIS and Aurora bundled successfully. Frontend build, Rust formatting and 38 focused frontend and OpenUSD tests passed.
+- [x] Add Combine Vector 3 and Split Vector 3 under Math & Color. Tests verify named X/Y/Z wiring, a frame-driven Light parameter, and separate MaterialX channels in USD and XML export. Frontend build and Rust format and check passed. Desktop socket interaction remains to be verified.
+
+## Character skinned clothing — 2026-11-30
+
+- [x] Add a Skinned Clothing table with a body mesh picker, clothing prim assignments and a per-row Transfer Weights action. The project stores each assignment and transfer choice. Character evaluation uses the existing triangle projection to interpolate rest-pose body weights, normalizes up to eight influences, and binds the garment to the body's skeleton in the composed USD layer.
+- [x] Verify a garment supplied as a separate input, including its bind transform, mixed weights, UsdSkel skinning query and unmodified source. Four OpenUSD Character tests, 26 Rust project tests, formatting and the frontend build passed. Desktop verification on production garments remains pending.
+
+## Blender extraction estimates — 2026-11-30
+
+- [x] The Blender node extraction alert displays an initial rough duration based on file size or a recorded estimate, then refines the range using selected scene geometry, modifiers, material conversion and animation frames. Verified status delivery through a simulated extractor. Frontend build and Rust formatting passed. Timing accuracy and desktop display remain to be checked with real Blender scenes.
+- [x] Preserve external Blender UDIM image patterns through Cycles material extraction and USD shader binding. A real two-tile Blender import verified both shader paths, tile resolution and UVs spanning both tiles. Headless RTX rendered the expected red and green tiles on the same mesh. Existing Blender extraction caches are versioned for reimport.
+- [x] Follow the active Blender shader-group output and its connected socket during MaterialX conversion, including shader reroutes. A fresh Warrior import bound separate textured MaterialX surfaces to the head and body face subsets. Full texture-driven shader mixing remains unsupported. The frontend build, Rust formatting and 21 focused tests passed.
+- [x] Let RTX generate smooth normals in its private snapshot for closed, consistently wound, double-sided Blender meshes with static vertex normals and opaque supported materials. Verified the saved MethumanSculpt test project in headless RTX Real-Time and Path Tracing at its saved 100x scale. The shading patches cleared and the composed source stage retained its authored normals. The frontend build, Rust formatting and focused RTX tests passed.
+
+## ComfyUI workflow node
+
+- [x] Add a standalone ComfyUI node with an API URL and a shared file link to ComfyUI Export (API) JSON. Keep it out of USD connections, pinning and linked-project target selection.
+- [x] Submit explicit jobs to native ComfyUI or Comfy API v2 and show job status and output filenames. Partner credentials come from `COMFY_API_KEY` in the desktop process environment.
+- [x] Verify native and v2 submission and status against local HTTP fixtures, shared link and relink behavior, standalone toolbar insertion, and linked-project USD target selection. Frontend build and Rust check passed. Two existing frontend failures reproduce on the committed baseline. The broad Rust suite passed with the system Blender executable discovery check excluded after it reported a missing executable.
+- [ ] Verify the desktop picker and a live MAGI‑2 Partner workflow with an enabled Comfy server and credits.
+
+## Direct Sand.ai MAGI-2 node
+
+- [x] Add a standalone MAGI-2 node for text-to-video and first-frame or first-and-last-frame generation. Store settings and linked reference paths in the project registry and load the Sand.ai key from the desktop process environment.
+- [x] Display the selected PNG or JPEG frames and play the completed clip in the inspector. Check or resume a task by ID and explicitly save the MP4 to a new user-selected filename.
+- [x] Verify binary frame reads, request construction, mock Sand.ai submission and status, output overwrite protection, shared media links and USD graph isolation. Frontend build, Rust formatting and check, four focused frontend tests, and 53 Rust library tests passed with Blender tests excluded.
+- [ ] Verify reference-frame display, playback, and MP4 download in the desktop app against a live Sand.ai generation.
+
+## Camera frames for ComfyUI and MAGI-2
+
+- [x] Keep the last renderable scene preview when either media node is selected. Capture first and last frames independently from the current Sublayer viewport image. Save each PNG to a new user-selected location and show the linked frame in the node inspector.
+- [x] On queue, upload linked ComfyUI images through the native or v2 API and connect them to unambiguous frame inputs in the submitted workflow. Keep the linked API JSON on disk intact. MAGI-2 uses the existing linked first and last frame request fields.
+- [x] Verify PNG write and overwrite protection, shared dependency links, native and v2 multipart uploads and prompt bindings against local fixtures. Frontend build, eight focused frontend tests, and 55 Rust library tests passed with Blender tests excluded.
+- [ ] Verify desktop capture after moving the camera and scrubbing the timeline. Live service generation remains pending.
+
+## ComfyUI output naming and preview
+
+- [x] Name queued runs from the ComfyUI node label and a unique suffix. Apply that prefix to supported save nodes in the submitted graph while retaining configured output folders and leaving the linked API JSON intact.
+- [x] Poll each tracked job automatically during the project session. Display reported images, video, and audio in the inspector. Resolve Comfy Cloud signed media links in the backend and keep API credentials outside the player.
+- [x] Verify the submitted filename prefix, local and v2 output metadata, and authenticated media responses against HTTP fixtures. The frontend build, five focused frontend tests, and 56 Rust library tests passed with Blender tests excluded.
+- [ ] Verify desktop playback with a live ComfyUI or Comfy Cloud job.
+
+## ComfyUI image and video workflow inputs
+
+- [x] Use the same ComfyUI node for standard image and video API JSON exports. Prompt-only workflows can be queued with empty frame slots. For a linked first frame, support automatic binding to one standard Load Image node or selection among multiple eligible inputs. Keep named first- and last-frame inputs for video workflows.
+- [x] Persist explicit input selections and validate them against the workflow at queue time. Reset selections when the workflow is relinked. Confirm a selected Load Image replacement preserves the graph wiring and leaves any other loaders alone.
+- [x] Frontend build, Rust formatting and check, six focused frontend tests, and 57 Rust library tests passed with Blender tests excluded. The existing local and v2 mock workflow tests passed.
+- [ ] Verify the desktop workflow pickers and submission with a live image-generation and video-generation workflow.
+
+## Camera capture replacement and ComfyUI canvas image
+
+- [x] Replace a PNG after the native Save dialog accepts that destination. Stage and flush the capture before replacing the file, and refresh reference previews that share the same path.
+- [x] Show the selected ComfyUI node's completed image in the canvas and prefer saved results over temporary previews. Keep the pinned or last viewed USD scene as the fallback and allow returning to Camera view or Graph.
+- [x] Verify Windows PNG replacement, preservation on invalid captures, and canvas image selection with automated checks. Frontend build, Rust formatting and check, ten focused frontend tests, and 57 Rust library tests passed with Blender tests excluded.
+- [ ] Verify the overwrite prompt and image-to-camera switching in the desktop window.
+
+## ComfyUI prompt override
+
+- [x] Inspect workflow JSON for editable prompt inputs. Let a single candidate resolve automatically, and show labeled choices for multiple inputs. Support literal prompt fields and directly linked ComfyUI string primitives while preserving workflow wiring.
+- [x] Store the override and its selected target in the project. Apply nonblank text to the submitted graph after validating the target. Blank text uses the workflow prompt, and relinking the workflow clears the selection.
+- [x] Verify single and multiple prompt discovery, linked string inputs, stale selections, settings persistence and injection in the local and v2 mock submissions. Frontend build, seven focused frontend tests, Rust formatting and check, and 59 Rust library tests passed with Blender tests excluded.
+- [ ] Verify the prompt picker in the desktop window with a live workflow.
+
+## Storm viewport shader recovery
+
+- [x] Keep the Storm framebuffer after recognized draw-batch shader compilation errors. Let Storm shade with its fallback or skip an invalid batch, and warn with the reported prim paths. Keep unrelated errors visible and explicit output renders strict.
+- [x] Extend selective fallback for invalid connected shader inputs to Storm's Scene preview. Preserve valid materials and check that source USD and shader files remain byte-identical.
+- [x] Reproduce the native shader error with a deliberately invalid GLSLFX shader on the RTX 3090 and verify that the healthy red material still renders. Nine focused imaging and material tests, request validation, the Rust real-worker render test, the frontend build, and Rust formatting and check passed.
+- [ ] Verify the exact project from the screenshot in the desktop viewport.
+
+## Graph sockets and output grouping
+
+- [x] Keep stage and procedural socket centers fixed while enlarging their hit areas.
+- [x] Create a Group with two incoming edges when a stage output is dropped onto another node's output. Test that the Group is selected, existing branches are preserved, and self-drops are ignored.
+- [ ] Verify socket hover and the output-to-output drag in the desktop graph.
+
+## RTX live HDRI during timeline changes
+
+- [x] Restore active USD overlays with fresh handles when RTX reopens an animated frame.
+- [x] Reproduce the stale-handle error on the RTX renderer and verify successive HDRI intensity edits and reuse of a cached intensity on the recovered stage.
+- [ ] Verify the HDRI intensity control in the desktop scene.

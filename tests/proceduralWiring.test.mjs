@@ -6,6 +6,9 @@ import {
 import { graphPreview, relinkDependency } from "../src/fileRegistry.ts";
 
 const ports = (kind) => ({
+  combine3: { outType: "vector3", inputs: [{ name: "in1", type: "float" }] },
+  split3: { inputs: [{ name: "in", type: "vector3" }],
+    outputs: ["x", "y", "z"].map((name) => ({ name, type: "float" })) },
   constant: { outType: "float", inputs: [] },
   uv: { outType: "vector2", inputs: [] },
   image2d: { outType: "color3", inputs: [{ name: "texcoord", type: "vector2" }] },
@@ -17,6 +20,23 @@ const ports = (kind) => ({
 const node = (id, kind, data = {}) => ({ id, type: "procedural", data: { kind, ...data }, position: { x: 0, y: 0 } });
 const edge = (id, source, target, targetHandle = "in") => ({ id, source, sourceHandle: "out", target, targetHandle });
 const id = () => "new-edge";
+
+test("Split Vector 3 keeps the selected component through wire insertion", () => {
+  const graph = {
+    nodes: [node("combine", "combine3"), node("split", "split3"), node("add", "add"), node("param", "parameter_output")],
+    edges: [edge("vector", "combine", "split")],
+  };
+  const wire = edge("channel", "split", "param");
+  assert.ok(connectProceduralEdge(graph, wire, ports).error);
+  assert.ok(connectProceduralEdge(graph, { ...wire, source: "combine" }, ports).error);
+  const connected = connectProceduralEdge(graph, { ...wire, sourceHandle: "z" }, ports).graph;
+  const inserted = insertProceduralNodeOnEdge(connected, "add", "channel", ports, id).graph;
+  assert.deepEqual(inserted.edges.slice(1), [
+    { ...edge("new-edge", "split", "add", "in1"), sourceHandle: "z" },
+    edge("channel", "add", "param"),
+  ]);
+  assert.equal(postConnectProceduralNode(graph, "param", "split", ports, id).graph.edges.at(-1).sourceHandle, "x");
+});
 
 test("Alt detach reconnects one upstream per socket and Alt insert preserves the downstream handle", () => {
   const graph = {

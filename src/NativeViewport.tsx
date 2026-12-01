@@ -2,7 +2,7 @@ import { InstancerViewport } from "./InstancerViewport";
 import type { InstancerEditor, InstancerHandle } from "./instancer";
 import type { InstancerSettings } from "./fileRegistry";
 import { PoseViewportEditor, type LivePoseOverride, type PoseViewportProps } from "./PoseViewportEditor";
-import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent, type ReactNode, type RefObject } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { LatestRenderQueue, previewSize } from "./renderQueue";
@@ -11,6 +11,7 @@ import { viewportGraphContext } from "./viewportGraph";
 import { NumberInput } from "./NumberInput";
 import type { CacheEditDelta, CacheEditMask, HairGroomDelta, Transform, ViewportCamera, ViewportSettings } from "./fileRegistry";
 import { TransformGizmo } from "./TransformGizmo";
+import { LightViewportOverlay, type LightOverlayConfig } from "./LightViewportOverlay";
 
 type Delegate = { id: string; name: string; support: string };
 type OvrtxMode = "realtime" | "pathTracing";
@@ -168,6 +169,7 @@ export function NativeViewport({
   emptyMessage,
   previewControls,
   graphModeRequest,
+  cameraModeRequest,
   selectedPrim,
   isolatedPrim: isolatedPrimProp,
   onIsolatedPrimChange,
@@ -178,6 +180,7 @@ export function NativeViewport({
   comparison,
   viewportSettings,
   transformGizmo,
+  lightOverlay,
   poseEditor,
   onRuntime,
   onMode,
@@ -197,6 +200,7 @@ export function NativeViewport({
   animationRegion,
   onCameraTransformChange,
   onRenderCameraChange,
+  captureFrameRef,
   framingOverlay,
   dofPickActive,
   onPickFocusDistance,
@@ -213,6 +217,7 @@ export function NativeViewport({
   emptyMessage?: string;
   previewControls?: ReactNode;
   graphModeRequest?: number;
+  cameraModeRequest?: number;
   selectedPrim?:string;
   isolatedPrim?: string | null;
   onIsolatedPrimChange?: (next: string | null) => void;
@@ -229,6 +234,7 @@ export function NativeViewport({
     onChange: (next: Transform) => void;
     onCommit?: () => void;
   } | null;
+  lightOverlay?: LightOverlayConfig | null;
   onRuntime: (text: string) => void;
   onMode: (scene: boolean) => void;
   canvasModeHeld?: boolean;
@@ -248,6 +254,7 @@ export function NativeViewport({
   ) => void;
   onCameraTransformChange?: (transform: { translate: [number, number, number]; rotate: [number, number, number] }) => void;
   onRenderCameraChange?: (camera: unknown) => void;
+  captureFrameRef?: RefObject<(() => Promise<Blob>) | null>;
   framingOverlay?: React.ReactNode;
   dofPickActive?: boolean;
   onPickFocusDistance?: (distance: number | null) => void;
@@ -437,6 +444,7 @@ export function NativeViewport({
   const [livePhysics, setLivePhysics] = useState(false);
   const [nativePopup, setNativePopup] = useState(false);
   const rgbaCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const paintedContextRef = useRef("");
   const [brushTool, setBrushTool] = useState<"comb" | "surfaceComb" | "grab" | "smooth" | "physics" | "clump" | "part" | "puff" | "lengthen" | "shorten" | "cut" | "drawLock" | "add" | "delete" | "pin" | "unpin">("comb");
   const [brushCursor, setBrushCursor] = useState<{ x: number; y: number } | null>(null);
   const [brushRadius, setBrushRadius] = useState(0.06);
@@ -535,7 +543,14 @@ export function NativeViewport({
     a!.fov === b!.fov &&
     a!.dofEnabled === b!.dofEnabled &&
     a!.focusDistance === b!.focusDistance &&
-    a!.fStop === b!.fStop;
+    a!.fStop === b!.fStop &&
+    a!.anchorRadius === b!.anchorRadius &&
+    (a!.anchorCenter === b!.anchorCenter ||
+      (Array.isArray(a!.anchorCenter) &&
+        Array.isArray(b!.anchorCenter) &&
+        a!.anchorCenter[0] === b!.anchorCenter[0] &&
+        a!.anchorCenter[1] === b!.anchorCenter[1] &&
+        a!.anchorCenter[2] === b!.anchorCenter[2]));
 
   const activePresetId = useMemo(() => {
     const proj = camera.projection ?? "perspective";
@@ -656,6 +671,9 @@ export function NativeViewport({
     setSceneMode(false);setInteracting(false);drag.current=null;
     if(wheelEnd.current !== null)clearTimeout(wheelEnd.current);
   },[graphModeRequest]);
+  useEffect(() => {
+    if (cameraModeRequest) setSceneMode(true);
+  }, [cameraModeRequest]);
 
 
   useEffect(() => {
@@ -982,7 +1000,9 @@ export function NativeViewport({
       present: (result) => {
         // Paint before retiring the previous decoded frame. The canvas stays mounted
         // across PNG/JPEG/RGBA transitions and retains its last pixels during decode.
-        paintViewportBitmap(rgbaCanvasRef.current, result);
+        if (paintViewportBitmap(rgbaCanvasRef.current, result)) {
+          paintedContextRef.current = latestContextKeyRef.current;
+        }
         if (presentedImage?.bitmap && presentedImage.bitmap !== result.imageBitmap) {
           presentedImage.bitmap.close();
         }
@@ -1001,8 +1021,11 @@ export function NativeViewport({
           scheduler.updatePending((pending) => pending.frameFit === sent.frameFit
             ? { ...pending, ...rebase({ panX: Number(pending.panX), panY: Number(pending.panY), zoom: Number(pending.zoom) }) }
             : pending);
-          if (drag.current) drag.current.camera = { ...drag.current.camera, ...rebase(drag.current.camera) };
-          setCamera((c) => ({ ...c, ...rebase(c) }));
+          const anchorSync = result.cameraAnchor
+            ? { anchorCenter: [...result.cameraAnchor.center] as [number, number, number], anchorRadius: result.cameraAnchor.radius }
+            : {};
+          if (drag.current) drag.current.camera = { ...drag.current.camera, ...rebase(drag.current.camera), ...anchorSync };
+          setCamera((c) => ({ ...c, ...rebase(c), ...anchorSync }));
           setOrbitPivot((pivot) => pivot?.seq === sent.orbitPivotSeq ? null : pivot);
         }
         if (typeof result.hairPinnedCount === "number") {
@@ -1712,6 +1735,19 @@ export function NativeViewport({
   ]);
   const currentContextKey = `${context}:${reloadTrigger}`;
   useEffect(() => {
+    if (!captureFrameRef) return;
+    captureFrameRef.current = () => {
+      const canvas = rgbaCanvasRef.current;
+      if (!path || !canvas || !frame || paintedContextRef.current !== currentContextKey || nativePopup || hairPopupOpen) {
+        return Promise.reject(new Error("Wait for the current camera view to render in Sublayer, then capture again."));
+      }
+      return new Promise<Blob>((resolve, reject) => {
+        canvas.toBlob((png) => png ? resolve(png) : reject(new Error("Could not encode the camera frame.")), "image/png");
+      });
+    };
+    return () => { captureFrameRef.current = null; };
+  }, [captureFrameRef, currentContextKey, frame, hairPopupOpen, nativePopup, path]);
+  useEffect(() => {
     if (confirmPreviewFlatten || declinedFlattenContext.current === null) return;
     const declinedContext = declinedFlattenContext.current;
     declinedFlattenContext.current = null;
@@ -1842,7 +1878,7 @@ export function NativeViewport({
   }, [request, context, currentContextKey, cancelledContext, capabilities, path, renderer]);
   useEffect(() => {
     setFrame(null);
-  }, [renderer, request.ovrtxMode, isolatedPrim, hiddenPrims]);
+  }, [renderer, request.ovrtxMode]);
   useEffect(() => {
     if (!contextMenu) return;
     const onKeyDown = (e: globalThis.KeyboardEvent) => {
@@ -2832,6 +2868,20 @@ export function NativeViewport({
 
         />}
         {poseEditor && graph && frame && <PoseViewportEditor editor={poseEditor} graph={graph} frame={time} matrix={frame.viewProjection} width={size.width} height={size.height} interactive={sceneMode} onInteractingChange={onPoseInteractingChange} onLiveRotateJoint={setLivePoseOverride} liveBones={frame.poseBones ?? null} />}
+        {lightOverlay && frame?.viewProjection && (
+          <LightViewportOverlay
+            overlay={lightOverlay}
+            matrix={frame.viewProjection}
+            camera={frame.presentedCamera ?? camera}
+            upAxis={upAxis}
+            width={size.width}
+            height={size.height}
+            anchorCenter={frame.cameraAnchor?.center ?? cameraAnchor.current?.center ?? [0, 0, 0]}
+            anchorRadius={frame.cameraAnchor?.radius ?? cameraAnchor.current?.radius ?? 1}
+            interactive={sceneMode}
+            onInteractingChange={onGizmoInteractingChange}
+          />
+        )}
         {transformGizmo && gizmoNodeId && frame?.cameraAnchor?.transformTarget === gizmoNodeId && (
           <TransformGizmo
             transform={transformGizmo.transform}
@@ -3055,8 +3105,8 @@ export function NativeViewport({
             onClick={() => {
               setCamera((c) =>
                 c.projection === "orthographic"
-                  ? { ...c, panX: 0, panY: 0, zoom: 1 }
-                  : { ...c, yaw: home.yaw, pitch: home.pitch, panX: 0, panY: 0, zoom: 1 },
+                  ? { ...c, panX: 0, panY: 0, zoom: 1, anchorCenter: undefined, anchorRadius: undefined }
+                  : { ...c, yaw: home.yaw, pitch: home.pitch, panX: 0, panY: 0, zoom: 1, anchorCenter: undefined, anchorRadius: undefined },
               );
               setFrameTarget(undefined);
               setFrameFit((value) => value + 1);
@@ -3071,8 +3121,8 @@ export function NativeViewport({
               if (selectedPrim) {
                 setCamera((c) =>
                   c.projection === "orthographic"
-                    ? { ...c, panX: 0, panY: 0, zoom: 1 }
-                    : { ...c, yaw: home.yaw, pitch: home.pitch, panX: 0, panY: 0, zoom: 1 },
+                    ? { ...c, panX: 0, panY: 0, zoom: 1, anchorCenter: undefined, anchorRadius: undefined }
+                    : { ...c, yaw: home.yaw, pitch: home.pitch, panX: 0, panY: 0, zoom: 1, anchorCenter: undefined, anchorRadius: undefined },
                 );
                 setFrameTarget(selectedPrim);
                 setFrameFit((value) => value + 1);

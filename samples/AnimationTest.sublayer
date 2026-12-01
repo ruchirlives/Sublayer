@@ -1,0 +1,714 @@
+{
+  "version": 2,
+  "nodes": [
+    {
+      "id": "bf3c16a9-7568-4733-9202-dcc0e1179142",
+      "type": "stage",
+      "position": {
+        "x": 443.0,
+        "y": 286.0
+      },
+      "data": {
+        "loadPayloads": true,
+        "useAsPayload": false,
+        "materialX": {
+          "name": "OrchFlowMaterial",
+          "baseColor": [
+            0.7,
+            0.35,
+            0.15
+          ],
+          "metalness": 0.0,
+          "roughness": 0.4,
+          "specular": 0.5,
+          "opacity": 1.0,
+          "baseWeight": 1.0,
+          "specularColor": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "specularIor": 1.5,
+          "transmission": 0.0,
+          "transmissionColor": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "emission": 0.0,
+          "emissionColor": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "coat": 0.0,
+          "coatRoughness": 0.1,
+          "coatColor": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "sheen": 0.0,
+          "sheenRoughness": 0.3,
+          "sheenColor": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "subsurface": 0.0,
+          "subsurfaceColor": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "subsurfaceScale": 1.0,
+          "subsurfaceRadius": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "subsurfaceAnisotropy": 0.0,
+          "bindingTargets": [
+            "*"
+          ],
+          "baseColorTextureDependencyId": null,
+          "roughnessTextureDependencyId": null,
+          "metallicTextureDependencyId": null,
+          "emissionTextureDependencyId": null,
+          "normalTextureDependencyId": null,
+          "opacityTextureDependencyId": null,
+          "transmissionTextureDependencyId": null,
+          "proceduralBaseColor": null,
+          "proceduralRoughness": null,
+          "uvMode": null
+        },
+        "materialXRules": null,
+        "materialBindings": null,
+        "lightOverrides": null,
+        "deletePaths": [],
+        "publicationPolicy": null,
+        "publication": null,
+        "liveAdjustment": null,
+        "applicationProfileId": null,
+        "editScope": [],
+        "nativeImport": null,
+        "manualBaseline": null,
+        "nativePreparation": null,
+        "handoff": null,
+        "handoffSelection": null,
+        "applicationMetersPerUnit": null,
+        "coordinateDraft": null,
+        "assetOverrides": [],
+        "appExecutableDependencyId": null,
+        "label": "Source stage",
+        "operation": "source",
+        "app": "",
+        "axis": "preserve",
+        "frontAxis": "preserve",
+        "scale": 1.0,
+        "inputDependencyId": "6f10f05b-9570-4be4-9979-80b475ce3a6a",
+        "nativeProjectDependencyId": null,
+        "publishedDependencyId": null,
+        "assetDependencyIds": [],
+        "transform": {
+          "translation": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "rotation": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        },
+        "instanced": null,
+        "blenderSelections": null,
+        "blenderScene": null,
+        "blenderObjects": null,
+        "blenderMaterialMode": null,
+        "blenderConvertProcedurals": null,
+        "blenderExportSkeletons": null,
+        "lastExtractionSeconds": null,
+        "hdri": null,
+        "hair": null,
+        "metahumanLod": 0,
+        "metahumanMaterials": true,
+        "pose": null,
+        "camera": null,
+        "cameraViews": null
+      },
+      "selected": false,
+      "measured": {
+        "height": 122,
+        "width": 232
+      }
+    },
+    {
+      "id": "f9664013-0e94-449a-b4b1-61bc8806051e",
+      "type": "stage",
+      "position": {
+        "x": 1696.3495762281495,
+        "y": 344.3803922740399
+      },
+      "data": {
+        "loadPayloads": true,
+        "useAsPayload": false,
+        "materialX": {
+          "name": "OrchFlowMaterial",
+          "baseColor": [
+            0.7,
+            0.35,
+            0.15
+          ],
+          "metalness": 0.0,
+          "roughness": 0.4,
+          "specular": 0.5,
+          "opacity": 1.0,
+          "baseWeight": 1.0,
+          "specularColor": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "specularIor": 1.5,
+          "transmission": 0.0,
+          "transmissionColor": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "emission": 0.0,
+          "emissionColor": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "coat": 0.0,
+          "coatRoughness": 0.1,
+          "coatColor": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "sheen": 0.0,
+          "sheenRoughness": 0.3,
+          "sheenColor": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "subsurface": 0.0,
+          "subsurfaceColor": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "subsurfaceScale": 1.0,
+          "subsurfaceRadius": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "subsurfaceAnisotropy": 0.0,
+          "bindingTargets": [
+            "*"
+          ],
+          "baseColorTextureDependencyId": null,
+          "roughnessTextureDependencyId": null,
+          "metallicTextureDependencyId": null,
+          "emissionTextureDependencyId": null,
+          "normalTextureDependencyId": null,
+          "opacityTextureDependencyId": null,
+          "transmissionTextureDependencyId": null,
+          "proceduralBaseColor": null,
+          "proceduralRoughness": null,
+          "uvMode": null
+        },
+        "materialXRules": null,
+        "materialBindings": null,
+        "lightOverrides": null,
+        "deletePaths": [],
+        "publicationPolicy": null,
+        "publication": null,
+        "liveAdjustment": null,
+        "applicationProfileId": null,
+        "editScope": [],
+        "nativeImport": null,
+        "manualBaseline": null,
+        "nativePreparation": null,
+        "handoff": null,
+        "handoffSelection": null,
+        "applicationMetersPerUnit": null,
+        "coordinateDraft": null,
+        "assetOverrides": [],
+        "appExecutableDependencyId": null,
+        "label": "Animation",
+        "operation": "animation",
+        "app": "",
+        "axis": "preserve",
+        "frontAxis": "preserve",
+        "scale": 1.0,
+        "inputDependencyId": null,
+        "nativeProjectDependencyId": null,
+        "publishedDependencyId": null,
+        "assetDependencyIds": [],
+        "transform": {
+          "translation": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "rotation": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        },
+        "instanced": null,
+        "blenderSelections": null,
+        "blenderScene": null,
+        "blenderObjects": null,
+        "blenderMaterialMode": null,
+        "blenderConvertProcedurals": null,
+        "blenderExportSkeletons": null,
+        "lastExtractionSeconds": null,
+        "hdri": null,
+        "hair": null,
+        "metahumanLod": 0,
+        "metahumanMaterials": true,
+        "pose": null,
+        "animation": {
+          "assignments": [
+            {
+              "enabled": true,
+              "id": "e457ab11-e58c-446f-b325-3c10ed750891",
+              "objectId": "fa02299a-d4da-4f34-ac52-de197ec4a3f8",
+              "query": "/Scene/Scatter/Prototypes/Proto_0/World/Cube",
+              "searchType": "simple"
+            }
+          ],
+          "objects": [
+            {
+              "algorithmId": "sublayer.linear",
+              "endFrame": 48,
+              "id": "fa02299a-d4da-4f34-ac52-de197ec4a3f8",
+              "name": "Animation 1",
+              "parameters": {
+                "direction": [
+                  0.87,
+                  10.21,
+                  0.06
+                ],
+                "distance": 1,
+                "easing": "Ease in/out",
+                "from": "",
+                "to": ""
+              },
+              "playback": "once",
+              "seed": 0,
+              "startFrame": 1,
+              "variation": "vary",
+              "version": "1"
+            }
+          ]
+        },
+        "camera": null,
+        "cameraViews": null
+      },
+      "dragging": false,
+      "measured": {
+        "height": 122,
+        "width": 232
+      },
+      "selected": false
+    },
+    {
+      "id": "f8ef1e49-cffd-4ad9-969a-6e28ddb52483",
+      "type": "stage",
+      "position": {
+        "x": 1244.2494165724218,
+        "y": 397.4304721019039
+      },
+      "data": {
+        "loadPayloads": true,
+        "useAsPayload": false,
+        "materialX": {
+          "name": "OrchFlowMaterial",
+          "baseColor": [
+            0.7,
+            0.35,
+            0.15
+          ],
+          "metalness": 0.0,
+          "roughness": 0.4,
+          "specular": 0.5,
+          "opacity": 1.0,
+          "baseWeight": 1.0,
+          "specularColor": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "specularIor": 1.5,
+          "transmission": 0.0,
+          "transmissionColor": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "emission": 0.0,
+          "emissionColor": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "coat": 0.0,
+          "coatRoughness": 0.1,
+          "coatColor": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "sheen": 0.0,
+          "sheenRoughness": 0.3,
+          "sheenColor": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "subsurface": 0.0,
+          "subsurfaceColor": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "subsurfaceScale": 1.0,
+          "subsurfaceRadius": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "subsurfaceAnisotropy": 0.0,
+          "bindingTargets": [
+            "*"
+          ],
+          "baseColorTextureDependencyId": null,
+          "roughnessTextureDependencyId": null,
+          "metallicTextureDependencyId": null,
+          "emissionTextureDependencyId": null,
+          "normalTextureDependencyId": null,
+          "opacityTextureDependencyId": null,
+          "transmissionTextureDependencyId": null,
+          "proceduralBaseColor": null,
+          "proceduralRoughness": null,
+          "uvMode": null
+        },
+        "materialXRules": null,
+        "materialBindings": null,
+        "lightOverrides": null,
+        "deletePaths": [],
+        "publicationPolicy": null,
+        "publication": null,
+        "liveAdjustment": null,
+        "applicationProfileId": null,
+        "editScope": [],
+        "nativeImport": null,
+        "manualBaseline": null,
+        "nativePreparation": null,
+        "handoff": null,
+        "handoffSelection": null,
+        "applicationMetersPerUnit": null,
+        "coordinateDraft": null,
+        "assetOverrides": [],
+        "appExecutableDependencyId": null,
+        "label": "Scatter",
+        "operation": "scatter",
+        "app": "",
+        "axis": "preserve",
+        "frontAxis": "preserve",
+        "scale": 1.0,
+        "inputDependencyId": null,
+        "nativeProjectDependencyId": null,
+        "publishedDependencyId": null,
+        "assetDependencyIds": [],
+        "transform": {
+          "translation": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "rotation": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        },
+        "instanced": null,
+        "blenderSelections": null,
+        "blenderScene": null,
+        "blenderObjects": null,
+        "blenderMaterialMode": null,
+        "blenderConvertProcedurals": null,
+        "blenderExportSkeletons": null,
+        "lastExtractionSeconds": null,
+        "hdri": null,
+        "hair": null,
+        "metahumanLod": 0,
+        "metahumanMaterials": true,
+        "pose": null,
+        "camera": null,
+        "cameraViews": null
+      },
+      "selected": false,
+      "measured": {
+        "height": 122,
+        "width": 232
+      }
+    },
+    {
+      "id": "76fe187f-7c70-4515-801c-94d1bdd61779",
+      "type": "stage",
+      "position": {
+        "x": 2061.3996560560136,
+        "y": 350.44325854008156
+      },
+      "data": {
+        "loadPayloads": true,
+        "useAsPayload": false,
+        "materialX": {
+          "name": "OrchFlowMaterial",
+          "baseColor": [
+            0.7,
+            0.35,
+            0.15
+          ],
+          "metalness": 0.0,
+          "roughness": 0.4,
+          "specular": 0.5,
+          "opacity": 1.0,
+          "baseWeight": 1.0,
+          "specularColor": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "specularIor": 1.5,
+          "transmission": 0.0,
+          "transmissionColor": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "emission": 0.0,
+          "emissionColor": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "coat": 0.0,
+          "coatRoughness": 0.1,
+          "coatColor": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "sheen": 0.0,
+          "sheenRoughness": 0.3,
+          "sheenColor": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "subsurface": 0.0,
+          "subsurfaceColor": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "subsurfaceScale": 1.0,
+          "subsurfaceRadius": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "subsurfaceAnisotropy": 0.0,
+          "bindingTargets": [
+            "*"
+          ],
+          "baseColorTextureDependencyId": null,
+          "roughnessTextureDependencyId": null,
+          "metallicTextureDependencyId": null,
+          "emissionTextureDependencyId": null,
+          "normalTextureDependencyId": null,
+          "opacityTextureDependencyId": null,
+          "transmissionTextureDependencyId": null,
+          "proceduralBaseColor": null,
+          "proceduralRoughness": null,
+          "uvMode": null
+        },
+        "materialXRules": null,
+        "materialBindings": null,
+        "lightOverrides": null,
+        "deletePaths": [],
+        "publicationPolicy": null,
+        "publication": null,
+        "liveAdjustment": null,
+        "applicationProfileId": null,
+        "editScope": [],
+        "nativeImport": null,
+        "manualBaseline": null,
+        "nativePreparation": null,
+        "handoff": null,
+        "handoffSelection": null,
+        "applicationMetersPerUnit": null,
+        "coordinateDraft": null,
+        "assetOverrides": [],
+        "appExecutableDependencyId": null,
+        "label": "Animation",
+        "operation": "animation",
+        "app": "",
+        "axis": "preserve",
+        "frontAxis": "preserve",
+        "scale": 1.0,
+        "inputDependencyId": null,
+        "nativeProjectDependencyId": null,
+        "publishedDependencyId": null,
+        "assetDependencyIds": [],
+        "transform": {
+          "translation": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "rotation": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        },
+        "instanced": null,
+        "blenderSelections": null,
+        "blenderScene": null,
+        "blenderObjects": null,
+        "blenderMaterialMode": null,
+        "blenderConvertProcedurals": null,
+        "blenderExportSkeletons": null,
+        "lastExtractionSeconds": null,
+        "hdri": null,
+        "hair": null,
+        "metahumanLod": 0,
+        "metahumanMaterials": true,
+        "pose": null,
+        "animation": {
+          "assignments": [
+            {
+              "enabled": true,
+              "id": "809b19a3-dc22-413d-b7d2-bfeab59e9164",
+              "objectId": "dd5d0cf2-c036-47a9-9b46-36d900deead9",
+              "query": "/Scene/Scatter/Prototypes/Proto_0/World/Cube",
+              "searchType": "simple"
+            }
+          ],
+          "objects": [
+            {
+              "algorithmId": "sublayer.spin",
+              "endFrame": 48,
+              "id": "dd5d0cf2-c036-47a9-9b46-36d900deead9",
+              "name": "Animation 1",
+              "parameters": {
+                "axis": [
+                  0,
+                  1,
+                  0
+                ],
+                "degrees": 360,
+                "pivot": [
+                  0,
+                  0,
+                  0
+                ],
+                "pivotMode": "Self",
+                "pivotPrim": ""
+              },
+              "playback": "once",
+              "seed": 0,
+              "startFrame": 1,
+              "variation": "vary",
+              "version": "1"
+            }
+          ]
+        },
+        "camera": null,
+        "cameraViews": null
+      },
+      "selected": true,
+      "dragging": false,
+      "measured": {
+        "height": 122,
+        "width": 232
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "5fd2ea24-efe0-4522-a1d4-12f250d03ba2",
+      "source": "bf3c16a9-7568-4733-9202-dcc0e1179142",
+      "target": "f8ef1e49-cffd-4ad9-969a-6e28ddb52483",
+      "targetHandle": null,
+      "selected": false
+    },
+    {
+      "id": "8640aef2-fe95-477d-b763-7a13c7c12dae",
+      "source": "f8ef1e49-cffd-4ad9-969a-6e28ddb52483",
+      "target": "f9664013-0e94-449a-b4b1-61bc8806051e",
+      "sourceHandle": null,
+      "targetHandle": null
+    },
+    {
+      "id": "54b1f4e4-0fd2-4d59-bff5-f0b010532544",
+      "source": "f9664013-0e94-449a-b4b1-61bc8806051e",
+      "target": "76fe187f-7c70-4515-801c-94d1bdd61779",
+      "sourceHandle": null,
+      "targetHandle": null
+    }
+  ],
+  "dependencies": [
+    {
+      "id": "6f10f05b-9570-4be4-9979-80b475ce3a6a",
+      "kind": "usd",
+      "path": "E:\\CODINGPROJECTS\\Rust\\Sublayer\\samples\\cube.usda"
+    }
+  ],
+  "viewport": {
+    "pinnedNodeId": null,
+    "camera": {
+      "yaw": 24.199999999999996,
+      "pitch": 11.2,
+      "zoom": 3.6692966676192458,
+      "panX": 0.0,
+      "panY": 0.0,
+      "projection": "perspective"
+    }
+  }
+}

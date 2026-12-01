@@ -3,6 +3,7 @@ import json
 import pathlib
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from unittest.mock import patch
 
 import usd_worker
@@ -32,6 +33,58 @@ def source_asset(folder):
 
 
 class ProceduralParameterTests(unittest.TestCase):
+    def test_vector_components_drive_scene_and_material_outputs(self):
+        pg = {
+            'nodes': [
+                proc_node('frame', 'frame_input'),
+                proc_node('combine', 'combine3', params={'in1': 0.25, 'in2': 0.75}),
+                proc_node('split', 'split3'),
+                proc_node('intensity', 'parameter_output', targetNodeId='light', parameter='lightIntensityScale'),
+                proc_node('roughness', 'output', materialXNodeId='material', ruleId='rule',
+                          parameter='specular_roughness'),
+                proc_node('metalness', 'output', materialXNodeId='material', ruleId='rule',
+                          parameter='metalness'),
+            ],
+            'edges': [
+                {**edge('frame', 'combine'), 'targetHandle': 'in3'},
+                edge('combine', 'split'),
+                {**edge('split', 'intensity'), 'sourceHandle': 'z'},
+                {**edge('split', 'roughness'), 'sourceHandle': 'x'},
+                {**edge('split', 'metalness'), 'sourceHandle': 'y'},
+            ],
+        }
+        graph = {
+            'nodes': [
+                {'id': 'material', 'operation': 'materialx', 'materialXRules': [{'id': 'rule'}]},
+                {'id': 'light', 'operation': 'light'},
+            ],
+            'edges': [edge('material', 'light')],
+            'targetNodeId': 'light',
+            'proceduralGraph': pg,
+        }
+        resolved = procedural_mtlx.resolve_scene_parameters(graph, frame=12)
+        self.assertEqual(resolved['nodes'][1]['lightIntensityScale'], 12)
+        subgraph = procedural_mtlx.collect_rule_subgraph(resolved['proceduralGraph'], 'material', 'rule')
+
+        stage = Usd.Stage.CreateInMemory()
+        material = UsdShade.Material.Define(stage, '/Material')
+        surface = UsdShade.Shader.Define(stage, '/Material/Surface')
+        procedural_mtlx.author_procedural_graph_usd(stage, material.GetPath(), surface, subgraph, None, {})
+        root = ET.Element('materialx')
+        surface_xml = ET.SubElement(root, 'standard_surface')
+        procedural_mtlx.append_procedural_graph_xml(root, surface_xml, subgraph, None, None, {})
+        for parameter, index in [('specular_roughness', 0), ('metalness', 1)]:
+            extract = surface.GetInput(parameter).GetConnectedSource()[0]
+            self.assertEqual(UsdShade.Shader(extract.GetPrim()).GetIdAttr().Get(), 'ND_extract_vector3')
+            self.assertEqual(extract.GetInput('index').Get(), index)
+            combine = extract.GetInput('in').GetConnectedSource()[0]
+            self.assertEqual(UsdShade.Shader(combine.GetPrim()).GetIdAttr().Get(), 'ND_combine3_vector3')
+            self.assertEqual(combine.GetInput('in2').Get(), 0.75)
+            name = surface_xml.find(f"input[@name='{parameter}']").get('nodename')
+            element = root.find(f"extract[@name='{name}']")
+            self.assertEqual(element.find("input[@name='index']").get('value'), str(index))
+            self.assertEqual(element.find("input[@name='in']").get('nodename'), 'Proc_combine')
+
     def test_light_scatter_and_shared_material_driver_invalidate_only_their_consumers(self):
         with tempfile.TemporaryDirectory() as folder:
             asset = source_asset(folder)

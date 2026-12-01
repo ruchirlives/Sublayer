@@ -82,6 +82,27 @@
   min-width: 0;
 }
 
+.magi-media-preview {
+  display: block;
+  width: 100%;
+  max-height: 380px;
+  object-fit: contain;
+  border-radius: 6px;
+  background: #101618;
+}
+
+.comfy-output {
+  margin: 0;
+}
+
+.comfy-output figcaption {
+  overflow-wrap: anywhere;
+}
+
+.comfy-output audio {
+  width: 100%;
+}
+
 .node-inspector .inspector-pair > label {
   margin: 0;
 }

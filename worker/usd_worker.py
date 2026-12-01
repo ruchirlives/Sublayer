@@ -455,6 +455,25 @@ def _normalize_storm_lights(stage, session, frame):
                 prim.GetAttribute(attr_name).Set(orig_val * scale)
 
 
+def _storm_shader_failure_paths(error, known_paths):
+    """Return prims named by Storm's recoverable draw-batch diagnostics."""
+    paths = set()
+    for diagnostic in error.args:
+        message = getattr(diagnostic, 'commentary', '')
+        function = getattr(diagnostic, 'sourceFunction', '')
+        match = re.fullmatch(r'Failed to compile shader for prim (/[^s]+?).?', message.strip())
+        if match and 'HdSt_DrawBatch::_GetDrawingProgram' in function:
+            paths.add(match.group(1))
+        elif (('HdSt_DrawBatch::_GetDrawingProgram' in function
+               and 'Failed to compile with the invalid/fallback material network shader.' in message)
+              or ('HdSt_' in function and 'DrawBatch::' in function
+                  and 'program.IsValid()' in message and 'verification' in message.lower())):
+            continue
+        else:
+            return None
+    return paths if paths or (known_paths and error.args) else None
+
+
 class Viewport:
     def __init__(self):
         from PySide6 import QtCore, QtGui, QtOpenGL
@@ -492,7 +511,9 @@ class Viewport:
         self.graph_stages = []
         self.graph_stats = None
         self.auto_preview = None
+        self.auto_preview_mode = None
         self.render_stage_id = None
+        self.storm_shader_paths = {}
         self.selection_resolver = None
         self.has_scene_lights = None
         self.has_lighting_node = False
@@ -698,6 +719,7 @@ class Viewport:
         if not isinstance(path, str) or not path.strip():
             raise ValueError('A USD root layer path is required')
         renderer = request.get('renderer')
+        storm_preview = preview and renderer == 'HdStormRendererPlugin'
         if renderer not in [p['id'] for p in self.plugins]:
             raise ValueError('Requested Hydra delegate is not installed; no fallback was used')
         if not self.context.makeCurrent(self.surface):
@@ -1002,16 +1024,21 @@ class Viewport:
             missing_assets = self.texture_diagnostics
             shader_issues = self.shader_issues
         fallback_materials=[]
-        if materials=='scene' and shader_issues:
+        if materials=='scene' and shader_issues and not storm_preview:
             raise ValueError('Cannot render source materials: '+shader_issues[0]['reason']+' at '+shader_issues[0]['path']+'. Use Auto or Solid preview, or explicitly repair the original shader UV binding.')
-        if materials=='auto' and (missing_assets or shader_issues):
-            if self.auto_preview is None:self.auto_preview=selective_material_preview(stage,missing_assets,frame,shader_issues)
+        if (materials == 'auto' and (missing_assets or shader_issues)
+                or materials == 'scene' and storm_preview and shader_issues):
+            if self.auto_preview is None or self.auto_preview_mode != materials:
+                fallback_assets = missing_assets if materials == 'auto' else []
+                self.auto_preview = selective_material_preview(stage, fallback_assets, frame, shader_issues)
+                self.auto_preview_mode = materials
             stage,preview_alive,fallback_materials=self.auto_preview
         scene_materials = materials != 'solid'
         material_mode='mixed' if fallback_materials else 'scene' if scene_materials else 'solid'
         stage_identity = (stage.GetRootLayer().identifier, stage.GetSessionLayer().identifier)
         stage_replaced = self.render_stage_id != stage_identity or request.get('reload')
         if stage_replaced:
+            self.storm_shader_paths.clear()
             self.excluded_vdb_volumes = []
             if renderer == 'HdStormRendererPlugin':
                 plugin = Plug.Registry().GetPluginWithName('hioOpenVDB')
@@ -1091,6 +1118,20 @@ class Viewport:
             self.camera_fit_key=fit_key
             self.camera_anchor_translation = cur_trans
             self.camera_anchor_target = transform_target
+        req_anchor_center = request.get('anchorCenter')
+        req_anchor_radius = request.get('anchorRadius')
+        if (
+            isinstance(req_anchor_center, (list, tuple))
+            and len(req_anchor_center) == 3
+            and all(isinstance(v, (int, float)) and math.isfinite(v) for v in req_anchor_center)
+            and isinstance(req_anchor_radius, (int, float))
+            and math.isfinite(req_anchor_radius)
+            and req_anchor_radius > 0
+        ):
+            self.camera_anchor = (
+                Gf.Vec3d(float(req_anchor_center[0]), float(req_anchor_center[1]), float(req_anchor_center[2])),
+                float(req_anchor_radius),
+            )
         center,radius=Gf.Vec3d(self.camera_anchor[0]),self.camera_anchor[1]
         req_up = str(request.get('upAxis', 'Y')).upper()
         if req_up == 'Z':
@@ -1524,8 +1565,23 @@ class Viewport:
             render_root = stage.GetPseudoRoot()
         render_start = time.perf_counter()
         iterations = 0
+        shader_mode = (materials, draw_mode)
+        shader_paths = self.storm_shader_paths.get(shader_mode, set())
+        if shader_paths and not storm_preview:
+            self.fbo.release()
+            raise ValueError('Storm could not compile shaders for this output. Try Solid materials or a different renderer.')
         while True:
-            engine.Render(render_root, params)
+            try:
+                engine.Render(render_root, params)
+            except Tf.ErrorException as error:
+                paths = _storm_shader_failure_paths(error, shader_paths) if storm_preview else None
+                if paths is None:
+                    self.fbo.release()
+                    raise
+                # Storm has already tried its fallback and discarded any invalid
+                # draw batches. Keep the framebuffer it produced.
+                shader_paths.update(paths)
+                self.storm_shader_paths[shader_mode] = shader_paths
             iterations += 1
             converged = engine.IsConverged()
             if interactive or converged or iterations >= 128 or time.perf_counter() - render_start > 3:
@@ -1607,6 +1663,11 @@ class Viewport:
         self.fbo.release()
         capture_ms = (time.perf_counter() - capture_start) * 1000
         binary_frame = bool(request.get('binaryFrame'))
+        shader_warnings = []
+        if shader_paths:
+            paths = sorted(shader_paths)
+            names = ', '.join(paths[:4]) + (f' and {len(paths) - 4} more' if len(paths) > 4 else '')
+            shader_warnings.append(f'Storm could not compile shaders for {names}. It uses fallback shading where possible and skips batches it cannot draw.')
         response = {
                 'width': width, 'height': height, 'renderer': renderer,
                 'projection': projection,
@@ -1643,7 +1704,7 @@ class Viewport:
                               + ((f'Solid fallback applied to {len(fallback_materials)} material(s); other materials remain enabled and source USD is unchanged.' if fallback_materials else 'No connected materials affected; scene shading is retained and source USD is unchanged.') if materials == 'auto' else
                                  'Scene materials may render incorrectly or transparently.' if scene_materials else
                                  'Solid preview does not use scene materials.')]
-                             if missing_assets else []) + ([f'{len(shader_issues)} invalid shader primvar input(s). '+ ('Affected materials use solid fallback; no UV set was guessed or source USD changed.' if materials=='auto' else 'Solid preview ignores these materials.')] if shader_issues else []) + fog.warnings(graph, renderer),
+                             if missing_assets else []) + ([f'{len(shader_issues)} invalid shader primvar input(s). '+ ('Affected materials use solid fallback; no UV set was guessed or source USD changed.' if fallback_materials else 'Solid preview ignores these materials.')] if shader_issues else []) + shader_warnings + fog.warnings(graph, renderer),
                 'rendererCapabilities': self.renderer_capabilities or {
                     'aovs': [str(aov) for aov in engine.GetRendererAovs()],
                     'pause': engine.IsPauseRendererSupported(),

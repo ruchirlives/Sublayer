@@ -349,6 +349,87 @@ def reuse_presented_image(frame, request):
     return frame
 
 
+def _use_generated_normals_for_closed_blender_meshes(layer):
+    """Let RTX generate smooth normals for closed, opaque Blender shells."""
+    from pxr import UsdShade
+
+    stage = Usd.Stage.Open(layer)
+    for prim in stage.Traverse():
+        if not prim.IsA(UsdGeom.Mesh) or not prim.HasAttribute("userProperties:blender:data_name"):
+            continue
+        mesh = UsdGeom.Mesh(prim)
+        if (mesh.GetDoubleSidedAttr().Get() is not True
+                or mesh.GetSubdivisionSchemeAttr().Get() != UsdGeom.Tokens.none
+                or mesh.GetNormalsInterpolation() != UsdGeom.Tokens.vertex
+                or not mesh.GetNormalsAttr().HasAuthoredValueOpinion()
+                or mesh.GetNormalsAttr().ValueMightBeTimeVarying()):
+            continue
+
+        counts_attr = mesh.GetFaceVertexCountsAttr()
+        indices_attr = mesh.GetFaceVertexIndicesAttr()
+        if counts_attr.ValueMightBeTimeVarying() or indices_attr.ValueMightBeTimeVarying():
+            continue
+        counts = np.asarray(counts_attr.Get() or [], dtype=np.int64)
+        indices = np.asarray(indices_attr.Get() or [], dtype=np.int64)
+        if (counts.ndim != 1 or not counts.size or np.any(counts < 3)
+                or indices.ndim != 1 or counts.sum() != indices.size
+                or np.any(indices < 0)):
+            continue
+
+        # Every edge of a consistently wound closed shell occurs once in each direction.
+        ends = np.cumsum(counts) - 1
+        successors = np.roll(indices, -1)
+        successors[ends] = indices[np.r_[0, ends[:-1] + 1]]
+        if np.any(indices == successors):
+            continue
+        forward = indices < successors
+        rising = np.column_stack((indices[forward], successors[forward]))
+        falling = np.column_stack((successors[~forward], indices[~forward]))
+        if len(rising) != len(falling):
+            continue
+        rising = rising[np.lexsort((rising[:, 1], rising[:, 0]))]
+        falling = falling[np.lexsort((falling[:, 1], falling[:, 0]))]
+        if (not np.array_equal(rising, falling)
+                or np.any(np.all(rising[1:] == rising[:-1], axis=1))):
+            continue
+
+        binding = UsdShade.MaterialBindingAPI(prim)
+        targets = [prim, *(subset.GetPrim() for subset in binding.GetMaterialBindSubsets())]
+        materials = {
+            material.GetPath(): material
+            for target in targets
+            for purpose in ("", "full", "preview")
+            for material, _ in [UsdShade.MaterialBindingAPI(target).ComputeBoundMaterial(purpose)]
+            if material
+        }
+        opaque = True
+        for material in materials.values():
+            for context in ("", "mtlx"):
+                shader, _, _ = material.ComputeSurfaceSource(context)
+                if not shader:
+                    continue
+                if shader.GetIdAttr().Get() not in ("UsdPreviewSurface", "ND_standard_surface_surfaceshader"):
+                    opaque = False
+                    break
+                for name, default in (("opacity", 1.0), ("transmission", 0.0), ("thin_walled", False)):
+                    port = shader.GetInput(name)
+                    if not port:
+                        continue
+                    value = port.Get()
+                    if isinstance(value, (Gf.Vec3f, Gf.Vec3d, Gf.Vec3h)):
+                        value = tuple(value)
+                        default = (default,) * len(value)
+                    if port.HasConnectedSource() or port.GetAttr().ValueMightBeTimeVarying() or value != default:
+                        opaque = False
+                        break
+                if not opaque:
+                    break
+            if not opaque:
+                break
+        if opaque:
+            mesh.GetNormalsAttr().Block()
+
+
 def export_preview_snapshot(stage):
     scratch = os.environ.get("ORCHFLOW_OVRTX_SCRATCH") or os.path.join(tempfile.gettempdir(), "orchflow_ovrtx_scratch")
     path = None
@@ -534,7 +615,7 @@ class OvrtxViewport:
             self.renderer.attach_ovstage(self.stage)
             phase("renderer attached", report=False)
 
-    def _flush_stage_pool(self, *, keep_prepared=False):
+    def _invalidate_stage_pool_entries(self):
         for entry in self.stage_pool.values():
             fp = entry.get("delta_path")
             if fp and fp != self.overlay_path and fp != self.temp_usd_path and os.path.isfile(fp):
@@ -543,6 +624,9 @@ class OvrtxViewport:
                 except Exception:
                     pass
         self.stage_pool.clear()
+
+    def _flush_stage_pool(self, *, keep_prepared=False):
+        self._invalidate_stage_pool_entries()
         if not keep_prepared:
             self._discard_retained_population()
             for item in self.temp_usd_cache.values():
@@ -940,6 +1024,20 @@ class OvrtxViewport:
                     ):
                         self.camera_anchor_translation = translation
             self.camera_fit_key = fit_key
+        req_anchor_center = request.get("anchorCenter")
+        req_anchor_radius = request.get("anchorRadius")
+        if (
+            isinstance(req_anchor_center, (list, tuple))
+            and len(req_anchor_center) == 3
+            and all(isinstance(v, (int, float)) and math.isfinite(v) for v in req_anchor_center)
+            and isinstance(req_anchor_radius, (int, float))
+            and math.isfinite(req_anchor_radius)
+            and req_anchor_radius > 0
+        ):
+            self.camera_anchor = (
+                Gf.Vec3d(float(req_anchor_center[0]), float(req_anchor_center[1]), float(req_anchor_center[2])),
+                float(req_anchor_radius),
+            )
         projection = str(request.get("projection") or "perspective")
         if projection not in ("perspective", "orthographic"):
             raise ValueError("Camera projection must be perspective or orthographic")
@@ -1224,16 +1322,17 @@ class OvrtxViewport:
         renderer is untouched and ovrtx restarts progressive accumulation on its own.
         """
         phase("applying material delta")
-        if self.overlay_handle is not None:
-            ovstage.population.remove_usd(self.stage, self.overlay_handle)
-            self.overlay_handle = None
         self.ordinal += 1
         wrapper = Sdf.Layer.CreateAnonymous("viewport-composed-overlay.usda")
-        wrapper.subLayerPaths = ([new_path] if new_path else []) + [self.temp_usd_path]
+        vis_overlay = getattr(self, "_visibility_overlay_path", None)
+        wrapper.subLayerPaths = ([vis_overlay] if vis_overlay else []) + ([new_path] if new_path else []) + [self.temp_usd_path]
         # The base snapshot also repopulates its saved camera and lens state.
         self._viewport_camera_dirty = True
         ovstage.population.open_usd_from_string(self.stage, wrapper.ExportToString(), ordinal=self.ordinal,
             time=getattr(self, "_population_sample", 0.0) / max(1e-5, self.current_usd_stage.GetTimeCodesPerSecond()))
+        # Opening inline USD replaces the population's reference table. The
+        # wrapper already contains the lighting/material delta.
+        self._restore_population_overlays(delta_in_snapshot=True)
         self._write_viewport_resolution()
         self.stage.compute_hierarchy(self.ordinal, self.ordinal,
             model=ovstage.HierarchyComputationModel.CPU_INCREMENTAL)
@@ -1247,6 +1346,40 @@ class OvrtxViewport:
         self._pt_stall_count = 0
         self.overlay_path = new_path
         self._material_inspection_cache = None
+
+    def _sync_viewport_visibility(self, isolated_prim, hidden_prims, force=False):
+        """Apply viewport-only prim isolation/hiding in-place on the live ovstage."""
+        if self.stage is None or self.current_usd_stage is None or not self.temp_usd_path:
+            return
+        prev_isolated = getattr(self, "_active_isolated_prim", None)
+        prev_hidden = getattr(self, "_active_hidden_prims", [])
+        if not force and isolated_prim == prev_isolated and hidden_prims == prev_hidden:
+            return
+        apply_viewport_visibility(self.current_usd_stage, isolated_prim, hidden_prims)
+        old_vis_path = getattr(self, "_visibility_overlay_path", None)
+        new_vis_path = None
+        if isolated_prim or hidden_prims:
+            session_text = self.current_usd_stage.GetSessionLayer().ExportToString()
+            if session_text and session_text.strip():
+                fd, new_vis_path = tempfile.mkstemp(prefix="sublayer-vis-", suffix=".usda")
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                        handle.write(session_text)
+                except Exception:
+                    try:
+                        os.remove(new_vis_path)
+                    except OSError:
+                        pass
+                    raise
+        self._visibility_overlay_path = new_vis_path
+        self._apply_material_delta_path(self.overlay_path)
+        if old_vis_path and old_vis_path != new_vis_path and os.path.isfile(old_vis_path):
+            try:
+                os.remove(old_vis_path)
+            except OSError:
+                pass
+        self._active_isolated_prim = isolated_prim
+        self._active_hidden_prims = list(hidden_prims)
 
     def _material_inspection_stage(self):
         """Compose the active MaterialX delta for inspector and picking queries."""
@@ -1290,6 +1423,22 @@ class OvrtxViewport:
         self.stage.advance_write_floor(self.ordinal).wait()
         self._pt_spp_at_one = False
 
+    def _restore_population_overlays(self, *, delta_in_snapshot=False):
+        """Reattach active overlays omitted from the newly opened population."""
+        added_overlay = False
+        for handle_attr, path in (
+            ("overlay_handle", None if delta_in_snapshot else self.overlay_path),
+            ("_pose_overlay_handle", getattr(self, "_pose_overlay_path", None)),
+            ("_hair_topo_overlay_handle", getattr(self, "_hair_topo_overlay_path", None)),
+        ):
+            setattr(self, handle_attr, None)
+            if path and os.path.isfile(path):
+                setattr(self, handle_attr, ovstage.population.add_usd_reference(self.stage, path, "/"))
+                added_overlay = True
+        if added_overlay:
+            self.ordinal += 1
+            ovstage.population.apply_usd_changes(self.stage, ordinal=self.ordinal)
+
     def _recover_stalled_ovstage(self, request, render_mode, target_spp):
         """Rebuild the live ovstage in place from the existing preview snapshot & overlays
         when ovrtx path-tracing accumulation stalls at sample 1 across multiple refinement steps."""
@@ -1306,9 +1455,6 @@ class OvrtxViewport:
                 pass
         self.stage = ovstage.Stage("orchflow_ovrtx_" + uuid.uuid4().hex)
         self.renderer.attach_ovstage(self.stage)
-        self.overlay_handle = None
-        self._pose_overlay_handle = None
-        self._hair_topo_overlay_handle = None
         self.ordinal = 1
         tps = self.current_usd_stage.GetTimeCodesPerSecond() if self.current_usd_stage is not None else 24.0
         ovstage.population.open_usd(
@@ -1317,20 +1463,7 @@ class OvrtxViewport:
             ordinal=self.ordinal,
             time=float(request.get("frame", 0)) / max(1e-5, tps),
         )
-        added_overlay = False
-        if self.overlay_path and os.path.isfile(self.overlay_path):
-            self.overlay_handle = ovstage.population.add_usd_reference(self.stage, self.overlay_path, "/")
-            added_overlay = True
-        pose_path = getattr(self, "_pose_overlay_path", None)
-        if pose_path and os.path.isfile(pose_path):
-            self._pose_overlay_handle = ovstage.population.add_usd_reference(self.stage, pose_path, "/")
-            added_overlay = True
-        hair_topo_path = getattr(self, "_hair_topo_overlay_path", None)
-        if hair_topo_path and os.path.isfile(hair_topo_path):
-            self._hair_topo_overlay_handle = ovstage.population.add_usd_reference(self.stage, hair_topo_path, "/")
-            added_overlay = True
-        if added_overlay:
-            ovstage.population.apply_usd_changes(self.stage, ordinal=self.ordinal)
+        self._restore_population_overlays()
         self._write_viewport_resolution()
         self.stage.compute_hierarchy(
             self.ordinal,
@@ -1682,6 +1815,8 @@ class OvrtxViewport:
             if not updates:
                 return False
             self._write_hair_points_to_ovstage(updates)
+            self._invalidate_stage_pool_entries()
+            _ce._CACHE_SESSIONS.clear()
             self.current_usd_stage = stage
             self.graph_stages = graph_stages
             self.graph_stats = graph_stats
@@ -2304,7 +2439,7 @@ class OvrtxViewport:
                 )
             for hn in hdri_nodes:
                 usd_graph.apply_hdri(tmp_stage, hn.get("hdri"), files)
-                hdri_prim = tmp_stage.GetPrimAtPath("/OrchFlowHDRI")
+                hdri_prim = tmp_stage.GetPrimAtPath("/Scene/OrchFlowHDRI")
                 if hdri_prim and hdri_prim.IsValid():
                     xf = UsdGeom.Xformable(hdri_prim)
                     spin = 0.0
@@ -2764,8 +2899,8 @@ class OvrtxViewport:
         isolated_prim = request.get("isolatedPrim")
         hidden_prims = sorted(set(request.get("hiddenPrims") or []))
         up_axis = str(request.get("upAxis", "Y")).upper()
-        static_scene_key = str(outline_key or "") + ":materials:" + str(request.get("materials", "auto")) + ":mode:" + render_mode + ":isolated:" + str(isolated_prim or "") + ":hidden:" + ",".join(hidden_prims) + ":up:" + up_axis
-        scene_suffix = ":frame:" + str(request.get("frame", 0)) + ":materials:" + str(request.get("materials", "auto")) + ":mode:" + render_mode + ":isolated:" + str(isolated_prim or "") + ":hidden:" + ",".join(hidden_prims) + ":up:" + up_axis
+        static_scene_key = str(outline_key or "") + ":materials:" + str(request.get("materials", "auto")) + ":mode:" + render_mode + ":up:" + up_axis
+        scene_suffix = ":frame:" + str(request.get("frame", 0)) + ":materials:" + str(request.get("materials", "auto")) + ":mode:" + render_mode + ":up:" + up_axis
         fog_cfg = fog.atmosphere(graph)
         fog_key = json.dumps([n.get("fog") for n in fog.active_nodes(graph)], sort_keys=True)
         scene_suffix += ":fog:" + fog_key
@@ -2784,7 +2919,18 @@ class OvrtxViewport:
         active_cam_path = "/Render/OrthoCamera" if is_ortho else "/Render/Camera"
         previous_projection = getattr(self, "_last_projection", None)
         projection_changed = previous_projection is not None and projection != previous_projection
-        camera_key = tuple(request.get(key) for key in ("yaw", "pitch", "zoom", "panX", "panY", "projection", "fov", "dofEnabled", "focusDistance", "fStop", "cameraSession", "frameFit", "frame", "frameTarget", "orbitPivotSeq", "upAxis", "transformGizmoNodeId"))
+        camera_key = tuple(
+            tuple(v) if isinstance(v, list) else v
+            for v in (
+                request.get(key)
+                for key in (
+                    "yaw", "pitch", "zoom", "panX", "panY", "projection", "fov",
+                    "dofEnabled", "focusDistance", "fStop", "anchorCenter", "anchorRadius",
+                    "cameraSession", "frameFit", "frame", "frameTarget", "orbitPivotSeq",
+                    "upAxis", "transformGizmoNodeId",
+                )
+            )
+        )
         camera_changed = camera_key != self.last_camera_key
         self.last_update_kind = "camera" if camera_changed else "refining"
         fast_texture_update = False
@@ -2951,6 +3097,7 @@ class OvrtxViewport:
                     ordinal=self.ordinal,
                     time=req_frame / max(1e-5, self.current_usd_stage.GetTimeCodesPerSecond()),
                 )
+                self._restore_population_overlays()
                 self._write_viewport_resolution()
                 self.stage.compute_hierarchy(
                     self.ordinal,
@@ -3386,22 +3533,35 @@ class OvrtxViewport:
             # Incremental path: when only material networks/bindings differ from what ovstage
             # already holds, apply them as a small delta reference. The renderer, ovstage,
             # uploaded geometry and camera all stay alive; ovrtx restarts accumulation itself.
-            if isolated_prim or hidden_prims:
-                apply_viewport_visibility(stage, isolated_prim, hidden_prims)
-            hdri_prim = stage.GetPrimAtPath("/OrchFlowHDRI")
-            if hdri_prim and hdri_prim.IsValid():
+            for hdri_prim in stage.Traverse():
+                if hdri_prim.IsInstanceProxy() or not hdri_prim.IsA(UsdLux.DomeLight):
+                    continue
+                if str(hdri_prim.GetPath()).startswith("/Render/"):
+                    continue
                 xf = UsdGeom.Xformable(hdri_prim)
-                spin = 0.0
-                for op in xf.GetOrderedXformOps():
-                    if op.GetOpType() == UsdGeom.XformOp.TypeRotateY:
-                        val = op.Get()
-                        if val is not None:
-                            spin = float(val)
-                xf.ClearXformOpOrder()
-                if up_axis == "Y":
+                ops = xf.GetOrderedXformOps()
+                if any(op.GetOpName().endswith(":ovrtxUp") for op in ops):
+                    continue
+                # Standard Sublayer/USD dome light (empty or orientToStageUpAxis + optional RotateY spin)
+                simple_ops = all(
+                    op.GetOpName().endswith(":orientToStageUpAxis") or op.GetOpType() == UsdGeom.XformOp.TypeRotateY
+                    for op in ops
+                )
+                if simple_ops:
+                    spin = 0.0
+                    for op in ops:
+                        if op.GetOpType() == UsdGeom.XformOp.TypeRotateY:
+                            val = op.Get()
+                            if val is not None:
+                                spin = float(val)
+                    xf.ClearXformOpOrder()
+                    if up_axis == "Y":
+                        xf.AddRotateXOp(opSuffix="ovrtxUp").Set(-90.0)
+                    if abs(spin) > 1e-6:
+                        xf.AddRotateZOp(opSuffix="ovrtxSpin").Set(spin)
+                elif up_axis == "Y":
+                    # Imported DomeLight with custom transforms: append local pole alignment
                     xf.AddRotateXOp(opSuffix="ovrtxUp").Set(-90.0)
-                if abs(spin) > 1e-6:
-                    xf.AddRotateZOp(opSuffix="ovrtxSpin").Set(spin)
             # Prevent transmissive shells from casting opaque shadows inward in Realtime RTX (and thick dielectrics in PT).
             # Note: thin_walled surfaces in PathTracing already pass light physically without doNotCastShadows (which would double-light them).
             from pxr import UsdShade
@@ -3438,6 +3598,7 @@ class OvrtxViewport:
             try:
                 flat = stage.Flatten()
                 fog.exclude_replaced_volumes_from_rtx_snapshot(stage, flat)
+                _use_generated_normals_for_closed_blender_meshes(flat)
                 if bake_layer is not None:
                     self._strip_skel_from_flat(flat)
             finally:
@@ -3649,6 +3810,7 @@ class OvrtxViewport:
                                 all_sim_updates.extend(ups)
                 if all_sim_updates:
                     self._write_hair_points_to_ovstage(all_sim_updates)
+                    self._invalidate_stage_pool_entries()
                     self.last_update_kind = "cloth-sim-step"
                     camera_changed = True
 
@@ -3750,6 +3912,11 @@ class OvrtxViewport:
             self.last_requested_selection = requested_selection
             self.active_selection = to_outline
 
+        self._sync_viewport_visibility(
+            isolated_prim,
+            hidden_prims,
+            force=scene_changed and bool(isolated_prim or hidden_prims),
+        )
         scene_ms = (time.perf_counter() - t_scene_start) * 1000
         t_step_start = time.perf_counter()
         # 3. Step the Omniverse RTX renderer
@@ -4104,6 +4271,7 @@ class OvrtxViewport:
                 cache_sim_ms = (time.perf_counter() - c_started) * 1000
                 if c_updates:
                     self._write_hair_points_to_ovstage(c_updates)
+                    self._invalidate_stage_pool_entries()
                     self.last_update_kind = "cache-brush"
                     hair_brushed = True
                 if commit_c and (
