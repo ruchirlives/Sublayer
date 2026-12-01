@@ -49,7 +49,9 @@ function Find-Uv {
 function Test-OpenUsdInstalled {
     $usd = Join-Path $script:RuntimesRoot 'openusd-25.08\lib\python\pxr\UsdImagingGL'
     $py = Join-Path $script:RuntimesRoot 'venv-imaging\Scripts\python.exe'
-    return ((Test-Path -LiteralPath $usd) -or ($env:ORCHFLOW_USD_ROOT -and (Test-Path -LiteralPath (Join-Path $env:ORCHFLOW_USD_ROOT 'lib\python\pxr\UsdImagingGL')))) -and (Test-Path -LiteralPath $py)
+    $numpy = Join-Path $script:RuntimesRoot 'venv-imaging\Lib\site-packages\numpy\__init__.py'
+    $pil = Join-Path $script:RuntimesRoot 'venv-imaging\Lib\site-packages\PIL\__init__.py'
+    return ((Test-Path -LiteralPath $usd) -or ($env:ORCHFLOW_USD_ROOT -and (Test-Path -LiteralPath (Join-Path $env:ORCHFLOW_USD_ROOT 'lib\python\pxr\UsdImagingGL')))) -and (Test-Path -LiteralPath $py) -and (Test-Path -LiteralPath $numpy) -and (Test-Path -LiteralPath $pil)
 }
 
 function Get-OvrtxRequirements {
@@ -458,8 +460,11 @@ $installSelBtn.Add_Click({
 
 Update-Statuses
 if ($Silent) {
-    # Repair an existing RTX install created by an older wizard. A silent
-    # install on a clean machine does not opt into downloading RTX.
+    # Repair existing OpenUSD/RTX installs created by an older wizard. A silent
+    # install on a clean machine does not opt into downloading runtimes.
+    if ((Test-Path -LiteralPath (Join-Path $script:RuntimesRoot 'venv-imaging\Scripts\python.exe')) -and -not (Test-OpenUsdInstalled)) {
+        Install-OpenUsd
+    }
     if ((Test-Path -LiteralPath (Join-Path $script:RuntimesRoot 'ovrtx\runtime.json')) -and -not (Test-OvrtxInstalled)) {
         Install-Ovrtx
     }
