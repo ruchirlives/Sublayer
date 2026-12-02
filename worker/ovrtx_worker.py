@@ -1023,21 +1023,22 @@ class OvrtxViewport:
                         and all(isinstance(v, (int, float)) and math.isfinite(v) for v in translation)
                     ):
                         self.camera_anchor_translation = translation
+            req_anchor_center = request.get("anchorCenter")
+            req_anchor_radius = request.get("anchorRadius")
+            if (
+                not target_prim
+                and isinstance(req_anchor_center, (list, tuple))
+                and len(req_anchor_center) == 3
+                and all(isinstance(v, (int, float)) and math.isfinite(v) for v in req_anchor_center)
+                and isinstance(req_anchor_radius, (int, float))
+                and math.isfinite(req_anchor_radius)
+                and req_anchor_radius > 0
+            ):
+                self.camera_anchor = (
+                    Gf.Vec3d(float(req_anchor_center[0]), float(req_anchor_center[1]), float(req_anchor_center[2])),
+                    float(req_anchor_radius),
+                )
             self.camera_fit_key = fit_key
-        req_anchor_center = request.get("anchorCenter")
-        req_anchor_radius = request.get("anchorRadius")
-        if (
-            isinstance(req_anchor_center, (list, tuple))
-            and len(req_anchor_center) == 3
-            and all(isinstance(v, (int, float)) and math.isfinite(v) for v in req_anchor_center)
-            and isinstance(req_anchor_radius, (int, float))
-            and math.isfinite(req_anchor_radius)
-            and req_anchor_radius > 0
-        ):
-            self.camera_anchor = (
-                Gf.Vec3d(float(req_anchor_center[0]), float(req_anchor_center[1]), float(req_anchor_center[2])),
-                float(req_anchor_radius),
-            )
         projection = str(request.get("projection") or "perspective")
         if projection not in ("perspective", "orthographic"):
             raise ValueError("Camera projection must be perspective or orthographic")

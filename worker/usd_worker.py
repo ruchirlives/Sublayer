@@ -1115,23 +1115,24 @@ class Viewport:
                 canonical=Gf.BBox3d(visible_bounds, bounds_conversion).ComputeAlignedRange()
                 self.scene_radius = 1.0 if canonical.IsEmpty() else max(canonical.GetSize().GetLength() * .5, .001)
             self.camera_anchor=((Gf.Vec3d(0),1.0) if canonical.IsEmpty() else (canonical.GetMidpoint(),max(canonical.GetSize().GetLength()*.5,.001)))
+            req_anchor_center = request.get('anchorCenter')
+            req_anchor_radius = request.get('anchorRadius')
+            if (
+                not target_prim
+                and isinstance(req_anchor_center, (list, tuple))
+                and len(req_anchor_center) == 3
+                and all(isinstance(v, (int, float)) and math.isfinite(v) for v in req_anchor_center)
+                and isinstance(req_anchor_radius, (int, float))
+                and math.isfinite(req_anchor_radius)
+                and req_anchor_radius > 0
+            ):
+                self.camera_anchor = (
+                    Gf.Vec3d(float(req_anchor_center[0]), float(req_anchor_center[1]), float(req_anchor_center[2])),
+                    float(req_anchor_radius),
+                )
             self.camera_fit_key=fit_key
             self.camera_anchor_translation = cur_trans
             self.camera_anchor_target = transform_target
-        req_anchor_center = request.get('anchorCenter')
-        req_anchor_radius = request.get('anchorRadius')
-        if (
-            isinstance(req_anchor_center, (list, tuple))
-            and len(req_anchor_center) == 3
-            and all(isinstance(v, (int, float)) and math.isfinite(v) for v in req_anchor_center)
-            and isinstance(req_anchor_radius, (int, float))
-            and math.isfinite(req_anchor_radius)
-            and req_anchor_radius > 0
-        ):
-            self.camera_anchor = (
-                Gf.Vec3d(float(req_anchor_center[0]), float(req_anchor_center[1]), float(req_anchor_center[2])),
-                float(req_anchor_radius),
-            )
         center,radius=Gf.Vec3d(self.camera_anchor[0]),self.camera_anchor[1]
         req_up = str(request.get('upAxis', 'Y')).upper()
         if req_up == 'Z':

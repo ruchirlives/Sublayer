@@ -1018,12 +1018,12 @@ export function NativeViewport({
             panY: c.panY + (sync.panY - sent.panY),
             zoom: c.zoom * (sync.zoom / sent.zoom),
           });
-          scheduler.updatePending((pending) => pending.frameFit === sent.frameFit
-            ? { ...pending, ...rebase({ panX: Number(pending.panX), panY: Number(pending.panY), zoom: Number(pending.zoom) }) }
-            : pending);
           const anchorSync = result.cameraAnchor
             ? { anchorCenter: [...result.cameraAnchor.center] as [number, number, number], anchorRadius: result.cameraAnchor.radius }
             : {};
+          scheduler.updatePending((pending) => pending.frameFit === sent.frameFit
+            ? { ...pending, ...rebase({ panX: Number(pending.panX), panY: Number(pending.panY), zoom: Number(pending.zoom) }), ...anchorSync }
+            : pending);
           if (drag.current) drag.current.camera = { ...drag.current.camera, ...rebase(drag.current.camera), ...anchorSync };
           setCamera((c) => ({ ...c, ...rebase(c), ...anchorSync }));
           setOrbitPivot((pivot) => pivot?.seq === sent.orbitPivotSeq ? null : pivot);
