@@ -1896,7 +1896,10 @@ def open_megascans_source_stage(
             is_bb_lod = bool(bboard_mat and len(lod_map) >= 3 and chosen_lod == max(lod_map.keys()) and info['assetType'] == '3dplant')
             chosen_mat = bboard_mat if is_bb_lod else main_mat
             if chosen_mat is not None:
-                bind_material_both_purposes(var_xf.GetPrim(), chosen_mat, stronger=True)
+                bind_material_both_purposes(var_xf.GetPrim(), chosen_mat, stronger=False)
+                for desc in Usd.PrimRange(var_xf.GetPrim()):
+                    if desc != var_xf.GetPrim() and not desc.IsInstanceProxy() and (desc.IsA(UsdGeom.Gprim) or desc.IsA(UsdGeom.Subset)):
+                        bind_material_both_purposes(desc, chosen_mat, stronger=False)
 
     stage._megascans_keepalive = keepalive
     return stage

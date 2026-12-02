@@ -5269,6 +5269,18 @@ def _bind_authored_material(stage, material, targets, settings):
         for target in targets:
             prim=stage.GetDefaultPrim() if target=='*' else stage.GetPrimAtPath(target)
             if not prim or prim.IsPseudoRoot() or prim.IsInstanceProxy():raise ValueError('MaterialX binding target is missing or inside an instance. Select the instance root to preserve sharing: '+target)
+            for purpose in (UsdShade.Tokens.allPurpose, UsdShade.Tokens.full, UsdShade.Tokens.preview):
+                _, existing_rel = UsdShade.MaterialBindingAPI(prim).ComputeBoundMaterial(materialPurpose=purpose)
+                if (
+                    existing_rel
+                    and existing_rel.IsValid()
+                    and existing_rel.GetPrim().GetPath() != prim.GetPath()
+                    and not existing_rel.GetPrim().IsInstanceProxy()
+                    and UsdShade.MaterialBindingAPI.GetMaterialBindingStrength(existing_rel) == UsdShade.Tokens.strongerThanDescendants
+                ):
+                    UsdShade.MaterialBindingAPI.SetMaterialBindingStrength(
+                        existing_rel, UsdShade.Tokens.weakerThanDescendants
+                    )
             UsdShade.MaterialBindingAPI.Apply(prim).Bind(material,bindingStrength=UsdShade.Tokens.strongerThanDescendants)
             # Purpose-specific incoming bindings otherwise take precedence over allPurpose.
             for purpose in (UsdShade.Tokens.full,UsdShade.Tokens.preview):
@@ -5710,7 +5722,7 @@ def materialx_rule_selection(stage,rules):
 def _apply_material_param_overrides(stage, targets, mat_settings, override_params, override_id):
     if not override_params:
         return
-    from pxr import Gf, Sdf, Usd, UsdShade
+    from pxr import Gf, Sdf, Usd, UsdGeom, UsdShade
     # Map MaterialXSettings keys -> (MaterialX input, UsdPreviewSurface input, Sdf.ValueTypeName, is_color)
     PARAM_MAP = {
         'baseColor': ('base_color', 'diffuseColor', Sdf.ValueTypeNames.Color3f, True),
@@ -5745,15 +5757,46 @@ def _apply_material_param_overrides(stage, targets, mat_settings, override_param
             continue
         binding = UsdShade.MaterialBindingAPI(prim)
         for purpose in purposes:
-            mat, _ = binding.ComputeBoundMaterial(materialPurpose=purpose)
+            mat, binding_rel = binding.ComputeBoundMaterial(materialPurpose=purpose)
+            bind_stronger = False
+            if not mat and prim.IsInstance() and prim.GetName() == 'Instance' and '/Instancer_' in str(prim.GetPath()):
+                proto = prim.GetPrototype()
+                is_native_instanced = bool(
+                    prim.GetCustomDataByKey('sublayer:nativeInstanced')
+                    or (proto and (
+                        proto.GetCustomDataByKey('sublayer:nativeInstanced')
+                        or any(c.IsInstance() for c in Usd.PrimRange(proto) if c != proto)
+                    ))
+                )
+                if not is_native_instanced:
+                    proto_mats = {}
+                    for desc in Usd.PrimRange(prim, Usd.TraverseInstanceProxies()):
+                        if desc.IsA(UsdGeom.Gprim):
+                            dm, _ = UsdShade.MaterialBindingAPI(desc).ComputeBoundMaterial(materialPurpose=purpose)
+                            if dm and dm.GetPrim().IsValid():
+                                proto_mats[dm.GetPath()] = dm
+                                if len(proto_mats) > 1:
+                                    break
+                    if len(proto_mats) == 1:
+                        mat = next(iter(proto_mats.values()))
+                        binding_rel = None
+                        bind_stronger = True
             if mat:
-                bindings.append((prim, purpose, mat))
+                bindings.append((prim, purpose, mat, binding_rel, bind_stronger))
 
-    for prim, purpose, mat in bindings:
+    for prim, purpose, mat, binding_rel, bind_stronger in bindings:
         source_path = mat.GetPath()
-        if source_path not in overrides:
+        mat_prim = mat.GetPrim()
+        ref_spec = None
+        if mat_prim.IsInstanceProxy():
+            proto_prim = mat_prim.GetPrimInPrototype()
+            stack = proto_prim.GetPrimStack() if proto_prim and proto_prim.IsValid() else []
+            if stack:
+                ref_spec = stack[0]
+        cache_key = (ref_spec.layer.identifier, str(ref_spec.path)) if ref_spec is not None else str(source_path)
+        if cache_key not in overrides:
             shaders = []
-            for p in Usd.PrimRange(mat.GetPrim()):
+            for p in Usd.PrimRange(mat_prim, Usd.TraverseInstanceProxies()):
                 if not p.IsA(UsdShade.Shader):
                     continue
                 shader = UsdShade.Shader(p)
@@ -5764,17 +5807,20 @@ def _apply_material_param_overrides(stage, targets, mat_settings, override_param
                 if any(key in mat_settings and key in PARAM_MAP and
                        PARAM_MAP[key][1 if is_preview else 0] for key in override_params):
                     shaders.append((p.GetPath().MakeRelativePath(source_path), is_preview))
-            overrides[source_path] = None
+            overrides[cache_key] = None
             if not shaders:
                 continue
 
             # Reference only the material subtree. This preserves untouched shader
             # connections and asset provenance while giving this rule its own inputs.
-            token = hashlib.sha256(repr((override_id, str(source_path))).encode()).hexdigest()[:16]
+            token = hashlib.sha256(repr((override_id, cache_key)).encode()).hexdigest()[:16]
             clone_path = Sdf.Path('/Scene/_OrchFlowMaterialOverrides').AppendChild('Override_' + token)
             clone = UsdShade.Material.Define(stage, clone_path)
-            clone.GetPrim().GetReferences().AddInternalReference(source_path)
-            overrides[source_path] = clone
+            if ref_spec is not None:
+                clone.GetPrim().GetReferences().AddReference(ref_spec.layer.identifier, ref_spec.path)
+            else:
+                clone.GetPrim().GetReferences().AddInternalReference(source_path)
+            overrides[cache_key] = clone
             for relative_path, is_preview in shaders:
                 shader = UsdShade.Shader(stage.GetPrimAtPath(clone_path.AppendPath(relative_path)))
                 for key in override_params:
@@ -5809,10 +5855,21 @@ def _apply_material_param_overrides(stage, targets, mat_settings, override_param
                         if inp_name == 'subsurface_scale':
                             fv = max(1e-4, fv)
                         inp.Set(fv)
-        clone = overrides[source_path]
+        clone = overrides[cache_key]
         if clone:
+            if (
+                binding_rel
+                and binding_rel.IsValid()
+                and binding_rel.GetPrim().GetPath() != prim.GetPath()
+                and not binding_rel.GetPrim().IsInstanceProxy()
+                and UsdShade.MaterialBindingAPI.GetMaterialBindingStrength(binding_rel) == UsdShade.Tokens.strongerThanDescendants
+            ):
+                UsdShade.MaterialBindingAPI.SetMaterialBindingStrength(
+                    binding_rel, UsdShade.Tokens.weakerThanDescendants
+                )
+            strength = UsdShade.Tokens.strongerThanDescendants if bind_stronger else UsdShade.Tokens.weakerThanDescendants
             UsdShade.MaterialBindingAPI.Apply(prim).Bind(
-                clone, bindingStrength=UsdShade.Tokens.weakerThanDescendants, materialPurpose=purpose)
+                clone, bindingStrength=strength, materialPurpose=purpose)
 
 
 def author_materialx_rules(stage,node,files,procedural_graph=None,selected_override=None,selected_out=None):
@@ -9104,62 +9161,78 @@ def _open_alembic_source_stage(path, reload=False):
                     raise ValueError(f'Unable to export Alembic cache USD: {cache_usdc}')
             else:
                 repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-                imaging_python = os.environ.get('ORCHFLOW_IMAGING_PYTHON') or os.path.join(
-                    repo_root, '.venv-imaging', 'Scripts', 'python.exe'
+                imaging_python = next(
+                    (
+                        p
+                        for p in (
+                            os.environ.get('ORCHFLOW_IMAGING_PYTHON'),
+                            os.path.join(repo_root, '.venv-imaging', 'Scripts', 'python.exe'),
+                            os.environ.get('ORCHFLOW_PYTHON'),
+                        )
+                        if p and os.path.isfile(p)
+                    ),
+                    None,
                 )
-                if not os.path.isfile(imaging_python):
-                    raise ValueError(
-                        'Alembic support requires the upstream OpenUSD usdAbc plugin; it is missing from this runtime'
+                if not imaging_python:
+                    if os.path.isfile(cache_usdc):
+                        tmp_usdc = None
+                    else:
+                        raise ValueError(
+                            'Alembic support requires the upstream OpenUSD usdAbc plugin; it is missing from this runtime'
+                        )
+                if tmp_usdc is not None:
+                    usd_root = os.environ.get('ORCHFLOW_USD_ROOT') or r'I:\AI\Sublayer\OpenUSD-runtime\25.08'
+                    env = os.environ.copy()
+                    py_path = os.path.join(usd_root, 'lib', 'python')
+                    if os.path.isdir(py_path):
+                        env['PYTHONPATH'] = py_path + (os.pathsep + env['PYTHONPATH'] if env.get('PYTHONPATH') else '')
+                    extra_paths = [
+                        p
+                        for p in (
+                            os.path.join(usd_root, 'lib'),
+                            os.path.join(usd_root, 'bin'),
+                            os.path.join(usd_root, 'plugin', 'usd'),
+                        )
+                        if os.path.isdir(p)
+                    ]
+                    if extra_paths:
+                        env['PATH'] = os.pathsep.join(extra_paths) + (os.pathsep + env['PATH'] if env.get('PATH') else '')
+                    script = (
+                        "import os, sys\n"
+                        "usd_root = sys.argv[3]\n"
+                        "if hasattr(os, 'add_dll_directory'):\n"
+                        "    for d in (os.path.join(usd_root, 'lib'), os.path.join(usd_root, 'bin'), os.path.join(usd_root, 'plugin', 'usd')):\n"
+                        "        if os.path.isdir(d):\n"
+                        "            os.add_dll_directory(d)\n"
+                        "from pxr import Sdf, Usd\n"
+                        "if not Sdf.FileFormat.FindByExtension('abc'):\n"
+                        "    raise RuntimeError('usdAbc plugin missing in imaging runtime')\n"
+                        "s = Usd.Stage.Open(sys.argv[1])\n"
+                        "if s is None:\n"
+                        "    raise RuntimeError(f'Unable to open Alembic input: {sys.argv[1]}')\n"
+                        "if not s.GetRootLayer().Export(sys.argv[2]):\n"
+                        "    raise RuntimeError(f'Unable to export Alembic cache: {sys.argv[2]}')\n"
                     )
-                usd_root = os.environ.get('ORCHFLOW_USD_ROOT') or r'I:\AI\Sublayer\OpenUSD-runtime\25.08'
-                env = os.environ.copy()
-                py_path = os.path.join(usd_root, 'lib', 'python')
-                if os.path.isdir(py_path):
-                    env['PYTHONPATH'] = py_path + (os.pathsep + env['PYTHONPATH'] if env.get('PYTHONPATH') else '')
-                extra_paths = [
-                    p
-                    for p in (
-                        os.path.join(usd_root, 'lib'),
-                        os.path.join(usd_root, 'bin'),
-                        os.path.join(usd_root, 'plugin', 'usd'),
+                    proc = subprocess.run(
+                        [imaging_python, '-c', script, path, tmp_usdc, usd_root],
+                        capture_output=True,
+                        text=True,
+                        env=env,
+                        check=False,
                     )
-                    if os.path.isdir(p)
-                ]
-                if extra_paths:
-                    env['PATH'] = os.pathsep.join(extra_paths) + (os.pathsep + env['PATH'] if env.get('PATH') else '')
-                script = (
-                    "import os, sys\n"
-                    "usd_root = sys.argv[3]\n"
-                    "if hasattr(os, 'add_dll_directory'):\n"
-                    "    for d in (os.path.join(usd_root, 'lib'), os.path.join(usd_root, 'bin'), os.path.join(usd_root, 'plugin', 'usd')):\n"
-                    "        if os.path.isdir(d):\n"
-                    "            os.add_dll_directory(d)\n"
-                    "from pxr import Sdf, Usd\n"
-                    "if not Sdf.FileFormat.FindByExtension('abc'):\n"
-                    "    raise RuntimeError('usdAbc plugin missing in imaging runtime')\n"
-                    "s = Usd.Stage.Open(sys.argv[1])\n"
-                    "if s is None:\n"
-                    "    raise RuntimeError(f'Unable to open Alembic input: {sys.argv[1]}')\n"
-                    "if not s.GetRootLayer().Export(sys.argv[2]):\n"
-                    "    raise RuntimeError(f'Unable to export Alembic cache: {sys.argv[2]}')\n"
-                )
-                proc = subprocess.run(
-                    [imaging_python, '-c', script, path, tmp_usdc, usd_root],
-                    capture_output=True,
-                    text=True,
-                    env=env,
-                    check=False,
-                )
-                if proc.returncode != 0 or not os.path.isfile(tmp_usdc):
-                    detail = (proc.stderr or proc.stdout or '').strip()
-                    raise ValueError(
-                        f'Unable to convert Alembic input to cached USD ({path}): {detail or "usdAbc conversion failed"}'
-                    )
-            os.replace(tmp_usdc, cache_usdc)
-            _cleanup_stale_source_cache(cache_dir, path_hash, {os.path.basename(cache_usdc)})
-            _prune_disk_caches(keep_paths=(cache_usdc,))
+                    if proc.returncode != 0 or not os.path.isfile(tmp_usdc):
+                        detail = (proc.stderr or proc.stdout or '').strip()
+                        raise ValueError(
+                            f'Unable to convert Alembic input to cached USD ({path}): {detail or "usdAbc conversion failed"}'
+                        )
+            if tmp_usdc is not None:
+                os.replace(tmp_usdc, cache_usdc)
+                _cleanup_stale_source_cache(cache_dir, path_hash, {os.path.basename(cache_usdc)})
+                _prune_disk_caches(keep_paths=(cache_usdc,))
+            else:
+                _touch_cache_file(cache_usdc)
         finally:
-            if os.path.exists(tmp_usdc):
+            if tmp_usdc and os.path.exists(tmp_usdc):
                 try:
                     os.remove(tmp_usdc)
                 except OSError:
@@ -9777,12 +9850,14 @@ def apply_instancer(stage, upstream, node, keepalive):
                 raise ValueError('Instancer transforms must be finite with positive scale')
         if source_path not in prototypes:
             prototype = Usd.Stage.CreateInMemory('instancer-prototype.usda')
-            UsdGeom.Xform.Define(prototype, '/Prototype')
+            proto_root = UsdGeom.Xform.Define(prototype, '/Prototype').GetPrim()
             content = prototype.DefinePrim('/Prototype/Content')
             content.GetReferences().AddReference(upstream.GetRootLayer().identifier, source_path)
             # A private prototype can author inherited materials before being instanced.
-            if content.IsInstance():
-                content.SetInstanceable(False)
+            if content.IsInstance() or source.IsInstance():
+                proto_root.SetCustomDataByKey('sublayer:nativeInstanced', True)
+                if content.IsInstance():
+                    content.SetInstanceable(False)
             cache = UsdGeom.XformCache(Usd.TimeCode.Default())
             world = cache.GetLocalToWorldTransform(source)
             origin = world.ExtractTranslation()
