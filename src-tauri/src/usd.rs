@@ -157,6 +157,7 @@ fn ensure_worker_script_dir() -> Result<std::path::PathBuf, String> {
         ("cache_edit.py", include_str!("../../worker/cache_edit.py")),
         ("megascans.py", include_str!("../../worker/megascans.py")),
         ("usd_graph.py", include_str!("../../worker/usd_graph.py")),
+        ("eyebrow_node.py", include_str!("../../worker/eyebrow_node.py")),
         ("pose_node.py", include_str!("../../worker/pose_node.py")),
         (
             "animation_node.py",

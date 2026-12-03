@@ -558,6 +558,9 @@ class OvrtxViewport:
         self._hair_topo_overlay_handle = None
         self._hair_topo_overlay_path = None
         self._hair_topo_overlay_seq = 0
+        self._facial_groom_overlay_handle = None
+        self._facial_groom_overlay_path = None
+        self._facial_groom_overlay_seq = 0
         self.overlay_path = None
         self._material_inspection_cache = None
         self._pin_mat_overlay_active = False
@@ -719,6 +722,7 @@ class OvrtxViewport:
                 or self.overlay_path or self.overlay_handle is not None
                 or getattr(self, "_pose_overlay_handle", None) is not None
                 or getattr(self, "_hair_topo_overlay_handle", None) is not None
+                or getattr(self, "_facial_groom_overlay_handle", None) is not None
                 or getattr(self, "_transform_overlay_layer", None) is not None
                 or getattr(self, "_live_ovstage_xforms", None)
                 or self.live_groom_modified):
@@ -787,6 +791,8 @@ class OvrtxViewport:
         self._pose_overlay_path = None
         old_hair_topo_overlay = getattr(self, "_hair_topo_overlay_path", None)
         self._hair_topo_overlay_path = None
+        old_facial_groom_overlay = getattr(self, "_facial_groom_overlay_path", None)
+        self._facial_groom_overlay_path = None
 
         old_overlay_path = self.overlay_path
         old_temp_path = self.temp_usd_path
@@ -809,6 +815,10 @@ class OvrtxViewport:
             self._pose_overlay_seq = 0
             self._hair_topo_overlay_handle = None
             self._hair_topo_overlay_seq = 0
+            self._facial_groom_overlay_handle = None
+            self._facial_groom_overlay_seq = 0
+            self._facial_groom_handles = {}
+            self._facial_groom_paths = {}
             self.ordinal = 0
         elif not retained and not switched_to_empty_stage and self.stage is not None and (
             self.last_graph_hash is not None
@@ -816,6 +826,7 @@ class OvrtxViewport:
             or self.overlay_handle is not None
             or getattr(self, "_pose_overlay_handle", None) is not None
             or getattr(self, "_hair_topo_overlay_handle", None) is not None
+            or getattr(self, "_facial_groom_overlay_handle", None) is not None
         ):
             try:
                 self.renderer.detach_ovstage()
@@ -832,9 +843,13 @@ class OvrtxViewport:
             self._pose_overlay_seq = 0
             self._hair_topo_overlay_handle = None
             self._hair_topo_overlay_seq = 0
+            self._facial_groom_overlay_handle = None
+            self._facial_groom_overlay_seq = 0
+            self._facial_groom_handles = {}
+            self._facial_groom_paths = {}
             self.ordinal = 0
         retained_paths = {item["path"] for item in self.temp_usd_cache.values()}
-        for old_fp in (old_overlay_path, old_temp_path, old_pose_overlay, old_hair_topo_overlay):
+        for old_fp in (old_overlay_path, old_temp_path, old_pose_overlay, old_hair_topo_overlay, old_facial_groom_overlay):
             if old_fp != new_usd_path and old_fp not in retained_paths:
                 self._delete_snapshot(old_fp)
         self.temp_usd_path = new_usd_path
@@ -900,6 +915,9 @@ class OvrtxViewport:
         self._hair_topo_overlay_handle = None
         self._hair_topo_overlay_path = None
         self._hair_topo_overlay_seq = 0
+        self._facial_groom_overlay_handle = None
+        self._facial_groom_overlay_path = None
+        self._facial_groom_overlay_seq = 0
         self.base_layer = None
         self.mx_rule_selections = {}
         self.current_usd_stage = None
@@ -990,8 +1008,163 @@ class OvrtxViewport:
         self._hair_topo_overlay_handle = None
         self._hair_topo_overlay_path = None
         self._hair_topo_overlay_seq = 0
+        self._facial_groom_overlay_handle = None
+        self._facial_groom_overlay_path = None
+        self._facial_groom_overlay_seq = 0
         self.base_layer = None
         self.mx_rule_selections = {}
+    def _try_fast_facial_groom_delta(self, old_graph, new_graph):
+        """Hot-swap eyebrow/eyelash BasisCurves via a lightweight USD overlay reference without
+        re-populating the base MetaHuman/character stage in RTX."""
+        if not isinstance(old_graph, dict) or not isinstance(new_graph, dict):
+            return False
+        if self.stage is None or self.current_usd_stage is None:
+            return False
+
+        def _strip_facial(g):
+            out = {k: v for k, v in g.items() if k != "nodes"}
+            nodes = []
+            for n in g.get("nodes") or []:
+                if isinstance(n, dict) and n.get("operation") == "hair":
+                    h = n.get("hair")
+                    if isinstance(h, dict):
+                        nh = {k: v for k, v in h.items() if k not in ("eyebrow", "eyelash", "hairLocks")}
+                        nodes.append({**n, "hair": nh})
+                    else:
+                        nodes.append({k: v for k, v in n.items() if k != "hair"})
+                else:
+                    nodes.append(n)
+            out["nodes"] = nodes
+            return out
+
+        def _trace_facial(msg):
+            try:
+                with open(os.path.join(tempfile.gettempdir(), "sublayer_facial_trace.log"), "a", encoding="utf-8") as _tf:
+                    _tf.write(f"{time.strftime('%H:%M:%S')} {msg}\n")
+            except Exception:
+                pass
+
+        old_s = _strip_facial(old_graph)
+        new_s = _strip_facial(new_graph)
+        if old_s != new_s:
+            # Handle first-time hair dict creation (old node had no 'hair' key, new node has default hair + facial)
+            old_nodes = old_s.get("nodes") or []
+            new_nodes = new_s.get("nodes") or []
+            same_non_nodes = {k: v for k, v in old_s.items() if k != "nodes"} == {k: v for k, v in new_s.items() if k != "nodes"}
+            only_default_hair_added = same_non_nodes and len(old_nodes) == len(new_nodes)
+            if only_default_hair_added:
+                for on, nn in zip(old_nodes, new_nodes):
+                    if on == nn:
+                        continue
+                    if on.get("operation") == "hair" and nn.get("operation") == "hair" and "hair" not in on and isinstance(nn.get("hair"), dict):
+                        if {k: v for k, v in on.items() if k != "hair"} == {k: v for k, v in nn.items() if k != "hair"}:
+                            continue
+                    only_default_hair_added = False
+                    break
+            if not only_default_hair_added:
+                _trace_facial("skip: non-facial graph diff")
+                return False
+
+        # Find changed hair node(s) and which specific facial grooms actually changed
+        changed_hair = []
+        old_by_id = {n.get("id"): n for n in (old_graph.get("nodes") or []) if isinstance(n, dict)}
+        for n in new_graph.get("nodes") or []:
+            if not isinstance(n, dict) or n.get("operation") != "hair":
+                continue
+            oh = (old_by_id.get(n.get("id")) or {}).get("hair") or {}
+            nh = n.get("hair") or {}
+            b_chg = oh.get("eyebrow") != nh.get("eyebrow")
+            l_chg = oh.get("eyelash") != nh.get("eyelash")
+            k_chg = oh.get("hairLocks") != nh.get("hairLocks")
+            if b_chg or l_chg or k_chg:
+                changed_hair.append((nh, b_chg, l_chg, k_chg))
+        if not changed_hair:
+            _trace_facial("skip: no facial diff")
+            return False
+
+        try:
+            _wdir = os.path.dirname(os.path.abspath(__file__))
+            if _wdir and _wdir not in sys.path:
+                sys.path.insert(0, _wdir)
+            from pxr import Usd, UsdGeom
+            import ovstage
+            from eyebrow_node import apply_eyebrow, apply_eyelash, apply_hair_locks
+
+            scratch_dir = os.path.join(tempfile.gettempdir(), "sublayer_ovrtx_facial")
+            os.makedirs(scratch_dir, exist_ok=True)
+            if not hasattr(self, "_facial_groom_handles") or self._facial_groom_handles is None:
+                self._facial_groom_handles = {}
+            if not hasattr(self, "_facial_groom_paths") or self._facial_groom_paths is None:
+                self._facial_groom_paths = {}
+
+            counts = []
+            specs = [
+                ("eyebrow", "/Scene/Eyebrow_Groom", 1),
+                ("eyelash", "/Scene/Eyelash_Groom", 2),
+                ("hairLocks", "/Scene/HairLocks_Groom", 3),
+            ]
+            for kind, scope_path, chg_idx in specs:
+                if not any(item[chg_idx] for item in changed_hair):
+                    continue
+                ov_stage = Usd.Stage.CreateInMemory()
+                base_scope = self.current_usd_stage.GetPrimAtPath(scope_path)
+                if base_scope and base_scope.IsValid():
+                    for ch in base_scope.GetChildren():
+                        if ch.IsA(UsdGeom.BasisCurves):
+                            ov_stage.OverridePrim(ch.GetPath()).SetActive(False)
+                for nh, b_chg, l_chg, k_chg in changed_hair:
+                    if kind == "eyebrow" and b_chg:
+                        brow_cfg = nh.get("eyebrow")
+                        if isinstance(brow_cfg, dict) and len(brow_cfg.get("points") or []) >= 2:
+                            r_b = apply_eyebrow(ov_stage, brow_cfg, mesh_stage=self.current_usd_stage)
+                            counts.append(f"brow={r_b.get('strandCount')}")
+                    elif kind == "eyelash" and l_chg:
+                        lash_cfg = nh.get("eyelash")
+                        if isinstance(lash_cfg, dict) and (len(lash_cfg.get("upperPoints") or []) >= 2 or len(lash_cfg.get("lowerPoints") or []) >= 2):
+                            r_l = apply_eyelash(ov_stage, lash_cfg, mesh_stage=self.current_usd_stage)
+                            counts.append(f"lash={r_l.get('strandCount')}")
+                    elif kind == "hairLocks" and k_chg:
+                        locks_cfg = nh.get("hairLocks")
+                        if isinstance(locks_cfg, list) and locks_cfg:
+                            r_k = apply_hair_locks(ov_stage, locks_cfg, mesh_stage=self.current_usd_stage)
+                            counts.append(f"locks={r_k.get('strandCount')}")
+
+                seq = getattr(self, "_facial_groom_overlay_seq", 0) + 1
+                self._facial_groom_overlay_seq = seq
+                new_path = os.path.join(scratch_dir, f"orchflow_ovrtx_{kind}_{seq}_{uuid.uuid4().hex[:8]}.usdc")
+                ov_stage.GetRootLayer().Export(new_path)
+
+                prev_handle = self._facial_groom_handles.get(kind)
+                prev_path = self._facial_groom_paths.get(kind)
+                if prev_handle is not None:
+                    ovstage.population.remove_usd(self.stage, prev_handle)
+                self._facial_groom_handles[kind] = ovstage.population.add_usd_reference(self.stage, new_path, "/")
+                self._facial_groom_paths[kind] = new_path
+                self._facial_groom_overlay_handle = self._facial_groom_handles[kind]
+                self._facial_groom_overlay_path = new_path
+                if prev_path and prev_path != new_path:
+                    try:
+                        os.remove(prev_path)
+                    except OSError:
+                        pass
+
+            self.ordinal += 1
+            ovstage.population.apply_usd_changes(self.stage, ordinal=self.ordinal)
+            self._viewport_camera_dirty = True
+            self._write_viewport_resolution()
+            self.stage.compute_hierarchy(
+                self.ordinal,
+                self.ordinal,
+                model=ovstage.HierarchyComputationModel.CPU_INCREMENTAL,
+            )
+            self.stage.advance_write_floor(self.ordinal).wait()
+            _trace_facial(f"OK seq={self._facial_groom_overlay_seq} {' '.join(counts)}")
+            return True
+        except Exception as exc:
+            _trace_facial(f"ERROR: {exc}")
+            sys.stderr.write(f"[ovrtx] facial groom fast overlay failed: {exc}\n")
+            return False
+
     def _compute_camera_params(self, request, width, height):
         transform_target, cur_trans = transform_gizmo_translation(
             self._current_render_graph, request.get("transformGizmoNodeId")
@@ -1431,6 +1604,7 @@ class OvrtxViewport:
             ("overlay_handle", None if delta_in_snapshot else self.overlay_path),
             ("_pose_overlay_handle", getattr(self, "_pose_overlay_path", None)),
             ("_hair_topo_overlay_handle", getattr(self, "_hair_topo_overlay_path", None)),
+            ("_facial_groom_overlay_handle", getattr(self, "_facial_groom_overlay_path", None)),
         ):
             setattr(self, handle_attr, None)
             if path and os.path.isfile(path):
@@ -2060,6 +2234,7 @@ class OvrtxViewport:
         if apply_changes:
             self.ordinal += 1
             ovstage.population.apply_usd_changes(self.stage, ordinal=self.ordinal)
+            self._viewport_camera_dirty = True
             self._write_viewport_resolution()
             self.stage.compute_hierarchy(
                 self.ordinal,
@@ -3168,6 +3343,26 @@ class OvrtxViewport:
                 scene_changed = False
         elif (
             scene_changed
+            and not request.get("reload")
+            and not request.get("clearScene")
+            and same_sample
+            and self.stage is not None
+            and self.current_usd_stage is not None
+            and self.last_graph is not None
+            and graph is not None
+            and self._try_fast_facial_groom_delta(self.last_graph, graph)
+        ):
+            self.last_outline_key = outline_key
+            self.last_graph_hash = graph_hash
+            self.last_static_scene_key = static_scene_key
+            self.last_graph = graph
+            self.last_update_kind = "facial-groom-delta"
+            self._pt_spp_at_one = (render_mode == "pathTracing" and target_spp > 1)
+            self._pt_stall_count = 0
+            scene_changed = False
+            camera_changed = True
+        elif (
+            scene_changed
             and not needs_hair_session
             and not request.get("reload")
             and self.base_layer is not None
@@ -3617,8 +3812,26 @@ class OvrtxViewport:
                 and dict(_POSTFX_DEFAULTS, **(prev_postfx_cfg or {})).get("tonemapColorMode") == dict(_POSTFX_DEFAULTS, **(postfx_cfg or {})).get("tonemapColorMode")
                 and dict(_POSTFX_DEFAULTS, **(prev_postfx_cfg or {})).get("autoExposureHistogramFilter") == dict(_POSTFX_DEFAULTS, **(postfx_cfg or {})).get("autoExposureHistogramFilter")
             )
+            def _facial_changed(g1, g2):
+                if not isinstance(g1, dict) or not isinstance(g2, dict):
+                    return False
+                m1 = {n.get("id"): (n.get("hair") or {}) for n in (g1.get("nodes") or []) if isinstance(n, dict) and n.get("operation") == "hair"}
+                m2 = {n.get("id"): (n.get("hair") or {}) for n in (g2.get("nodes") or []) if isinstance(n, dict) and n.get("operation") == "hair"}
+                if set(m1.keys()) != set(m2.keys()):
+                    return True
+                for k in m1:
+                    for fk in ("eyebrow", "eyelash", "hairLocks"):
+                        if m1[k].get(fk) != m2[k].get(fk):
+                            return True
+                return False
+
+            _has_metahuman = isinstance(graph, dict) and any(
+                isinstance(n, dict) and n.get("operation") == "metahuman"
+                for n in (graph.get("nodes") or [])
+            )
+
             if (not size_changed and not self.live_groom_modified and self.base_layer is not None and self.last_suffix == scene_suffix and previous_path
-                    and self.current_usd_stage is not None and not request.get("reload") and postfx_tokens_same):
+                    and self.current_usd_stage is not None and not request.get("reload") and postfx_tokens_same and not _has_metahuman and not _facial_changed(self.last_graph, graph)):
                 phase("diffing material changes")
                 delta = ovrtx_material_delta.plan(self.base_layer, flat)
                 if delta is not None:
@@ -3981,6 +4194,139 @@ class OvrtxViewport:
             and bool(getattr(self, "_pt_spp_at_one", False))
             and target_spp > 1
         )
+        facial_draw_result = None
+        facial_draw = request.get("facialDraw")
+        facial_seq = facial_draw.get("seq") if isinstance(facial_draw, dict) else None
+        if (
+            isinstance(facial_draw, dict)
+            and facial_seq is not None
+            and facial_seq != getattr(self, "_last_facial_draw_seq", None)
+            and self.stage is not None
+            and self.current_usd_stage is not None
+            and getattr(self, "last_view_projection", None) is not None
+        ):
+            self._last_facial_draw_seq = facial_seq
+            try:
+                _wdir = os.path.dirname(os.path.abspath(__file__))
+                if _wdir and _wdir not in sys.path:
+                    sys.path.insert(0, _wdir)
+                from eyebrow_node import (
+                    _extract_world_mesh,
+                    _resolve_target_mesh,
+                    apply_eyebrow,
+                    apply_eyelash,
+                    apply_hair_locks,
+                    raycast_mesh_points,
+                )
+
+                raw_curve = facial_draw.get("curve") or []
+                if len(raw_curve) >= 2:
+                    # Downsample freehand stroke to 6 clean editable spline control points
+                    n_ctrl = min(6, len(raw_curve))
+                    idxs = np.linspace(0, len(raw_curve) - 1, n_ctrl).round().astype(np.int32)
+                    sampled_2d = [raw_curve[int(i)] for i in idxs]
+
+                    vp = np.asarray(self.last_view_projection, dtype=np.float64).reshape(4, 4)
+                    inv_vp = np.linalg.inv(vp)
+                    ray_origins = []
+                    ray_dirs = []
+                    for nx, ny in sampled_2d:
+                        ndc_x = float(nx) * 2.0 - 1.0
+                        ndc_y = 1.0 - float(ny) * 2.0
+                        p_near = np.array([ndc_x, ndc_y, -1.0, 1.0]) @ inv_vp
+                        p_far = np.array([ndc_x, ndc_y, 1.0, 1.0]) @ inv_vp
+                        p_near = p_near[:3] / max(abs(p_near[3]), 1e-9)
+                        p_far = p_far[:3] / max(abs(p_far[3]), 1e-9)
+                        ray_origins.append(p_near)
+                        ray_dirs.append(p_far - p_near)
+
+                    # Pick target head mesh
+                    mode = str(facial_draw.get("mode") or "eyebrow")
+                    target_prim_hint = str(facial_draw.get("targetPrim") or "")
+                    mesh_prim = _resolve_target_mesh(self.current_usd_stage, target_prim_hint)
+                    if mesh_prim is not None:
+                        mesh_data = _extract_world_mesh(mesh_prim)
+                        hits = raycast_mesh_points(
+                            mesh_data,
+                            np.asarray(ray_origins, dtype=np.float64),
+                            np.asarray(ray_dirs, dtype=np.float64),
+                        ) if mesh_data is not None else []
+                        if len(hits) >= 2:
+                            ov_stage = Usd.Stage.CreateInMemory()
+                            try:
+                                UsdGeom.SetStageUpAxis(ov_stage, UsdGeom.GetStageUpAxis(self.current_usd_stage))
+                                UsdGeom.SetStageMetersPerUnit(ov_stage, UsdGeom.GetStageMetersPerUnit(self.current_usd_stage))
+                            except Exception:
+                                pass
+                            for scope_path in ("/Scene/Eyebrow_Groom", "/Scene/Eyelash_Groom", "/Scene/HairLocks_Groom"):
+                                base_scope = self.current_usd_stage.GetPrimAtPath(scope_path)
+                                if base_scope and base_scope.IsValid():
+                                    for ch in base_scope.GetChildren():
+                                        if ch.IsA(UsdGeom.BasisCurves):
+                                            ov_stage.OverridePrim(ch.GetPath()).SetActive(False)
+                            hair_cfg_in = dict(facial_draw.get("hair") or {})
+                            t_prim_str = str(mesh_prim.GetPath())
+                            if mode == "eyebrow":
+                                brow = {**(hair_cfg_in.get("eyebrow") or {}), "targetPrim": t_prim_str, "points": hits}
+                                hair_cfg_in["eyebrow"] = brow
+                            elif mode == "eyelash_upper":
+                                lash = {**(hair_cfg_in.get("eyelash") or {}), "targetPrim": t_prim_str, "upperPoints": hits}
+                                hair_cfg_in["eyelash"] = lash
+                            elif mode == "eyelash_lower":
+                                lash = {**(hair_cfg_in.get("eyelash") or {}), "targetPrim": t_prim_str, "lowerPoints": hits}
+                                hair_cfg_in["eyelash"] = lash
+                            elif mode.startswith("hair_lock:"):
+                                lid = mode[len("hair_lock:"):]
+                                locks = list(hair_cfg_in.get("hairLocks") or [])
+                                locks = [{**l, "points": hits} if l.get("id") == lid else l for l in locks]
+                                hair_cfg_in["hairLocks"] = locks
+
+                            if isinstance(hair_cfg_in.get("eyebrow"), dict) and len(hair_cfg_in["eyebrow"].get("points") or []) >= 2:
+                                apply_eyebrow(ov_stage, hair_cfg_in["eyebrow"], mesh_stage=self.current_usd_stage)
+                            if isinstance(hair_cfg_in.get("eyelash"), dict) and (len(hair_cfg_in["eyelash"].get("upperPoints") or []) >= 2 or len(hair_cfg_in["eyelash"].get("lowerPoints") or []) >= 2):
+                                apply_eyelash(ov_stage, hair_cfg_in["eyelash"], mesh_stage=self.current_usd_stage)
+                            if isinstance(hair_cfg_in.get("hairLocks"), list) and hair_cfg_in["hairLocks"]:
+                                apply_hair_locks(ov_stage, hair_cfg_in["hairLocks"], mesh_stage=self.current_usd_stage)
+
+                            scratch_dir = os.path.join(tempfile.gettempdir(), "sublayer_ovrtx_facial")
+                            os.makedirs(scratch_dir, exist_ok=True)
+                            seq = getattr(self, "_facial_groom_overlay_seq", 0) + 1
+                            self._facial_groom_overlay_seq = seq
+                            new_path = os.path.join(scratch_dir, f"orchflow_ovrtx_facial_{seq}_{uuid.uuid4().hex[:8]}.usdc")
+                            ov_stage.GetRootLayer().Export(new_path)
+                            prev_handle = getattr(self, "_facial_groom_overlay_handle", None)
+                            prev_path = getattr(self, "_facial_groom_overlay_path", None)
+                            if prev_handle is not None:
+                                ovstage.population.remove_usd(self.stage, prev_handle)
+                                self._facial_groom_overlay_handle = None
+                            self._facial_groom_overlay_handle = ovstage.population.add_usd_reference(self.stage, new_path, "/")
+                            self._facial_groom_overlay_path = new_path
+                            self.ordinal += 1
+                            ovstage.population.apply_usd_changes(self.stage, ordinal=self.ordinal)
+                            self._write_viewport_resolution()
+                            self.stage.compute_hierarchy(
+                                self.ordinal,
+                                self.ordinal,
+                                model=ovstage.HierarchyComputationModel.CPU_INCREMENTAL,
+                            )
+                            self.stage.advance_write_floor(self.ordinal).wait()
+                            if prev_path and prev_path != new_path:
+                                try:
+                                    os.remove(prev_path)
+                                except OSError:
+                                    pass
+                            camera_changed = True
+                            self._pt_spp_at_one = (render_mode == "pathTracing" and target_spp > 1)
+                            self._pt_stall_count = 0
+                            facial_draw_result = {
+                                "mode": mode,
+                                "nodeId": facial_draw.get("nodeId"),
+                                "targetPrim": t_prim_str,
+                                "points": hits,
+                            }
+            except Exception as exc:
+                sys.stderr.write(f"[ovrtx] facialDraw failed: {exc}\n")
+
         hair_brush = request.get("hairBrush")
         upload_context = (self.stage, self.current_usd_stage, self.ordinal)
         if self.last_brush_upload is not None and self.last_brush_upload[0] != upload_context:
@@ -4416,6 +4762,8 @@ class OvrtxViewport:
                 "hairGroomGraphHandle": committed_groom_handle,
             }, request)
 
+        if facial_draw_result is not None:
+            response["facialDrawResult"] = facial_draw_result
         if committed_groom_deltas is not None:
             phase("rendering NVIDIA frame", timeout=step_timeout)
         first_frame = switched_scene or scene_changed or camera_changed or size_changed or hair_brushed
@@ -4803,6 +5151,8 @@ class OvrtxViewport:
                 "height": height
             }
         }
+        if facial_draw_result is not None:
+            response["facialDrawResult"] = facial_draw_result
         if committed_groom_deltas is not None:
             response["hairGroomDeltas"] = committed_groom_deltas
             if committed_groom_node_id:

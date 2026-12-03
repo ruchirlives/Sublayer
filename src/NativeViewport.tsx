@@ -12,6 +12,7 @@ import { NumberInput } from "./NumberInput";
 import type { CacheEditDelta, CacheEditMask, HairGroomDelta, Transform, ViewportCamera, ViewportSettings } from "./fileRegistry";
 import { TransformGizmo } from "./TransformGizmo";
 import { LightViewportOverlay, type LightOverlayConfig } from "./LightViewportOverlay";
+import { EyebrowViewportOverlay, type EyebrowOverlayConfig } from "./EyebrowViewportOverlay";
 
 type Delegate = { id: string; name: string; support: string };
 type OvrtxMode = "realtime" | "pathTracing";
@@ -181,6 +182,7 @@ export function NativeViewport({
   viewportSettings,
   transformGizmo,
   lightOverlay,
+  eyebrowOverlay,
   poseEditor,
   onRuntime,
   onMode,
@@ -235,6 +237,7 @@ export function NativeViewport({
     onCommit?: () => void;
   } | null;
   lightOverlay?: LightOverlayConfig | null;
+  eyebrowOverlay?: EyebrowOverlayConfig | null;
   onRuntime: (text: string) => void;
   onMode: (scene: boolean) => void;
   canvasModeHeld?: boolean;
@@ -2579,7 +2582,7 @@ export function NativeViewport({
         <canvas
           ref={rgbaCanvasRef}
           className="hydra-frame"
-          style={{ display: frame ? "block" : "none" }}
+          style={{ display: frame ? "block" : "none", objectFit: "contain" }}
         />
         {framingOverlay}
         {animationRegion && frame?.viewProjection && <AnimationVolumeOverlay
@@ -2882,6 +2885,15 @@ export function NativeViewport({
             onInteractingChange={onGizmoInteractingChange}
           />
         )}
+        {eyebrowOverlay && frame?.viewProjection && (
+          <EyebrowViewportOverlay
+            overlay={eyebrowOverlay}
+            matrix={frame.viewProjection}
+            width={size.width}
+            height={size.height}
+            pick={(x, y) => pickPrimAtClientPoint(x, y, false)}
+          />
+        )}
         {transformGizmo && gizmoNodeId && frame?.cameraAnchor?.transformTarget === gizmoNodeId && (
           <TransformGizmo
             transform={transformGizmo.transform}
@@ -2896,6 +2908,15 @@ export function NativeViewport({
             onChange={transformGizmo.onChange}
             onCommit={transformGizmo.onCommit}
             onInteractingChange={onGizmoInteractingChange}
+          />
+        )}
+        {eyebrowOverlay && frame?.viewProjection && (
+          <EyebrowViewportOverlay
+            overlay={eyebrowOverlay}
+            matrix={frame.viewProjection}
+            width={size.width}
+            height={size.height}
+            pick={(x, y) => pickPrimAtClientPoint(x, y, false)}
           />
         )}
         {sceneMode && contextMenu && (

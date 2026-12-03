@@ -323,7 +323,7 @@ export type HairSettings = {
   taper: number;
   rootScale: number;
   simEnabled: boolean;
-  simMode: "static" | "animated";
+  simMode: "static" | "animated" | "groom_only";
   settleSteps: number;
   colliderQuery: string;
   startFrame: number;
@@ -340,6 +340,9 @@ export type HairSettings = {
   simScale?: number;
   surfaceMeshPath?: string;
   groomDeltas?: Record<string, HairGroomDelta>;
+  eyebrow?: EyebrowSettings;
+  eyelash?: EyelashSettings;
+  hairLocks?: HairLockEntry[];
 };
 
 export const defaultHairSettings: HairSettings = {
@@ -459,6 +462,310 @@ export const defaultFurSettings: FurSettings = {
   textureAssignments: [],
   hideFurWhilePainting: false,
 };
+
+export type EyebrowSplinePoint = {
+  worldPos: [number, number, number];
+  triIndex?: number | null;
+  barycentric?: [number, number] | null;
+  widthScale: number;
+};
+
+export type EyebrowPresetId = "natural" | "bushy" | "sculpted" | "sparse" | "custom";
+
+export type EyebrowSettings = {
+  targetPrim: string;
+  points: EyebrowSplinePoint[];
+  preset: EyebrowPresetId;
+  mirrorEnabled: boolean;
+  mirrorAxis: "x" | "y" | "z";
+  mirrorBeforeRandom: boolean;
+  width: number;
+  headWidth: number;
+  archWidth: number;
+  tailWidth: number;
+  archPosition: number;
+  edgeFeather: number;
+  profileHeight: number;
+  hairFocus: number;
+  headUpAngle: number;
+  layFlat: number;
+  curvature: number;
+  density: number;
+  length: number;
+  lengthRandom: number;
+  rootRadius: number;
+  tipRadius: number;
+  widthScale: number;
+  clump: number;
+  curlAmplitude: number;
+  curlFrequency: number;
+  seed: number;
+  strayEnabled: boolean;
+  strayRatio: number;
+  straySpread: number;
+  strayClump: number;
+  strayLengthScale: number;
+  collisionPushOut: boolean;
+  collisionOffset: number;
+  colorRoot: [number, number, number];
+  colorTip: [number, number, number];
+  colorVariation: number;
+  roughness: number;
+};
+
+export const defaultEyebrowSettings: EyebrowSettings = {
+  targetPrim: "",
+  points: [],
+  preset: "natural",
+  mirrorEnabled: true,
+  mirrorAxis: "x",
+  mirrorBeforeRandom: true,
+  width: 0.006,
+  headWidth: 1.0,
+  archWidth: 0.9,
+  tailWidth: 0.22,
+  archPosition: 0.65,
+  edgeFeather: 0.35,
+  profileHeight: 0.72,
+  hairFocus: 0.88,
+  headUpAngle: 0.78,
+  layFlat: 0.82,
+  curvature: 0.45,
+  density: 550,
+  length: 0.009,
+  lengthRandom: 0.22,
+  rootRadius: 0.00018,
+  tipRadius: 0.00005,
+  widthScale: 1.0,
+  clump: 0.45,
+  curlAmplitude: 0.00035,
+  curlFrequency: 1.8,
+  seed: 1,
+  strayEnabled: true,
+  strayRatio: 0.16,
+  straySpread: 1.45,
+  strayClump: 0.15,
+  strayLengthScale: 0.72,
+  collisionPushOut: true,
+  collisionOffset: 0.00015,
+  colorRoot: [0.08, 0.055, 0.04],
+  colorTip: [0.14, 0.1, 0.075],
+  colorVariation: 0.15,
+  roughness: 0.38,
+};
+
+export const EYEBROW_PRESETS: Record<Exclude<EyebrowPresetId, "custom">, Partial<EyebrowSettings>> = {
+  natural: {
+    preset: "natural",
+    width: 0.006,
+    headWidth: 1.0,
+    archWidth: 0.9,
+    tailWidth: 0.22,
+    archPosition: 0.65,
+    edgeFeather: 0.35,
+    profileHeight: 0.72,
+    hairFocus: 0.88,
+    headUpAngle: 0.78,
+    layFlat: 0.82,
+    curvature: 0.45,
+    density: 550,
+    length: 0.009,
+    lengthRandom: 0.22,
+    rootRadius: 0.00018,
+    tipRadius: 0.00005,
+    clump: 0.45,
+    curlAmplitude: 0.00035,
+    strayEnabled: true,
+    strayRatio: 0.16,
+    straySpread: 1.45,
+    strayClump: 0.15,
+    strayLengthScale: 0.72,
+  },
+  bushy: {
+    preset: "bushy",
+    width: 0.011,
+    headWidth: 1.25,
+    archWidth: 1.15,
+    tailWidth: 0.45,
+    archPosition: 0.6,
+    edgeFeather: 0.45,
+    profileHeight: 0.62,
+    hairFocus: 0.65,
+    headUpAngle: 0.9,
+    layFlat: 0.68,
+    curvature: 0.65,
+    density: 1100,
+    length: 0.014,
+    lengthRandom: 0.32,
+    rootRadius: 0.00028,
+    tipRadius: 0.00008,
+    clump: 0.3,
+    curlAmplitude: 0.00055,
+    strayEnabled: true,
+    strayRatio: 0.3,
+    straySpread: 1.8,
+    strayClump: 0.1,
+    strayLengthScale: 0.85,
+  },
+  sculpted: {
+    preset: "sculpted",
+    width: 0.004,
+    headWidth: 0.9,
+    archWidth: 0.78,
+    tailWidth: 0.12,
+    archPosition: 0.7,
+    edgeFeather: 0.15,
+    profileHeight: 0.82,
+    hairFocus: 0.98,
+    headUpAngle: 0.55,
+    layFlat: 0.92,
+    curvature: 0.3,
+    density: 750,
+    length: 0.0075,
+    lengthRandom: 0.1,
+    rootRadius: 0.0002,
+    tipRadius: 0.00004,
+    clump: 0.68,
+    curlAmplitude: 0.00015,
+    strayEnabled: false,
+    strayRatio: 0.0,
+    straySpread: 1.1,
+    strayClump: 0.3,
+    strayLengthScale: 0.6,
+  },
+  sparse: {
+    preset: "sparse",
+    width: 0.0045,
+    headWidth: 0.85,
+    archWidth: 0.8,
+    tailWidth: 0.15,
+    archPosition: 0.64,
+    edgeFeather: 0.55,
+    profileHeight: 0.7,
+    hairFocus: 0.78,
+    headUpAngle: 0.75,
+    layFlat: 0.85,
+    curvature: 0.38,
+    density: 220,
+    length: 0.007,
+    lengthRandom: 0.28,
+    rootRadius: 0.00013,
+    tipRadius: 0.000035,
+    clump: 0.2,
+    curlAmplitude: 0.0003,
+    strayEnabled: true,
+    strayRatio: 0.2,
+    straySpread: 1.4,
+    strayClump: 0.1,
+    strayLengthScale: 0.68,
+  },
+};
+
+export type EyelashSettings = {
+  targetPrim: string;
+  upperPoints: EyebrowSplinePoint[];
+  lowerPoints: EyebrowSplinePoint[];
+  upperEnabled: boolean;
+  lowerEnabled: boolean;
+  mirrorEnabled: boolean;
+  mirrorAxis: "x" | "y" | "z";
+  mirrorBeforeRandom: boolean;
+  upperCount: number;
+  lowerCount: number;
+  upperLength: number;
+  lowerLength: number;
+  upperCurl: number;
+  lowerCurl: number;
+  tiltNoise: number;
+  lengthPeak: number;
+  childrenCount: number;
+  clump: number;
+  rootRadius: number;
+  tipRadius: number;
+  widthScale: number;
+  seed: number;
+  color: [number, number, number];
+  roughness: number;
+};
+
+export const defaultEyelashSettings: EyelashSettings = {
+  targetPrim: "",
+  upperPoints: [],
+  lowerPoints: [],
+  upperEnabled: true,
+  lowerEnabled: true,
+  mirrorEnabled: true,
+  mirrorAxis: "x",
+  mirrorBeforeRandom: true,
+  upperCount: 120,
+  lowerCount: 75,
+  upperLength: 0.0085,
+  lowerLength: 0.0045,
+  upperCurl: 0.65,
+  lowerCurl: 0.4,
+  tiltNoise: 0.22,
+  lengthPeak: 0.62,
+  childrenCount: 2,
+  clump: 0.55,
+  rootRadius: 0.0001,
+  tipRadius: 0.000025,
+  widthScale: 1.0,
+  seed: 1,
+  color: [0.03, 0.025, 0.02],
+  roughness: 0.3,
+};
+
+export type HairLockEntry = {
+  id: string;
+  name: string;
+  enabled: boolean;
+  points: EyebrowSplinePoint[];
+  mirrorEnabled: boolean;
+  mirrorAxis: "x" | "y" | "z";
+  strandCount: number;
+  lockRadius: number;
+  tipTaper: number;
+  clump: number;
+  curlAmplitude: number;
+  curlFrequency: number;
+  rootJitter: number;
+  braidEnabled: boolean;
+  braidTwists: number;
+  rootRadius: number;
+  tipRadius: number;
+  widthScale: number;
+  seed: number;
+  colorRoot: [number, number, number];
+  colorTip: [number, number, number];
+  roughness: number;
+};
+
+export function createHairLockEntry(index: number): HairLockEntry {
+  return {
+    id: `lock_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    name: `Lock ${index}`,
+    enabled: true,
+    points: [],
+    mirrorEnabled: false,
+    mirrorAxis: "x",
+    strandCount: 80,
+    lockRadius: 0.012,
+    tipTaper: 0.25,
+    clump: 0.55,
+    curlAmplitude: 0.0025,
+    curlFrequency: 2.0,
+    rootJitter: 0.35,
+    braidEnabled: false,
+    braidTwists: 6.0,
+    rootRadius: 0.00022,
+    tipRadius: 0.00006,
+    widthScale: 1.0,
+    seed: index,
+    colorRoot: [0.08, 0.055, 0.04],
+    colorTip: [0.14, 0.1, 0.075],
+    roughness: 0.38,
+  };
+}
 
 export type CacheEditDelta = {
   count: number;

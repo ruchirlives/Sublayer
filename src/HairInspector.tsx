@@ -1,7 +1,11 @@
 import { CanvasReferenceInput } from "./CanvasReferencePicker";
 import { useEffect, useRef, useState } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
-import { defaultHairSettings, type HairSettings } from "./fileRegistry";
+import {
+  defaultHairSettings,
+  type HairSettings,
+} from "./fileRegistry";
+import type { SplineGroomTab } from "./SplineGroomPopup";
 import { NumberInput } from "./NumberInput";
 
 type CurvePrimInfo = {
@@ -175,10 +179,14 @@ function PrimTableList({
   );
 }
 
+export type HairSplineTool = "eyebrow" | "eyelash_upper" | "eyelash_lower" | `hair_lock:${string}` | null;
+
 type Props = {
   value?: HairSettings;
   graph?: string;
   onChange: (next: HairSettings) => void;
+  activeSplineTool?: HairSplineTool;
+  onOpenSplineGroom?: (tab: SplineGroomTab) => void;
 };
 
 function globToRegex(pattern: string): RegExp {
@@ -218,7 +226,7 @@ function hairQueryMatches(rawQuery: string, primPath: string): boolean {
   return includes.some(hit);
 }
 
-export function HairInspector({ value, graph, onChange }: Props) {
+export function HairInspector({ value, graph, onChange, activeSplineTool = null, onOpenSplineGroom }: Props) {
   const committed: HairSettings = { ...defaultHairSettings, ...(value || {}) };
   const [draft, setDraft] = useState<HairSettings>(committed);
   const debounceRef = useRef<number | null>(null);
@@ -515,14 +523,19 @@ export function HairInspector({ value, graph, onChange }: Props) {
                 <span className="field-label">Simulation mode</span>
                 <select
                   value={settings.simMode}
-                  onChange={(e) => updateImmediate({ simMode: e.target.value as "static" | "animated" })}
+                  onChange={(e) => updateImmediate({ simMode: e.target.value as "static" | "animated" | "groom_only" })}
                 >
+                  <option value="groom_only">Manual / Brush only (no auto-settle)</option>
                   <option value="static">Static style / settle (Time 0)</option>
                   <option value="animated">Animated timeline (start–end)</option>
                 </select>
               </label>
 
-              {settings.simMode === "static" ? (
+              {settings.simMode === "groom_only" ? (
+                <p className="hint" style={{ margin: "2px 0 4px" }}>
+                  Hair stays untouched until you use a brush or enable Live Physics in Comb Hair.
+                </p>
+              ) : settings.simMode === "static" ? (
                 <label>
                   <span className="field-label">Settle steps</span>
                   <NumberInput
@@ -758,6 +771,18 @@ export function HairInspector({ value, graph, onChange }: Props) {
           )}
         </div>
       </details>
+
+      {/* Spline Grooms: single button opening the dedicated Spline Groom popup */}
+      <div style={{ borderTop: "1px solid rgba(255,255,255,0.12)", paddingTop: "10px", marginTop: "6px" }}>
+        <button
+          type="button"
+          className={activeSplineTool ? "primary-btn" : "secondary-btn"}
+          style={{ width: "100%" }}
+          onClick={() => onOpenSplineGroom?.("eyebrow")}
+        >
+          Spline Groom (Eyebrow / Eyelash / Locks)
+        </button>
+      </div>
     </div>
   );
 }

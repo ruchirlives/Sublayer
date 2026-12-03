@@ -173,7 +173,9 @@ def _init_draw_kernels(wp):
                     hit_n = wp.mesh_eval_face_normal(collider_id, srq.face)
                     if wp.dot(seg_dir, hit_n) > 0.0:
                         hit_n = -hit_n
-                    cur_p = hit_p + hit_n * margin
+                    pen = wp.dot((hit_p + hit_n * margin) - cur_p, hit_n)
+                    if pen > 0.0:
+                        cur_p = cur_p + hit_n * pen
             q = wp.mesh_query_point_sign_normal(collider_id, cur_p, max_query_dist)
             if q.result:
                 closest = wp.mesh_eval_position(collider_id, q.face, q.u, q.v)

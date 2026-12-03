@@ -1116,6 +1116,12 @@ pub struct HairSettings {
     pub surface_mesh_path: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub groom_deltas: BTreeMap<String, HairGroomDelta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eyebrow: Option<EyebrowSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eyelash: Option<EyelashSettings>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hair_locks: Vec<HairLockEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1197,6 +1203,447 @@ pub struct FurSettings {
     pub texture_assignments: Vec<FurTextureAssignment>,
     #[serde(default)]
     pub hide_fur_while_painting: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct EyebrowSplinePoint {
+    pub world_pos: [f64; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tri_index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub barycentric: Option<[f64; 2]>,
+    #[serde(default = "default_eyebrow_one")]
+    pub width_scale: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct EyebrowSettings {
+    #[serde(default)]
+    pub target_prim: String,
+    #[serde(default)]
+    pub points: Vec<EyebrowSplinePoint>,
+    #[serde(default = "default_eyebrow_preset")]
+    pub preset: String,
+    #[serde(default = "default_true")]
+    pub mirror_enabled: bool,
+    #[serde(default = "default_eyebrow_mirror_axis")]
+    pub mirror_axis: String,
+    #[serde(default = "default_true")]
+    pub mirror_before_random: bool,
+    #[serde(default = "default_eyebrow_width")]
+    pub width: f64,
+    #[serde(default = "default_eyebrow_head_width")]
+    pub head_width: f64,
+    #[serde(default = "default_eyebrow_arch_width")]
+    pub arch_width: f64,
+    #[serde(default = "default_eyebrow_tail_width")]
+    pub tail_width: f64,
+    #[serde(default = "default_eyebrow_arch_position")]
+    pub arch_position: f64,
+    #[serde(default = "default_eyebrow_edge_feather")]
+    pub edge_feather: f64,
+    #[serde(default = "default_eyebrow_profile_height")]
+    pub profile_height: f64,
+    #[serde(default = "default_eyebrow_hair_focus")]
+    pub hair_focus: f64,
+    #[serde(default = "default_eyebrow_head_up_angle")]
+    pub head_up_angle: f64,
+    #[serde(default = "default_eyebrow_lay_flat")]
+    pub lay_flat: f64,
+    #[serde(default = "default_eyebrow_curvature")]
+    pub curvature: f64,
+    #[serde(default = "default_eyebrow_density")]
+    pub density: u32,
+    #[serde(default = "default_eyebrow_length")]
+    pub length: f64,
+    #[serde(default = "default_eyebrow_length_random")]
+    pub length_random: f64,
+    #[serde(default = "default_eyebrow_root_radius")]
+    pub root_radius: f64,
+    #[serde(default = "default_eyebrow_tip_radius")]
+    pub tip_radius: f64,
+    #[serde(default = "default_eyebrow_one")]
+    pub width_scale: f64,
+    #[serde(default = "default_eyebrow_clump")]
+    pub clump: f64,
+    #[serde(default = "default_eyebrow_curl_amplitude")]
+    pub curl_amplitude: f64,
+    #[serde(default = "default_eyebrow_curl_frequency")]
+    pub curl_frequency: f64,
+    #[serde(default = "default_eyebrow_seed")]
+    pub seed: u32,
+    #[serde(default = "default_true")]
+    pub stray_enabled: bool,
+    #[serde(default = "default_eyebrow_stray_ratio")]
+    pub stray_ratio: f64,
+    #[serde(default = "default_eyebrow_stray_spread")]
+    pub stray_spread: f64,
+    #[serde(default = "default_eyebrow_stray_clump")]
+    pub stray_clump: f64,
+    #[serde(default = "default_eyebrow_stray_length_scale")]
+    pub stray_length_scale: f64,
+    #[serde(default = "default_true")]
+    pub collision_push_out: bool,
+    #[serde(default = "default_eyebrow_collision_offset")]
+    pub collision_offset: f64,
+    #[serde(default = "default_eyebrow_color_root")]
+    pub color_root: [f64; 3],
+    #[serde(default = "default_eyebrow_color_tip")]
+    pub color_tip: [f64; 3],
+    #[serde(default = "default_eyebrow_color_variation")]
+    pub color_variation: f64,
+    #[serde(default = "default_eyebrow_roughness")]
+    pub roughness: f64,
+}
+
+impl Default for EyebrowSettings {
+    fn default() -> Self {
+        Self {
+            target_prim: String::new(),
+            points: Vec::new(),
+            preset: default_eyebrow_preset(),
+            mirror_enabled: true,
+            mirror_axis: default_eyebrow_mirror_axis(),
+            mirror_before_random: true,
+            width: default_eyebrow_width(),
+            head_width: default_eyebrow_head_width(),
+            arch_width: default_eyebrow_arch_width(),
+            tail_width: default_eyebrow_tail_width(),
+            arch_position: default_eyebrow_arch_position(),
+            edge_feather: default_eyebrow_edge_feather(),
+            profile_height: default_eyebrow_profile_height(),
+            hair_focus: default_eyebrow_hair_focus(),
+            head_up_angle: default_eyebrow_head_up_angle(),
+            lay_flat: default_eyebrow_lay_flat(),
+            curvature: default_eyebrow_curvature(),
+            density: default_eyebrow_density(),
+            length: default_eyebrow_length(),
+            length_random: default_eyebrow_length_random(),
+            root_radius: default_eyebrow_root_radius(),
+            tip_radius: default_eyebrow_tip_radius(),
+            width_scale: 1.0,
+            clump: default_eyebrow_clump(),
+            curl_amplitude: default_eyebrow_curl_amplitude(),
+            curl_frequency: default_eyebrow_curl_frequency(),
+            seed: default_eyebrow_seed(),
+            stray_enabled: true,
+            stray_ratio: default_eyebrow_stray_ratio(),
+            stray_spread: default_eyebrow_stray_spread(),
+            stray_clump: default_eyebrow_stray_clump(),
+            stray_length_scale: default_eyebrow_stray_length_scale(),
+            collision_push_out: true,
+            collision_offset: default_eyebrow_collision_offset(),
+            color_root: default_eyebrow_color_root(),
+            color_tip: default_eyebrow_color_tip(),
+            color_variation: default_eyebrow_color_variation(),
+            roughness: default_eyebrow_roughness(),
+        }
+    }
+}
+
+fn default_eyebrow_one() -> f64 {
+    1.0
+}
+fn default_eyebrow_preset() -> String {
+    "natural".into()
+}
+fn default_eyebrow_mirror_axis() -> String {
+    "x".into()
+}
+fn default_eyebrow_width() -> f64 {
+    0.006
+}
+fn default_eyebrow_head_width() -> f64 {
+    1.0
+}
+fn default_eyebrow_arch_width() -> f64 {
+    0.9
+}
+fn default_eyebrow_tail_width() -> f64 {
+    0.22
+}
+fn default_eyebrow_arch_position() -> f64 {
+    0.65
+}
+fn default_eyebrow_edge_feather() -> f64 {
+    0.35
+}
+fn default_eyebrow_profile_height() -> f64 {
+    0.72
+}
+fn default_eyebrow_hair_focus() -> f64 {
+    0.88
+}
+fn default_eyebrow_head_up_angle() -> f64 {
+    0.78
+}
+fn default_eyebrow_lay_flat() -> f64 {
+    0.82
+}
+fn default_eyebrow_curvature() -> f64 {
+    0.45
+}
+fn default_eyebrow_density() -> u32 {
+    550
+}
+fn default_eyebrow_length() -> f64 {
+    0.009
+}
+fn default_eyebrow_length_random() -> f64 {
+    0.22
+}
+fn default_eyebrow_root_radius() -> f64 {
+    0.00018
+}
+fn default_eyebrow_tip_radius() -> f64 {
+    0.00005
+}
+fn default_eyebrow_clump() -> f64 {
+    0.45
+}
+fn default_eyebrow_curl_amplitude() -> f64 {
+    0.00035
+}
+fn default_eyebrow_curl_frequency() -> f64 {
+    1.8
+}
+fn default_eyebrow_seed() -> u32 {
+    1
+}
+fn default_eyebrow_stray_ratio() -> f64 {
+    0.16
+}
+fn default_eyebrow_stray_spread() -> f64 {
+    1.45
+}
+fn default_eyebrow_stray_clump() -> f64 {
+    0.15
+}
+fn default_eyebrow_stray_length_scale() -> f64 {
+    0.72
+}
+fn default_eyebrow_collision_offset() -> f64 {
+    0.00015
+}
+fn default_eyebrow_color_root() -> [f64; 3] {
+    [0.08, 0.055, 0.04]
+}
+fn default_eyebrow_color_tip() -> [f64; 3] {
+    [0.14, 0.10, 0.075]
+}
+fn default_eyebrow_color_variation() -> f64 {
+    0.15
+}
+fn default_eyebrow_roughness() -> f64 {
+    0.38
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct EyelashSettings {
+    #[serde(default)]
+    pub target_prim: String,
+    #[serde(default)]
+    pub upper_points: Vec<EyebrowSplinePoint>,
+    #[serde(default)]
+    pub lower_points: Vec<EyebrowSplinePoint>,
+    #[serde(default = "default_true")]
+    pub upper_enabled: bool,
+    #[serde(default = "default_true")]
+    pub lower_enabled: bool,
+    #[serde(default = "default_true")]
+    pub mirror_enabled: bool,
+    #[serde(default = "default_eyebrow_mirror_axis")]
+    pub mirror_axis: String,
+    #[serde(default = "default_true")]
+    pub mirror_before_random: bool,
+    #[serde(default = "default_eyelash_upper_count")]
+    pub upper_count: u32,
+    #[serde(default = "default_eyelash_lower_count")]
+    pub lower_count: u32,
+    #[serde(default = "default_eyelash_upper_length")]
+    pub upper_length: f64,
+    #[serde(default = "default_eyelash_lower_length")]
+    pub lower_length: f64,
+    #[serde(default = "default_eyelash_upper_curl")]
+    pub upper_curl: f64,
+    #[serde(default = "default_eyelash_lower_curl")]
+    pub lower_curl: f64,
+    #[serde(default = "default_eyelash_tilt_noise")]
+    pub tilt_noise: f64,
+    #[serde(default = "default_eyelash_length_peak")]
+    pub length_peak: f64,
+    #[serde(default = "default_eyelash_children")]
+    pub children_count: u32,
+    #[serde(default = "default_eyelash_clump")]
+    pub clump: f64,
+    #[serde(default = "default_eyelash_root_radius")]
+    pub root_radius: f64,
+    #[serde(default = "default_eyelash_tip_radius")]
+    pub tip_radius: f64,
+    #[serde(default = "default_eyebrow_one")]
+    pub width_scale: f64,
+    #[serde(default = "default_eyebrow_seed")]
+    pub seed: u32,
+    #[serde(default = "default_eyelash_color")]
+    pub color: [f64; 3],
+    #[serde(default = "default_eyelash_roughness")]
+    pub roughness: f64,
+}
+
+impl Default for EyelashSettings {
+    fn default() -> Self {
+        Self {
+            target_prim: String::new(),
+            upper_points: Vec::new(),
+            lower_points: Vec::new(),
+            upper_enabled: true,
+            lower_enabled: true,
+            mirror_enabled: true,
+            mirror_axis: default_eyebrow_mirror_axis(),
+            mirror_before_random: true,
+            upper_count: default_eyelash_upper_count(),
+            lower_count: default_eyelash_lower_count(),
+            upper_length: default_eyelash_upper_length(),
+            lower_length: default_eyelash_lower_length(),
+            upper_curl: default_eyelash_upper_curl(),
+            lower_curl: default_eyelash_lower_curl(),
+            tilt_noise: default_eyelash_tilt_noise(),
+            length_peak: default_eyelash_length_peak(),
+            children_count: default_eyelash_children(),
+            clump: default_eyelash_clump(),
+            root_radius: default_eyelash_root_radius(),
+            tip_radius: default_eyelash_tip_radius(),
+            width_scale: 1.0,
+            seed: default_eyebrow_seed(),
+            color: default_eyelash_color(),
+            roughness: default_eyelash_roughness(),
+        }
+    }
+}
+
+fn default_eyelash_upper_count() -> u32 {
+    120
+}
+fn default_eyelash_lower_count() -> u32 {
+    75
+}
+fn default_eyelash_upper_length() -> f64 {
+    0.0085
+}
+fn default_eyelash_lower_length() -> f64 {
+    0.0045
+}
+fn default_eyelash_upper_curl() -> f64 {
+    0.65
+}
+fn default_eyelash_lower_curl() -> f64 {
+    0.4
+}
+fn default_eyelash_tilt_noise() -> f64 {
+    0.22
+}
+fn default_eyelash_length_peak() -> f64 {
+    0.62
+}
+fn default_eyelash_children() -> u32 {
+    2
+}
+fn default_eyelash_clump() -> f64 {
+    0.55
+}
+fn default_eyelash_root_radius() -> f64 {
+    0.0001
+}
+fn default_eyelash_tip_radius() -> f64 {
+    0.000025
+}
+fn default_eyelash_color() -> [f64; 3] {
+    [0.03, 0.025, 0.02]
+}
+fn default_eyelash_roughness() -> f64 {
+    0.3
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct HairLockEntry {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub points: Vec<EyebrowSplinePoint>,
+    #[serde(default)]
+    pub mirror_enabled: bool,
+    #[serde(default = "default_eyebrow_mirror_axis")]
+    pub mirror_axis: String,
+    #[serde(default = "default_lock_strand_count")]
+    pub strand_count: u32,
+    #[serde(default = "default_lock_radius")]
+    pub lock_radius: f64,
+    #[serde(default = "default_lock_tip_taper")]
+    pub tip_taper: f64,
+    #[serde(default = "default_lock_clump")]
+    pub clump: f64,
+    #[serde(default = "default_lock_curl_amp")]
+    pub curl_amplitude: f64,
+    #[serde(default = "default_lock_curl_freq")]
+    pub curl_frequency: f64,
+    #[serde(default = "default_lock_root_jitter")]
+    pub root_jitter: f64,
+    #[serde(default)]
+    pub braid_enabled: bool,
+    #[serde(default = "default_lock_braid_twists")]
+    pub braid_twists: f64,
+    #[serde(default = "default_lock_root_radius")]
+    pub root_radius: f64,
+    #[serde(default = "default_lock_tip_radius")]
+    pub tip_radius: f64,
+    #[serde(default = "default_eyebrow_one")]
+    pub width_scale: f64,
+    #[serde(default = "default_eyebrow_seed")]
+    pub seed: u32,
+    #[serde(default = "default_eyebrow_color_root")]
+    pub color_root: [f64; 3],
+    #[serde(default = "default_eyebrow_color_tip")]
+    pub color_tip: [f64; 3],
+    #[serde(default = "default_eyebrow_roughness")]
+    pub roughness: f64,
+}
+
+fn default_lock_strand_count() -> u32 {
+    80
+}
+fn default_lock_radius() -> f64 {
+    0.012
+}
+fn default_lock_tip_taper() -> f64 {
+    0.25
+}
+fn default_lock_clump() -> f64 {
+    0.55
+}
+fn default_lock_curl_amp() -> f64 {
+    0.0025
+}
+fn default_lock_curl_freq() -> f64 {
+    2.0
+}
+fn default_lock_root_jitter() -> f64 {
+    0.35
+}
+fn default_lock_braid_twists() -> f64 {
+    6.0
+}
+fn default_lock_root_radius() -> f64 {
+    0.00022
+}
+fn default_lock_tip_radius() -> f64 {
+    0.00006
 }
 
 fn default_fur_mode() -> String {
@@ -3179,7 +3626,7 @@ impl Project {
                     {
                         return Err("Invalid hair width or taper settings".into());
                     }
-                    if !["static", "animated"].contains(&hair.sim_mode.as_str())
+                    if !["static", "animated", "groom_only"].contains(&hair.sim_mode.as_str())
                         || hair.settle_steps == 0
                         || hair.settle_steps > 500
                         || !hair.start_frame.is_finite()

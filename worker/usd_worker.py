@@ -758,6 +758,7 @@ class Viewport:
         transform_only_node = None
         pose_only = None
         groom_only = None
+        facial_only = None
         if stage_changed and not bounds_mode and not getattr(self, 'bounds_mode', False) and not groom_committed and not needs_hair_session and graph and self.stage is not None and self.current_graph is not None and not request.get('reload') and self.renderer == renderer:
             transform_only_node = _transform_only_node(self.current_graph, graph, self.live_transforms)
             if transform_only_node is None:
@@ -765,6 +766,33 @@ class Viewport:
                 pose_only = _pose_only_node(self.current_graph, graph, getattr(self, 'live_poses', {}))
                 if pose_only is None:
                     groom_only = _groom_xform_only(self.current_graph, graph, getattr(self, 'live_grooms', {}))
+            if transform_only_node is None and pose_only is None and groom_only is None:
+                def _strip_facial_g(g):
+                    out = {k: v for k, v in g.items() if k != 'nodes'}
+                    nodes = []
+                    for n in g.get('nodes') or []:
+                        if isinstance(n, dict) and n.get('operation') == 'hair':
+                            h = n.get('hair')
+                            if isinstance(h, dict):
+                                nh = {k: v for k, v in h.items() if k not in ('eyebrow', 'eyelash', 'hairLocks')}
+                                nodes.append({**n, 'hair': nh})
+                            else:
+                                nodes.append({k: v for k, v in n.items() if k != 'hair'})
+                        else:
+                            nodes.append(n)
+                    out['nodes'] = nodes
+                    return out
+                if _strip_facial_g(self.current_graph) == _strip_facial_g(graph):
+                    old_by = {n.get('id'): n for n in (self.current_graph.get('nodes') or []) if isinstance(n, dict)}
+                    changed_h = []
+                    for n in graph.get('nodes') or []:
+                        if isinstance(n, dict) and n.get('operation') == 'hair':
+                            oh = (old_by.get(n.get('id')) or {}).get('hair') or {}
+                            nh = n.get('hair') or {}
+                            if oh.get('eyebrow') != nh.get('eyebrow') or oh.get('eyelash') != nh.get('eyelash') or oh.get('hairLocks') != nh.get('hairLocks'):
+                                changed_h.append(nh)
+                    if changed_h:
+                        facial_only = changed_h
         if groom_committed:
             self.path = path
             self.current_graph = graph
@@ -797,6 +825,39 @@ class Viewport:
             from usd_graph import apply_live_groom_xforms as _apply_live_groom_xforms
             self.stage_cache.pop(self.path, None)
             _apply_live_groom_xforms(groom_only, self.live_grooms)
+            if self.auto_preview is not None and self.auto_preview[0] != self.stage:
+                self.auto_preview = None
+            self.path = path
+            self.current_graph = copy.deepcopy(graph)
+            self.outline_key = json.dumps(graph, sort_keys=True)
+        elif facial_only is not None:
+            from pxr import Sdf, Usd
+            from eyebrow_node import apply_eyebrow, apply_eyelash, apply_hair_locks
+            self.stage_cache.pop(self.path, None)
+            sess = self.stage.GetSessionLayer()
+            prev_layer = getattr(self, '_facial_overlay_layer', None)
+            if prev_layer is not None and prev_layer.identifier in sess.subLayerPaths:
+                sess.subLayerPaths.remove(prev_layer.identifier)
+            new_layer = Sdf.Layer.CreateAnonymous('facial_groom_live.usda')
+            self._facial_overlay_layer = new_layer
+            sess.subLayerPaths.insert(0, new_layer.identifier)
+            with Usd.EditContext(self.stage, new_layer):
+                for scope_path in ('/Scene/Eyebrow_Groom', '/Scene/Eyelash_Groom', '/Scene/HairLocks_Groom'):
+                    sc = self.stage.GetPrimAtPath(scope_path)
+                    if sc and sc.IsValid():
+                        for ch in sc.GetChildren():
+                            if ch.IsA(UsdGeom.BasisCurves):
+                                self.stage.OverridePrim(ch.GetPath()).SetActive(False)
+                for nh in facial_only:
+                    brow_cfg = nh.get('eyebrow')
+                    if isinstance(brow_cfg, dict) and len(brow_cfg.get('points') or []) >= 2:
+                        apply_eyebrow(self.stage, brow_cfg)
+                    lash_cfg = nh.get('eyelash')
+                    if isinstance(lash_cfg, dict) and (len(lash_cfg.get('upperPoints') or []) >= 2 or len(lash_cfg.get('lowerPoints') or []) >= 2):
+                        apply_eyelash(self.stage, lash_cfg)
+                    locks_cfg = nh.get('hairLocks')
+                    if isinstance(locks_cfg, list) and locks_cfg:
+                        apply_hair_locks(self.stage, locks_cfg)
             if self.auto_preview is not None and self.auto_preview[0] != self.stage:
                 self.auto_preview = None
             self.path = path

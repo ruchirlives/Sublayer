@@ -862,6 +862,10 @@ def step_guide_brush(
                 device=device,
             )
             cache["vel_wp"].zero_()
+            cache["twist_angles"].zero_()
+            cache["edge_dual"].zero_()
+            cache["bend_dual"].zero_()
+            cache["rod_factor_state"].zero_()
             wp.launch(
                 gather_inertia, cache["num_strands"],
                 inputs=[
@@ -1069,6 +1073,10 @@ def step_sim_guides(wp, device, cache, step_fn, strand_ids_wp, vert_starts_wp, f
         wp.copy(cache["anim_rest_wp"], guide_points)
         wp.copy(cache["full_rest"], full_pos_wp)
         cache["vel_wp"].zero_()
+        cache["twist_angles"].zero_()
+        cache["edge_dual"].zero_()
+        cache["bend_dual"].zero_()
+        cache["rod_factor_state"].zero_()
         wp.launch(
             transport_frames, cache["active_guide_count"],
             inputs=[
@@ -1083,7 +1091,7 @@ def step_sim_guides(wp, device, cache, step_fn, strand_ids_wp, vert_starts_wp, f
         cache["sim_cuda_graph"] = None
 
     def _run_step():
-        step_fn(None, use_volume=False, solve_state=cache, dynamic_guides=dynamic_guides, self_collision=False, collider_override=collider_override)
+        step_fn(None, use_volume=False, solve_state=cache, dynamic_guides=dynamic_guides, self_collision=False, rest_shape_pull=False, collider_override=collider_override)
         wp.launch(
             transport_frames, cache["active_guide_count"],
             inputs=[

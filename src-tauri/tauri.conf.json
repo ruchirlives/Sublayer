@@ -37,6 +37,8 @@
                    "windows":  {
                                    "nsis":  {
                                                 "installMode":  "both",
+                                                "installerIcon":  "icons/icon.ico",
+                                                "uninstallerIcon":  "icons/icon.ico",
                                                 "installerHooks":  "nsis/installer.nsh"
                                             }
                                },

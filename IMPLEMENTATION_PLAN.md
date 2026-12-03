@@ -2051,3 +2051,8 @@ Runtime note: rebuilt `I:/AI/Sublayer/build/debug/Sublayer.exe` without launchin
 - [x] Restore active USD overlays with fresh handles when RTX reopens an animated frame.
 - [x] Reproduce the stale-handle error on the RTX renderer and verify successive HDRI intensity edits and reuse of a cached intensity on the recovered stage.
 - [ ] Verify the HDRI intensity control in the desktop scene.
+
+## Sublayer icon refresh
+
+- [x] Wire the selected Node Graph icon into the desktop executable, NSIS installer and uninstaller settings, and web favicon. The frontend build passed, the generated assets decoded at their expected sizes, and all six Windows icon sizes were found in the built executable.
+- [ ] Verify the selected icon in the Windows taskbar and installer.

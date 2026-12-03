@@ -70,7 +70,7 @@ hr{background:#2b3b40;border:0;height:1px;margin:22px 0}
 .card-kind{display:inline-flex;align-items:center;gap:6px;letter-spacing:1.4px;color:var(--node-accent);font-size:9px;font-weight:700}
 .card-dot{width:6px;height:6px;border-radius:50%;background:var(--node-accent);box-shadow:0 0 6px var(--node-accent);flex-shrink:0}
 .card-body{padding:10px 12px 9px}
-.card strong{margin:0 0 4px;font-size:13.5px;font-weight:600;color:#e8f1ee;display:block;letter-spacing:.1px}
+.card strong{margin:0 0 4px;font-size:13.5px;font-weight:600;color:#e8f1ee;display:block;letter-spacing:.1px;overflow-wrap:anywhere;word-break:break-word}
 .card p{margin:0;color:#8fa6a5;text-overflow:ellipsis;white-space:nowrap;font-size:11px;overflow:hidden}
 .card-footer{color:#7c9796;background:#00000024;border-top:1px solid var(--border-subtle,#29383c);border-radius:0 0 9px 9px;padding:6px 12px;font-size:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .react-flow__handle{background:transparent!important;border:0!important;width:18px!important;height:18px!important;display:grid;place-items:center}

@@ -468,7 +468,9 @@ def apply_hair_simulation(stage, hair_cfg, query_matcher):
         is_bend = local_idx + 2 < counts_np[strand_ids]
         bend_v0_np = vert_indices[is_bend]
         bend_v2_np = bend_v0_np + 2
-        bend_len_np = np.linalg.norm(rest_world_np[bend_v2_np] - rest_world_np[bend_v0_np], axis=1).astype(np.float32)
+        seg_lookup = np.full(total_verts, -1, dtype=np.int32)
+        seg_lookup[seg_v0_np] = np.arange(len(seg_v0_np), dtype=np.int32)
+        bend_len_np = (seg_len_np[seg_lookup[bend_v0_np]] + seg_len_np[seg_lookup[bend_v0_np + 1]]).astype(np.float32)
 
         pos_wp = wp.array(rest_world_np, dtype=wp.vec3, device=device)
         prev_pos_wp = wp.array(rest_world_np, dtype=wp.vec3, device=device)
@@ -654,30 +656,25 @@ def apply_hair_simulation(stage, hair_cfg, query_matcher):
                         device=device,
                     )
                     if eff_collider is not None and (iter_idx % 2 == 1 or iter_idx + 1 == iterations):
+                        coll_q_dist = min(max_query_dist, max(0.025 * unit_scale, scaled_margin * 10.0))
                         wp.launch(
                             collide_mesh_kernel,
                             dim=s_tv,
                             inputs=[
-                                s_pos, s_prev, active_im, eff_collider.id, scaled_margin, friction, max_query_dist, 0,
+                                s_pos, s_prev, active_im, eff_collider.id, scaled_margin, friction, coll_q_dist, 0,
                                 scalp_edges, scalp_edge_ends, 0,
                             ],
                             device=device,
                         )
-                if max_stretch is not None and state.get("cum_len_wp") is not None:
-                    wp.launch(
-                        enforce_strand_length_kernel,
-                        dim=int(state.get("num_strands", len(counts_np))),
-                        inputs=[s_pos, active_im, state["vert_starts_wp"], state.get("counts_wp", state.get("guide_counts")), state["cum_len_wp"], max_stretch],
-                        device=device,
-                    )
                 if eff_collider is not None and not guide_brush:
+                    coll_q_dist = min(max_query_dist, max(0.025 * unit_scale, scaled_margin * 10.0))
                     if scalp_segment_count > 0:
                         wp.launch(zero_accum_kernel, dim=s_tv, inputs=[s_dp, s_dw], device=device)
                         wp.launch(
                             collide_segments_kernel,
                             dim=scalp_segment_count,
                             inputs=[
-                                s_pos, active_im, s_sv0, s_sv1, eff_collider.id, scaled_margin, max_query_dist,
+                                s_pos, active_im, s_sv0, s_sv1, eff_collider.id, scaled_margin, coll_q_dist,
                                 s_dp, s_dw, scalp_edges, int(guide_brush),
                             ],
                             device=device,
@@ -692,9 +689,16 @@ def apply_hair_simulation(stage, hair_cfg, query_matcher):
                         collide_mesh_kernel,
                         dim=scalp_point_count,
                         inputs=[
-                            s_pos, s_prev, active_im, eff_collider.id, scaled_margin, friction, max_query_dist, 1,
+                            s_pos, s_prev, active_im, eff_collider.id, scaled_margin, friction, coll_q_dist, 1,
                             scalp_edges, scalp_edge_ends, int(guide_brush),
                         ],
+                        device=device,
+                    )
+                if max_stretch is not None and state.get("cum_len_wp") is not None:
+                    wp.launch(
+                        enforce_strand_length_kernel,
+                        dim=int(state.get("num_strands", len(counts_np))),
+                        inputs=[s_pos, active_im, state["vert_starts_wp"], state.get("counts_wp", state.get("guide_counts")), state["cum_len_wp"], max_stretch],
                         device=device,
                     )
                 if not guide_brush or dynamic_guides:
@@ -1245,6 +1249,12 @@ def step_hair_brush(
                 )
                 wp.copy(sess["prev_pos_wp"], pos_wp)
                 sess["vel_wp"].zero_()
+                b_v0 = sess.get("bend_v0_np")
+                b_v2 = sess.get("bend_v2_np")
+                if b_v0 is not None and b_v2 is not None and len(b_v0) > 0 and sess.get("bend_len_wp") is not None:
+                    smoothed_np = pos_wp.numpy()
+                    new_blen = np.linalg.norm(smoothed_np[b_v2] - smoothed_np[b_v0], axis=1).astype(np.float32)
+                    wp.copy(sess["bend_len_wp"], wp.array(new_blen, dtype=float, device=device))
                 sess["dirty_groom"] = True
                 if sess.get("guide_cache") is not None:
                     sess["guide_cache"]["stroke_ready"] = None
@@ -1308,33 +1318,14 @@ def step_hair_brush(
                     inputs=[inv_mass_wp, sess["strand_ids_wp"], sess["active_strand_wp"], sess["pinned_strand_wp"], sess["brush_inv_mass_wp"]],
                     device=device,
                 )
-                if len(sess["counts_np"]) >= 1024 and int(sess["counts_np"].min()) >= 2:
-                    from hair_guides import init_sim_guide_cache, step_sim_guides
-                    sim_guides = sess.get("sim_guide_cache")
-                    if sim_guides is None:
-                        sim_guides = init_sim_guide_cache(
-                            wp, device, pos_wp.numpy(), sess["counts_np"], sess.get("widths_np"),
-                            unit_scale, sess["local_to_world"], sess["friction"], sess["bend_stiffness"],
-                            sess["strand_ids_wp"], sess["brush_inv_mass_wp"], sess["cum_len_wp"], pos_wp,
-                        )
-                        sess["sim_guide_cache"] = sim_guides
-                    step_sim_guides(
-                        wp, device, sim_guides, sess["step_fn"],
-                        sess["strand_ids_wp"], sess["vert_starts_wp"], pos_wp,
-                        collider_override=brush_collider,
-                    )
-                    if diagnostics is not None:
-                        diagnostics["totalStrands"] += len(sess["counts_np"])
-                        diagnostics["guideStrands"] += sim_guides["num_strands"]
-                else:
-                    sess["step_fn"](
-                        None, use_volume=False, inv_mass_override=sess["brush_inv_mass_wp"],
-                        max_stretch=1.02, collider_override=brush_collider,
-                    )
-                    if diagnostics is not None:
-                        diagnostics["totalStrands"] += len(sess["counts_np"])
-                        diagnostics["fullSolveStrands"] += len(sess["counts_np"])
-                _enforce_brush_collider(pre_coll_buf, sess["brush_inv_mass_wp"], brush_collider)
+                sess["step_fn"](
+                    None, use_volume=False, self_collision=False, rest_shape_pull=False,
+                    inv_mass_override=sess["brush_inv_mass_wp"],
+                    max_stretch=1.02, collider_override=brush_collider,
+                )
+                if diagnostics is not None:
+                    diagnostics["totalStrands"] += len(sess["counts_np"])
+                    diagnostics["fullSolveStrands"] += len(sess["counts_np"])
                 sess["dirty_groom"] = True
                 direct_edit_done = True
             elif not settle_only and (not sess.get("grab_ready") or direct_sweep_tool):

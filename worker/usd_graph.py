@@ -2810,7 +2810,7 @@ def is_live_hair_node(node):
     hair = node.get('hair')
     return (
         node.get('operation') == 'hair' and isinstance(hair, dict)
-        and bool(hair.get('simEnabled')) and hair.get('simMode', 'static') == 'static'
+        and bool(hair.get('simEnabled')) and hair.get('simMode', 'static') in ('static', 'groom_only')
     )
 
 
@@ -3344,16 +3344,42 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
             load_mats = bool(node.get('metahumanMaterials', True))
             key = ('metahuman', norm_head, norm_body, lod, load_mats, node.get('axis', 'preserve'), node.get('frontAxis', 'preserve'), node.get('scale', 1.0))
             if key not in assets:
-                if head_path and body_path:
-                    head_stage = load_dna(head_path, lod)
-                    body_stage = load_dna(body_path, lod)
-                    dna_stage = compose_dna_pair(head_stage, body_stage)
-                    keepalive.extend([head_stage, body_stage, dna_stage])
-                else:
-                    dna_stage = load_dna(head_path or body_path, lod)
-                    keepalive.append(dna_stage)
-                if load_mats:
-                    apply_metahuman_materials(dna_stage, [p for p in (head_path, body_path) if p])
+                import hashlib as _mh_hashlib, tempfile as _mh_temp
+                def _mh_stamp(p):
+                    if not p or not os.path.isfile(p):
+                        return (None, 0.0, 0)
+                    st = os.stat(p)
+                    return (os.path.normcase(os.path.abspath(p)), float(st.st_mtime), int(st.st_size))
+                _mh_key_str = repr(("v1", _mh_stamp(head_path), _mh_stamp(body_path), int(lod), bool(load_mats)))
+                _mh_digest = _mh_hashlib.sha256(_mh_key_str.encode("utf-8")).hexdigest()[:16]
+                _mh_cache_dir = os.path.join(_mh_temp.gettempdir(), "sublayer_metahuman_cache")
+                _mh_cache_usdc = os.path.join(_mh_cache_dir, f"mh_{_mh_digest}.usdc")
+                dna_stage = None
+                if not reload and os.path.isfile(_mh_cache_usdc):
+                    try:
+                        dna_stage = Usd.Stage.Open(_mh_cache_usdc)
+                        if dna_stage is not None:
+                            keepalive.append(dna_stage)
+                    except Exception:
+                        dna_stage = None
+                if dna_stage is None:
+                    if head_path and body_path:
+                        head_stage = load_dna(head_path, lod)
+                        body_stage = load_dna(body_path, lod)
+                        dna_stage = compose_dna_pair(head_stage, body_stage)
+                        keepalive.extend([head_stage, body_stage, dna_stage])
+                    else:
+                        dna_stage = load_dna(head_path or body_path, lod)
+                        keepalive.append(dna_stage)
+                    if load_mats:
+                        apply_metahuman_materials(dna_stage, [p for p in (head_path, body_path) if p])
+                    try:
+                        os.makedirs(_mh_cache_dir, exist_ok=True)
+                        _tmp_usdc = f"{_mh_cache_usdc}.{os.getpid()}.tmp.usdc"
+                        dna_stage.Flatten().Export(_tmp_usdc)
+                        os.replace(_tmp_usdc, _mh_cache_usdc)
+                    except Exception:
+                        pass
                 assets[key] = wrap_source_stage(dna_stage, instanced=False, axis=node.get('axis', 'preserve'), front_axis=node.get('frontAxis', 'preserve'), node_scale=node.get('scale', 1.0))
             inputs.insert(0, ('own-source', assets[key]))
         elif operation == 'blender':
@@ -6472,6 +6498,8 @@ def _hair_query_matches(raw_query, prim_path_str):
     if excludes and any(_hit(t) for t in excludes):
         return False
     if not includes or '*' in includes:
+        if any(tag in low for tag in ('/eyebrow_groom', '/eyelash_groom', '/hairlocks_groom')):
+            return False
         return True
     return any(_hit(t) for t in includes)
 
@@ -8670,6 +8698,32 @@ def apply_hair(stage, hair_cfg):
     from pxr import UsdGeom, Vt
 
     cfg = hair_cfg if isinstance(hair_cfg, dict) else {}
+    eyebrow_cfg = cfg.get('eyebrow')
+    eyelash_cfg = cfg.get('eyelash')
+    hair_locks_cfg = cfg.get('hairLocks')
+    _has_brow = isinstance(eyebrow_cfg, dict) and len(eyebrow_cfg.get('points') or []) >= 2
+    _has_lash = isinstance(eyelash_cfg, dict) and (len(eyelash_cfg.get('upperPoints') or []) >= 2 or len(eyelash_cfg.get('lowerPoints') or []) >= 2)
+    _has_locks = isinstance(hair_locks_cfg, list) and any(isinstance(l, dict) and l.get('enabled', True) and len(l.get('points') or []) >= 2 for l in hair_locks_cfg)
+    if _has_brow or _has_lash or _has_locks:
+        import os, sys
+        _here = globals().get('__file__')
+        for _cand in (
+            os.environ.get('ORCHFLOW_WORKER_DIR'),
+            os.path.dirname(os.path.abspath(_here)) if _here else None,
+            os.path.join(os.getcwd(), 'worker'),
+        ):
+            if _cand and os.path.isdir(_cand) and _cand not in sys.path:
+                sys.path.insert(0, _cand)
+                break
+        if _has_brow:
+            from eyebrow_node import apply_eyebrow
+            apply_eyebrow(stage, eyebrow_cfg)
+        if _has_lash:
+            from eyebrow_node import apply_eyelash
+            apply_eyelash(stage, eyelash_cfg)
+        if _has_locks:
+            from eyebrow_node import apply_hair_locks
+            apply_hair_locks(stage, hair_locks_cfg)
     width_mode = str(cfg.get('widthMode') or 'multiply')
     if width_mode not in ('multiply', 'set'):
         raise ValueError('Hair width mode must be multiply or set')
@@ -8712,7 +8766,16 @@ def apply_hair(stage, hair_cfg):
                 sys.path.insert(0, _cand)
                 break
         from hair_sim import apply_hair_simulation
-        if surface_mesh_path and sim_mode == 'animated':
+        if sim_mode == 'groom_only':
+            # Initialize the Warp interactive brush session with 0 settle steps (keeps real gravity for LivePhys).
+            apply_hair_simulation(
+                stage,
+                {**cfg, 'simMode': 'static', 'settleSteps': 0},
+                _hair_query_matches,
+            )
+            if surface_mesh_path:
+                _apply_hair_surface_binding(stage, cfg)
+        elif surface_mesh_path and sim_mode == 'animated':
             # Bake static groom/created hair first, bind to the deforming surface across frames,
             # then run animated GPU physics with roots locked to the moving surface.
             if cfg.get('groomDeltas'):

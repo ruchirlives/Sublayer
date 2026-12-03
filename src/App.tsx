@@ -77,7 +77,9 @@ import { LightInspector } from "./LightInspector";
 const HairInspector = lazy(() => import("./HairInspector").then((m) => ({ default: m.HairInspector })));
 const FurInspector = lazy(() => import("./FurInspector").then((m) => ({ default: m.FurInspector })));
 import type { FurPaintState } from "./FurInspector";
-import { defaultFurSettings } from "./fileRegistry";
+import { defaultEyebrowSettings, defaultEyelashSettings, defaultFurSettings } from "./fileRegistry";
+import type { HairSplineTool } from "./HairInspector";
+import { SplineGroomPopup, type SplineGroomTab } from "./SplineGroomPopup";
 const CacheEditInspector = lazy(() => import("./CacheEditInspector").then((m) => ({ default: m.CacheEditInspector })));
 const PoseInspector = lazy(() => import("./PoseInspector").then((m) => ({ default: m.PoseInspector })));
 const MetahumanInspector = lazy(() => import("./MetahumanInspector").then(m => ({default:m.MetahumanInspector})));
@@ -605,6 +607,8 @@ function Workspace() {
   const [poseEditing,setPoseEditing] = useState<PoseEditing|null>(null);
   const [seekFrameRequest, setSeekFrameRequest] = useState<{ frame: number; seq: number } | null>(null);
   const [furPaint, setFurPaint] = useState<FurPaintState | null>(null);
+  const [hairSplineTool, setHairSplineTool] = useState<HairSplineTool>(null);
+  const [splineGroomPopup, setSplineGroomPopup] = useState<{ nodeId: string; tab: SplineGroomTab } | null>(null);
   const [furRefreshSeq, setFurRefreshSeq] = useState(0);
   useEffect(() => {
     if (furPaint && selected !== furPaint.nodeId) {
@@ -2377,6 +2381,54 @@ function Workspace() {
                 },
                 onCommit: () => history.current.endGroup(),
               } : null}
+              eyebrowOverlay={(() => {
+                if (node?.data.operation !== "hair" || !hairSplineTool) return null;
+                const hair = { ...defaultHairSettings, ...(node.data.hair || {}) };
+                const isBrow = hairSplineTool === "eyebrow";
+                const isUpper = hairSplineTool === "eyelash_upper";
+                const isLock = typeof hairSplineTool === "string" && hairSplineTool.startsWith("hair_lock:");
+                const lockId = isLock ? hairSplineTool.slice("hair_lock:".length) : "";
+                const brow = { ...defaultEyebrowSettings, ...(hair.eyebrow || {}) };
+                const lash = { ...defaultEyelashSettings, ...(hair.eyelash || {}) };
+                const locks = hair.hairLocks || [];
+                const activeLock = isLock ? locks.find((l) => l.id === lockId) || null : null;
+                if (isLock && !activeLock) return null;
+                const points = isBrow ? brow.points : isLock ? activeLock!.points : isUpper ? lash.upperPoints : lash.lowerPoints;
+                const updatePoints = (nextPts: typeof points, prim?: string | null, group?: string) => {
+                  const curNode = projectRef.current.nodes.find((n) => n.id === node.id);
+                  const curHair = { ...defaultHairSettings, ...(curNode?.data.hair || {}) };
+                  if (isBrow) {
+                    const curBrow = { ...defaultEyebrowSettings, ...(curHair.eyebrow || {}) };
+                    const nextBrow = {
+                      ...curBrow,
+                      targetPrim: curBrow.targetPrim || prim || "",
+                      points: nextPts,
+                    };
+                    applyProject(editNodeData(projectRef.current, node.id, { hair: { ...curHair, eyebrow: nextBrow } }), "Edit eyebrow spline", group || null);
+                  } else if (isLock) {
+                    const curLocks = curHair.hairLocks || [];
+                    const nextLocks = curLocks.map((l) => (l.id === lockId ? { ...l, points: nextPts } : l));
+                    applyProject(editNodeData(projectRef.current, node.id, { hair: { ...curHair, hairLocks: nextLocks } }), "Edit hair lock spline", group || null);
+                  } else {
+                    const curLash = { ...defaultEyelashSettings, ...(curHair.eyelash || {}) };
+                    const nextLash = {
+                      ...curLash,
+                      targetPrim: curLash.targetPrim || prim || "",
+                      ...(isUpper ? { upperPoints: nextPts } : { lowerPoints: nextPts }),
+                    };
+                    applyProject(editNodeData(projectRef.current, node.id, { hair: { ...curHair, eyelash: nextLash } }), "Edit eyelash spline", group || null);
+                  }
+                };
+                return {
+                  nodeId: node.id,
+                  label: isBrow ? "Eyebrow Spline" : isLock ? `${activeLock!.name} Spline` : isUpper ? "Upper Eyelash Spline" : "Lower Eyelash Spline",
+                  points,
+                  mirrorEnabled: isBrow ? brow.mirrorEnabled : isLock ? activeLock!.mirrorEnabled : lash.mirrorEnabled,
+                  mirrorAxis: isBrow ? brow.mirrorAxis : isLock ? activeLock!.mirrorAxis : lash.mirrorAxis,
+                  editing: true,
+                  onCommitPoints: (nextPts, prim) => updatePoints(nextPts, prim),
+                };
+              })()}
               transformGizmo={(() => {
                 if (node?.data.operation === "transform") {
                   return {
@@ -3629,9 +3681,26 @@ function Workspace() {
                       value={node.data.hair}
                       graph={edges.some((e) => e.target === node.id) ? graphPreview(projectModel, node.id) : undefined}
                       onChange={(hair) => update({ hair })}
+                      activeSplineTool={hairSplineTool}
+                      onOpenSplineGroom={(tab) => setSplineGroomPopup({ nodeId: node.id, tab })}
                     />
                   </Suspense>
                 )}
+
+                {splineGroomPopup && (() => {
+                  const sNode = projectModel.nodes.find((n) => n.id === splineGroomPopup.nodeId && n.data.operation === "hair");
+                  if (!sNode) return null;
+                  return (
+                    <SplineGroomPopup
+                      initialTab={splineGroomPopup.tab}
+                      value={sNode.data.hair}
+                      activeSplineTool={hairSplineTool}
+                      onSetActiveSplineTool={setHairSplineTool}
+                      onChange={(hair) => applyProject(editNodeData(projectRef.current, sNode.id, { hair }), "Edit spline groom")}
+                      onClose={() => setSplineGroomPopup(null)}
+                    />
+                  );
+                })()}
 
                 {node.data.operation === "fur" && (
                   <Suspense fallback={<p className="hint">Loading fur inspector...</p>}>

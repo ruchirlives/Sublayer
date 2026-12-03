@@ -156,29 +156,32 @@ def _build_kernels(wp):
         if bend_stiffness <= 1e-6:
             return
         i0 = bend_v0[b]
+        i1 = i0 + 1
         i2 = bend_v2[b]
         w0 = inv_mass[i0]
+        w1 = inv_mass[i1]
         w2 = inv_mass[i2]
-        w_sum = w0 + w2
-        if w_sum <= 1e-8:
+        # 3-vertex Laplacian bending constraint on (p0, p1, p2):
+        # Pulls p1 toward the midpoint of (p0, p2) with balanced reactions on p0/p2.
+        # Orthogonal to stretch constraints and immune to odd-even sawtooth buckling.
+        denom = w1 + 0.25 * (w0 + w2)
+        if denom <= 1e-8:
             return
 
         p0 = pos[i0]
+        p1 = pos[i1]
         p2 = pos[i2]
-        diff = p2 - p0
-        dist = wp.length(diff)
-        if dist <= 1e-8:
-            return
-
-        rest = bend_rest_len[b]
-        err = dist - rest
-        corr = (diff / dist) * (err * bend_stiffness / w_sum)
+        err = p1 - (p0 + p2) * 0.5
+        scale = (bend_stiffness * 0.5) / denom
 
         if w0 > 0.0:
-            wp.atomic_add(delta_pos, i0, corr * w0)
+            wp.atomic_add(delta_pos, i0, err * (0.5 * w0 * scale))
             wp.atomic_add(delta_w, i0, 1.0)
+        if w1 > 0.0:
+            wp.atomic_add(delta_pos, i1, -err * (w1 * scale))
+            wp.atomic_add(delta_w, i1, 1.0)
         if w2 > 0.0:
-            wp.atomic_add(delta_pos, i2, -corr * w2)
+            wp.atomic_add(delta_pos, i2, err * (0.5 * w2 * scale))
             wp.atomic_add(delta_w, i2, 1.0)
 
     @wp.kernel
@@ -258,7 +261,8 @@ def _build_kernels(wp):
                     disp = new_p - prev_p
                     n_comp = wp.dot(disp, normal)
                     t_disp = disp - normal * n_comp
-                    prev_pos[i] = new_p - normal * n_comp - t_disp * (1.0 - friction)
+                    # Inelastic contact: zero out normal bounce velocity and damp tangential slip.
+                    prev_pos[i] = new_p - t_disp * (1.0 - friction)
                 return
 
         pos[i] = p
