@@ -252,7 +252,7 @@ pub fn create_sp_project(
         .iter()
         .find(|n| n.id == node_id)
         .ok_or("Application node no longer exists")?;
-    if node.data.operation != "application" {
+    if !matches!(node.data.operation.as_str(), "application" | "substance_painter") {
         return Err("Target node must be an Application node".into());
     }
     let handoff = node
@@ -460,7 +460,7 @@ pub fn sync_sp_materials(
         .iter()
         .find(|n| n.id == node_id)
         .ok_or("Application node no longer exists")?;
-    if node.data.operation != "application" {
+    if !matches!(node.data.operation.as_str(), "application" | "substance_painter") {
         return Err("Target node must be an Application node".into());
     }
 

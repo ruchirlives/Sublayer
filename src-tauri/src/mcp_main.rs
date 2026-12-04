@@ -207,6 +207,12 @@ fn definitions() -> Vec<Value> {
             json!({"project":p,"nodeId":s,"destination":s}),
             vec!["project", "nodeId", "destination"],
         ),
+        (
+            "list_node_types",
+            "List all supported Sublayer node operations, their categories, and key NodeData JSON fields/defaults for building or editing graphs.",
+            json!({}),
+            vec![],
+        ),
     ];
     entries.into_iter().map(|(name,description,properties,required)|{let write=["project_save","export_materialx","export_character_body","create_handoff","publish_reviewed","reconcile_upstream","desktop_open_project","desktop_select_node","desktop_pin_node","desktop_set_viewport","desktop_apply_project","desktop_tutorial_action"].contains(&name);json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false},"annotations":{"readOnlyHint":!write,"destructiveHint":name=="project_save","idempotentHint":!write,"openWorldHint":false}})}).collect()
 }
@@ -220,6 +226,38 @@ fn call(name: &str, a: &Value, service: &usd::UsdService) -> Result<Value, Strin
  "materialx_document"=>{let project=model(a)?;let id=string(a,"nodeId")?;let node=project.nodes.iter().find(|n|n.id==id && n.data.operation=="materialx").ok_or("Choose a MaterialX node")?;service.request(json!({"operation":"materialx_document","materialX":node.data.material_x,"dependencies":project.dependencies}))},
  "inspect_stage_skeletons"=>{let project=model(a)?;let id=string(a,"nodeId")?;service.request(json!({"operation":"inspect_stage_skeletons","graph":application::evaluation_graph(&project,id,false)?}))},
  "export_character_body"=>{let project=model(a)?;let id=string(a,"nodeId")?;if !project.nodes.iter().any(|n|n.id==id && n.data.operation=="character"){return Err("Choose a Character node".into());}service.request(json!({"operation":"export_character_body","graph":application::evaluation_graph(&project,id,false)?,"outputPath":string(a,"destination")?}))},
+ "list_node_types"=>Ok(json!({
+     "commonFields": ["label", "operation", "axis", "scale", "translate", "rotate", "scale3d"],
+     "nodeTypes": [
+         {"operation": "source", "category": "usd", "description": "Load an external USD/OBJ/Alembic stage.", "fields": ["inputDependencyId"]},
+         {"operation": "transform", "category": "usd", "description": "Apply non-destructive Xform translate/rotate/scale.", "fields": ["translate", "rotate", "scale3d", "targetPrim"]},
+         {"operation": "group", "category": "usd", "description": "Group/combine multiple upstream stages.", "fields": []},
+         {"operation": "restructure", "category": "usd", "description": "Non-destructively move prims into Scope/Xform folders and/or rename prims.", "fields": ["restructureRules ([{id, enabled, sourceQuery, targetParent, containerType, newName}])"]},
+         {"operation": "delete", "category": "usd", "description": "Deactivate matched prims non-destructively.", "fields": ["deleteRules ([{id, enabled, query}])"]},
+         {"operation": "scatter", "category": "usd", "description": "Scatter instances across surface prims.", "fields": ["scatterRules"]},
+         {"operation": "instancer", "category": "usd", "description": "Create UsdGeomPointInstancer from inputs.", "fields": ["instancerRules"]},
+         {"operation": "assetOverride", "category": "usd", "description": "Override/relink upstream USD asset references.", "fields": ["assetOverrides"]},
+         {"operation": "materialx", "category": "shading", "description": "Author MaterialX Standard Surface + UsdPreviewSurface fallback.", "fields": ["materialX", "materialXRules"]},
+         {"operation": "material_bind", "category": "shading", "description": "Bind materials to prims/subsets.", "fields": ["materialBindings"]},
+         {"operation": "light", "category": "lighting", "description": "Add/edit USD lights (Distant, Rect, Sphere, Disk, Dome).", "fields": ["lightType", "lightIntensity", "lightColor", "lightExposure"]},
+         {"operation": "hdri", "category": "lighting", "description": "Configure DomeLight HDRI environment.", "fields": ["hdriDependencyId", "hdriIntensity", "hdriRotation"]},
+         {"operation": "fog", "category": "atmosphere", "description": "Add OpenVDB / volumetric fog.", "fields": ["fogDensity", "fogColor", "fogDistance"]},
+         {"operation": "postfx", "category": "rendering", "description": "Viewport/render post-processing settings.", "fields": ["postFx"]},
+         {"operation": "hair", "category": "character", "description": "Add/style hair/beard/eyebrow BasisCurves.", "fields": ["hairPresets", "hairSettings"]},
+         {"operation": "fur", "category": "character", "description": "Generate fur/groom BasisCurves on target meshes.", "fields": ["furGroom"]},
+         {"operation": "cache_edit", "category": "character", "description": "Non-destructive mesh/cache sculpt & deform overrides.", "fields": ["cacheEdits"]},
+         {"operation": "pose", "category": "character", "description": "Pose UsdSkel skeleton joints.", "fields": ["poseOverrides"]},
+         {"operation": "animation", "category": "character", "description": "Bind/blend UsdSkelAnimation clips.", "fields": ["animationClips"]},
+         {"operation": "character", "category": "character", "description": "Assemble character body, skeleton, and cloth caches.", "fields": ["characterConfig"]},
+         {"operation": "application", "category": "bridge", "description": "Third-party app round-trip (handoff, native project, selective publish).", "fields": ["app", "nativeProject", "handoff", "liveAdjustment"]},
+         {"operation": "blender", "category": "bridge", "description": "Blender native project bridge.", "fields": ["nativeProject", "blenderSelections"]},
+         {"operation": "substance_painter", "category": "bridge", "description": "Standalone Substance Painter native project & texture sync bridge.", "fields": ["nativeProject", "app", "applicationProfileId"]},
+         {"operation": "marvelous_designer", "category": "bridge", "description": "Standalone Marvelous Designer native project & garment bridge.", "fields": ["nativeProject", "app", "applicationProfileId"]},
+         {"operation": "comfyui", "category": "ai", "description": "ComfyUI workflow node.", "fields": ["comfyWorkflowPath"]},
+         {"operation": "magi2", "category": "ai", "description": "Magi-2 video generation node.", "fields": ["magiFirstFramePath"]},
+         {"operation": "output", "category": "usd", "description": "Final stage output / render sequence.", "fields": ["outputPath"]}
+     ]
+ })),
  "application_profiles"=>Ok(json!({"configured":catalog(a)?,"bundled":application_profiles::Catalog::defaults()})),
  "usd_capabilities"=>service.request(json!({"operation":"capabilities"})),
  "usd_inspect"|"usd_dependencies"=>service.request(json!({"operation":if name=="usd_inspect"{"inspect"}else{"dependencies"},"path":string(a,"path")?})),

@@ -118,7 +118,7 @@ def configure_runtime():
 configure_runtime()
 
 if 'compute_visible_geometry_bounds' not in globals():
-    from viewport_bounds import compute_visible_geometry_bounds, compute_selection_bounds, isolate_prim_in_stage, apply_viewport_visibility, raycast_prim_hit, transform_gizmo_translation
+    from viewport_bounds import compute_visible_geometry_bounds, compute_selection_bounds, isolate_prim_in_stage, apply_viewport_visibility, raycast_prim_hit, raycast_stage_mesh_hit, is_excluded_mesh_pick, transform_gizmo_translation
 
 
 @functools.lru_cache(maxsize=1)
@@ -173,7 +173,7 @@ def finite_number(value, name, low, high):
 
 
 if 'missing_shader_assets' not in globals():
-    from material_preview import iter_scene_and_prototype_prims, missing_shader_assets, invalid_shader_inputs, selective_material_preview
+    from material_preview import audit_stage_shaders, iter_scene_and_prototype_prims, missing_shader_assets, invalid_shader_inputs, selective_material_preview
 
 
 _outline_cache=None
@@ -745,6 +745,8 @@ class Viewport:
         if request.get('reload'):
             self.stage_cache.clear()
         editable_hair_id = editable_hair_node_id(graph, request.get('activeHairNodeId'))
+        if request.get('prepareHairSession') is False and not request.get('hairBrush'):
+            editable_hair_id = None
         needs_hair_session = editable_hair_id is not None and editable_hair_id != self.prepared_hair_node_id
         stage_changed = self.path != path or bool(request.get('reload')) or needs_hair_session
         groom_committed = (
@@ -1078,9 +1080,8 @@ class Viewport:
             self.auto_preview = None
         else:
             if self.texture_diagnostics is None or self.texture_frame != frame:
-                self.texture_diagnostics = missing_shader_assets(stage, frame)
+                self.texture_diagnostics, self.shader_issues = audit_stage_shaders(stage, frame)
                 self.texture_frame = frame
-                self.shader_issues = invalid_shader_inputs(stage,frame)
                 self.auto_preview = None
             missing_assets = self.texture_diagnostics
             shader_issues = self.shader_issues
@@ -1666,9 +1667,11 @@ class Viewport:
         picked_point = None
         picked_distance = None
         pick = request.get('pick')
+        pick_mesh_only = bool(request.get('pickMeshOnly'))
+        pick_target_prim = str(request.get('pickTargetPrim') or '').strip() or None
         if isinstance(pick, (list, tuple)) and len(pick) == 2:
             picked_prim = self._pick(engine, stage, view, frustum, params, pick, width, height)
-            if picked_prim:
+            if picked_prim or pick_mesh_only:
                 u_p = float(pick[0])
                 v_p = float(pick[1])
                 vc_inv = view_conversion.GetInverse()
@@ -1685,13 +1688,24 @@ class Viewport:
                     rdir_v = (-forward + right * sx + camera_up * sy).GetNormalized()
                     ro_s = vc_inv.Transform(eye)
                 rd_s = vc_inv.TransformDir(rdir_v)
-                hit = raycast_prim_hit(
-                    stage,
-                    picked_prim,
-                    (ro_s[0], ro_s[1], ro_s[2]),
-                    (rd_s[0], rd_s[1], rd_s[2]),
-                    Usd.TimeCode(frame),
-                )
+                hit = None
+                if picked_prim and (not pick_mesh_only or not is_excluded_mesh_pick(stage, picked_prim)):
+                    hit = raycast_prim_hit(
+                        stage,
+                        picked_prim,
+                        (ro_s[0], ro_s[1], ro_s[2]),
+                        (rd_s[0], rd_s[1], rd_s[2]),
+                        Usd.TimeCode(frame),
+                    )
+                if hit is None and pick_mesh_only:
+                    hit = raycast_stage_mesh_hit(
+                        stage,
+                        (ro_s[0], ro_s[1], ro_s[2]),
+                        (rd_s[0], rd_s[1], rd_s[2]),
+                        Usd.TimeCode(frame),
+                        preferred_prim=pick_target_prim,
+                    )
+                    picked_prim = hit["meshPath"] if hit is not None else None
                 hit_mesh_path = None
                 hit_face_index = None
                 if hit is not None:
@@ -1705,7 +1719,7 @@ class Viewport:
                     plane_dist = float(Gf.Dot(delta_v, fwd_v))
                     euclid_dist = float(delta_v.GetLength())
                     picked_distance = float(plane_dist if plane_dist > 1e-4 else euclid_dist)
-                else:
+                elif picked_prim:
                     prim_obj = stage.GetPrimAtPath(picked_prim)
                     if prim_obj and prim_obj.IsValid():
                         bbox = UsdGeom.BBoxCache(Usd.TimeCode(frame), [UsdGeom.Tokens.default_, UsdGeom.Tokens.render]).ComputeWorldBound(prim_obj).ComputeAlignedBox()
@@ -1716,12 +1730,13 @@ class Viewport:
                             plane_dist = float(Gf.Dot(delta_v, fwd_v))
                             euclid_dist = float(delta_v.GetLength())
                             picked_distance = float(plane_dist if plane_dist > 1e-4 else euclid_dist)
-                picked_material = resolve_prim_material(
-                    stage,
-                    picked_prim,
-                    hit_mesh_path=hit_mesh_path,
-                    face_index=hit_face_index,
-                )
+                if picked_prim:
+                    picked_material = resolve_prim_material(
+                        stage,
+                        picked_prim,
+                        hit_mesh_path=hit_mesh_path,
+                        face_index=hit_face_index,
+                    )
         self.fbo.release()
         capture_ms = (time.perf_counter() - capture_start) * 1000
         binary_frame = bool(request.get('binaryFrame'))
@@ -1913,6 +1928,8 @@ def dispatch(request):
         dep_paths = {d['id']: d['path'] for d in (graph.get('dependencies') or []) if d.get('id') and d.get('path')}
         stage_cur = getattr(_viewport, 'stage', None) if _viewport is not None else None
         cam_cur = getattr(_viewport, 'last_camera_basis', None) if _viewport is not None else None
+        raw_frame = request.get('frame')
+        frame_val = float(raw_frame) if isinstance(raw_frame, (int, float, str)) else 0.0
         res = fur_node.step_fur_mask_brush(
             stage_cur,
             fur_cfg,
@@ -1920,10 +1937,11 @@ def dispatch(request):
             nid,
             request,
             cam_cur or {'origin': (0, 0, 1), 'forward': (0, 0, -1), 'right': (1, 0, 0), 'up': (0, 1, 0)},
-            frame=float(request.get('frame') or 0.0),
+            frame=frame_val,
         )
         if res.get('changed') and _viewport is not None:
             _viewport.path = None
+            usd_graph.clear_graph_caches()
         return res
     if operation == 'reset_hair':
         try:

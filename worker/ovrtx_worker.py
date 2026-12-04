@@ -49,11 +49,11 @@ try:
     import usd_graph
     import fog
     usd_graph._INTERACTIVE_MANUAL_SIM = True
-    from material_preview import missing_shader_assets, invalid_shader_inputs, preserve_mdl_preview, selective_material_preview
+    from material_preview import audit_stage_shaders, missing_shader_assets, invalid_shader_inputs, preserve_mdl_preview, selective_material_preview
     from ovrtx_runtime import discover_ovrtx_runtime
     import ovrtx_material_delta
     from viewport_framer import ViewportFramer
-    from viewport_bounds import compute_selection_bounds, isolate_prim_in_stage, apply_viewport_visibility, raycast_prim_hit, transform_gizmo_translation
+    from viewport_bounds import compute_selection_bounds, isolate_prim_in_stage, apply_viewport_visibility, raycast_prim_hit, raycast_stage_mesh_hit, is_excluded_mesh_pick, transform_gizmo_translation
 except ImportError as exc:
     sys.stderr.write(f"Ovrtx worker import error: {exc}\n")
 
@@ -668,7 +668,7 @@ class OvrtxViewport:
         if source.get("operation") not in ("source", "blender"):
             return None
         revisions = usd_graph.preview_dependency_revisions(graph)
-        return (request.get("cameraSession"), graph_hash, revisions, width, height,
+        return (request.get("cameraSession"), graph_hash, revisions,
                 request.get("samples"), request.get("maxSamples"))
 
     def _remember_prepared_preview(self, key, snapshot, stage, flat, graph_hash, postfx, shader_files):
@@ -723,6 +723,7 @@ class OvrtxViewport:
                 or getattr(self, "_pose_overlay_handle", None) is not None
                 or getattr(self, "_hair_topo_overlay_handle", None) is not None
                 or getattr(self, "_facial_groom_overlay_handle", None) is not None
+            or bool(getattr(self, "_facial_groom_handles", None))
                 or getattr(self, "_transform_overlay_layer", None) is not None
                 or getattr(self, "_live_ovstage_xforms", None)
                 or self.live_groom_modified):
@@ -782,7 +783,7 @@ class OvrtxViewport:
             old_stage.destroy()
         return retained is not None
 
-    def _populate_prepared_preview(self, new_usd_path, stage, request, size_changed, *, retain=False):
+    def _populate_prepared_preview(self, new_usd_path, stage, request, size_changed, *, retain=False, resolution_override=None):
         if not retain:
             self._discard_retained_population()
         retained = retain and self._switch_retained_population(new_usd_path, request, size_changed)
@@ -819,6 +820,9 @@ class OvrtxViewport:
             self._facial_groom_overlay_seq = 0
             self._facial_groom_handles = {}
             self._facial_groom_paths = {}
+            self._facial_known_curve_paths = {}
+            self._fur_mask_overlay_handle = None
+            self._fur_mask_overlay_path = None
             self.ordinal = 0
         elif not retained and not switched_to_empty_stage and self.stage is not None and (
             self.last_graph_hash is not None
@@ -827,6 +831,7 @@ class OvrtxViewport:
             or getattr(self, "_pose_overlay_handle", None) is not None
             or getattr(self, "_hair_topo_overlay_handle", None) is not None
             or getattr(self, "_facial_groom_overlay_handle", None) is not None
+            or bool(getattr(self, "_facial_groom_handles", None))
         ):
             try:
                 self.renderer.detach_ovstage()
@@ -847,6 +852,9 @@ class OvrtxViewport:
             self._facial_groom_overlay_seq = 0
             self._facial_groom_handles = {}
             self._facial_groom_paths = {}
+            self._facial_known_curve_paths = {}
+            self._fur_mask_overlay_handle = None
+            self._fur_mask_overlay_path = None
             self.ordinal = 0
         retained_paths = {item["path"] for item in self.temp_usd_cache.values()}
         for old_fp in (old_overlay_path, old_temp_path, old_pose_overlay, old_hair_topo_overlay, old_facial_groom_overlay):
@@ -854,7 +862,7 @@ class OvrtxViewport:
                 self._delete_snapshot(old_fp)
         self.temp_usd_path = new_usd_path
         self._viewport_camera_dirty = False
-        self._viewport_resolution_override = None
+        self._viewport_resolution_override = resolution_override
         if not retained:
             self.ordinal += 1
             phase("populating NVIDIA scene")
@@ -866,6 +874,8 @@ class OvrtxViewport:
             phase("computing transform hierarchy")
             self.stage.compute_hierarchy(self.ordinal, self.ordinal,
                 model=ovstage.HierarchyComputationModel.CPU_INCREMENTAL)
+            if resolution_override is not None:
+                self._write_viewport_resolution()
             self.stage.advance_write_floor(self.ordinal).wait()
 
         self.overlay_path = None
@@ -1032,6 +1042,19 @@ class OvrtxViewport:
                         nodes.append({**n, "hair": nh})
                     else:
                         nodes.append({k: v for k, v in n.items() if k != "hair"})
+                elif isinstance(n, dict) and n.get("operation") == "fur":
+                    f = n.get("fur")
+                    if isinstance(f, dict) and isinstance(f.get("textureAssignments"), list):
+                        nf = {
+                            **f,
+                            "textureAssignments": [
+                                {k: v for k, v in a.items() if k != "inlineMaskPng"} if isinstance(a, dict) else a
+                                for a in f["textureAssignments"]
+                            ],
+                        }
+                        nodes.append({**n, "fur": nf})
+                    else:
+                        nodes.append(n)
                 else:
                     nodes.append(n)
             out["nodes"] = nodes
@@ -1062,11 +1085,38 @@ class OvrtxViewport:
                     only_default_hair_added = False
                     break
             if not only_default_hair_added:
-                _trace_facial("skip: non-facial graph diff")
+                differences = []
+                for key in sorted(set(old_s) | set(new_s)):
+                    if key != "nodes" and old_s.get(key) != new_s.get(key):
+                        differences.append(key)
+                before_nodes = {n.get("id"): n for n in old_nodes}
+                after_nodes = {n.get("id"): n for n in new_nodes}
+                for node_id in before_nodes.keys() | after_nodes.keys():
+                    before = before_nodes.get(node_id, {})
+                    after = after_nodes.get(node_id, {})
+                    for key in sorted(set(before) | set(after)):
+                        if before.get(key) != after.get(key):
+                            bv, av = before.get(key), after.get(key)
+                            if isinstance(bv, dict) and isinstance(av, dict):
+                                sub = [sk for sk in sorted(set(bv) | set(av)) if bv.get(sk) != av.get(sk)]
+                                differences.append(f"node[{node_id}].{key}({','.join(sub[:6])})")
+                            else:
+                                differences.append(f"node[{node_id}].{key}")
+                _trace_facial("skip: non-facial graph diff " + ", ".join(differences[:12]))
                 return False
 
         # Find changed hair node(s) and which specific facial grooms actually changed
+        def _active_hair_locks(locks):
+            if not isinstance(locks, list):
+                return []
+            return [
+                lk for lk in locks
+                if isinstance(lk, dict) and lk.get("enabled", True) and len(lk.get("points") or []) >= 2
+            ]
+
         changed_hair = []
+        jitter_only = True
+        noop_empty_lock_only = False
         old_by_id = {n.get("id"): n for n in (old_graph.get("nodes") or []) if isinstance(n, dict)}
         for n in new_graph.get("nodes") or []:
             if not isinstance(n, dict) or n.get("operation") != "hair":
@@ -1075,10 +1125,36 @@ class OvrtxViewport:
             nh = n.get("hair") or {}
             b_chg = oh.get("eyebrow") != nh.get("eyebrow")
             l_chg = oh.get("eyelash") != nh.get("eyelash")
-            k_chg = oh.get("hairLocks") != nh.get("hairLocks")
+            raw_k_chg = oh.get("hairLocks") != nh.get("hairLocks")
+            k_chg = raw_k_chg and (_active_hair_locks(oh.get("hairLocks")) != _active_hair_locks(nh.get("hairLocks")))
+            if b_chg or l_chg:
+                jitter_only = False
+            if k_chg:
+                old_locks = _active_hair_locks(oh.get("hairLocks"))
+                new_locks = _active_hair_locks(nh.get("hairLocks"))
+                jitter_only = jitter_only and (
+                    [{k: v for k, v in lk.items() if k != "rootJitter"} for lk in old_locks]
+                    == [{k: v for k, v in lk.items() if k != "rootJitter"} for lk in new_locks]
+                )
+            if raw_k_chg and not k_chg and not b_chg and not l_chg:
+                noop_empty_lock_only = True
             if b_chg or l_chg or k_chg:
                 changed_hair.append((nh, b_chg, l_chg, k_chg))
         if not changed_hair:
+            if noop_empty_lock_only:
+                _trace_facial("noop: empty lock added/removed, keeping existing curves")
+                return True
+            if getattr(self, "_fur_mask_overlay_handle", None) is not None and old_s == new_s:
+                last_h = getattr(self, "_fur_mask_last_inline_hash", None)
+                cur_hashes = set()
+                for n in (new_graph.get("nodes") or []):
+                    if isinstance(n, dict) and n.get("operation") == "fur":
+                        for a in ((n.get("fur") or {}).get("textureAssignments") or []):
+                            if isinstance(a, dict) and a.get("inlineMaskPng"):
+                                cur_hashes.add(hashlib.md5(str(a["inlineMaskPng"]).encode("ascii", errors="ignore")).hexdigest())
+                if last_h and last_h in cur_hashes:
+                    _trace_facial("noop: inlineMaskPng persisted after fur mask hot-swap")
+                    return True
             _trace_facial("skip: no facial diff")
             return False
 
@@ -1090,12 +1166,16 @@ class OvrtxViewport:
             import ovstage
             from eyebrow_node import apply_eyebrow, apply_eyelash, apply_hair_locks
 
+            groom_update_started = time.perf_counter()
+            phase("generating spline groom")
             scratch_dir = os.path.join(tempfile.gettempdir(), "sublayer_ovrtx_facial")
             os.makedirs(scratch_dir, exist_ok=True)
             if not hasattr(self, "_facial_groom_handles") or self._facial_groom_handles is None:
                 self._facial_groom_handles = {}
             if not hasattr(self, "_facial_groom_paths") or self._facial_groom_paths is None:
                 self._facial_groom_paths = {}
+            if not hasattr(self, "_facial_known_curve_paths") or self._facial_known_curve_paths is None:
+                self._facial_known_curve_paths = {}
 
             counts = []
             specs = [
@@ -1107,11 +1187,29 @@ class OvrtxViewport:
                 if not any(item[chg_idx] for item in changed_hair):
                     continue
                 ov_stage = Usd.Stage.CreateInMemory()
+                previous_lock_stage = None
+                previous_lock_curves = []
+                previous_lock_path = self._facial_groom_paths.get(kind)
+                if kind == "hairLocks" and jitter_only:
+                    previous_lock_stage = (
+                        Usd.Stage.Open(previous_lock_path)
+                        if previous_lock_path and os.path.isfile(previous_lock_path)
+                        else self.current_usd_stage
+                    )
+                    previous_scope = previous_lock_stage.GetPrimAtPath(scope_path)
+                    if previous_scope:
+                        previous_lock_curves = [
+                            prim for prim in previous_scope.GetChildren()
+                            if prim.IsActive() and prim.IsA(UsdGeom.BasisCurves)
+                        ]
+                known_paths = self._facial_known_curve_paths.setdefault(kind, set())
                 base_scope = self.current_usd_stage.GetPrimAtPath(scope_path)
                 if base_scope and base_scope.IsValid():
                     for ch in base_scope.GetChildren():
                         if ch.IsA(UsdGeom.BasisCurves):
-                            ov_stage.OverridePrim(ch.GetPath()).SetActive(False)
+                            known_paths.add(str(ch.GetPath()))
+                for old_cpath in list(known_paths):
+                    ov_stage.OverridePrim(old_cpath).SetActive(False)
                 for nh, b_chg, l_chg, k_chg in changed_hair:
                     if kind == "eyebrow" and b_chg:
                         brow_cfg = nh.get("eyebrow")
@@ -1128,6 +1226,64 @@ class OvrtxViewport:
                         if isinstance(locks_cfg, list) and locks_cfg:
                             r_k = apply_hair_locks(ov_stage, locks_cfg, mesh_stage=self.current_usd_stage)
                             counts.append(f"locks={r_k.get('strandCount')}")
+                if previous_lock_stage is not None and len(changed_hair) == 1:
+                    new_curves = [prim for prim in ov_stage.Traverse() if prim.IsA(UsdGeom.BasisCurves)]
+                    if len(previous_lock_curves) == 1 and len(new_curves) == 1:
+                        old_curve = UsdGeom.BasisCurves(previous_lock_curves[0])
+                        new_curve = UsdGeom.BasisCurves(new_curves[0])
+                        old_counts = old_curve.GetCurveVertexCountsAttr().Get()
+                        new_counts = new_curve.GetCurveVertexCountsAttr().Get()
+                        if old_counts == new_counts:
+                            phase("updating hair-lock root points")
+                            points = new_curve.GetPointsAttr().Get()
+                            extent = new_curve.GetExtentAttr().Get()
+                            curve_path = str(previous_lock_curves[0].GetPath())
+                            initial_overlay = previous_lock_stage is self.current_usd_stage
+                            if initial_overlay:
+                                previous_lock_stage = Usd.Stage.CreateInMemory()
+                                old_curve = UsdGeom.BasisCurves.Define(previous_lock_stage, curve_path)
+                                previous_lock_path = os.path.join(scratch_dir, f"hair_lock_points_{uuid.uuid4().hex}.usdc")
+                            old_curve.CreatePointsAttr().Set(points)
+                            old_curve.CreateExtentAttr().Set(extent)
+                            # This file is the worker's small generated overlay.
+                            # Keep it current for later renderer hierarchy updates.
+                            staged_path = previous_lock_path + f".{uuid.uuid4().hex}.usdc"
+                            try:
+                                if not previous_lock_stage.GetRootLayer().Export(staged_path):
+                                    raise RuntimeError("Unable to update the hair-lock preview overlay")
+                                os.replace(staged_path, previous_lock_path)
+                            finally:
+                                if os.path.isfile(staged_path):
+                                    os.remove(staged_path)
+                            if initial_overlay:
+                                self._facial_groom_handles[kind] = ovstage.population.add_usd_reference(
+                                    self.stage, previous_lock_path, "/",
+                                )
+                                self._facial_groom_paths[kind] = previous_lock_path
+                                self.ordinal += 1
+                                ovstage.population.apply_usd_changes(self.stage, ordinal=self.ordinal)
+                                self._viewport_camera_dirty = True
+                                self._write_viewport_resolution()
+                                self.stage.compute_hierarchy(
+                                    self.ordinal, self.ordinal,
+                                    model=ovstage.HierarchyComputationModel.CPU_INCREMENTAL,
+                                )
+                                self.stage.advance_write_floor(self.ordinal).wait()
+                            self._write_hair_points_to_ovstage([
+                                (curve_path, np.ascontiguousarray(points, dtype=np.float32)),
+                            ])
+                            elapsed_ms = (time.perf_counter() - groom_update_started) * 1000.0
+                            _trace_facial(
+                                f"OK root-jitter point update strands={len(new_counts)} "
+                                f"initial={initial_overlay} durationMs={elapsed_ms:.1f}"
+                            )
+                            return True
+
+                ov_scope = ov_stage.GetPrimAtPath(scope_path)
+                if ov_scope and ov_scope.IsValid():
+                    for ch in ov_scope.GetChildren():
+                        if ch.IsA(UsdGeom.BasisCurves) and ch.IsActive():
+                            known_paths.add(str(ch.GetPath()))
 
                 seq = getattr(self, "_facial_groom_overlay_seq", 0) + 1
                 self._facial_groom_overlay_seq = seq
@@ -1138,10 +1294,13 @@ class OvrtxViewport:
                 prev_path = self._facial_groom_paths.get(kind)
                 if prev_handle is not None:
                     ovstage.population.remove_usd(self.stage, prev_handle)
+                if kind == "hairLocks" and getattr(self, "_hair_topo_overlay_handle", None) is not None:
+                    ovstage.population.remove_usd(self.stage, self._hair_topo_overlay_handle)
+                    self._hair_topo_overlay_handle = None
                 self._facial_groom_handles[kind] = ovstage.population.add_usd_reference(self.stage, new_path, "/")
                 self._facial_groom_paths[kind] = new_path
-                self._facial_groom_overlay_handle = self._facial_groom_handles[kind]
-                self._facial_groom_overlay_path = new_path
+                self._facial_groom_overlay_handle = None
+                self._facial_groom_overlay_path = None
                 if prev_path and prev_path != new_path:
                     try:
                         os.remove(prev_path)
@@ -1498,6 +1657,14 @@ class OvrtxViewport:
         phase("applying material delta")
         self.ordinal += 1
         wrapper = Sdf.Layer.CreateAnonymous("viewport-composed-overlay.usda")
+        if self.base_layer is not None:
+            # Stage settings come from the root layer. Replaying the snapshot
+            # under a blank root falls back to centimeters and changes SSS
+            # distances even though the material's authored inputs are intact.
+            base_root = self.base_layer.pseudoRoot
+            for key in base_root.ListInfoKeys():
+                if key not in ("subLayers", "subLayerOffsets", "primChildren", "primOrder"):
+                    wrapper.pseudoRoot.SetInfo(key, base_root.GetInfo(key))
         vis_overlay = getattr(self, "_visibility_overlay_path", None)
         wrapper.subLayerPaths = ([vis_overlay] if vis_overlay else []) + ([new_path] if new_path else []) + [self.temp_usd_path]
         # The base snapshot also repopulates its saved camera and lens state.
@@ -1604,12 +1771,20 @@ class OvrtxViewport:
             ("overlay_handle", None if delta_in_snapshot else self.overlay_path),
             ("_pose_overlay_handle", getattr(self, "_pose_overlay_path", None)),
             ("_hair_topo_overlay_handle", getattr(self, "_hair_topo_overlay_path", None)),
+            ("_fur_mask_overlay_handle", getattr(self, "_fur_mask_overlay_path", None)),
             ("_facial_groom_overlay_handle", getattr(self, "_facial_groom_overlay_path", None)),
         ):
             setattr(self, handle_attr, None)
             if path and os.path.isfile(path):
                 setattr(self, handle_attr, ovstage.population.add_usd_reference(self.stage, path, "/"))
                 added_overlay = True
+        facial_paths = getattr(self, "_facial_groom_paths", None)
+        if isinstance(facial_paths, dict) and facial_paths:
+            self._facial_groom_handles = {}
+            for kind, fpath in list(facial_paths.items()):
+                if fpath and os.path.isfile(fpath):
+                    self._facial_groom_handles[kind] = ovstage.population.add_usd_reference(self.stage, fpath, "/")
+                    added_overlay = True
         if added_overlay:
             self.ordinal += 1
             ovstage.population.apply_usd_changes(self.stage, ordinal=self.ordinal)
@@ -2557,6 +2732,20 @@ class OvrtxViewport:
                 if isinstance(o, dict)
             ]
 
+        def _scales_inherited_light_values(node):
+            # The flattened preview and the previous delta already include
+            # these multipliers. Applying a relative edit there compounds it.
+            for override in node.get("lightOverrides") or []:
+                if not isinstance(override, dict):
+                    continue
+                if node.get("lightIntensityScale", 1.0) != 1.0 and override.get("intensity") is None:
+                    return True
+                if node.get("scale", 1.0) != 1.0 and all(
+                    override.get(key) is None for key in ("translate", "rotate", "scale")
+                ):
+                    return True
+            return False
+
         changed_lighting = False
         light_nodes = []
         hdri_nodes = []
@@ -2588,6 +2777,12 @@ class OvrtxViewport:
                     changed_lighting = True
 
         if not changed_lighting:
+            return None
+        if any(
+            _scales_inherited_light_values(node)
+            for node in (*prev_nodes, *light_nodes)
+            if node.get("operation") == "light"
+        ):
             return None
 
         try:
@@ -3085,6 +3280,8 @@ class OvrtxViewport:
         target_spp = max(1, int(request.get("maxSamples", 512))) if render_mode == "pathTracing" else 16
         switched_scene = (graph_hash != self.last_graph_hash) or bool(request.get("reload"))
         editable_hair_id = usd_graph.editable_hair_node_id(graph, request.get("activeHairNodeId"))
+        if request.get("prepareHairSession") is False and not request.get("hairBrush"):
+            editable_hair_id = None
         needs_hair_session = editable_hair_id is not None and editable_hair_id != self.prepared_hair_node_id
         scene_changed = switched_scene or self.temp_usd_path is None or needs_hair_session
         projection = str(request.get("projection") or "perspective")
@@ -3153,7 +3350,8 @@ class OvrtxViewport:
             self._ovrtx_skel_cache = stage_state["ovrtx_skel_cache"]
             self._initial_pose_points = stage_state["initial_pose_points"]
             retained = self._populate_prepared_preview(
-                saved["path"], self.current_usd_stage, request, size_changed, retain=True)
+                saved["path"], self.current_usd_stage, request, size_changed, retain=True,
+                resolution_override=(width, height))
             self.live_transforms = {}
             self._transform_overlay_layer = None
             self._live_ovstage_xforms = {}
@@ -3363,6 +3561,26 @@ class OvrtxViewport:
             camera_changed = True
         elif (
             scene_changed
+            and not request.get("reload")
+            and not request.get("clearScene")
+            and self.base_layer is not None
+            and self._transform_overlay_layer is None
+            and same_sample
+            and self.temp_usd_path
+            and self.current_usd_stage is not None
+            and self.last_graph is not None
+            and graph is not None
+            and self._try_fast_hair_delta(self.last_graph, graph, float(request.get("frame", 0)), editable_hair_id)
+        ):
+            self.last_outline_key = outline_key
+            self.last_graph_hash = graph_hash
+            self.last_static_scene_key = static_scene_key
+            self.last_graph = graph
+            self.prepared_hair_node_id = editable_hair_id
+            self.last_update_kind = "hair-delta"
+            scene_changed = False
+        elif (
+            scene_changed
             and not needs_hair_session
             and not request.get("reload")
             and self.base_layer is not None
@@ -3425,14 +3643,6 @@ class OvrtxViewport:
                     "ovrtx_skel_cache": getattr(self, "_ovrtx_skel_cache", None),
                     "initial_pose_points": getattr(self, "_initial_pose_points", None),
                 }
-                scene_changed = False
-            elif same_sample and self._try_fast_hair_delta(self.last_graph, graph, float(request.get("frame", 0)), editable_hair_id):
-                self.last_outline_key = outline_key
-                self.last_graph_hash = graph_hash
-                self.last_static_scene_key = static_scene_key
-                self.last_graph = graph
-                self.prepared_hair_node_id = editable_hair_id
-                self.last_update_kind = "hair-delta"
                 scene_changed = False
             elif same_sample and self._try_fast_cache_edit_delta(self.last_graph, graph, float(request.get("frame", 0))):
                 self.last_outline_key = outline_key
@@ -3591,11 +3801,10 @@ class OvrtxViewport:
             )
             scratch_root = Path(os.environ.get("ORCHFLOW_OVRTX_SCRATCH") or (tempfile.gettempdir() + "/orchflow_ovrtx_scratch"))
             shader_files = set() if prepared_key is not None else None
-            self.material_diagnostics = missing_shader_assets(
+            self.material_diagnostics, issues = audit_stage_shaders(
                 stage, sample, (mdl_bin / "mdl", mdl_library, mdl_library / "Base", scratch_root),
                 referenced_files=shader_files,
             )
-            issues = invalid_shader_inputs(stage, sample)
             self.material_fallbacks = []
             mode = request.get("materials", "auto")
             if mode == "auto" and (self.material_diagnostics or issues):
@@ -3636,7 +3845,7 @@ class OvrtxViewport:
                 return False
 
             has_lighting_node = _graph_has_lighting_node(graph)
-            has_scene_lights = any(
+            has_scene_lights = False if has_lighting_node else any(
                 ('Light' in prim.GetTypeName() or (hasattr(UsdLux, 'LightAPI') and prim.HasAPI(UsdLux.LightAPI)))
                 and not prim.GetPath().HasPrefix(Sdf.Path('/Render/DefaultLights'))
                 for prim in stage.Traverse(Usd.TraverseInstanceProxies())
@@ -3729,65 +3938,61 @@ class OvrtxViewport:
             # Incremental path: when only material networks/bindings differ from what ovstage
             # already holds, apply them as a small delta reference. The renderer, ovstage,
             # uploaded geometry and camera all stay alive; ovrtx restarts accumulation itself.
-            for hdri_prim in stage.Traverse():
-                if hdri_prim.IsInstanceProxy() or not hdri_prim.IsA(UsdLux.DomeLight):
-                    continue
-                if str(hdri_prim.GetPath()).startswith("/Render/"):
-                    continue
-                xf = UsdGeom.Xformable(hdri_prim)
-                ops = xf.GetOrderedXformOps()
-                if any(op.GetOpName().endswith(":ovrtxUp") for op in ops):
-                    continue
-                # Standard Sublayer/USD dome light (empty or orientToStageUpAxis + optional RotateY spin)
-                simple_ops = all(
-                    op.GetOpName().endswith(":orientToStageUpAxis") or op.GetOpType() == UsdGeom.XformOp.TypeRotateY
-                    for op in ops
-                )
-                if simple_ops:
-                    spin = 0.0
-                    for op in ops:
-                        if op.GetOpType() == UsdGeom.XformOp.TypeRotateY:
-                            val = op.Get()
-                            if val is not None:
-                                spin = float(val)
-                    xf.ClearXformOpOrder()
-                    if up_axis == "Y":
-                        xf.AddRotateXOp(opSuffix="ovrtxUp").Set(-90.0)
-                    if abs(spin) > 1e-6:
-                        xf.AddRotateZOp(opSuffix="ovrtxSpin").Set(spin)
-                elif up_axis == "Y":
-                    # Imported DomeLight with custom transforms: append local pole alignment
-                    xf.AddRotateXOp(opSuffix="ovrtxUp").Set(-90.0)
-            # Prevent transmissive shells from casting opaque shadows inward in Realtime RTX (and thick dielectrics in PT).
-            # Note: thin_walled surfaces in PathTracing already pass light physically without doNotCastShadows (which would double-light them).
+            # Align DomeLights to RTX Z-up and prevent transmissive shells from casting opaque shadows inward
+            # in Realtime RTX (and thick dielectrics in PT). Note: thin_walled surfaces in PathTracing already pass
+            # light physically without doNotCastShadows (which would double-light them).
             from pxr import UsdShade
             mat_trans_cache = {}
             for prim in stage.Traverse():
-                if not prim.IsA(UsdGeom.Mesh):
+                if prim.IsInstanceProxy():
                     continue
-                mat, _ = UsdShade.MaterialBindingAPI(prim).ComputeBoundMaterial()
-                if not mat:
-                    continue
-                mat_path = mat.GetPath()
-                cached_flags = mat_trans_cache.get(mat_path)
-                if cached_flags is None:
-                    is_transmissive = False
-                    is_thin_walled = False
-                    for sp in Usd.PrimRange(mat.GetPrim()):
-                        if not sp.IsA(UsdShade.Shader):
-                            continue
-                        sh = UsdShade.Shader(sp)
-                        tr_inp = sh.GetInput("transmission")
-                        if tr_inp and (tr_inp.Get() or 0) > 0.5:
-                            is_transmissive = True
-                        tw_inp = sh.GetInput("thin_walled")
-                        if tw_inp and bool(tw_inp.Get()):
-                            is_thin_walled = True
-                    cached_flags = (is_transmissive, is_thin_walled)
-                    mat_trans_cache[mat_path] = cached_flags
-                is_transmissive, is_thin_walled = cached_flags
-                if is_transmissive and (render_mode == "realtime" or not is_thin_walled):
-                    UsdGeom.PrimvarsAPI(prim).CreatePrimvar("doNotCastShadows", Sdf.ValueTypeNames.Bool, UsdGeom.Tokens.constant).Set(True)
+                if prim.IsA(UsdLux.DomeLight):
+                    if not str(prim.GetPath()).startswith("/Render/"):
+                        xf = UsdGeom.Xformable(prim)
+                        ops = xf.GetOrderedXformOps()
+                        if not any(op.GetOpName().endswith(":ovrtxUp") for op in ops):
+                            simple_ops = all(
+                                op.GetOpName().endswith(":orientToStageUpAxis") or op.GetOpType() == UsdGeom.XformOp.TypeRotateY
+                                for op in ops
+                            )
+                            if simple_ops:
+                                spin = 0.0
+                                for op in ops:
+                                    if op.GetOpType() == UsdGeom.XformOp.TypeRotateY:
+                                        val = op.Get()
+                                        if val is not None:
+                                            spin = float(val)
+                                xf.ClearXformOpOrder()
+                                if up_axis == "Y":
+                                    xf.AddRotateXOp(opSuffix="ovrtxUp").Set(-90.0)
+                                if abs(spin) > 1e-6:
+                                    xf.AddRotateZOp(opSuffix="ovrtxSpin").Set(spin)
+                            elif up_axis == "Y":
+                                xf.AddRotateXOp(opSuffix="ovrtxUp").Set(-90.0)
+                elif prim.IsA(UsdGeom.Mesh):
+                    mat, _ = UsdShade.MaterialBindingAPI(prim).ComputeBoundMaterial()
+                    if not mat:
+                        continue
+                    mat_path = mat.GetPath()
+                    cached_flags = mat_trans_cache.get(mat_path)
+                    if cached_flags is None:
+                        is_transmissive = False
+                        is_thin_walled = False
+                        for sp in Usd.PrimRange(mat.GetPrim()):
+                            if not sp.IsA(UsdShade.Shader):
+                                continue
+                            sh = UsdShade.Shader(sp)
+                            tr_inp = sh.GetInput("transmission")
+                            if tr_inp and (tr_inp.Get() or 0) > 0.5:
+                                is_transmissive = True
+                            tw_inp = sh.GetInput("thin_walled")
+                            if tw_inp and bool(tw_inp.Get()):
+                                is_thin_walled = True
+                        cached_flags = (is_transmissive, is_thin_walled)
+                        mat_trans_cache[mat_path] = cached_flags
+                    is_transmissive, is_thin_walled = cached_flags
+                    if is_transmissive and (render_mode == "realtime" or not is_thin_walled):
+                        UsdGeom.PrimvarsAPI(prim).CreatePrimvar("doNotCastShadows", Sdf.ValueTypeNames.Bool, UsdGeom.Tokens.constant).Set(True)
             phase("flattening private USD preview")
             fog.sync_preview_visibility(stage, sample)
             bake_layer = self._bake_stage_skel_for_ovstage(stage, sample)
@@ -3825,13 +4030,15 @@ class OvrtxViewport:
                             return True
                 return False
 
-            _has_metahuman = isinstance(graph, dict) and any(
-                isinstance(n, dict) and n.get("operation") == "metahuman"
-                for n in (graph.get("nodes") or [])
-            )
+            def _metahuman_changed(g1, g2):
+                if not isinstance(g1, dict) or not isinstance(g2, dict):
+                    return False
+                m1 = {n.get("id"): n for n in (g1.get("nodes") or []) if isinstance(n, dict) and n.get("operation") == "metahuman"}
+                m2 = {n.get("id"): n for n in (g2.get("nodes") or []) if isinstance(n, dict) and n.get("operation") == "metahuman"}
+                return m1 != m2
 
-            if (not size_changed and not self.live_groom_modified and self.base_layer is not None and self.last_suffix == scene_suffix and previous_path
-                    and self.current_usd_stage is not None and not request.get("reload") and postfx_tokens_same and not _has_metahuman and not _facial_changed(self.last_graph, graph)):
+            if (not self.live_groom_modified and self.base_layer is not None and self.last_suffix == scene_suffix and previous_path
+                    and self.current_usd_stage is not None and not request.get("reload") and postfx_tokens_same and not _metahuman_changed(self.last_graph, graph) and not _facial_changed(self.last_graph, graph)):
                 phase("diffing material changes")
                 delta = ovrtx_material_delta.plan(self.base_layer, flat)
                 if delta is not None:
@@ -3847,6 +4054,11 @@ class OvrtxViewport:
                     except Exception as error:
                         sys.stderr.write(f"Ovrtx incremental material update failed; rebuilding scene: {error}\n")
             if incremental:
+                if size_changed and self.last_width is not None:
+                    self._resize_populated_stage(width, height, render_mode == "pathTracing" and target_spp > 1)
+                    self.last_width, self.last_height = width, height
+                    size_changed = False
+                    camera_changed = True
                 self.current_usd_stage = stage
                 self.mx_rule_selections = compiled_mx_selections
                 self.last_outline_key = outline_key
@@ -4793,7 +5005,9 @@ class OvrtxViewport:
             )
             self.stage.advance_write_floor(self.ordinal).wait()
             self._pt_max_bounces = desired_bounces
-        step_count = 1 if (interactive or need_pt_spp_raise or hair_brushed or groom_committed or (projection_changed and not scene_changed)) else (
+        pick_mesh_only = bool(request.get("pickMeshOnly"))
+        pick_target_prim = str(request.get("pickTargetPrim") or "").strip() or None
+        step_count = 1 if (interactive or need_pt_spp_raise or hair_brushed or groom_committed or (pick_mesh_only and not scene_changed) or (projection_changed and not scene_changed)) else (
             8 if (switched_scene and not fast_texture_update and self.last_update_kind in ("material-delta", "material-delta-fast"))
             else (4 if (switched_scene and self.last_update_kind == "cache-hit")
                   else (2 if (first_frame or fast_texture_update or request.get("hairEditing")) else (4 if render_mode == "pathTracing" else 2)))
@@ -4815,7 +5029,7 @@ class OvrtxViewport:
                 picked_prim = fog.source_pick(self.current_usd_stage, self._read_pick_hit(result[active_product].frames[0]))
                 hit_mesh_path = None
                 hit_face_index = None
-                if picked_prim and self.current_usd_stage and hasattr(self, "last_camera_basis") and isinstance(pick_coord, (list, tuple)) and len(pick_coord) == 2:
+                if (picked_prim or pick_mesh_only) and self.current_usd_stage and hasattr(self, "last_camera_basis") and isinstance(pick_coord, (list, tuple)) and len(pick_coord) == 2:
                     cb = self.last_camera_basis
                     u_p = float(pick_coord[0])
                     v_p = float(pick_coord[1])
@@ -4834,13 +5048,24 @@ class OvrtxViewport:
                         sy = (1.0 - v_p * 2.0) * float(cb["tan_half_fov"])
                         rorig = cb["origin"]
                         rdir = (fwd[0] + rgt[0] * sx + upv[0] * sy, fwd[1] + rgt[1] * sx + upv[1] * sy, fwd[2] + rgt[2] * sx + upv[2] * sy)
-                    hit = raycast_prim_hit(
-                        self.current_usd_stage,
-                        picked_prim,
-                        rorig,
-                        rdir,
-                        float(request.get("frame", 0)),
-                    )
+                    hit = None
+                    if picked_prim and (not pick_mesh_only or not is_excluded_mesh_pick(self.current_usd_stage, picked_prim)):
+                        hit = raycast_prim_hit(
+                            self.current_usd_stage,
+                            picked_prim,
+                            rorig,
+                            rdir,
+                            float(request.get("frame", 0)),
+                        )
+                    if hit is None and pick_mesh_only:
+                        hit = raycast_stage_mesh_hit(
+                            self.current_usd_stage,
+                            rorig,
+                            rdir,
+                            float(request.get("frame", 0)),
+                            preferred_prim=pick_target_prim,
+                        )
+                        picked_prim = hit["meshPath"] if hit else None
                     if hit:
                         picked_point = hit["point"]
                         hit_mesh_path = hit.get("meshPath")
@@ -4852,7 +5077,7 @@ class OvrtxViewport:
                         plane_dist = dx * float(fwd[0]) + dy * float(fwd[1]) + dz * float(fwd[2])
                         euclid_dist = math.sqrt(dx * dx + dy * dy + dz * dz)
                         picked_distance = float(plane_dist if plane_dist > 1e-4 else euclid_dist)
-                    else:
+                    elif picked_prim:
                         prim_obj = self.current_usd_stage.GetPrimAtPath(picked_prim)
                         if prim_obj and prim_obj.IsValid():
                             bbox = UsdGeom.BBoxCache(Usd.TimeCode(float(request.get("frame", 0))), [UsdGeom.Tokens.default_, UsdGeom.Tokens.render]).ComputeWorldBound(prim_obj).ComputeAlignedBox()
@@ -5295,7 +5520,7 @@ def dispatch(request):
             sys.path.insert(0, _wdir)
         import fur_node
         vp = viewport()
-        graph = getattr(vp, "last_graph", None) or request.get("graph") or {}
+        graph = getattr(vp, "_current_render_graph", None) or getattr(vp, "last_graph", None) or request.get("graph") or {}
         nid = str(request.get("nodeId") or "")
         fur_cfg = None
         for n in (graph.get("nodes") or []):
@@ -5305,6 +5530,8 @@ def dispatch(request):
         if fur_cfg is None:
             fur_cfg = request.get("fur") or {}
         dep_paths = {d["id"]: d["path"] for d in (graph.get("dependencies") or []) if d.get("id") and d.get("path")}
+        raw_frame = request.get("frame")
+        frame_val = float(raw_frame) if isinstance(raw_frame, (int, float, str)) else 0.0
         res = fur_node.step_fur_mask_brush(
             vp.current_usd_stage,
             fur_cfg,
@@ -5312,11 +5539,165 @@ def dispatch(request):
             nid,
             request,
             getattr(vp, "last_camera_basis", None) or {"origin": (0, 0, 1), "forward": (0, 0, -1), "right": (1, 0, 0), "up": (0, 1, 0)},
-            frame=float(request.get("frame") or 0.0),
+            frame=frame_val,
         )
+        show_mask_on_mesh = bool(request.get("showMaskOnMesh", False))
+        skip_overlay = bool(request.get("skipOverlay", False))
+        force_overlay = bool(request.get("forceOverlay", False))
+        mask_vis_toggle = (str(request.get("action") or "").lower() == "preview") and ("showMaskOnMesh" in request)
+        if res.get("inlineMaskPng"):
+            vp._fur_mask_last_inline_hash = hashlib.md5(str(res["inlineMaskPng"]).encode("ascii", errors="ignore")).hexdigest()
         if res.get("changed"):
-            vp.last_graph_hash = None
-            vp._flush_stage_pool()
+            usd_graph.clear_graph_caches()
+        if not skip_overlay and (res.get("changed") or mask_vis_toggle or force_overlay):
+            hot_swapped = False
+            if vp.stage is not None and vp.current_usd_stage is not None and isinstance(fur_cfg, dict):
+                try:
+                    import ovstage
+                    from pxr import UsdShade
+                    ov_stage = Usd.Stage.CreateInMemory()
+                    scratch_dir = os.path.join(tempfile.gettempdir(), "sublayer_ovrtx_fur")
+                    os.makedirs(scratch_dir, exist_ok=True)
+                    seq = getattr(vp, "_fur_mask_overlay_seq", 0) + 1
+                    vp._fur_mask_overlay_seq = seq
+                    # Deactivate the base stage's fur prims for this node
+                    target_mesh_paths = []
+                    for entry in (fur_cfg.get("grooms") or []):
+                        if not isinstance(entry, dict) or not entry.get("enabled", True):
+                            continue
+                        op_str = str(entry.get("outputPrimPath") or "").strip()
+                        if not op_str or not op_str.startswith("/"):
+                            safe_name = "".join(ch if (ch.isalnum() or ch == "_") else "_" for ch in str(entry.get("name") or "Fur"))
+                            op_str = f"/Scene/{safe_name or 'Fur'}"
+                        if vp.current_usd_stage.GetPrimAtPath(op_str).IsValid():
+                            ov_stage.OverridePrim(op_str).SetActive(False)
+                        m_str = str(entry.get("surfaceMeshPath") or "").strip()
+                        if m_str and vp.current_usd_stage.GetPrimAtPath(m_str).IsValid():
+                            target_mesh_paths.append(m_str)
+                    fur_node.apply_fur(
+                        ov_stage,
+                        fur_cfg,
+                        dep_paths=dep_paths,
+                        node_id=nid,
+                        mesh_stage=vp.current_usd_stage,
+                        output_suffix=f"_live_{seq}",
+                    )
+                    # Optional 3D mesh mask visualization overlay (non-invasive surface dots;
+                    # never overrides the target mesh's MDL/MaterialX shader)
+                    if show_mask_on_mesh and target_mesh_paths:
+                        aid = str(request.get("assignmentId") or "")
+                        rec = fur_node._LIVE_FUR_MASKS.get((nid, aid))
+                        if rec is not None and rec.get("img") is not None:
+                            from pxr import Vt
+                            mask_img = rec["img"]
+                            if float(np.max(mask_img)) > 0.02:
+                                dot_pts = []
+                                dot_widths = []
+                                xfc = UsdGeom.XformCache()
+                                mpu = float(UsdGeom.GetStageMetersPerUnit(vp.current_usd_stage) or 1.0)
+                                u_scale = 1.0 / max(mpu, 1e-6)
+                                dot_h = 0.0025 * u_scale
+                                dot_w = 0.0022 * u_scale
+                                rng_vis = np.random.default_rng(4242)
+                                for m_str in target_mesh_paths:
+                                    m_prim = vp.current_usd_stage.GetPrimAtPath(m_str)
+                                    if not m_prim or not m_prim.IsValid() or not m_prim.IsA(UsdGeom.Mesh):
+                                        continue
+                                    tris_m = usd_graph._triangulate_mesh_indices(m_prim)
+                                    if tris_m.shape[0] == 0:
+                                        continue
+                                    tri_uvs_m = fur_node._read_mesh_tri_uvs(m_prim, tris_m)
+                                    if tri_uvs_m is None:
+                                        continue
+                                    verts_m = usd_graph._evaluate_mesh_world_points(
+                                        m_prim, Usd.TimeCode.Default(), xfc, None, rest_only=True
+                                    )
+                                    if verts_m.shape[0] == 0:
+                                        continue
+                                    # Sample triangle centroids against the mask
+                                    c_uv = np.mean(tri_uvs_m, axis=1).astype(np.float32)
+                                    m_vals = fur_node._sample_uv_image(mask_img, c_uv)
+                                    active_t = np.flatnonzero(m_vals > 0.05)
+                                    if len(active_t) == 0:
+                                        continue
+                                    if len(active_t) > 1600:
+                                        active_t = rng_vis.choice(active_t, size=1600, replace=False)
+                                    v0m = verts_m[tris_m[active_t, 0]]
+                                    v1m = verts_m[tris_m[active_t, 1]]
+                                    v2m = verts_m[tris_m[active_t, 2]]
+                                    cent = (v0m + v1m + v2m) / 3.0
+                                    nrm = np.cross(v1m - v0m, v2m - v0m)
+                                    nrm /= np.maximum(np.linalg.norm(nrm, axis=1, keepdims=True), 1e-12)
+                                    mv = np.clip(m_vals[active_t], 0.0, 1.0).astype(np.float32)
+                                    # 4-CV tiny normal pins hovering 0.5mm off the surface
+                                    p0 = cent + nrm * (0.0005 * u_scale)
+                                    p3 = p0 + nrm * (dot_h * (0.35 + 0.65 * mv[:, None]))
+                                    p1 = p0 * 0.67 + p3 * 0.33
+                                    p2 = p0 * 0.33 + p3 * 0.67
+                                    seg4 = np.stack([p0, p1, p2, p3], axis=1).astype(np.float32)
+                                    dot_pts.append(seg4.reshape(-1, 3))
+                                    w4 = np.repeat((dot_w * (0.5 + 0.5 * mv)).astype(np.float32), 4)
+                                    dot_widths.append(w4)
+                                if dot_pts:
+                                    all_p = np.concatenate(dot_pts, axis=0)
+                                    all_w = np.concatenate(dot_widths, axis=0)
+                                    n_dots = len(all_p) // 4
+                                    vis_path = f"/Scene/_SublayerFurMaskVis_{seq}"
+                                    vis_c = UsdGeom.BasisCurves.Define(ov_stage, vis_path)
+                                    vis_c.GetPrim().SetActive(True)
+                                    UsdGeom.Xformable(vis_c.GetPrim()).SetResetXformStack(True)
+                                    vis_c.CreateTypeAttr().Set(UsdGeom.Tokens.cubic)
+                                    vis_c.CreateBasisAttr().Set(UsdGeom.Tokens.bspline)
+                                    vis_c.CreateWrapAttr().Set(UsdGeom.Tokens.pinned)
+                                    vis_c.CreateCurveVertexCountsAttr().Set(Vt.IntArray([4] * n_dots))
+                                    vis_c.CreatePointsAttr().Set(Vt.Vec3fArray.FromNumpy(all_p))
+                                    vis_c.CreateWidthsAttr().Set(Vt.FloatArray.FromNumpy(all_w))
+                                    vis_c.SetWidthsInterpolation(UsdGeom.Tokens.vertex)
+                                    vis_c.CreateExtentAttr().Set(Vt.Vec3fArray([
+                                        Gf.Vec3f(*all_p.min(axis=0).tolist()),
+                                        Gf.Vec3f(*all_p.max(axis=0).tolist()),
+                                    ]))
+                                    mat_path = f"/Scene/_SublayerFurMaskVisMat_{seq}"
+                                    mat = UsdShade.Material.Define(ov_stage, mat_path)
+                                    surf = UsdShade.Shader.Define(ov_stage, f"{mat_path}/Surface")
+                                    surf.CreateIdAttr("UsdPreviewSurface")
+                                    surf.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(0.18, 0.95, 0.58))
+                                    surf.CreateInput("emissiveColor", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(0.12, 0.65, 0.38))
+                                    surf.CreateInput("roughness", Sdf.ValueTypeNames.Float).Set(0.4)
+                                    mat.CreateSurfaceOutput().ConnectToSource(surf.ConnectableAPI(), "surface")
+                                    UsdShade.MaterialBindingAPI.Apply(vis_c.GetPrim()).Bind(mat)
+                    new_path = os.path.join(scratch_dir, f"orchflow_ovrtx_fur_{seq}_{uuid.uuid4().hex[:8]}.usdc")
+                    ov_stage.GetRootLayer().Export(new_path)
+                    prev_handle = getattr(vp, "_fur_mask_overlay_handle", None)
+                    prev_path = getattr(vp, "_fur_mask_overlay_path", None)
+                    if prev_handle is not None:
+                        ovstage.population.remove_usd(vp.stage, prev_handle)
+                    vp._fur_mask_overlay_handle = ovstage.population.add_usd_reference(vp.stage, new_path, "/")
+                    vp._fur_mask_overlay_path = new_path
+                    if prev_path and prev_path != new_path:
+                        try:
+                            os.remove(prev_path)
+                        except OSError:
+                            pass
+                    vp.ordinal += 1
+                    ovstage.population.apply_usd_changes(vp.stage, ordinal=vp.ordinal)
+                    vp._viewport_camera_dirty = True
+                    vp._write_viewport_resolution()
+                    vp.stage.compute_hierarchy(
+                        vp.ordinal,
+                        vp.ordinal,
+                        model=ovstage.HierarchyComputationModel.CPU_INCREMENTAL,
+                    )
+                    vp.stage.advance_write_floor(vp.ordinal).wait()
+                    vp._pt_spp_at_one = True
+                    vp._pt_stall_count = 0
+                    hot_swapped = True
+                except Exception as exc:
+                    sys.stderr.write(f"[ovrtx] fur mask fast overlay failed: {exc}\n")
+            if not hot_swapped and res.get("changed"):
+                vp.last_graph_hash = None
+                vp.last_static_scene_key = None
+                vp._flush_stage_pool()
         return res
 
     if operation in ("render", "update_nvidia_materials"):

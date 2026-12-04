@@ -218,9 +218,13 @@ def apply_hair_simulation(stage, hair_cfg, query_matcher):
 
     raw_query = str(cfg.get("targetQuery") or "").strip()
     sim_mode = str(cfg.get("simMode") or "static").strip().lower()
-    if sim_mode not in ("static", "animated"):
+    if sim_mode == "groom_only":
+        sim_mode = "static"
+        settle_steps = 0
+    elif sim_mode not in ("static", "animated"):
         raise ValueError("Hair simMode must be 'static' or 'animated'")
-    settle_steps = max(1, min(500, int(cfg.get("settleSteps", 24))))
+    else:
+        settle_steps = max(0, min(500, int(cfg.get("settleSteps", 24))))
     collider_query = str(cfg.get("colliderQuery") or "__none__").strip()
     start_frame = int(round(float(cfg.get("startFrame", 1.0))))
     end_frame = int(round(float(cfg.get("endFrame", 48.0))))

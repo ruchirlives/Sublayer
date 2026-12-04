@@ -27,6 +27,8 @@ export type FurPaintState = {
   falloff: number;
   value: number;
   hideFurWhilePainting: boolean;
+  mirrorX: boolean;
+  showMaskOnMesh: boolean;
 };
 
 type StageCurveSummary = {
@@ -100,8 +102,114 @@ export function FurInspector({
   );
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [maskPreviewUrl, setMaskPreviewUrl] = useState<string>("");
 
   const isPaintingThisNode = activePaint?.nodeId === nodeId;
+
+  useEffect(() => {
+    const onPreview = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ nodeId: string; assignmentId: string; url: string; inlineMaskPng?: string }>).detail;
+      if (!detail || detail.nodeId !== nodeId) return;
+      if (detail.assignmentId === activePaint?.assignmentId && detail.url) {
+        setMaskPreviewUrl(detail.url);
+      }
+      if (detail.inlineMaskPng) {
+        const target = settings.textureAssignments.find((t) => t.id === detail.assignmentId);
+        if (target && !target.textureDependencyId) {
+          updateAssignment(detail.assignmentId, { inlineMaskPng: detail.inlineMaskPng });
+        } else if (target?.textureDependencyId) {
+          setStatusMsg("Painted external mask — click Save Mask PNG… to write changes to file");
+        }
+      }
+    };
+    window.addEventListener("sublayer:fur-mask-preview", onPreview);
+    return () => window.removeEventListener("sublayer:fur-mask-preview", onPreview);
+  }, [nodeId, activePaint?.assignmentId, settings]);
+
+  useEffect(() => {
+    if (!isPaintingThisNode || !activePaint) return;
+    const onKey = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (e.key === "[" || e.key === "]" || e.key === "{" || e.key === "}") {
+        e.preventDefault();
+        if (e.shiftKey || e.key === "{" || e.key === "}") {
+          const delta = (e.key === "[" || e.key === "{") ? -0.05 : 0.05;
+          const next = Number(Math.max(0.05, Math.min(1, activePaint.strength + delta)).toFixed(2));
+          onSetActivePaint({ ...activePaint, strength: next });
+        } else {
+          const factor = e.key === "[" ? 0.85 : 1.18;
+          const next = Number(Math.max(0.002, Math.min(1, activePaint.radius * factor)).toFixed(3));
+          onSetActivePaint({ ...activePaint, radius: next });
+        }
+        return;
+      }
+      if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+        const k = e.key.toLowerCase();
+        if (k === "1") {
+          onSetActivePaint({ ...activePaint, tool: "paint" });
+        } else if (k === "2") {
+          onSetActivePaint({ ...activePaint, tool: "erase" });
+        } else if (k === "3") {
+          onSetActivePaint({ ...activePaint, tool: "smooth" });
+        } else if (k === "m" || k === "x") {
+          onSetActivePaint({ ...activePaint, mirrorX: !activePaint.mirrorX });
+        } else if (e.key === "Escape") {
+          stopPaint();
+        }
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+        e.preventDefault();
+        e.stopPropagation();
+        void runMaskAction(activePaint.assignmentId, "undo");
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [isPaintingThisNode, activePaint, onSetActivePaint, settings]);
+
+  useEffect(() => {
+    if (!isPaintingThisNode || !activePaint?.assignmentId) {
+      setMaskPreviewUrl("");
+      return;
+    }
+    const curAid = activePaint.assignmentId;
+    const curShow = Boolean(activePaint.showMaskOnMesh);
+    let cancelled = false;
+    void invoke<{ previewDataUrl?: string }>("usd_request", {
+      request: {
+        operation: "fur_mask_action",
+        nodeId,
+        assignmentId: curAid,
+        action: "preview",
+        showMaskOnMesh: curShow,
+        fur: settings,
+      },
+    })
+      .then((res) => {
+        if (!cancelled && res?.previewDataUrl) {
+          setMaskPreviewUrl(res.previewDataUrl);
+        }
+        if (!cancelled) onRefreshViewport?.();
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      if (curShow) {
+        void invoke("usd_request", {
+          request: {
+            operation: "fur_mask_action",
+            nodeId,
+            assignmentId: curAid,
+            action: "preview",
+            showMaskOnMesh: false,
+            fur: settings,
+          },
+        })
+          .then(() => onRefreshViewport?.())
+          .catch(() => {});
+      }
+    };
+  }, [isPaintingThisNode, activePaint?.assignmentId, activePaint?.showMaskOnMesh, nodeId]);
 
   async function scanStage() {
     if (!graph) {
@@ -196,7 +304,7 @@ export function FurInspector({
     });
     if (typeof picked !== "string" || !picked) return;
     const depId = onRegisterTexturePath(picked);
-    updateAssignment(assignmentId, { textureDependencyId: depId });
+    updateAssignment(assignmentId, { textureDependencyId: depId, inlineMaskPng: undefined });
   }
 
   async function saveMaskPng(a: FurTextureAssignment) {
@@ -220,7 +328,7 @@ export function FurInspector({
         },
       });
       const depId = onRegisterTexturePath(dest);
-      updateAssignment(a.id, { textureDependencyId: depId });
+      updateAssignment(a.id, { textureDependencyId: depId, inlineMaskPng: undefined });
       setStatusMsg(`Saved mask to ${basename(dest)}`);
       onRefreshViewport?.();
     } catch (err) {
@@ -230,16 +338,26 @@ export function FurInspector({
 
   async function runMaskAction(assignmentId: string, action: "clear" | "invert" | "fill" | "undo", fillVal = 1.0) {
     try {
-      await invoke("usd_request", {
+      const res = await invoke<{ previewDataUrl?: string; inlineMaskPng?: string }>("usd_request", {
         request: {
           operation: "fur_mask_action",
           nodeId,
           assignmentId,
           action,
           value: fillVal,
+          showMaskOnMesh: Boolean(activePaint?.showMaskOnMesh),
           fur: settings,
         },
       });
+      if (res?.previewDataUrl) {
+        setMaskPreviewUrl(res.previewDataUrl);
+      }
+      if (res?.inlineMaskPng) {
+        const target = settings.textureAssignments.find((t) => t.id === assignmentId);
+        if (target && !target.textureDependencyId) {
+          updateAssignment(assignmentId, { inlineMaskPng: res.inlineMaskPng });
+        }
+      }
       setStatusMsg(`Mask ${action} applied`);
       onRefreshViewport?.();
     } catch (err) {
@@ -247,9 +365,27 @@ export function FurInspector({
     }
   }
 
+  function stopPaint() {
+    if (isPaintingThisNode && activePaint?.assignmentId) {
+      void invoke("usd_request", {
+        request: {
+          operation: "fur_mask_action",
+          nodeId,
+          assignmentId: activePaint.assignmentId,
+          action: "preview",
+          showMaskOnMesh: false,
+          fur: settings,
+        },
+      })
+        .then(() => onRefreshViewport?.())
+        .catch(() => {});
+    }
+    onSetActivePaint(null);
+  }
+
   function togglePaint(a: FurTextureAssignment) {
     if (isPaintingThisNode && activePaint?.assignmentId === a.id) {
-      onSetActivePaint(null);
+      stopPaint();
       return;
     }
     onSetActivePaint({
@@ -262,6 +398,8 @@ export function FurInspector({
       falloff: 0.5,
       value: 1.0,
       hideFurWhilePainting: settings.hideFurWhilePainting,
+      mirrorX: true,
+      showMaskOnMesh: true,
     });
   }
 
@@ -822,7 +960,7 @@ export function FurInspector({
             <strong style={{ fontSize: "12px" }}>
               Painting Mask: {activePaint.parameter}
             </strong>
-            <button type="button" className="btn-compact" onClick={() => onSetActivePaint(null)}>
+            <button type="button" className="btn-compact" onClick={() => stopPaint()}>
               Done
             </button>
           </div>
@@ -906,20 +1044,65 @@ export function FurInspector({
             </label>
           </div>
 
-          <label style={{ display: "flex", alignItems: "center", gap: "8px", cursor: "pointer" }}>
-            <input
-              type="checkbox"
-              checked={settings.hideFurWhilePainting}
-              onChange={(e) => {
-                const checked = e.target.checked;
-                update({ hideFurWhilePainting: checked });
-                onSetActivePaint({ ...activePaint, hideFurWhilePainting: checked });
-              }}
-            />
-            <span className="field-label" style={{ margin: 0 }}>
-              Hide fur while painting
-            </span>
-          </label>
+          <div style={{ display: "flex", gap: "14px", flexWrap: "wrap", alignItems: "center" }}>
+            <label style={{ display: "flex", alignItems: "center", gap: "6px", cursor: "pointer" }}>
+              <input
+                type="checkbox"
+                checked={activePaint.mirrorX}
+                onChange={(e) => onSetActivePaint({ ...activePaint, mirrorX: e.target.checked })}
+              />
+              <span className="field-label" style={{ margin: 0 }}>
+                Mirror X
+              </span>
+            </label>
+            <label style={{ display: "flex", alignItems: "center", gap: "6px", cursor: "pointer" }}>
+              <input
+                type="checkbox"
+                checked={activePaint.showMaskOnMesh}
+                onChange={(e) => onSetActivePaint({ ...activePaint, showMaskOnMesh: e.target.checked })}
+              />
+              <span className="field-label" style={{ margin: 0 }}>
+                Show mask on mesh
+              </span>
+            </label>
+            <label style={{ display: "flex", alignItems: "center", gap: "6px", cursor: "pointer" }}>
+              <input
+                type="checkbox"
+                checked={settings.hideFurWhilePainting}
+                onChange={(e) => {
+                  const checked = e.target.checked;
+                  update({ hideFurWhilePainting: checked });
+                  onSetActivePaint({ ...activePaint, hideFurWhilePainting: checked });
+                }}
+              />
+              <span className="field-label" style={{ margin: 0 }}>
+                Hide fur while painting
+              </span>
+            </label>
+          </div>
+
+          {maskPreviewUrl && (
+            <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+              <img
+                src={maskPreviewUrl}
+                alt="UV mask preview"
+                style={{
+                  width: 96,
+                  height: 96,
+                  borderRadius: 4,
+                  border: "1px solid rgba(148,163,184,0.35)",
+                  background: "#0b0f17",
+                  imageRendering: "pixelated",
+                  flexShrink: 0,
+                }}
+              />
+              <div style={{ fontSize: "11px", color: "var(--muted)", lineHeight: 1.4 }}>
+                <strong style={{ color: "var(--text)" }}>Live UV Mask</strong>
+                <div>White = 1.0 · Black = 0.0</div>
+                <div>Drag on mesh · [ ] radius · Shift+[ ] strength · 1/2/3 tool · M mirror</div>
+              </div>
+            </div>
+          )}
 
           <div style={{ display: "flex", gap: "4px", flexWrap: "wrap" }}>
             <button

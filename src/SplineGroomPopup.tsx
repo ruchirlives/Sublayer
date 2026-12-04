@@ -1,7 +1,6 @@
 import { useEffect, useState } from "react";
 import {
   createHairLockEntry,
-  defaultEyebrowSettings,
   defaultEyelashSettings,
   defaultHairSettings,
   type EyelashSettings,
@@ -45,20 +44,16 @@ export function SplineGroomPopup({
   // Activate the right viewport spline tool whenever tab changes
   useEffect(() => {
     if (tab === "eyebrow") {
-      if (!value?.eyebrow) onChange({ ...settings, eyebrow: { ...defaultEyebrowSettings } });
       onSetActiveSplineTool("eyebrow");
     } else if (tab === "eyelash") {
-      if (!value?.eyelash) onChange({ ...settings, eyelash: { ...defaultEyelashSettings } });
       if (activeSplineTool !== "eyelash_upper" && activeSplineTool !== "eyelash_lower") {
         onSetActiveSplineTool("eyelash_upper");
       }
     } else if (tab === "draw_lock") {
       const locks = settings.hairLocks || [];
       if (locks.length === 0) {
-        const first = createHairLockEntry(1);
-        onChange({ ...settings, hairLocks: [first] });
-        setSelectedLockId(first.id);
-        onSetActiveSplineTool(`hair_lock:${first.id}`);
+        setSelectedLockId("");
+        onSetActiveSplineTool(null);
       } else {
         const target = locks.find((l) => l.id === selectedLockId) || locks[0];
         setSelectedLockId(target.id);
@@ -67,7 +62,7 @@ export function SplineGroomPopup({
     }
   }, [tab]);
 
-  const update = (patch: Partial<HairSettings>) => onChange({ ...settings, ...patch });
+  const update = (patch: Partial<HairSettings>) => onChange({ ...(value || {}), ...patch } as HairSettings);
 
   return (
     <section
@@ -227,6 +222,22 @@ export function SplineGroomPopup({
                 <label>
                   <span className="field-label">Clump (0-1)</span>
                   <NumberInput min={0} max={1} step={0.05} value={lash.clump} onChange={(e) => patchLash({ clump: Math.max(0, Math.min(1, Number(e.target.value) || 0)) })} />
+                </label>
+                <label>
+                  <span className="field-label">Clump Wisps</span>
+                  <NumberInput min={4} max={36} step={1} value={lash.clumpCount ?? 14} onChange={(e) => patchLash({ clumpCount: Math.max(4, Math.min(36, Math.round(Number(e.target.value) || 14))) })} />
+                </label>
+                <label>
+                  <span className="field-label">Length Var (0-1)</span>
+                  <NumberInput min={0} max={1} step={0.05} value={lash.lengthVariation ?? 0.55} onChange={(e) => { const v = Number(e.target.value); patchLash({ lengthVariation: Math.max(0, Math.min(1, Number.isFinite(v) ? v : 0.55)) }); }} />
+                </label>
+                <label>
+                  <span className="field-label">Crisscross (0-1)</span>
+                  <NumberInput min={0} max={1} step={0.05} value={lash.tiltNoise ?? 0.22} onChange={(e) => { const v = Number(e.target.value); patchLash({ tiltNoise: Math.max(0, Math.min(1, Number.isFinite(v) ? v : 0.22)) }); }} />
+                </label>
+                <label>
+                  <span className="field-label">Peak Pos</span>
+                  <NumberInput min={0.2} max={0.85} step={0.02} value={lash.lengthPeak ?? 0.66} onChange={(e) => patchLash({ lengthPeak: Math.max(0.2, Math.min(0.85, Number(e.target.value) || 0.66)) })} />
                 </label>
                 <label>
                   <span className="field-label">Children / Guide</span>

@@ -11,11 +11,50 @@ import numpy as np
 # {"img": float32 (H, W) in [0, 1], "undo": list[ndarray], "dirty": bool, "source_path": str}
 _LIVE_FUR_MASKS: dict[tuple[str, str], dict] = {}
 _TEXTURE_LOAD_CACHE: dict[tuple[str, float, int], np.ndarray] = {}
+_INLINE_MASK_CACHE: dict[str, np.ndarray] = {}
 
 
 def reset_fur_mask_cache():
     _LIVE_FUR_MASKS.clear()
     _TEXTURE_LOAD_CACHE.clear()
+    _INLINE_MASK_CACHE.clear()
+
+
+def _encode_inline_mask_png(arr: np.ndarray) -> str:
+    """Encode a 2D float32 [0,1] mask as a compact base64 8-bit grayscale PNG for .sublayer JSON persistence."""
+    import base64
+    import io
+    from PIL import Image
+
+    u8 = np.clip(np.round(arr * 255.0), 0, 255).astype(np.uint8)
+    buf = io.BytesIO()
+    Image.fromarray(u8, mode="L").save(buf, format="PNG", optimize=True)
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _decode_inline_mask_png(b64_str: str) -> np.ndarray | None:
+    """Decode a base64 grayscale PNG stored on FurTextureAssignment.inlineMaskPng into float32 [0,1]."""
+    if not b64_str or not isinstance(b64_str, str):
+        return None
+    import hashlib
+    key = hashlib.md5(b64_str.encode("ascii", errors="ignore")).hexdigest()
+    cached = _INLINE_MASK_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        import base64
+        import io
+        from PIL import Image
+
+        raw = base64.b64decode(b64_str)
+        img = Image.open(io.BytesIO(raw)).convert("L")
+        arr = (np.asarray(img, dtype=np.float32) / 255.0).copy()
+        if len(_INLINE_MASK_CACHE) > 32:
+            _INLINE_MASK_CACHE.clear()
+        _INLINE_MASK_CACHE[key] = arr
+        return arr
+    except Exception:
+        return None
 
 
 def _load_image_rgba_float(path: str) -> np.ndarray | None:
@@ -344,13 +383,20 @@ def _eval_parameter_masks(
             continue
         param = str(a.get("parameter") or "density").strip().lower()
         aid = str(a.get("id") or "")
+        dep_id = str(a.get("textureDependencyId") or "").strip()
+        tex_path = dep_paths.get(dep_id, "") if dep_id else ""
         live = _LIVE_FUR_MASKS.get((node_id, aid))
+        if live is not None and tex_path and live.get("source_path") != tex_path:
+            _LIVE_FUR_MASKS.pop((node_id, aid), None)
+            live = None
         img_2d = None
         if live is not None and live.get("img") is not None:
             img_2d = live["img"]
         else:
-            dep_id = str(a.get("textureDependencyId") or "").strip()
-            tex_path = dep_paths.get(dep_id, "") if dep_id else ""
+            inline_b64 = str(a.get("inlineMaskPng") or "").strip()
+            if inline_b64:
+                img_2d = _decode_inline_mask_png(inline_b64)
+        if img_2d is None:
             if tex_path:
                 rgba = _load_image_rgba_float(tex_path)
                 if rgba is not None:
@@ -401,12 +447,15 @@ def _generate_procedural_fur_curves(
     up_axis_vec: np.ndarray,
     bind_tc=None,
     hide: bool = False,
+    src_stage=None,
+    output_suffix: str = "",
 ):
     """Generate procedural area-weighted BasisCurves on mesh_prim at rest, driven by texture masks and optional guides."""
     from pxr import Gf, Sdf, Usd, UsdGeom, UsdShade, Vt
     import usd_graph
 
-    meters_per_unit = float(UsdGeom.GetStageMetersPerUnit(stage) or 1.0)
+    metric_stage = src_stage if src_stage is not None else stage
+    meters_per_unit = float(UsdGeom.GetStageMetersPerUnit(metric_stage) or 1.0)
     unit_scale = 1.0 / max(meters_per_unit, 1e-6)
 
     density = max(1, min(2000000, int(entry.get("density", 2000))))
@@ -451,6 +500,7 @@ def _generate_procedural_fur_curves(
         and (not a.get("groomId") or a.get("groomId") == entry.get("id"))
         and (
             (node_id, str(a.get("id") or "")) in _LIVE_FUR_MASKS
+            or bool(str(a.get("inlineMaskPng") or "").strip())
             or bool(dep_paths.get(str(a.get("textureDependencyId") or "")))
         )
         for a in (assignments or [])
@@ -538,6 +588,8 @@ def _generate_procedural_fur_curves(
     if not out_path or not out_path.startswith("/"):
         safe_name = "".join(ch if (ch.isalnum() or ch == "_") else "_" for ch in str(entry.get("name") or "Fur"))
         out_path = f"/Scene/{safe_name or 'Fur'}"
+    if output_suffix:
+        out_path = f"{out_path}{output_suffix}"
 
     # Optional smooth per-strand guide-curve interpolation (normal-aware k=8 IDW)
     guide_query = str(entry.get("guideQuery") or "").strip()
@@ -773,9 +825,10 @@ def _generate_procedural_fur_curves(
     flat_pts = np.ascontiguousarray(pts.reshape(-1, 3), dtype=np.float32)
     counts = np.full(n_strands, segments, dtype=np.int32)
 
-    if not stage.GetPrimAtPath("/Scene").IsValid():
+    if src_stage is None and not stage.GetPrimAtPath("/Scene").IsValid():
         UsdGeom.Xform.Define(stage, "/Scene")
     prim = UsdGeom.BasisCurves.Define(stage, out_path).GetPrim()
+    prim.SetActive(True)
     UsdGeom.Xformable(prim).SetResetXformStack(True)
     curves = UsdGeom.BasisCurves(prim)
     curves.CreateTypeAttr().Set(UsdGeom.Tokens.cubic)
@@ -989,7 +1042,7 @@ def apply_fur_bounds(stage, fur_cfg):
     return True
 
 
-def apply_fur(stage, fur_cfg, dep_paths=None, node_id="", painting_active=False):
+def apply_fur(stage, fur_cfg, dep_paths=None, node_id="", painting_active=False, mesh_stage=None, output_suffix=""):
     """Evaluate a Fur node: generate procedural fur and/or bind existing grooms to deforming surface meshes."""
     from pxr import Usd, UsdGeom
     import usd_graph
@@ -1000,9 +1053,10 @@ def apply_fur(stage, fur_cfg, dep_paths=None, node_id="", painting_active=False)
     if not grooms:
         return
 
+    src_stage = mesh_stage if mesh_stage is not None else stage
     deps = dep_paths if isinstance(dep_paths, dict) else {}
     hide_fur = bool((painting_active or cfg.get("_paintingActive", False)) and cfg.get("hideFurWhilePainting", False))
-    up_tok = UsdGeom.GetStageUpAxis(stage)
+    up_tok = UsdGeom.GetStageUpAxis(src_stage)
     up_axis_vec = np.array([0.0, 0.0, 1.0], dtype=np.float32) if up_tok == UsdGeom.Tokens.z else np.array([0.0, 1.0, 0.0], dtype=np.float32)
 
     xform_cache = UsdGeom.XformCache()
@@ -1014,7 +1068,7 @@ def apply_fur(stage, fur_cfg, dep_paths=None, node_id="", painting_active=False)
             continue
         mode = str(entry.get("mode") or "generate").strip().lower()
         surface_path = str(entry.get("surfaceMeshPath") or "").strip()
-        mesh_prim = _resolve_mesh_prim(stage, surface_path) if surface_path else None
+        mesh_prim = _resolve_mesh_prim(src_stage, surface_path) if surface_path else None
         if mesh_prim is None:
             continue
 
@@ -1022,8 +1076,8 @@ def apply_fur(stage, fur_cfg, dep_paths=None, node_id="", painting_active=False)
             tris = usd_graph._triangulate_mesh_indices(mesh_prim)
             if tris.shape[0] == 0:
                 continue
-            skin_entry = _get_skin_entry_for_mesh(stage, mesh_prim)
-            timecodes = _collect_mesh_timecodes(stage, mesh_prim, skin_entry)
+            skin_entry = _get_skin_entry_for_mesh(src_stage, mesh_prim)
+            timecodes = _collect_mesh_timecodes(src_stage, mesh_prim, skin_entry)
             has_default_pts = bool(UsdGeom.Mesh(mesh_prim).GetPointsAttr().Get(Usd.TimeCode.Default()))
             bind_tc = Usd.TimeCode.Default() if has_default_pts else (timecodes[0] if timecodes else Usd.TimeCode.Default())
             if has_default_pts:
@@ -1046,6 +1100,7 @@ def apply_fur(stage, fur_cfg, dep_paths=None, node_id="", painting_active=False)
             gen_res = _generate_procedural_fur_curves(
                 stage, entry, mesh_prim, verts_rest, tris, tri_uvs,
                 node_id, assignments, deps, up_axis_vec, bind_tc=bind_tc, hide=hide_fur,
+                src_stage=src_stage, output_suffix=output_suffix,
             )
             if gen_res is not None:
                 gen_prim, gen_tri_idx, gen_bary = gen_res
@@ -1084,14 +1139,19 @@ def apply_fur(stage, fur_cfg, dep_paths=None, node_id="", painting_active=False)
 def _get_or_init_live_mask(node_id: str, assignment: dict, dep_paths: dict[str, str]) -> dict:
     aid = str(assignment.get("id") or "")
     key = (node_id, aid)
-    existing = _LIVE_FUR_MASKS.get(key)
-    if existing is not None:
-        return existing
-    res = max(128, min(4096, int(assignment.get("resolution", 1024) or 1024)))
     dep_id = str(assignment.get("textureDependencyId") or "").strip()
     tex_path = dep_paths.get(dep_id, "") if dep_id else ""
+    existing = _LIVE_FUR_MASKS.get(key)
+    if existing is not None and (not tex_path or existing.get("source_path") == tex_path):
+        return existing
+    res = max(128, min(4096, int(assignment.get("resolution", 1024) or 1024)))
     img = None
-    if tex_path and os.path.isfile(tex_path):
+    inline_b64 = str(assignment.get("inlineMaskPng") or "").strip()
+    if inline_b64:
+        decoded = _decode_inline_mask_png(inline_b64)
+        if decoded is not None:
+            img = decoded.copy()
+    if img is None and tex_path and os.path.isfile(tex_path):
         rgba = _load_image_rgba_float(tex_path)
         if rgba is not None:
             img = _extract_channel(rgba, str(assignment.get("channel") or "luma")).copy()
@@ -1157,27 +1217,44 @@ def step_fur_mask_brush(
             rec["undo"].pop(0)
         rec["undo"].append(img.copy())
 
+    def _preview_url(arr) -> str:
+        try:
+            import base64, io
+            from PIL import Image
+            u8 = np.clip(np.round(arr * 255.0), 0, 255).astype(np.uint8)
+            pil = Image.fromarray(u8, mode="L").resize((128, 128), Image.BILINEAR)
+            buf = io.BytesIO()
+            pil.save(buf, format="PNG", optimize=True)
+            return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+        except Exception:
+            return ""
+
+    if action == "preview":
+        out_prev = {"ok": True, "changed": False, "dirty": rec["dirty"], "previewDataUrl": _preview_url(rec["img"])}
+        if bool(brush.get("forceOverlay")) or bool(brush.get("includeInline")):
+            out_prev["inlineMaskPng"] = _encode_inline_mask_png(rec["img"])
+        return out_prev
     if action == "undo":
         if rec["undo"]:
             rec["img"] = rec["undo"].pop()
             rec["dirty"] = True
-        return {"ok": True, "changed": True, "dirty": rec["dirty"]}
+        return {"ok": True, "changed": True, "dirty": rec["dirty"], "previewDataUrl": _preview_url(rec["img"]), "inlineMaskPng": _encode_inline_mask_png(rec["img"])}
     if action == "clear":
         _push_undo()
         img.fill(0.0)
         rec["dirty"] = True
-        return {"ok": True, "changed": True, "dirty": True}
+        return {"ok": True, "changed": True, "dirty": True, "previewDataUrl": _preview_url(rec["img"]), "inlineMaskPng": _encode_inline_mask_png(rec["img"])}
     if action == "invert":
         _push_undo()
         rec["img"] = np.clip(1.0 - img, 0.0, 1.0).astype(np.float32)
         rec["dirty"] = True
-        return {"ok": True, "changed": True, "dirty": True}
+        return {"ok": True, "changed": True, "dirty": True, "previewDataUrl": _preview_url(rec["img"]), "inlineMaskPng": _encode_inline_mask_png(rec["img"])}
     if action == "fill":
         _push_undo()
         val = float(np.clip(float(brush.get("value", 1.0)), 0.0, 1.0))
         img.fill(val)
         rec["dirty"] = True
-        return {"ok": True, "changed": True, "dirty": True}
+        return {"ok": True, "changed": True, "dirty": True, "previewDataUrl": _preview_url(rec["img"]), "inlineMaskPng": _encode_inline_mask_png(rec["img"])}
 
     # Resolve target surface mesh from the assignment's groomId or first enabled groom
     grooms = fur_cfg.get("grooms") or []
@@ -1247,14 +1324,22 @@ def step_fur_mask_brush(
     if bool(brush.get("newStroke")):
         _push_undo()
 
-    # Find triangles within brush sphere (hit_pt, radius)
+    # Find triangles within brush sphere(s) (hit_pt and optional X-mirrored hit_pt)
+    mirror_x = bool(brush.get("mirrorX", False))
+    hit_points = [hit_pt]
+    if mirror_x:
+        mir_pt = np.array([-hit_pt[0], hit_pt[1], hit_pt[2]], dtype=np.float64)
+        hit_points.append(mir_pt)
+
     tri_min = np.minimum(np.minimum(v0, v1), v2)
     tri_max = np.maximum(np.maximum(v0, v1), v2)
-    near_mask = (
-        (tri_max[:, 0] >= hit_pt[0] - radius) & (tri_min[:, 0] <= hit_pt[0] + radius)
-        & (tri_max[:, 1] >= hit_pt[1] - radius) & (tri_min[:, 1] <= hit_pt[1] + radius)
-        & (tri_max[:, 2] >= hit_pt[2] - radius) & (tri_min[:, 2] <= hit_pt[2] + radius)
-    )
+    near_mask = np.zeros(len(tris), dtype=bool)
+    for hp in hit_points:
+        near_mask |= (
+            (tri_max[:, 0] >= hp[0] - radius) & (tri_min[:, 0] <= hp[0] + radius)
+            & (tri_max[:, 1] >= hp[1] - radius) & (tri_min[:, 1] <= hp[1] + radius)
+            & (tri_max[:, 2] >= hp[2] - radius) & (tri_min[:, 2] <= hp[2] + radius)
+        )
     near_tris = np.flatnonzero(near_mask)
     if len(near_tris) == 0:
         return {"ok": True, "changed": False, "dirty": rec["dirty"]}
@@ -1298,7 +1383,9 @@ def step_fur_mask_brush(
         bw1 /= bsum
         bw2 /= bsum
         world_p = bw0[:, None] * v0[ti] + bw1[:, None] * v1[ti] + bw2[:, None] * v2[ti]
-        d2 = np.sum((world_p - hit_pt[None, :]) ** 2, axis=1)
+        d2 = np.sum((world_p - hit_points[0][None, :]) ** 2, axis=1)
+        for hp in hit_points[1:]:
+            d2 = np.minimum(d2, np.sum((world_p - hp[None, :]) ** 2, axis=1))
         in_rad = d2 <= r2
         if not np.any(in_rad):
             continue
@@ -1322,7 +1409,13 @@ def step_fur_mask_brush(
 
     if changed:
         rec["dirty"] = True
-    return {"ok": True, "changed": changed, "dirty": rec["dirty"], "meshPath": str(mesh_prim.GetPath())}
+    return {
+        "ok": True,
+        "changed": changed,
+        "dirty": rec["dirty"],
+        "meshPath": str(mesh_prim.GetPath()),
+        "previewDataUrl": _preview_url(rec["img"]) if changed else "",
+    }
 
 
 def save_fur_mask_png(node_id: str, assignment_id: str, dest_path: str, resolution: int = 1024) -> dict:

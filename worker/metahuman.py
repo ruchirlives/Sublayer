@@ -263,10 +263,28 @@ def _vec(value):
 
 
 def _indices(values, size, what):
-    values = list(values)
+    if not isinstance(values, list):
+        values = list(values)
     if any(not isinstance(v, int) or v < 0 or v >= size for v in values):
         raise ValueError(f'DNA contains invalid {what} indices')
     return values
+
+
+def _mesh_vectors(reader, mesh_id, count, getter, components, *args):
+    """Use Epic's component arrays to avoid a Python/SWIG call per vector."""
+    bulk = [getattr(reader, getter + component, None) for component in components]
+    if all(bulk):
+        columns = [read(mesh_id, *args) for read in bulk]
+        if any(len(col) != count for col in columns):
+            raise ValueError('DNA vector component counts do not match')
+        if not all(all(map(math.isfinite, col)) for col in columns):
+            raise ValueError('DNA contains a non-finite or invalid vector')
+        return list(zip(*columns))
+    read = getattr(reader, getter)
+    vectors = [tuple(read(mesh_id, *args, i)) for i in range(count)]
+    if any(len(vec) != len(components) or not all(map(math.isfinite, vec)) for vec in vectors):
+        raise ValueError('DNA contains a non-finite or invalid vector')
+    return vectors
 
 
 def stage_from_reader(reader, lod, dna):
@@ -372,7 +390,7 @@ def stage_from_reader(reader, lod, dna):
         mesh = UsdGeom.Mesh.Define(stage, f'/MetaHuman/{name}')
         mesh.GetPrim().SetCustomDataByKey('sublayer:dnaMeshIndex', mesh_id)
         n = reader.getVertexPositionCount(mesh_id)
-        points = [_vec(reader.getVertexPosition(mesh_id, i)) for i in range(n)]
+        points = _mesh_vectors(reader, mesh_id, n, 'getVertexPosition', ('Xs', 'Ys', 'Zs'))
         mesh.CreatePointsAttr(points)
         layout_count = reader.getVertexLayoutCount(mesh_id)
         positions = _indices(reader.getVertexLayoutPositionIndices(mesh_id), n, 'vertex layout')
@@ -394,9 +412,7 @@ def stage_from_reader(reader, lod, dna):
             uv_ids = _indices(reader.getVertexLayoutTextureCoordinateIndices(mesh_id), uv_count, 'UV')
             if len(uv_ids) != layout_count:
                 raise ValueError('DNA UV layout size mismatch')
-            uvs = [reader.getVertexTextureCoordinate(mesh_id, i) for i in range(uv_count)]
-            if any(len(v) != 2 or not all(math.isfinite(x) for x in v) for v in uvs):
-                raise ValueError('DNA contains invalid UV values')
+            uvs = _mesh_vectors(reader, mesh_id, uv_count, 'getVertexTextureCoordinate', ('Us', 'Vs'))
             st = UsdGeom.PrimvarsAPI(mesh).CreatePrimvar('st', Sdf.ValueTypeNames.TexCoord2fArray, 'faceVarying')
             st.Set(uvs)
             st.SetIndices([uv_ids[i] for i in corners])
@@ -405,33 +421,42 @@ def stage_from_reader(reader, lod, dna):
             normal_ids = _indices(reader.getVertexLayoutNormalIndices(mesh_id), normal_count, 'normal')
             if len(normal_ids) != layout_count:
                 raise ValueError('DNA normal layout size mismatch')
-            normals = [_vec(reader.getVertexNormal(mesh_id, i)) for i in range(normal_count)]
+            normals = _mesh_vectors(reader, mesh_id, normal_count, 'getVertexNormal', ('Xs', 'Ys', 'Zs'))
             mesh.CreateNormalsAttr([normals[normal_ids[i]] for i in corners])
             mesh.SetNormalsInterpolation('faceVarying')
         if reader.getSkinWeightsCount(mesh_id) != n:
             raise ValueError('DNA skin weights do not match vertex count')
         rows = []
+        get_joints = reader.getSkinWeightsJointIndices
+        get_weights = reader.getSkinWeightsValues
         for i in range(n):
-            ids = _indices(reader.getSkinWeightsJointIndices(mesh_id, i), count, 'skin joint')
-            weights = list(reader.getSkinWeightsValues(mesh_id, i))
+            ids = _indices(get_joints(mesh_id, i), count, 'skin joint')
+            weights = get_weights(mesh_id, i)
+            total = sum(weights)
             if (len(ids) != len(weights) or not weights or
                     any(not math.isfinite(w) or w < 0 for w in weights) or
-                    abs(sum(weights) - 1.0) > 0.001):
+                    abs(total - 1.0) > 0.001):
                 raise ValueError('DNA skin weights are invalid or not normalized')
-            rows.append([(remap[j], w / sum(weights)) for j, w in zip(ids, weights)])
-        width = max(map(len, rows), default=1)
-        padded = [row + [(0, 0.0)] * (width-len(row)) for row in rows]
+            rows.append((ids, weights, total))
+        width = max((len(ids) for ids, _, _ in rows), default=1)
+        joint_indices, joint_weights = [0] * (n * width), [0.0] * (n * width)
+        for i, (ids, weights, total) in enumerate(rows):
+            start = i * width
+            end = start + len(ids)
+            joint_indices[start:end] = [remap[j] for j in ids]
+            joint_weights[start:end] = [w / total for w in weights]
         binding = UsdSkel.BindingAPI.Apply(mesh.GetPrim())
         binding.CreateSkeletonRel().SetTargets([skeleton.GetPath()])
         binding.CreateGeomBindTransformAttr(Gf.Matrix4d(1))
-        binding.CreateJointIndicesPrimvar(False, width).Set([j for row in padded for j, _ in row])
-        binding.CreateJointWeightsPrimvar(False, width).Set([w for row in padded for _, w in row])
+        binding.CreateJointIndicesPrimvar(False, width).Set(joint_indices)
+        binding.CreateJointWeightsPrimvar(False, width).Set(joint_weights)
         targets, channels = [], []
         for t in range(reader.getBlendShapeTargetCount(mesh_id)):
             channel = reader.getBlendShapeChannelIndex(mesh_id, t)
             _indices([channel], len(channel_names), 'blend shape channel')
             indices = _indices(reader.getBlendShapeTargetVertexIndices(mesh_id, t), n, 'blend shape vertex')
-            offsets = [_vec(reader.getBlendShapeTargetDelta(mesh_id, t, i)) for i in range(reader.getBlendShapeTargetDeltaCount(mesh_id, t))]
+            offsets = _mesh_vectors(reader, mesh_id, reader.getBlendShapeTargetDeltaCount(mesh_id, t),
+                                    'getBlendShapeTargetDelta', ('Xs', 'Ys', 'Zs'), t)
             if len(indices) != len(offsets) or len(set(indices)) != len(indices):
                 raise ValueError('DNA blend shape indices/deltas mismatch')
             # USD sparse point indices must be ascending; reorder offsets together.
@@ -447,29 +472,32 @@ def stage_from_reader(reader, lod, dna):
     return stage
 
 
+METAHUMAN_MATERIAL_VERSION = 5
+
 _IMAGE_EXTS = {'.png', '.jpg', '.jpeg', '.exr', '.tif', '.tiff', '.tga', '.bmp'}
 
 _SLOT_DEFAULTS = {
-    'head': {'baseColor': (0.72, 0.56, 0.48), 'specular': 0.35, 'roughness': 0.45, 'subsurface': 0.5, 'sssRadius': (1.0, 0.25, 0.2), 'sssScale': 0.012},
-    'body': {'baseColor': (0.72, 0.56, 0.48), 'specular': 0.35, 'roughness': 0.48, 'subsurface': 0.5, 'sssRadius': (1.0, 0.25, 0.2), 'sssScale': 0.012},
-    'teeth': {'baseColor': (0.86, 0.84, 0.78), 'specular': 0.5, 'roughness': 0.2},
-    'saliva': {'baseColor': (0.92, 0.92, 0.92), 'specular': 0.4, 'roughness': 0.05, 'opacity': 0.15},
-    'eye': {'baseColor': (0.88, 0.86, 0.84), 'specular': 0.6, 'roughness': 0.06, 'coat': 0.85, 'coatRoughness': 0.03},
+    'head': {'baseColor': (0.72, 0.56, 0.48), 'specular': 0.5, 'ior': 1.5, 'roughness': 0.62, 'subsurface': 0.45, 'sssRadius': (1.0, 0.25, 0.2), 'sssScale': 0.01},
+    'body': {'baseColor': (0.72, 0.56, 0.48), 'specular': 0.5, 'ior': 1.5, 'roughness': 0.65, 'subsurface': 0.45, 'sssRadius': (1.0, 0.25, 0.2), 'sssScale': 0.01},
+    'teeth': {'baseColor': (0.86, 0.84, 0.78), 'specular': 0.5, 'ior': 1.54, 'roughness': 0.18, 'subsurface': 0.25, 'sssRadius': (0.8, 0.6, 0.4), 'sssScale': 0.006},
+    'saliva': {'base': 0.0, 'baseColor': (0.04, 0.03, 0.03), 'specular': 0.7, 'ior': 1.336, 'roughness': 0.04, 'transmission': 1.0, 'thinWalled': True, 'opacity': 0.10},
+    'eye': {'baseColor': (0.88, 0.86, 0.84), 'specular': 0.6, 'ior': 1.38, 'roughness': 0.06, 'coat': 0.85, 'coatRoughness': 0.03},
     # MetaHuman eyeshell is a UE translucent eye-occlusion shell; without UE's custom
     # shadow shader, refractive transmission creates a milky veil and chrome highlight over the iris.
-    'eyeshell': {'baseColor': (0.05, 0.04, 0.04), 'specular': 0.0, 'roughness': 1.0, 'opacity': 0.0},
+    'eyeshell': {'base': 0.0, 'baseColor': (0.05, 0.04, 0.04), 'specular': 0.0, 'roughness': 1.0, 'opacity': 0.0},
     'eyelashes': {'baseColor': (0.03, 0.025, 0.02), 'specular': 0.15, 'roughness': 0.48},
-    # Thin single-sided tearline strip: soft translucent sheen without solid-glass refraction.
-    'eyeedge': {'baseColor': (0.75, 0.62, 0.60), 'specular': 0.35, 'roughness': 0.08, 'opacity': 0.18},
-    'cartilage': {'baseColor': (0.65, 0.32, 0.28), 'specular': 0.45, 'roughness': 0.20},
+    # Lacrimal fluid is a separate translucent overlay. PreviewSurface uses a
+    # low constant opacity when the MaterialX UV fade is unavailable.
+    'eyeedge': {'baseColor': (1.0, 1.0, 1.0), 'specular': 1.0, 'metallic': 1.0, 'roughness': 0.2, 'opacity': 0.00975},
+    'cartilage': {'baseColor': (0.65, 0.32, 0.28), 'specular': 0.45, 'roughness': 0.20, 'subsurface': 0.35, 'sssRadius': (1.0, 0.25, 0.2), 'sssScale': 0.008},
 }
 
 
 def _classify_mesh_slot(mesh_name: str, prim_path: str) -> str:
     low = mesh_name.lower()
-    if 'eyeshell' in low or 'eye_shell' in low or 'cornea' in low:
+    if any(token in low for token in ('eyeshell', 'eye_shell', 'eyeocclusion', 'eye_occlusion', 'cornea')):
         return 'eyeshell'
-    if 'eyeedge' in low or 'eye_edge' in low or 'tearline' in low:
+    if any(token in low for token in ('eyeedge', 'eye_edge', 'tearline', 'lacrimal_fluid')):
         return 'eyeedge'
     if 'eyelash' in low or 'lash' in low:
         return 'eyelashes'
@@ -494,25 +522,46 @@ def _classify_texture(path: Path):
     parent = path.parent.name.lower()
     combined = f'{parent}/{stem}'
 
-    # Skip wrinkle / animated blend maps in favor of main neutral textures
-    if re.search(r'(?:^|[_\-])wm[0-9]|wrinkle|animated', stem):
+    # Skip wrinkle / animated blend maps and optional grey underwear overlay maps
+    if re.search(r'(?:^|[_\-])(?:wm|cm)[0-9]|wrinkle|animated|underwear', stem):
         return None
 
     # Channel classification
     channel = None
     priority = 0
-    if re.search(r'(?:^|[_\-])(basecolor|base_color|albedo|diffuse|color|col|bc|main_color)(?:$|[_\-0-9])', stem) or stem.endswith(('_d', '_c')):
+    if re.search(r'(?:^|[_\-])srmf(?:$|[_\-0-9])', stem) or stem.endswith('srmf'):
+        # UE MetaHuman packed skin map: R=Specular, G=Roughness, B=Metallic, A=Fuzz
+        channel = 'srmf'
+        priority = 2
+    elif (
+        re.search(r'(?:^|[_\-])(basecolor|base_color|albedo|diffuse|color|col|bc|main_color)(?:$|[_\-0-9])', stem)
+        or 'basecolor' in stem
+        or stem.endswith(('_d', '_c'))
+    ):
         channel = 'baseColor'
         priority = 2 if ('basecolor' in stem or 'albedo' in stem or 'diffuse' in stem) else 1
-    elif re.search(r'(?:^|[_\-])(normal|nrm|norm)(?:$|[_\-0-9])', stem) or stem.endswith('_n'):
+    elif (
+        re.search(r'(?:^|[_\-])(normal|nrm|norm)(?:$|[_\-0-9])', stem)
+        or 'normal' in stem
+        or stem.endswith('_n')
+    ):
         channel = 'normal'
         priority = 2 if 'normal' in stem else 1
-    elif re.search(r'(?:^|[_\-])(roughness|rough)(?:$|[_\-0-9])', stem) or stem.endswith('_r'):
+    elif (
+        re.search(r'(?:^|[_\-])(roughness|rough)(?:$|[_\-0-9])', stem)
+        or 'roughness' in stem
+        or stem.endswith('_r')
+    ):
         channel = 'roughness'
-        priority = 2 if 'roughness' in stem else 1
-    elif re.search(r'(?:^|[_\-])(metallic|metalness|metal)(?:$|[_\-0-9])', stem) or stem.endswith('_m'):
+        priority = 3 if 'roughness' in stem else 2
+    elif (
+        re.search(r'(?:^|[_\-])(metallic|metalness|metal)(?:$|[_\-0-9])', stem)
+        or 'metallic' in stem
+        or 'metalness' in stem
+        or stem.endswith('_m')
+    ):
         channel = 'metallic'
-        priority = 2 if 'metallic' in stem else 1
+        priority = 3 if 'metallic' in stem else 2
     elif re.search(r'(?:^|[_\-])(opacity|alpha|mask|transp)(?:$|[_\-0-9])', stem) or stem.endswith('_a'):
         channel = 'opacity'
         priority = 2 if ('opacity' in stem or 'alpha' in stem or 'mask' in stem) else 1
@@ -531,9 +580,9 @@ def _classify_texture(path: Path):
         slot = 'saliva'
     elif 'cartilage' in combined or 'lacrimal' in combined:
         slot = 'cartilage'
-    elif 'eyeshell' in combined:
+    elif any(token in combined for token in ('eyeshell', 'eye_shell', 'eyeocclusion', 'eye_occlusion')):
         slot = 'eyeshell'
-    elif 'eyeedge' in combined:
+    elif any(token in combined for token in ('eyeedge', 'eye_edge', 'tearline', 'lacrimal_fluid')):
         slot = 'eyeedge'
     elif 'eye' in combined or 'iris' in combined or 'sclera' in combined:
         slot = 'eye'
@@ -563,11 +612,7 @@ def _discover_metahuman_textures(dna_paths) -> dict[str, dict[str, str]]:
         except OSError:
             pass
 
-    for raw in dna_paths:
-        if not raw:
-            continue
-        p = Path(raw)
-        base = p.parent
+    for base in dict.fromkeys(Path(raw).parent for raw in dna_paths if raw):
         _add_dir(base)
         for sub in ('Textures', 'Maps', 'SourceAssets', 'textures', 'maps'):
             _add_dir(base / sub)
@@ -584,7 +629,7 @@ def _discover_metahuman_textures(dna_paths) -> dict[str, dict[str, str]]:
         if scanned >= 500:
             break
         try:
-            for entry in os.scandir(d):
+            for entry in sorted(os.scandir(d), key=lambda e: e.name.lower()):
                 if scanned >= 500:
                     break
                 if entry.is_symlink() or not entry.is_file():
@@ -605,6 +650,79 @@ def _discover_metahuman_textures(dna_paths) -> dict[str, dict[str, str]]:
             continue
 
     return {slot: {ch: path for ch, (_, path) in chs.items()} for slot, chs in found.items()}
+
+
+def inspect_metahuman_materials(dna_paths) -> tuple:
+    """Discover textures and stamp the same paths that will be authored."""
+    discovered = _discover_metahuman_textures(dna_paths)
+    entries = []
+    for slot in sorted(discovered):
+        for ch in sorted(discovered[slot]):
+            p = discovered[slot][ch]
+            try:
+                st = os.stat(p)
+                entries.append((slot, ch, os.path.normcase(p), st.st_mtime_ns, st.st_size))
+            except OSError:
+                entries.append((slot, ch, os.path.normcase(p), 0.0, 0))
+    return discovered, (METAHUMAN_MATERIAL_VERSION, tuple(entries))
+
+
+_NORMAL_CONVENTION_CACHE: dict[tuple[str, float, int], bool] = {}
+
+
+def _is_directx_normal_map(path: str, slot: str) -> bool:
+    """Detect DirectX (-Y green-down) vs OpenGL (+Y green-up) tangent normal maps.
+
+    UE MetaHuman DCC exports bake Head/Body/Teeth normals via TextureGraph in DirectX (-Y)
+    convention while copying Defaults/Maps/Eyes_Normal.png in OpenGL (+Y) convention.
+    A surface-curl check on a center crop auto-verifies real maps, falling back to slot default.
+    """
+    default_dx = slot != 'eye'
+    if not path or not os.path.isfile(path):
+        return default_dx
+    try:
+        st = os.stat(path)
+        cache_key = (os.path.normcase(os.path.abspath(path)), float(st.st_mtime), int(st.st_size))
+        if cache_key in _NORMAL_CONVENTION_CACHE:
+            return _NORMAL_CONVENTION_CACHE[cache_key]
+    except OSError:
+        return default_dx
+
+    result = default_dx
+    try:
+        import numpy as np
+        from PIL import Image
+
+        with Image.open(path) as im:
+            w, h = im.size
+            if w >= 16 and h >= 16 and im.mode in ('RGB', 'RGBA'):
+                # Crop up to 1024x1024 around the center at native pixel pitch so micro-pores remain intact.
+                cw, ch = min(w, 1024), min(h, 1024)
+                x0, y0 = (w - cw) // 2, (h - ch) // 2
+                arr = np.asarray(im.crop((x0, y0, x0 + cw, y0 + ch)), dtype=np.float32)
+                nx = arr[..., 0] * (2.0 / 255.0) - 1.0
+                ny = arr[..., 1] * (2.0 / 255.0) - 1.0
+                dnx_dy = nx[2:, 1:-1] - nx[:-2, 1:-1]
+                dny_dx = ny[1:-1, 2:] - ny[1:-1, :-2]
+                mask = (np.abs(dnx_dy) + np.abs(dny_dx)) > 0.04
+                if int(mask.sum()) >= 64:
+                    a = dnx_dy[mask]
+                    b = dny_dx[mask]
+                    a = a - a.mean()
+                    b = b - b.mean()
+                    denom = float(np.sqrt(np.dot(a, a) * np.dot(b, b)))
+                    if denom > 1e-8:
+                        corr = float(np.dot(a, b) / denom)
+                        if abs(corr) >= 0.15:
+                            # Positive correlation between d(nx)/dy_img and d(ny)/dx_img indicates DirectX (-Y).
+                            result = corr > 0.0
+    except Exception:
+        result = default_dx
+
+    if len(_NORMAL_CONVENTION_CACHE) > 256:
+        _NORMAL_CONVENTION_CACHE.clear()
+    _NORMAL_CONVENTION_CACHE[cache_key] = result
+    return result
 
 
 def _image_has_transparency(path: str) -> bool:
@@ -645,19 +763,23 @@ def _author_metahuman_material(stage: Usd.Stage, mat_path: Sdf.Path, slot: str, 
 
     mtlx = UsdShade.Shader.Define(stage, mat_path.AppendChild('StandardSurface'))
     mtlx.CreateIdAttr('ND_standard_surface_surfaceshader')
-    mtlx.CreateInput('base', Sdf.ValueTypeNames.Float).Set(1.0)
+    mtlx.CreateInput('base', Sdf.ValueTypeNames.Float).Set(float(defaults.get('base', 1.0)))
     mtlx.CreateInput('specular', Sdf.ValueTypeNames.Float).Set(float(defaults.get('specular', 0.5)))
+    if 'ior' in defaults:
+        mtlx.CreateInput('specular_IOR', Sdf.ValueTypeNames.Float).Set(float(defaults['ior']))
     mtlx_out = mtlx.CreateOutput('out', Sdf.ValueTypeNames.Token)
     material.CreateSurfaceOutput('mtlx').ConnectToSource(mtlx_out)
 
     preview = UsdShade.Shader.Define(stage, mat_path.AppendChild('PreviewSurface'))
     preview.CreateIdAttr('UsdPreviewSurface')
+    if 'ior' in defaults:
+        preview.CreateInput('ior', Sdf.ValueTypeNames.Float).Set(float(defaults['ior']))
     preview_out = preview.CreateOutput('surface', Sdf.ValueTypeNames.Token)
     material.CreateSurfaceOutput().ConnectToSource(preview_out)
 
     uv_mtlx_out = None
     uv_prev_out = None
-    if channels:
+    if channels or slot == 'eyeedge':
         uv_mtlx = UsdShade.Shader.Define(stage, mat_path.AppendChild('MtlxUV'))
         uv_mtlx.CreateIdAttr('ND_geompropvalue_vector2')
         uv_mtlx.CreateInput('geomprop', Sdf.ValueTypeNames.String).Set('st')
@@ -780,11 +902,82 @@ def _author_metahuman_material(stage: Usd.Stage, mat_path: Sdf.Path, slot: str, 
         mtlx.CreateInput('base_color', Sdf.ValueTypeNames.Color3f).Set(c)
         preview.CreateInput('diffuseColor', Sdf.ValueTypeNames.Color3f).Set(c)
 
+    # Unpack UE MetaHuman *_SRMF map when present:
+    #   R (0) = Specular (UE dielectric F0 = 0.08 * R, including pore/cavity specular occlusion)
+    #   G (1) = Roughness
+    #   B (2) = Metallic
+    #   A (3) = Fuzz. UE's dedicated Wet Mask is a separate unbaked skin input.
+    srmf_mtlx_out = None
+    srmf_prev = None
+    if channels.get('srmf'):
+        srmf_path = channels['srmf']
+        srmf_img = UsdShade.Shader.Define(stage, mat_path.AppendChild('MtlxSRMF'))
+        srmf_img.CreateIdAttr('ND_image_color4')
+        sf_in = srmf_img.CreateInput('file', Sdf.ValueTypeNames.Asset)
+        sf_in.Set(Sdf.AssetPath(srmf_path))
+        sf_in.GetAttr().SetColorSpace('raw')
+        srmf_img.CreateInput('texcoord', Sdf.ValueTypeNames.Float2).ConnectToSource(uv_mtlx_out)
+        srmf_mtlx_out = srmf_img.CreateOutput('out', Sdf.ValueTypeNames.Color4f)
+        srmf_prev = _prev_img('PreviewSRMF', srmf_path, 'raw')
+
+        # R -> Specular: with specular_IOR = 1.58 ((0.58/2.58)^2 = 0.0505) and specular = clamp(R * 1.6, 0, 1),
+        # normal-incidence F0 = 0.0808 * R matches UE's F0 = 0.08 * R across [0..0.625] while preserving
+        # pore specular occlusion and energy-conserving grazing Fresnel (<= 1.0).
+        mtlx.CreateInput('specular_IOR', Sdf.ValueTypeNames.Float).Set(1.58)
+        spec_ext = UsdShade.Shader.Define(stage, mat_path.AppendChild('MtlxSRMF_Specular'))
+        spec_ext.CreateIdAttr('ND_extract_color4')
+        spec_ext.CreateInput('in', Sdf.ValueTypeNames.Color4f).ConnectToSource(srmf_mtlx_out)
+        spec_ext.CreateInput('index', Sdf.ValueTypeNames.Int).Set(0)
+        spec_raw_out = spec_ext.CreateOutput('out', Sdf.ValueTypeNames.Float)
+
+        spec_mul = UsdShade.Shader.Define(stage, mat_path.AppendChild('MtlxSRMF_SpecularScale'))
+        spec_mul.CreateIdAttr('ND_multiply_float')
+        spec_mul.CreateInput('in1', Sdf.ValueTypeNames.Float).ConnectToSource(spec_raw_out)
+        spec_mul.CreateInput('in2', Sdf.ValueTypeNames.Float).Set(1.6)
+        spec_mul_out = spec_mul.CreateOutput('out', Sdf.ValueTypeNames.Float)
+
+        spec_clamp = UsdShade.Shader.Define(stage, mat_path.AppendChild('MtlxSRMF_SpecularClamp'))
+        spec_clamp.CreateIdAttr('ND_clamp_float')
+        spec_clamp.CreateInput('in', Sdf.ValueTypeNames.Float).ConnectToSource(spec_mul_out)
+        spec_clamp.CreateInput('low', Sdf.ValueTypeNames.Float).Set(0.0)
+        spec_clamp.CreateInput('high', Sdf.ValueTypeNames.Float).Set(1.0)
+        mtlx.CreateInput('specular', Sdf.ValueTypeNames.Float).ConnectToSource(
+            spec_clamp.CreateOutput('out', Sdf.ValueTypeNames.Float)
+        )
+
+        # A -> Peach-fuzz sheen on skin slots
+        if slot in ('head', 'body'):
+            fuzz_ext = UsdShade.Shader.Define(stage, mat_path.AppendChild('MtlxSRMF_Fuzz'))
+            fuzz_ext.CreateIdAttr('ND_extract_color4')
+            fuzz_ext.CreateInput('in', Sdf.ValueTypeNames.Color4f).ConnectToSource(srmf_mtlx_out)
+            fuzz_ext.CreateInput('index', Sdf.ValueTypeNames.Int).Set(3)
+            fuzz_out = fuzz_ext.CreateOutput('out', Sdf.ValueTypeNames.Float)
+
+            fuzz_mul = UsdShade.Shader.Define(stage, mat_path.AppendChild('MtlxSRMF_Sheen'))
+            fuzz_mul.CreateIdAttr('ND_multiply_float')
+            fuzz_mul.CreateInput('in1', Sdf.ValueTypeNames.Float).ConnectToSource(fuzz_out)
+            fuzz_mul.CreateInput('in2', Sdf.ValueTypeNames.Float).Set(0.12)
+            mtlx.CreateInput('sheen', Sdf.ValueTypeNames.Float).ConnectToSource(
+                fuzz_mul.CreateOutput('out', Sdf.ValueTypeNames.Float)
+            )
+            mtlx.CreateInput('sheen_color', Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(1.0, 0.94, 0.90))
+            mtlx.CreateInput('sheen_roughness', Sdf.ValueTypeNames.Float).Set(0.35)
+
     if channels.get('roughness'):
         p = channels['roughness']
         mtlx.CreateInput('specular_roughness', Sdf.ValueTypeNames.Float).ConnectToSource(_mtlx_img('MtlxRoughness', p, False, 'raw'))
         pt = _prev_img('PreviewRoughness', p, 'raw')
         preview.CreateInput('roughness', Sdf.ValueTypeNames.Float).ConnectToSource(pt.CreateOutput('r', Sdf.ValueTypeNames.Float))
+    elif srmf_mtlx_out is not None and srmf_prev is not None:
+        rough_ext = UsdShade.Shader.Define(stage, mat_path.AppendChild('MtlxSRMF_Roughness'))
+        rough_ext.CreateIdAttr('ND_extract_color4')
+        rough_ext.CreateInput('in', Sdf.ValueTypeNames.Color4f).ConnectToSource(srmf_mtlx_out)
+        rough_ext.CreateInput('index', Sdf.ValueTypeNames.Int).Set(1)
+        rough_out = rough_ext.CreateOutput('out', Sdf.ValueTypeNames.Float)
+        mtlx.CreateInput('specular_roughness', Sdf.ValueTypeNames.Float).ConnectToSource(rough_out)
+        preview.CreateInput('roughness', Sdf.ValueTypeNames.Float).ConnectToSource(
+            srmf_prev.CreateOutput('g', Sdf.ValueTypeNames.Float)
+        )
     else:
         r = float(defaults.get('roughness', 0.45))
         mtlx.CreateInput('specular_roughness', Sdf.ValueTypeNames.Float).Set(r)
@@ -795,25 +988,62 @@ def _author_metahuman_material(stage: Usd.Stage, mat_path: Sdf.Path, slot: str, 
         mtlx.CreateInput('metalness', Sdf.ValueTypeNames.Float).ConnectToSource(_mtlx_img('MtlxMetallic', p, False, 'raw'))
         pt = _prev_img('PreviewMetallic', p, 'raw')
         preview.CreateInput('metallic', Sdf.ValueTypeNames.Float).ConnectToSource(pt.CreateOutput('r', Sdf.ValueTypeNames.Float))
+    elif srmf_mtlx_out is not None and srmf_prev is not None:
+        metal_ext = UsdShade.Shader.Define(stage, mat_path.AppendChild('MtlxSRMF_Metallic'))
+        metal_ext.CreateIdAttr('ND_extract_color4')
+        metal_ext.CreateInput('in', Sdf.ValueTypeNames.Color4f).ConnectToSource(srmf_mtlx_out)
+        metal_ext.CreateInput('index', Sdf.ValueTypeNames.Int).Set(2)
+        mtlx.CreateInput('metalness', Sdf.ValueTypeNames.Float).ConnectToSource(
+            metal_ext.CreateOutput('out', Sdf.ValueTypeNames.Float)
+        )
+        preview.CreateInput('metallic', Sdf.ValueTypeNames.Float).ConnectToSource(
+            srmf_prev.CreateOutput('b', Sdf.ValueTypeNames.Float)
+        )
     else:
-        mtlx.CreateInput('metalness', Sdf.ValueTypeNames.Float).Set(0.0)
-        preview.CreateInput('metallic', Sdf.ValueTypeNames.Float).Set(0.0)
+        metallic = defaults.get('metallic', 0.0)
+        mtlx.CreateInput('metalness', Sdf.ValueTypeNames.Float).Set(metallic)
+        preview.CreateInput('metallic', Sdf.ValueTypeNames.Float).Set(metallic)
 
     if channels.get('normal'):
         p = channels['normal']
+        flip_y = _is_directx_normal_map(p, slot)
         n_img = UsdShade.Shader.Define(stage, mat_path.AppendChild('MtlxNormalTex'))
         n_img.CreateIdAttr('ND_image_vector3')
         nf = n_img.CreateInput('file', Sdf.ValueTypeNames.Asset)
         nf.Set(Sdf.AssetPath(p))
         nf.GetAttr().SetColorSpace('raw')
         n_img.CreateInput('texcoord', Sdf.ValueTypeNames.Float2).ConnectToSource(uv_mtlx_out)
+        n_out = n_img.CreateOutput('out', Sdf.ValueTypeNames.Float3)
+
+        if flip_y:
+            # Flip DirectX (-Y) green channel to OpenGL (+Y): vec3(x, 1.0 - y, z)
+            n_mul = UsdShade.Shader.Define(stage, mat_path.AppendChild('MtlxFlipNormalY_Mul'))
+            n_mul.CreateIdAttr('ND_multiply_vector3')
+            n_mul.CreateInput('in1', Sdf.ValueTypeNames.Float3).ConnectToSource(n_out)
+            n_mul.CreateInput('in2', Sdf.ValueTypeNames.Float3).Set(Gf.Vec3f(1.0, -1.0, 1.0))
+            n_mul_out = n_mul.CreateOutput('out', Sdf.ValueTypeNames.Float3)
+
+            n_add = UsdShade.Shader.Define(stage, mat_path.AppendChild('MtlxFlipNormalY_Add'))
+            n_add.CreateIdAttr('ND_add_vector3')
+            n_add.CreateInput('in1', Sdf.ValueTypeNames.Float3).ConnectToSource(n_mul_out)
+            n_add.CreateInput('in2', Sdf.ValueTypeNames.Float3).Set(Gf.Vec3f(0.0, 1.0, 0.0))
+            n_out = n_add.CreateOutput('out', Sdf.ValueTypeNames.Float3)
+
         n_map = UsdShade.Shader.Define(stage, mat_path.AppendChild('MtlxNormalMap'))
-        n_map.CreateIdAttr('ND_normalmap')
-        n_map.CreateInput('in', Sdf.ValueTypeNames.Vector3f).ConnectToSource(n_img.CreateOutput('out', Sdf.ValueTypeNames.Vector3f))
-        mtlx.CreateInput('normal', Sdf.ValueTypeNames.Vector3f).ConnectToSource(n_map.CreateOutput('out', Sdf.ValueTypeNames.Vector3f))
+        n_map.CreateIdAttr('ND_normalmap_float')
+        n_map.CreateInput('in', Sdf.ValueTypeNames.Float3).ConnectToSource(n_out)
+        n_map.CreateInput('scale', Sdf.ValueTypeNames.Float).Set(1.0)
+        mtlx.CreateInput('normal', Sdf.ValueTypeNames.Float3).ConnectToSource(
+            n_map.CreateOutput('out', Sdf.ValueTypeNames.Float3)
+        )
+
         pt = _prev_img('PreviewNormal', p, 'raw')
-        pt.CreateInput('scale', Sdf.ValueTypeNames.Float4).Set(Gf.Vec4f(2.0, 2.0, 2.0, 1.0))
-        pt.CreateInput('bias', Sdf.ValueTypeNames.Float4).Set(Gf.Vec4f(-1.0, -1.0, -1.0, 0.0))
+        pt.CreateInput('scale', Sdf.ValueTypeNames.Float4).Set(
+            Gf.Vec4f(2.0, -2.0 if flip_y else 2.0, 2.0, 1.0)
+        )
+        pt.CreateInput('bias', Sdf.ValueTypeNames.Float4).Set(
+            Gf.Vec4f(-1.0, 1.0 if flip_y else -1.0, -1.0, 0.0)
+        )
         preview.CreateInput('normal', Sdf.ValueTypeNames.Normal3f).ConnectToSource(pt.CreateOutput('rgb', Sdf.ValueTypeNames.Float3))
 
     if allows_opacity_map and channels.get('opacity'):
@@ -827,6 +1057,35 @@ def _author_metahuman_material(stage: Usd.Stage, mat_path: Sdf.Path, slot: str, 
         preview.CreateInput('opacity', Sdf.ValueTypeNames.Float).ConnectToSource(pt.CreateOutput('r', Sdf.ValueTypeNames.Float))
         if slot == 'eyelashes':
             preview.CreateInput('opacityThreshold', Sdf.ValueTypeNames.Float).Set(0.05)
+    elif slot == 'eyeedge':
+        # Match the lacrimal material's repeated U fade as a translucent
+        # coverage term. Keep the fallback at the mean coverage of one repeat.
+        u = UsdShade.Shader.Define(stage, mat_path.AppendChild('TearlineU'))
+        u.CreateIdAttr('ND_extract_vector2')
+        u.CreateInput('in', Sdf.ValueTypeNames.Float2).ConnectToSource(uv_mtlx_out)
+        u.CreateInput('index', Sdf.ValueTypeNames.Int).Set(0)
+
+        def float_node(name, operation, **inputs):
+            shader = UsdShade.Shader.Define(stage, mat_path.AppendChild(name))
+            shader.CreateIdAttr('ND_' + operation + '_float')
+            for input_name, value in inputs.items():
+                port = shader.CreateInput(input_name, Sdf.ValueTypeNames.Float)
+                if isinstance(value, UsdShade.Output):
+                    port.ConnectToSource(value)
+                else:
+                    port.Set(value)
+            return shader.CreateOutput('out', Sdf.ValueTypeNames.Float)
+
+        reversed_u = float_node('TearlineReverseU', 'subtract', in1=0.94, in2=u.CreateOutput('out', Sdf.ValueTypeNames.Float))
+        tiled_u = float_node('TearlineTiling', 'multiply', in1=reversed_u, in2=4.486822)
+        phase = float_node('TearlinePhase', 'fract', **{'in': tiled_u})
+        fade = float_node('TearlineFade', 'smoothstep', **{'in': phase, 'low': 0.2, 'high': 0.5})
+        opacity = float_node('TearlineCoverage', 'multiply', in1=fade, in2=0.015)
+        color = UsdShade.Shader.Define(stage, mat_path.AppendChild('TearlineOpacity'))
+        color.CreateIdAttr('ND_convert_float_color3')
+        color.CreateInput('in', Sdf.ValueTypeNames.Float).ConnectToSource(opacity)
+        mtlx.CreateInput('opacity', Sdf.ValueTypeNames.Color3f).ConnectToSource(color.CreateOutput('out', Sdf.ValueTypeNames.Color3f))
+        preview.CreateInput('opacity', Sdf.ValueTypeNames.Float).Set(defaults['opacity'])
     elif not use_rgba_alpha and not eyelash_mask_from_color and 'opacity' in defaults:
         op = float(defaults['opacity'])
         mtlx.CreateInput('opacity', Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(op, op, op))
@@ -835,6 +1094,8 @@ def _author_metahuman_material(stage: Usd.Stage, mat_path: Sdf.Path, slot: str, 
     if 'transmission' in defaults:
         mtlx.CreateInput('transmission', Sdf.ValueTypeNames.Float).Set(float(defaults['transmission']))
         mtlx.CreateInput('specular_IOR', Sdf.ValueTypeNames.Float).Set(float(defaults.get('ior', 1.38)))
+    if defaults.get('thinWalled'):
+        mtlx.CreateInput('thin_walled', Sdf.ValueTypeNames.Bool).Set(True)
     if 'coat' in defaults:
         mtlx.CreateInput('coat', Sdf.ValueTypeNames.Float).Set(float(defaults['coat']))
         mtlx.CreateInput('coat_roughness', Sdf.ValueTypeNames.Float).Set(float(defaults.get('coatRoughness', 0.05)))
@@ -853,7 +1114,7 @@ def _author_metahuman_material(stage: Usd.Stage, mat_path: Sdf.Path, slot: str, 
     return material
 
 
-def apply_metahuman_materials(stage: Usd.Stage, dna_paths) -> None:
+def apply_metahuman_materials(stage: Usd.Stage, dna_paths=(), *, textures_by_slot=None) -> None:
     """Discover sibling PBR textures and bind dual-context MaterialX + UsdPreviewSurface materials."""
     root = stage.GetDefaultPrim()
     if not root or not root.IsValid():
@@ -861,7 +1122,8 @@ def apply_metahuman_materials(stage: Usd.Stage, dna_paths) -> None:
     meshes = [p for p in stage.Traverse() if p.IsA(UsdGeom.Mesh)]
     if not meshes:
         return
-    textures_by_slot = _discover_metahuman_textures(dna_paths)
+    if textures_by_slot is None:
+        textures_by_slot = _discover_metahuman_textures(dna_paths)
     mat_scope_path = root.GetPath().AppendChild('_Materials')
     UsdGeom.Scope.Define(stage, mat_scope_path)
     authored: dict[str, UsdShade.Material] = {}

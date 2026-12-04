@@ -286,6 +286,25 @@ export const defaultMaterialX: MaterialXSettings = {
   proceduralRoughness: null,
   uvMode: null,
 };
+export type BlenderGeometryNodeInput = {
+  identifier: string;
+  name: string;
+  socketType: string;
+  subtype?: string;
+  value?: unknown;
+  defaultValue?: unknown;
+  min?: number;
+  max?: number;
+  description?: string;
+};
+
+export type BlenderGeometryNodeModifier = {
+  name: string;
+  nodeGroup: string;
+  hasGeometryInput?: boolean;
+  inputs?: BlenderGeometryNodeInput[];
+};
+
 export type BlenderObjectInfo = {
   name: string;
   type?: string;
@@ -295,6 +314,7 @@ export type BlenderObjectInfo = {
   scene?: string;
   sceneVisible?: boolean;
   activeScene?: boolean;
+  geometryNodes?: BlenderGeometryNodeModifier[];
 };
 
 export type HdriSettings = {
@@ -408,6 +428,7 @@ export type FurTextureAssignment = {
   invert: boolean;
   strength: number;
   resolution: number;
+  inlineMaskPng?: string;
 };
 
 export type FurSettings = {
@@ -678,6 +699,8 @@ export type EyelashSettings = {
   lowerCurl: number;
   tiltNoise: number;
   lengthPeak: number;
+  lengthVariation: number;
+  clumpCount: number;
   childrenCount: number;
   clump: number;
   rootRadius: number;
@@ -704,11 +727,13 @@ export const defaultEyelashSettings: EyelashSettings = {
   upperCurl: 0.65,
   lowerCurl: 0.4,
   tiltNoise: 0.22,
-  lengthPeak: 0.62,
+  lengthPeak: 0.66,
+  lengthVariation: 0.55,
+  clumpCount: 14,
   childrenCount: 2,
   clump: 0.55,
   rootRadius: 0.0001,
-  tipRadius: 0.000025,
+  tipRadius: 0.000016,
   widthScale: 1.0,
   seed: 1,
   color: [0.03, 0.025, 0.02],
@@ -1247,6 +1272,8 @@ export type Data = {
   blenderMaterialMode?: "off" | "auto" | "octane" | "cycles";
   blenderConvertProcedurals?: boolean;
   blenderExportSkeletons?: boolean;
+  blenderGeometryNodeObject?: string | null;
+  blenderGeometryNodeParams?: Record<string, Record<string, unknown>>;
   materialX?:MaterialXSettings;
   materialXRules?:MaterialXRule[];
   materialBindings?: MaterialBindingRule[];
@@ -1970,6 +1997,10 @@ export function graphPreview(
       blenderMaterialMode: n.data.blenderMaterialMode,
       blenderConvertProcedurals: Boolean(n.data.blenderConvertProcedurals),
       blenderExportSkeletons: Boolean(n.data.blenderExportSkeletons),
+      ...(n.data.blenderGeometryNodeObject ? { blenderGeometryNodeObject: n.data.blenderGeometryNodeObject } : {}),
+      ...(n.data.blenderGeometryNodeParams && Object.keys(n.data.blenderGeometryNodeParams).length > 0
+        ? { blenderGeometryNodeParams: n.data.blenderGeometryNodeParams }
+        : {}),
       instanced: Boolean(n.data.instanced),
       loadPayloads: n.data.loadPayloads !== false,
       useAsPayload: Boolean(n.data.useAsPayload),

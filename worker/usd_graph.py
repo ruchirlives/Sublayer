@@ -65,11 +65,11 @@ def report_status(phase, details=None):
 
 
 _SOURCE_STAGE_CACHE = {}
-_MAX_SOURCE_STAGE_CACHE = 16
+_MAX_SOURCE_STAGE_CACHE = 64
 _MULTI_ROOT_CACHE = {}
-_MAX_MULTI_ROOT_CACHE = 16
+_MAX_MULTI_ROOT_CACHE = 64
 _NODE_RESULT_CACHE = {}
-_MAX_NODE_RESULT_CACHE = 32
+_MAX_NODE_RESULT_CACHE = 128
 _MATERIAL_SHADER_CACHE = {}
 _MAX_MATERIAL_SHADER_CACHE = 128
 _MATERIAL_SELECTION_CACHE = {}
@@ -86,6 +86,7 @@ def clear_graph_caches():
     _STAGE_TRAITS_CACHE.clear()
     _BLENDER_FULL_LAYER_CACHE.clear()
     _BLENDER_STAGE_CACHE.clear()
+    _BLENDER_GN_STAGE_CACHE.clear()
 
 
 def _disk_cache_dirs():
@@ -97,6 +98,7 @@ def _disk_cache_dirs():
         os.path.join(tmp, 'sublayer_blender_cache'),
         os.path.join(tmp, 'sublayer_project_cache'),
         os.path.join(tmp, 'sublayer_gltf_cache'),
+        os.path.join(tmp, 'sublayer_metahuman_cache'),
     )
 
 
@@ -340,6 +342,8 @@ def _node_has_own_source_input(node):
     if op == 'metahuman':
         return True
     if op == 'blender':
+        if (node.get('blenderGeometryNodeObject') or '').strip():
+            return False
         sel = node.get('blenderSelections')
         if isinstance(sel, list) and len(sel) == 0:
             return False
@@ -821,8 +825,10 @@ def find_blender_executable():
 
 _BLENDER_FULL_LAYER_CACHE = {}
 _BLENDER_STAGE_CACHE = {}
+_BLENDER_GN_STAGE_CACHE = {}
 _MAX_BLENDER_FULL_CACHE = 8
 _MAX_BLENDER_STAGE_CACHE = 24
+_MAX_BLENDER_GN_STAGE_CACHE = 16
 
 
 def _evict_blender_caches(norm_path):
@@ -830,6 +836,8 @@ def _evict_blender_caches(norm_path):
         del _BLENDER_FULL_LAYER_CACHE[k]
     for k in [k for k in _BLENDER_STAGE_CACHE if k[0] == norm_path]:
         del _BLENDER_STAGE_CACHE[k]
+    for k in [k for k in _BLENDER_GN_STAGE_CACHE if k[0] == norm_path]:
+        del _BLENDER_GN_STAGE_CACHE[k]
 
 
 def _apply_blender_materialx_to_layer(layer, extracted_materials, convert_procedurals=False):
@@ -1675,6 +1683,8 @@ def _get_or_extract_full_blender_layer(blend_path, mtime, selected_objects=None,
             if (sel_ok or prev_entry is None) and (material_mode == 'off' or has_mats):
                 disk_layer = Sdf.Layer.FindOrOpen(disk_usdc)
                 if disk_layer:
+                    _touch_cache_file(disk_usdc)
+                    _touch_cache_file(disk_json)
                     raw_entry = {
                         "raw_layer": disk_layer,
                         "mat_bundles": cached.get("matBundles") or {},
@@ -1716,7 +1726,7 @@ def _get_or_extract_full_blender_layer(blend_path, mtime, selected_objects=None,
     with tempfile.NamedTemporaryFile(suffix='.usdc', delete=False) as tmp:
         temp_usd_path = tmp.name
     py_script = _procedural_mtlx().BLENDER_PROCEDURAL_EXTRACTOR + "\n" + _BLENDER_MATERIALX_EXTRACTOR + r"""
-import bpy, json, sys, os
+import array, bpy, json, sys, os
 line = sys.stdin.readline()
 if not line:
     sys.exit(1)
@@ -2580,6 +2590,849 @@ def get_or_extract_blender_memory_stage(blend_path, selections=None, reload=Fals
     return stage
 
 
+def _blender_gn_disk_cache_paths(norm_path, mtime, size, gn_object, params_json, input_hash, export_skeletons=False, scene_name=None, material_mode='off'):
+    import hashlib, tempfile
+    cache_dir = os.path.join(tempfile.gettempdir(), 'sublayer_blender_cache')
+    path_hash = hashlib.sha256(norm_path.encode('utf-8')).hexdigest()[:12]
+    skel_tag = 'skel1' if export_skeletons else 'skel0'
+    key_src = f"{norm_path}|{mtime}|{size}|v3-gn|{skel_tag}|{scene_name!r}|{gn_object}|{params_json}|{input_hash}|{material_mode}"
+    key = hashlib.sha256(key_src.encode('utf-8')).hexdigest()[:24]
+    return cache_dir, os.path.join(cache_dir, f"{path_hash}_gn_{key}.usdc"), os.path.join(cache_dir, f"{path_hash}_gn_{key}.json")
+
+
+def get_or_process_blender_geometry_node_stage(
+    blend_path,
+    gn_object,
+    gn_params=None,
+    input_stage=None,
+    reload=False,
+    material_mode='off',
+    est_seconds=None,
+    convert_procedurals=False,
+    export_skeletons=False,
+    scene_name=None,
+):
+    import hashlib, json, math, tempfile
+    from pxr import Sdf, Usd, UsdGeom, UsdShade, UsdUtils
+
+    gn_object = str(gn_object or '').strip()
+    if not gn_object:
+        raise ValueError("Geometry Nodes processing requires a target object name")
+    if not os.path.isfile(blend_path):
+        raise ValueError(f"Blender file does not exist: {blend_path}")
+
+    material_mode = material_mode if material_mode in ('off', 'auto', 'octane', 'cycles') else 'off'
+    convert_procedurals = bool(convert_procedurals)
+    export_skeletons = bool(export_skeletons)
+    norm_path = os.path.normcase(os.path.abspath(blend_path))
+    mtime = os.path.getmtime(blend_path)
+    file_size = os.path.getsize(blend_path)
+    params_json = json.dumps(gn_params or {}, sort_keys=True)
+
+    temp_input_usd = None
+    input_hash = "none"
+    try:
+        if input_stage is not None:
+            with tempfile.NamedTemporaryFile(suffix='.usdc', delete=False) as tmp_in:
+                temp_input_usd = tmp_in.name
+            flat_in = input_stage.Flatten()
+            if not flat_in or not flat_in.Export(temp_input_usd):
+                raise RuntimeError("Failed to serialize upstream stage for Blender Geometry Nodes input")
+            h = hashlib.sha256()
+            with open(temp_input_usd, 'rb') as f:
+                while True:
+                    chunk = f.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    h.update(chunk)
+            input_hash = h.hexdigest()[:32]
+
+        mem_cache_key = (
+            norm_path,
+            mtime,
+            file_size,
+            gn_object,
+            params_json,
+            input_hash,
+            material_mode,
+            convert_procedurals,
+            export_skeletons,
+            scene_name,
+        )
+        if not reload and mem_cache_key in _BLENDER_GN_STAGE_CACHE:
+            stage = _BLENDER_GN_STAGE_CACHE.pop(mem_cache_key)
+            _BLENDER_GN_STAGE_CACHE[mem_cache_key] = stage
+            return stage
+
+        cache_dir, disk_usdc, disk_json = _blender_gn_disk_cache_paths(
+            norm_path,
+            mtime,
+            file_size,
+            gn_object,
+            params_json,
+            input_hash,
+            export_skeletons=export_skeletons,
+            scene_name=scene_name,
+            material_mode=material_mode,
+        )
+
+        if reload:
+            _evict_blender_caches(norm_path)
+            for p in (disk_usdc, disk_json):
+                if os.path.isfile(p):
+                    try:
+                        os.remove(p)
+                    except Exception:
+                        pass
+        else:
+            for k in [k for k in _BLENDER_GN_STAGE_CACHE if k[0] == norm_path and k[1] != mtime]:
+                del _BLENDER_GN_STAGE_CACHE[k]
+
+        def _wrap_gn_layer(raw_layer, mat_bundles):
+            if material_mode != 'off' and mat_bundles.get(material_mode):
+                active_layer = Sdf.Layer.CreateAnonymous('blender_gn_mtlx.usdc')
+                active_layer.TransferContent(raw_layer)
+                _apply_blender_materialx_to_layer(
+                    active_layer,
+                    mat_bundles.get(material_mode) or {},
+                    convert_procedurals=convert_procedurals,
+                )
+            else:
+                active_layer = raw_layer
+            mem_layer = Sdf.Layer.CreateAnonymous('blender_gn_stage.usdc')
+            mem_layer.subLayerPaths = [active_layer.identifier]
+            if active_layer.defaultPrim:
+                mem_layer.defaultPrim = active_layer.defaultPrim
+            stage = Usd.Stage.Open(mem_layer)
+            if not stage:
+                raise RuntimeError("Failed to open in-memory stage from Blender Geometry Nodes layer")
+            if not stage.GetDefaultPrim():
+                root_prim = stage.GetPrimAtPath('/root') or next(iter(stage.GetPseudoRoot().GetChildren()), None)
+                if root_prim:
+                    stage.SetDefaultPrim(root_prim)
+            stage._orchflow_full_layer = active_layer
+            return stage
+
+        if not reload and os.path.isfile(disk_usdc) and os.path.isfile(disk_json):
+            try:
+                with open(disk_json, 'r', encoding='utf-8') as f:
+                    cached = json.load(f)
+                has_mats = bool(cached.get("hasMaterials"))
+                if (not scene_name or cached.get("scene") == scene_name) and (material_mode == 'off' or has_mats):
+                    disk_layer = Sdf.Layer.FindOrOpen(disk_usdc)
+                    if disk_layer:
+                        _touch_cache_file(disk_usdc)
+                        _touch_cache_file(disk_json)
+                        raw_layer = Sdf.Layer.CreateAnonymous('blender_gn_disk.usdc')
+                        raw_layer.TransferContent(disk_layer)
+                        del disk_layer
+                        report_status(f"Blender: Loading cached Geometry Nodes result for {gn_object}...")
+                        stage = _wrap_gn_layer(raw_layer, cached.get("matBundles") or {})
+                        while len(_BLENDER_GN_STAGE_CACHE) >= _MAX_BLENDER_GN_STAGE_CACHE:
+                            _BLENDER_GN_STAGE_CACHE.pop(next(iter(_BLENDER_GN_STAGE_CACHE)))
+                        _BLENDER_GN_STAGE_CACHE[mem_cache_key] = stage
+                        return stage
+            except Exception:
+                pass
+
+        blender_exe = find_blender_executable()
+        if not blender_exe:
+            raise ValueError("Blender executable not found. Please configure Blender executable in Applications settings.")
+        file_mib = file_size / (1024 * 1024)
+        initial_seconds = 3 + file_mib / 20
+        if isinstance(est_seconds, (int, float)) and math.isfinite(est_seconds) and est_seconds > 0:
+            initial_seconds = est_seconds
+        report_status(
+            f"Blender: Running Geometry Nodes on {gn_object} ({os.path.basename(blend_path)}) · "
+            f"{_blender_extraction_estimate(initial_seconds)}"
+        )
+
+        with tempfile.NamedTemporaryFile(suffix='.usdc', delete=False) as tmp_out:
+            temp_out_usd = tmp_out.name
+
+        py_script = _procedural_mtlx().BLENDER_PROCEDURAL_EXTRACTOR + "\n" + _BLENDER_MATERIALX_EXTRACTOR + r"""
+import array, bpy, json, sys, os
+from mathutils import Matrix
+
+line = sys.stdin.readline()
+if not line:
+    sys.exit(1)
+config = json.loads(line)
+usd_path = config['usdPath']
+input_usd_path = config.get('inputUsdPath')
+gn_object_name = config['gnObject']
+gn_params = config.get('gnParams') or {}
+material_mode = config.get('materialMode', 'off')
+export_skeletons = bool(config.get('exportSkeletons', False))
+scene_name = config.get('sceneName')
+
+EXPORTABLE_TYPES = {'MESH', 'CURVE', 'CURVES', 'SURFACE', 'META', 'FONT', 'VOLUME', 'HAIR', 'POINTCLOUD', 'GPENCIL', 'GREASEPENCIL'}
+
+def _has_gn(obj):
+    return any(getattr(m, 'type', None) == 'NODES' and getattr(m, 'node_group', None) is not None for m in getattr(obj, 'modifiers', ()))
+
+target_scene = None
+if scene_name:
+    target_scene = bpy.data.scenes.get(scene_name)
+    if target_scene is None:
+        raise RuntimeError(f'Blender scene {scene_name!r} no longer exists; rescan and select a scene')
+else:
+    for s in bpy.data.scenes:
+        cand = s.objects.get(gn_object_name)
+        if cand is not None and _has_gn(cand):
+            target_scene = s
+            break
+    if target_scene is None:
+        target_scene = bpy.context.window.scene if bpy.context.window and bpy.context.window.scene else bpy.context.scene
+
+if bpy.context.window:
+    bpy.context.window.scene = target_scene
+
+gn_obj = target_scene.objects.get(gn_object_name)
+if gn_obj is None:
+    gn_obj = bpy.data.objects.get(gn_object_name)
+    if gn_obj is not None:
+        target_scene.collection.objects.link(gn_obj)
+if gn_obj is None:
+    raise RuntimeError(f'Geometry Nodes object {gn_object_name!r} no longer exists in {target_scene.name!r}')
+if not _has_gn(gn_obj):
+    raise RuntimeError(f'Object {gn_object_name!r} has no Geometry Nodes modifier with a node group')
+
+def _enable_collections(lc):
+    lc.exclude = False
+    lc.hide_viewport = False
+    for child in lc.children:
+        _enable_collections(child)
+_enable_collections(bpy.context.view_layer.layer_collection)
+
+def _unhide_collection_tree(col, visited=None):
+    if visited is None:
+        visited = set()
+    if col is None:
+        return
+    cid = (col.name, getattr(getattr(col, 'library', None), 'filepath', '') or '')
+    if cid in visited:
+        return
+    visited.add(cid)
+    for attr in ('hide_viewport', 'hide_render'):
+        try:
+            if getattr(col, attr, False):
+                setattr(col, attr, False)
+        except Exception:
+            pass
+    for o in getattr(col, 'all_objects', ()):
+        for attr in ('hide_viewport', 'hide_render'):
+            try:
+                if getattr(o, attr, False):
+                    setattr(o, attr, False)
+            except Exception:
+                pass
+
+def _unhide_obj(o):
+    for attr in ('hide_viewport', 'hide_render'):
+        try:
+            if getattr(o, attr, False):
+                setattr(o, attr, False)
+        except Exception:
+            pass
+    try:
+        if o.hide_get():
+            o.hide_set(False)
+    except Exception:
+        pass
+
+for img in bpy.data.images:
+    fp = getattr(img, 'filepath', '') or ''
+    if fp:
+        try:
+            lib = getattr(img, 'library', None)
+            abs_fp = os.path.abspath(bpy.path.abspath(fp, library=lib))
+            if abs_fp != fp:
+                img.filepath = abs_fp
+        except Exception:
+            pass
+
+imported_objs = []
+imported_geo = []
+input_col = None
+bound_via_socket = False
+
+if input_usd_path and os.path.isfile(input_usd_path):
+    pre_obj_names = {o.name for o in bpy.data.objects}
+    imp_props = bpy.ops.wm.usd_import.get_rna_type().properties
+    imp_kwargs = {
+        'filepath': input_usd_path,
+        'import_meshes': True,
+        'import_curves': True,
+        'import_materials': True,
+        'import_lights': False,
+        'import_cameras': False,
+        'read_mesh_uvs': True,
+        'read_mesh_colors': True,
+        'set_frame_range': False,
+        'import_all_materials': True,
+    }
+    for k in list(imp_kwargs.keys()):
+        if k not in imp_props:
+            del imp_kwargs[k]
+    imp_res = bpy.ops.wm.usd_import(**imp_kwargs)
+    if 'FINISHED' not in imp_res:
+        raise RuntimeError(f'bpy.ops.wm.usd_import returned {imp_res}')
+    imported_objs = [o for o in bpy.data.objects if o.name not in pre_obj_names]
+    imported_geo = [o for o in imported_objs if o.type in ('MESH', 'CURVE', 'CURVES', 'POINTCLOUD')]
+    if imported_geo:
+        input_col = bpy.data.collections.new('OrchFlow_GN_Input')
+        target_scene.collection.children.link(input_col)
+        for io in imported_geo:
+            _unhide_obj(io)
+            try:
+                input_col.objects.link(io)
+            except Exception:
+                pass
+    bpy.context.view_layer.update()
+
+def _socket_map(ng):
+    smap = {}
+    iface = getattr(ng, 'interface', None)
+    if iface is not None and hasattr(iface, 'items_tree'):
+        raw_items = [it for it in iface.items_tree if getattr(it, 'item_type', None) == 'SOCKET' and getattr(it, 'in_out', None) == 'INPUT']
+    else:
+        raw_items = list(getattr(ng, 'inputs', ()))
+    for it in raw_items:
+        ident = getattr(it, 'identifier', None) or getattr(it, 'name', None)
+        if not ident:
+            continue
+        raw_t = getattr(it, 'socket_type', '') or getattr(it, 'bl_socket_idname', '') or ''
+        smap[str(ident)] = raw_t
+    return smap
+
+def _set_mod_array_or_tuple(mod, ident, seq):
+    vals = [float(x) for x in seq]
+    try:
+        cur = mod[ident]
+        if hasattr(cur, '__len__'):
+            for idx in range(min(len(cur), len(vals))):
+                cur[idx] = vals[idx]
+            return
+    except Exception:
+        pass
+    try:
+        mod[ident] = array.array('f', vals)
+    except Exception:
+        mod[ident] = tuple(vals)
+
+_merged_input_obj_cache = None
+
+def _build_merged_world_mesh(obj_name=None):
+    imported_meshes = [o for o in imported_geo if o.type == 'MESH' and getattr(o, 'data', None) is not None]
+    if not imported_meshes:
+        return None
+    if bpy.context.mode != 'OBJECT':
+        try:
+            bpy.ops.object.mode_set(mode='OBJECT')
+        except Exception:
+            pass
+    join_dups = []
+    for src_obj in imported_meshes:
+        dup_mesh = src_obj.data.copy()
+        mw = src_obj.matrix_world.copy()
+        dup_mesh.transform(mw)
+        if mw.determinant() < 0:
+            try:
+                dup_mesh.flip_normals()
+            except Exception:
+                pass
+        dup = bpy.data.objects.new(f'OrchFlow_GN_Join_{len(join_dups)}', dup_mesh)
+        dup.matrix_world = Matrix.Identity(4)
+        target_scene.collection.objects.link(dup)
+        join_dups.append(dup)
+    join_dup_names = [d.name for d in join_dups]
+    if len(join_dups) > 1:
+        bpy.ops.object.select_all(action='DESELECT')
+        for d in join_dups:
+            d.select_set(True)
+        bpy.context.view_layer.objects.active = join_dups[0]
+        bpy.ops.object.join()
+    joined_obj = bpy.data.objects.get(join_dup_names[0])
+    merged_mesh = joined_obj.data if joined_obj is not None else None
+    for dname in join_dup_names:
+        d_obj = bpy.data.objects.get(dname)
+        if d_obj is not None:
+            bpy.data.objects.remove(d_obj, do_unlink=True)
+    if merged_mesh is None:
+        return None
+    if obj_name is None:
+        return merged_mesh
+    merged_obj = bpy.data.objects.new(obj_name, merged_mesh)
+    merged_obj.matrix_world = Matrix.Identity(4)
+    target_scene.collection.objects.link(merged_obj)
+    return merged_obj
+
+def _get_or_build_merged_input_obj():
+    global _merged_input_obj_cache
+    if _merged_input_obj_cache is not None:
+        return _merged_input_obj_cache
+    if not imported_geo:
+        return None
+    imported_meshes = [o for o in imported_geo if o.type == 'MESH' and getattr(o, 'data', None) is not None]
+    if len(imported_meshes) > 1:
+        merged = _build_merged_world_mesh('OrchFlow_GN_InputMerged')
+        if merged is not None:
+            imported_objs.append(merged)
+            _merged_input_obj_cache = merged
+            return merged
+    _merged_input_obj_cache = imported_geo[0]
+    return _merged_input_obj_cache
+
+modified_gn_mods = []
+for m in getattr(gn_obj, 'modifiers', ()):
+    if getattr(m, 'type', None) != 'NODES':
+        continue
+    ng = getattr(m, 'node_group', None)
+    if ng is None:
+        continue
+    mod_overrides = gn_params.get(m.name)
+    if not isinstance(mod_overrides, dict):
+        continue
+    smap = _socket_map(ng)
+    applied_any = False
+    for ident, raw_val in mod_overrides.items():
+        if ident not in smap:
+            continue
+        raw_t = smap[ident]
+        try:
+            use_attr_key = f"{ident}_use_attribute"
+            try:
+                if m[use_attr_key]:
+                    m[use_attr_key] = 0
+            except Exception:
+                pass
+            if raw_t.startswith('NodeSocketObject'):
+                if raw_val == '__SUBLAYER_INPUT__':
+                    target_in_obj = _get_or_build_merged_input_obj()
+                    if target_in_obj is not None:
+                        m[ident] = target_in_obj
+                        bound_via_socket = True
+                        applied_any = True
+                elif raw_val:
+                    m[ident] = bpy.data.objects.get(str(raw_val))
+                    applied_any = True
+                else:
+                    m[ident] = None
+                    applied_any = True
+            elif raw_t.startswith('NodeSocketCollection'):
+                if raw_val == '__SUBLAYER_INPUT__':
+                    if input_col is not None:
+                        m[ident] = input_col
+                        bound_via_socket = True
+                        applied_any = True
+                elif raw_val:
+                    m[ident] = bpy.data.collections.get(str(raw_val))
+                    applied_any = True
+                else:
+                    m[ident] = None
+                    applied_any = True
+            elif raw_t.startswith('NodeSocketMaterial'):
+                m[ident] = bpy.data.materials.get(str(raw_val)) if raw_val else None
+                applied_any = True
+            elif raw_t.startswith('NodeSocketBool'):
+                existing_bool = None
+                try:
+                    existing_bool = m[ident]
+                except Exception:
+                    existing_bool = None
+                if type(existing_bool) is int:
+                    m[ident] = 1 if raw_val else 0
+                else:
+                    try:
+                        m[ident] = bool(raw_val)
+                    except Exception:
+                        m[ident] = int(bool(raw_val))
+                applied_any = True
+            elif raw_t.startswith('NodeSocketInt'):
+                m[ident] = int(round(float(raw_val)))
+                applied_any = True
+            elif raw_t.startswith('NodeSocketFloat'):
+                m[ident] = float(raw_val)
+                applied_any = True
+            elif raw_t.startswith(('NodeSocketVector', 'NodeSocketRotation', 'NodeSocketColor')):
+                if isinstance(raw_val, (list, tuple)):
+                    _set_mod_array_or_tuple(m, ident, raw_val)
+                    applied_any = True
+            elif raw_t.startswith('NodeSocketString'):
+                m[ident] = str(raw_val) if raw_val is not None else ''
+                applied_any = True
+        except Exception as exc:
+            print(f"ORCHFLOW_BLENDER_GN_PARAM_WARN: {m.name}.{ident} ({raw_t}): {exc}", file=sys.stderr)
+    if applied_any:
+        modified_gn_mods.append(m)
+
+if imported_geo and not bound_via_socket:
+    if gn_obj.type == 'MESH':
+        merged_mesh = _build_merged_world_mesh(None)
+        if merged_mesh is not None:
+            gn_obj.data = merged_mesh
+            if gn_obj.parent is not None:
+                gn_obj.parent = None
+            gn_obj.matrix_world = Matrix.Identity(4)
+    elif gn_obj.type in ('CURVE', 'CURVES'):
+        match = next((o for o in imported_geo if o.type == gn_obj.type and getattr(o, 'data', None) is not None), None)
+        if match is not None:
+            gn_obj.data = match.data.copy()
+            if gn_obj.parent is not None:
+                gn_obj.parent = None
+            gn_obj.matrix_world = match.matrix_world.copy()
+
+_unhide_obj(gn_obj)
+for m in getattr(gn_obj, 'modifiers', ()):
+    if getattr(m, 'type', None) == 'NODES':
+        ng = getattr(m, 'node_group', None)
+        if ng is not None:
+            for k in _socket_map(ng):
+                try:
+                    val = m[k]
+                    if isinstance(val, bpy.types.Collection):
+                        _unhide_collection_tree(val)
+                    elif isinstance(val, bpy.types.Object):
+                        _unhide_obj(val)
+                except Exception:
+                    pass
+
+for m in modified_gn_mods:
+    ng = getattr(m, 'node_group', None)
+    if ng is not None and hasattr(ng, 'interface_update'):
+        try:
+            ng.interface_update(bpy.context)
+        except Exception:
+            pass
+    if getattr(m, 'show_viewport', False):
+        try:
+            m.show_viewport = False
+            m.show_viewport = True
+        except Exception:
+            pass
+
+if hasattr(getattr(gn_obj, 'data', None), 'update'):
+    try:
+        gn_obj.data.update()
+    except Exception:
+        pass
+gn_obj.update_tag(refresh={'OBJECT', 'DATA'})
+bpy.context.view_layer.update()
+
+try:
+    gn_obj["orchflow_blender_object"] = gn_obj.name
+except Exception:
+    pass
+
+to_select = {gn_obj}
+curr = gn_obj.parent
+while curr is not None:
+    _unhide_obj(curr)
+    to_select.add(curr)
+    curr = curr.parent
+
+depsgraph = bpy.context.evaluated_depsgraph_get()
+depsgraph.update()
+proto_data_cache = {}
+placements = []
+mesh_placement_counts = {}
+for inst in depsgraph.object_instances:
+    if not getattr(inst, 'is_instance', False):
+        continue
+    parent_ev = getattr(inst, 'parent', None)
+    if parent_ev is None:
+        continue
+    parent_orig = getattr(parent_ev, 'original', parent_ev)
+    if parent_orig != gn_obj:
+        continue
+    inst_obj = getattr(inst, 'object', None)
+    if inst_obj is None or inst_obj.type not in EXPORTABLE_TYPES:
+        continue
+    eval_data = getattr(inst_obj, 'data', None)
+    if eval_data is None:
+        continue
+    if inst_obj.type == 'MESH' and len(eval_data.polygons) == 0:
+        continue
+    data_key = (inst_obj.type, eval_data.as_pointer())
+    group_key = (parent_orig, data_key)
+    placements.append((group_key, eval_data, inst.matrix_world.copy()))
+    if material_mode == 'off' and inst_obj.type == 'MESH':
+        mesh_placement_counts[group_key] = mesh_placement_counts.get(group_key, 0) + 1
+
+def _copy_eval_mesh(eval_data):
+    proto_data = None
+    try:
+        cand = eval_data.copy()
+        if len(cand.vertices) > 0 and len(cand.polygons) > 0:
+            proto_data = cand
+        else:
+            bpy.data.meshes.remove(cand)
+    except Exception:
+        proto_data = None
+    if proto_data is None:
+        try:
+            import bmesh
+            bm = bmesh.new()
+            bm.from_mesh(eval_data)
+            proto_data = bpy.data.meshes.new("OrchFlowInstProto")
+            bm.to_mesh(proto_data)
+            bm.free()
+            for mat in getattr(eval_data, 'materials', ()):
+                proto_data.materials.append(mat)
+            if len(proto_data.vertices) == 0 or len(proto_data.polygons) == 0:
+                bpy.data.meshes.remove(proto_data)
+                proto_data = None
+        except Exception:
+            proto_data = None
+    return proto_data
+
+prototype_collections = {}
+instance_folder = None
+inst_counter = 0
+for group_key, eval_data, transform in placements:
+    parent_orig, data_key = group_key
+    proto_data = proto_data_cache.get(data_key)
+    if proto_data is None:
+        if data_key[0] == 'MESH':
+            proto_data = _copy_eval_mesh(eval_data)
+            if proto_data is None:
+                continue
+        else:
+            try:
+                proto_data = eval_data.copy()
+            except Exception:
+                continue
+        proto_data_cache[data_key] = proto_data
+    inst_counter += 1
+    placement_name = f"{parent_orig.name}__inst_{inst_counter}"
+    if mesh_placement_counts.get(group_key, 0) > 1:
+        collection = prototype_collections.get(group_key)
+        if collection is None:
+            collection = bpy.data.collections.new(f"{parent_orig.name} USD prototype")
+            prototype = bpy.data.objects.new(f"{parent_orig.name} USD mesh", proto_data)
+            collection.objects.link(prototype)
+            prototype_collections[group_key] = collection
+        dup = bpy.data.objects.new(placement_name, None)
+        dup.instance_type = 'COLLECTION'
+        dup.instance_collection = collection
+    else:
+        dup = bpy.data.objects.new(placement_name, proto_data)
+    if instance_folder is None:
+        instance_folder = bpy.data.objects.new("Instances", None)
+        target_scene.collection.objects.link(instance_folder)
+        to_select.add(instance_folder)
+    target_scene.collection.objects.link(dup)
+    dup.parent = instance_folder
+    dup.matrix_world = transform
+    try:
+        dup["orchflow_blender_object"] = parent_orig.name
+    except Exception:
+        pass
+    to_select.add(dup)
+
+if placements:
+    ev_gn = gn_obj.evaluated_get(depsgraph)
+    ev_mesh = getattr(ev_gn, 'data', None)
+    to_select.discard(gn_obj)
+    if gn_obj.type == 'MESH' and ev_mesh is not None and len(ev_mesh.polygons) > 0:
+        realized_mesh = _copy_eval_mesh(ev_mesh)
+        if realized_mesh is not None:
+            realized_obj = bpy.data.objects.new(f"{gn_obj.name}__realized", realized_mesh)
+            realized_obj.matrix_world = gn_obj.matrix_world.copy()
+            try:
+                realized_obj["orchflow_blender_object"] = gn_obj.name
+            except Exception:
+                pass
+            target_scene.collection.objects.link(realized_obj)
+            to_select.add(realized_obj)
+    bpy.context.view_layer.update()
+
+imported_set = set(imported_objs)
+for obj in bpy.context.view_layer.objects:
+    try:
+        obj.select_set((obj in to_select) and (obj not in imported_set))
+    except Exception:
+        pass
+
+usd_properties = bpy.ops.wm.usd_export.get_rna_type().properties
+kwargs = {
+    'filepath': usd_path,
+    'root_prim_path': '/root',
+    'export_meshes': True,
+    'export_materials': True,
+    'export_lights': False,
+    'export_cameras': False,
+    'export_curves': True,
+    'export_volumes': False,
+    'export_hair': True,
+    'export_points': True,
+    'export_armatures': export_skeletons,
+    'export_shapekeys': export_skeletons,
+    'export_animation': export_skeletons,
+    'only_deform_bones': True,
+    'export_normals': True,
+    'export_uvmaps': True,
+    'export_mesh_colors': True,
+    'generate_preview_surface': True,
+    'export_textures_mode': 'KEEP',
+    'relative_paths': False,
+    'convert_world_material': False,
+    'use_instancing': True,
+    'evaluation_mode': 'VIEWPORT',
+    'export_subdivision': 'BEST_MATCH',
+    'export_custom_properties': True,
+    'author_blender_name': True,
+    'selected_objects_only': True,
+}
+if 'convert_orientation' in usd_properties:
+    kwargs['convert_orientation'] = True
+for k in list(kwargs.keys()):
+    if k not in usd_properties:
+        del kwargs[k]
+
+res = bpy.ops.wm.usd_export(**kwargs)
+if 'FINISHED' not in res:
+    raise RuntimeError(f'bpy.ops.wm.usd_export returned {res}')
+
+mat_bundles = {}
+if material_mode != 'off':
+    mat_bundles = {
+        'auto': _extract_blender_materials(target_scene, 'auto'),
+        'octane': _extract_blender_materials(target_scene, 'octane'),
+        'cycles': _extract_blender_materials(target_scene, 'cycles'),
+    }
+library_dirs = []
+for lib in getattr(bpy.data, 'libraries', ()):
+    lfp = getattr(lib, 'filepath', '') or ''
+    if lfp:
+        try:
+            ldir = os.path.dirname(os.path.abspath(bpy.path.abspath(lfp)))
+            if ldir and ldir not in library_dirs:
+                library_dirs.append(ldir)
+        except Exception:
+            pass
+print('\nORCHFLOW_BLENDER_META:' + json.dumps({
+    'scene': target_scene.name,
+    'libraryDirs': library_dirs,
+}), flush=True)
+if mat_bundles:
+    print('\nORCHFLOW_BLENDER_MATERIALS:' + json.dumps(mat_bundles), flush=True)
+print('\nORCHFLOW_BLENDER_EXPORT:SUCCESS', flush=True)
+sys.stdout.flush()
+sys.stderr.flush()
+os._exit(0)
+"""
+        temp_py_path = None
+        try:
+            with tempfile.NamedTemporaryFile(mode='w', suffix='.py', encoding='utf-8', delete=False) as py_tmp:
+                py_tmp.write(py_script)
+                temp_py_path = py_tmp.name
+            cmd = [blender_exe, "--background"]
+            if material_mode == 'off':
+                cmd.append("--factory-startup")
+            cmd.extend([blend_path, "--python-exit-code", "1", "--python", temp_py_path])
+            payload = json.dumps({
+                "usdPath": temp_out_usd,
+                "inputUsdPath": temp_input_usd,
+                "gnObject": gn_object,
+                "gnParams": gn_params or {},
+                "materialMode": material_mode,
+                "exportSkeletons": export_skeletons,
+                "sceneName": scene_name,
+            })
+            try:
+                returncode, stdout, stderr = _run_blender_extract_process(cmd, payload)
+            finally:
+                report_status("")
+            if returncode != 0 or 'ORCHFLOW_BLENDER_EXPORT:SUCCESS' not in stdout:
+                raise RuntimeError(f"Blender Geometry Nodes execution failed: {stderr} {stdout}")
+            if not os.path.isfile(temp_out_usd) or os.path.getsize(temp_out_usd) == 0:
+                raise RuntimeError(f"Blender Geometry Nodes produced no USD output for {gn_object}")
+            resolved_scene = ""
+            library_dirs = []
+            mat_bundles = {}
+            for line in stdout.splitlines():
+                if line.startswith("ORCHFLOW_BLENDER_META:"):
+                    try:
+                        meta = json.loads(line[len("ORCHFLOW_BLENDER_META:"):].strip())
+                        resolved_scene = str(meta.get("scene") or "")
+                        library_dirs = [str(d) for d in (meta.get("libraryDirs") or []) if d]
+                    except Exception:
+                        pass
+                elif line.startswith("ORCHFLOW_BLENDER_MATERIALS:"):
+                    try:
+                        mat_bundles, _ = json.JSONDecoder().raw_decode(line[len("ORCHFLOW_BLENDER_MATERIALS:"):].lstrip())
+                    except Exception:
+                        pass
+
+            temp_layer = Sdf.Layer.FindOrOpen(temp_out_usd)
+            if not temp_layer:
+                raise RuntimeError("Failed to read Geometry Nodes USD output from Blender")
+            blend_dir = os.path.dirname(os.path.abspath(blend_path))
+            search_dirs = [blend_dir] + [d for d in library_dirs if d != blend_dir]
+
+            def _anchor_asset_path(p):
+                if not p or os.path.isabs(p) or p.startswith('anon:'):
+                    return p
+                for base_d in search_dirs:
+                    cand = os.path.abspath(os.path.join(base_d, p))
+                    if os.path.exists(cand) or (
+                        UsdShade.UdimUtils.IsUdimIdentifier(cand)
+                        and UsdShade.UdimUtils.ResolveUdimTilePaths(cand, temp_layer)
+                    ):
+                        return cand
+                return p
+
+            UsdUtils.ModifyAssetPaths(temp_layer, _anchor_asset_path)
+            raw_layer = Sdf.Layer.CreateAnonymous('blender_gn_raw.usdc')
+            raw_layer.TransferContent(temp_layer)
+            del temp_layer
+
+            has_materials = bool(mat_bundles)
+            tmp_u = f"{disk_usdc[:-5]}.tmp.{os.getpid()}.usdc"
+            tmp_j = f"{disk_json[:-5]}.tmp.{os.getpid()}.json"
+            try:
+                os.makedirs(cache_dir, exist_ok=True)
+                raw_layer.Export(tmp_u)
+                with open(tmp_j, 'w', encoding='utf-8') as f:
+                    json.dump({
+                        'scene': resolved_scene,
+                        'gnObject': gn_object,
+                        'hasMaterials': has_materials,
+                        'matBundles': mat_bundles,
+                    }, f)
+                os.replace(tmp_u, disk_usdc)
+                os.replace(tmp_j, disk_json)
+                _prune_disk_caches(keep_paths=(disk_usdc, disk_json))
+            except Exception:
+                for leftover in (tmp_u, tmp_j):
+                    if os.path.isfile(leftover):
+                        try:
+                            os.remove(leftover)
+                        except Exception:
+                            pass
+
+            stage = _wrap_gn_layer(raw_layer, mat_bundles)
+            while len(_BLENDER_GN_STAGE_CACHE) >= _MAX_BLENDER_GN_STAGE_CACHE:
+                _BLENDER_GN_STAGE_CACHE.pop(next(iter(_BLENDER_GN_STAGE_CACHE)))
+            _BLENDER_GN_STAGE_CACHE[mem_cache_key] = stage
+            return stage
+        finally:
+            for tmp_path in (temp_out_usd, temp_py_path):
+                if tmp_path and os.path.isfile(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except Exception:
+                        pass
+    finally:
+        if temp_input_usd and os.path.isfile(temp_input_usd):
+            try:
+                os.remove(temp_input_usd)
+            except Exception:
+                pass
+
+
 def _compiled_graph_cache_paths(graph, needed, lookup, files, target):
     import hashlib, json, tempfile
     cache_dir = os.path.join(tempfile.gettempdir(), 'sublayer_graph_cache')
@@ -2804,6 +3657,58 @@ def _save_compiled_graph_cache(cache_dir, cache_usdc, cache_json, stage, stats, 
                     os.remove(p)
                 except Exception:
                     pass
+
+
+def _node_disk_cache_path(sig):
+    import tempfile
+    cache_dir = os.path.join(tempfile.gettempdir(), 'sublayer_graph_cache')
+    return cache_dir, os.path.join(cache_dir, f"node_{sig[:32]}.usdc")
+
+
+def _load_node_disk_cache(cache_usdc):
+    from pxr import Sdf, Usd
+    if not os.path.isfile(cache_usdc):
+        return None
+    try:
+        disk_layer = Sdf.Layer.FindOrOpen(cache_usdc)
+        if not disk_layer:
+            return None
+        mem_layer = Sdf.Layer.CreateAnonymous('node_disk_cache.usdc')
+        mem_layer.TransferContent(disk_layer)
+        del disk_layer
+        stage = Usd.Stage.Open(mem_layer)
+        return stage if stage is not None else None
+    except Exception:
+        return None
+
+
+def _save_node_disk_cache(cache_dir, cache_usdc, stage):
+    tmp_usdc = f"{cache_usdc}.tmp.{os.getpid()}.usdc"
+    try:
+        os.makedirs(cache_dir, exist_ok=True)
+        flat = stage.Flatten()
+        if not flat or not flat.Export(tmp_usdc):
+            raise RuntimeError('Export failed')
+        os.replace(tmp_usdc, cache_usdc)
+        node_files = [
+            os.path.join(cache_dir, name)
+            for name in os.listdir(cache_dir)
+            if name.startswith('node_') and name.endswith('.usdc') and '.tmp.' not in name
+        ]
+        if len(node_files) > 24:
+            node_files.sort(key=lambda p: os.path.getmtime(p))
+            for old_usdc in node_files[:-24]:
+                if os.path.isfile(old_usdc):
+                    try:
+                        os.remove(old_usdc)
+                    except Exception:
+                        pass
+    except Exception:
+        if os.path.isfile(tmp_usdc):
+            try:
+                os.remove(tmp_usdc)
+            except Exception:
+                pass
 
 
 def is_live_hair_node(node):
@@ -2961,7 +3866,7 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
         needed.add(id)
         # Published application output is an existing external publication, not
         # an adapter execution. Its upstream graph is not executed again here.
-        if lookup[id]['operation'] != 'application' or lookup[id].get('liveAdjustment') or lookup[id].get('mdBridgeDependencyId'):
+        if lookup[id]['operation'] not in ('application', 'substance_painter', 'marvelous_designer') or lookup[id].get('liveAdjustment') or lookup[id].get('mdBridgeDependencyId'):
             stack.extend(edge['source'] for edge in incoming[id])
     keepalive, assets, results = [], {}, {}
     override_cache = {}
@@ -2984,7 +3889,7 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
         and all(lookup[nid].get('loadPayloads', True) is not False for nid in needed)
         and not any(lookup[nid].get('useAsPayload') or 'sourceFrame' in lookup[nid] for nid in needed)
         and not any(lookup[nid].get('operation') in ('blender', 'metahuman', 'instancer', 'fog', 'fur', 'animation') for nid in needed)
-        and not any(lookup[nid].get('operation') == 'application' and lookup[nid].get('liveAdjustment') for nid in needed)
+        and not any(lookup[nid].get('operation') in ('application', 'substance_painter', 'marvelous_designer') and lookup[nid].get('liveAdjustment') for nid in needed)
     )
     graph_cache_paths = _compiled_graph_cache_paths(graph, needed, lookup, files, target) if can_disk_cache else None
     if reload and graph_cache_paths is not None:
@@ -3195,12 +4100,23 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
         return stage
 
     node_hashes = {}
+    metahuman_materials = {}
+    metahuman_stages = {}
+
+    def _metahuman_materials(node):
+        from metahuman import inspect_metahuman_materials
+        paths = tuple(files[did] for did in (
+            node.get('inputDependencyId'), node.get('metahumanBodyDependencyId')
+        ) if did and did in files)
+        if paths not in metahuman_materials:
+            metahuman_materials[paths] = inspect_metahuman_materials(paths)
+        return metahuman_materials[paths]
 
     def _node_cache_sig(nid):
         import json as _json
         n = lookup[nid]
         dep_stamps = _pose_dependency_stamps(n, files)
-        for k_name in ('inputDependencyId', 'publishedDependencyId', 'nativeProjectDependencyId'):
+        for k_name in ('inputDependencyId', 'publishedDependencyId', 'nativeProjectDependencyId', 'metahumanBodyDependencyId'):
             did = n.get(k_name)
             if did and did in files:
                 p = files[did]
@@ -3212,6 +4128,9 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
                 else:
                     mt, sz = 0.0, -1
                 dep_stamps.append((did, np_p, mt, sz))
+        if n.get('operation') == 'metahuman' and bool(n.get('metahumanMaterials', True)):
+            _, material_stamp = _metahuman_materials(n)
+            dep_stamps.append(('mh_mats', material_stamp))
         in_sigs = [(edge['id'], node_hashes.get(edge['source'], edge['source'])) for edge in incoming[nid]]
         extra = _material_cache_signature(graph, n)
         cache_node = {k: v for k, v in n.items() if k != 'postFx'} if n.get('operation') == 'postfx' else n
@@ -3243,7 +4162,7 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
     def _eval_node(id):
         node = lookup[id]
         operation = node['operation']
-        if operation == 'application' and node.get('liveAdjustment'):
+        if operation in ('application', 'substance_painter', 'marvelous_designer') and node.get('liveAdjustment'):
             branch=dict(graph);branch['targetNodeId']=id
             branch['nodes']=[{**n,'operation':('source' if n.get('inputDependencyId') else 'output'),'liveAdjustment':None,'publication':None,'publishedDependencyId':None} if n['id']==id else n for n in graph['nodes']]
             compose=globals().get('compose_live_adjustment')
@@ -3251,7 +4170,7 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
                 from usd_publish import compose_live_adjustment as compose
             results[id],alive=compose(branch,node['liveAdjustment'])
             keepalive.extend(alive);return
-        if operation == 'application':
+        if operation in ('application', 'substance_painter', 'marvelous_designer'):
             inputs = [(edge['id'], results[edge['source']]) for edge in incoming[id]]
             md_dep = node.get('mdBridgeDependencyId')
             garment_stage = None
@@ -3333,62 +4252,116 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
                 ),
             )
         elif operation == 'metahuman':
+            import tempfile
             from metahuman import apply_metahuman_materials, compose_dna_pair, load_dna
             head_path = files.get(node.get('inputDependencyId'))
             body_path = files.get(node.get('metahumanBodyDependencyId'))
             if not head_path and not body_path:
                 raise ValueError('MetaHuman needs a linked Head or Body .dna file')
-            norm_head = os.path.normcase(os.path.abspath(head_path)) if head_path else None
-            norm_body = os.path.normcase(os.path.abspath(body_path)) if body_path else None
             lod = node.get('metahumanLod', 0)
             load_mats = bool(node.get('metahumanMaterials', True))
-            key = ('metahuman', norm_head, norm_body, lod, load_mats, node.get('axis', 'preserve'), node.get('frontAxis', 'preserve'), node.get('scale', 1.0))
+            textures, mat_sig = _metahuman_materials(node) if load_mats else (None, None)
+
+            def dna_stamp(path):
+                if not path:
+                    return None
+                norm = os.path.normcase(os.path.abspath(path))
+                try:
+                    stat = os.stat(path)
+                    return norm, stat.st_mtime_ns, stat.st_size
+                except OSError:
+                    return norm, None, None
+
+            rig_key = ('metahuman-rig-v1', dna_stamp(head_path), dna_stamp(body_path), lod)
+            axis = node.get('axis', 'preserve')
+            front_axis = node.get('frontAxis', 'preserve')
+            scale = node.get('scale', 1.0)
+            key = (rig_key, mat_sig, axis, front_axis, scale)
             if key not in assets:
-                import hashlib as _mh_hashlib, tempfile as _mh_temp
-                def _mh_stamp(p):
-                    if not p or not os.path.isfile(p):
-                        return (None, 0.0, 0)
-                    st = os.stat(p)
-                    return (os.path.normcase(os.path.abspath(p)), float(st.st_mtime), int(st.st_size))
-                _mh_key_str = repr(("v1", _mh_stamp(head_path), _mh_stamp(body_path), int(lod), bool(load_mats)))
-                _mh_digest = _mh_hashlib.sha256(_mh_key_str.encode("utf-8")).hexdigest()[:16]
-                _mh_cache_dir = os.path.join(_mh_temp.gettempdir(), "sublayer_metahuman_cache")
-                _mh_cache_usdc = os.path.join(_mh_cache_dir, f"mh_{_mh_digest}.usdc")
-                dna_stage = None
-                if not reload and os.path.isfile(_mh_cache_usdc):
-                    try:
-                        dna_stage = Usd.Stage.Open(_mh_cache_usdc)
-                        if dna_stage is not None:
-                            keepalive.append(dna_stage)
-                    except Exception:
-                        dna_stage = None
-                if dna_stage is None:
-                    if head_path and body_path:
-                        head_stage = load_dna(head_path, lod)
-                        body_stage = load_dna(body_path, lod)
-                        dna_stage = compose_dna_pair(head_stage, body_stage)
-                        keepalive.extend([head_stage, body_stage, dna_stage])
+                rig = metahuman_stages.get(rig_key)
+                if rig is None:
+                    # Cache the rig alone so edited textures and material toggles
+                    # can reuse the geometry and the assembled skeleton.
+                    digest = hashlib.sha256(repr(rig_key).encode('utf-8')).hexdigest()[:32]
+                    cache_dir = os.path.join(tempfile.gettempdir(), 'sublayer_metahuman_cache')
+                    cache_path = os.path.join(cache_dir, f'node_{digest}.usdc')
+                    rig = None if reload else _load_node_disk_cache(cache_path)
+                    if rig is None:
+                        if head_path and body_path:
+                            head = load_dna(head_path, lod)
+                            body = load_dna(body_path, lod)
+                            rig = compose_dna_pair(head, body)
+                            keepalive.extend([head, body])
+                        else:
+                            rig = load_dna(head_path or body_path, lod)
+                        _save_node_disk_cache(cache_dir, cache_path, rig)
                     else:
-                        dna_stage = load_dna(head_path or body_path, lod)
-                        keepalive.append(dna_stage)
+                        _touch_cache_file(cache_path)
+                    metahuman_stages[rig_key] = rig
+                keepalive.append(rig)
+                material_key = (rig_key, mat_sig)
+                dna_stage = metahuman_stages.get(material_key)
+                if dna_stage is None:
+                    dna_stage = rig
                     if load_mats:
-                        apply_metahuman_materials(dna_stage, [p for p in (head_path, body_path) if p])
-                    try:
-                        os.makedirs(_mh_cache_dir, exist_ok=True)
-                        _tmp_usdc = f"{_mh_cache_usdc}.{os.getpid()}.tmp.usdc"
-                        dna_stage.Flatten().Export(_tmp_usdc)
-                        os.replace(_tmp_usdc, _mh_cache_usdc)
-                    except Exception:
-                        pass
-                assets[key] = wrap_source_stage(dna_stage, instanced=False, axis=node.get('axis', 'preserve'), front_axis=node.get('frontAxis', 'preserve'), node_scale=node.get('scale', 1.0))
+                        layer = Sdf.Layer.CreateAnonymous('metahuman_materials.usda')
+                        layer.subLayerPaths = [rig.GetRootLayer().identifier]
+                        dna_stage = Usd.Stage.Open(layer)
+                        inherit_stage_metrics(dna_stage, rig)
+                        dna_stage.SetDefaultPrim(dna_stage.GetPrimAtPath(rig.GetDefaultPrim().GetPath()))
+                        apply_metahuman_materials(dna_stage, textures_by_slot=textures)
+                    metahuman_stages[material_key] = dna_stage
+                keepalive.append(dna_stage)
+                assets[key] = wrap_source_stage(dna_stage, instanced=False, axis=axis, front_axis=front_axis, node_scale=scale)
             inputs.insert(0, ('own-source', assets[key]))
         elif operation == 'blender':
             blend_dep = node.get('nativeProjectDependencyId')
             usd_dep = node.get('publishedDependencyId') or node.get('inputDependencyId')
             instanced = bool(node.get('instanced', False))
             blend_path = (files.get(blend_dep) if blend_dep else None) or (node.get('nativePath') or '').strip()
+            gn_object = (node.get('blenderGeometryNodeObject') or '').strip()
             selections = node.get('blenderSelections')
-            if isinstance(selections, list) and len(selections) == 0:
+            if gn_object:
+                if not blend_path:
+                    raise ValueError(f'Blender node "{node.get("label", id)}" needs a linked .blend file to run Geometry Nodes.')
+                if not os.path.isfile(blend_path):
+                    raise ValueError(f'Blender file does not exist: {blend_path}')
+                upstream_input = None
+                if len(inputs) == 1:
+                    upstream_input = inputs[0][1]
+                elif len(inputs) > 1:
+                    upstream_input, _root = empty_stage()
+                    upstream_input.SetStartTimeCode(min(value.GetStartTimeCode() for _, value in inputs))
+                    upstream_input.SetEndTimeCode(max(value.GetEndTimeCode() for _, value in inputs))
+                    for edge_id, upstream in inputs:
+                        name = 'Branch_' + hashlib.sha256(edge_id.encode()).hexdigest()[:16]
+                        prim = upstream_input.OverridePrim('/Scene/' + name)
+                        prim.GetReferences().AddReference(upstream.GetRootLayer().identifier, upstream.GetDefaultPrim().GetPath())
+                        has_instances = stage_has_instances(upstream)
+                        mark_reference_instanceable(prim, upstream, enable=node.get('instanced', True) and has_instances)
+                    keepalive.append(upstream_input)
+                material_mode = node.get('blenderMaterialMode') or 'off'
+                convert_procedurals = bool(node.get('blenderConvertProcedurals', False))
+                export_skeletons = bool(node.get('blenderExportSkeletons', False))
+                scene_name = node.get('blenderScene') or None
+                node_scale = node.get('scale', 1.0)
+                est_secs = node.get('lastExtractionSeconds')
+                gn_stage = get_or_process_blender_geometry_node_stage(
+                    blend_path,
+                    gn_object,
+                    gn_params=node.get('blenderGeometryNodeParams'),
+                    input_stage=upstream_input,
+                    reload=reload,
+                    material_mode=material_mode,
+                    est_seconds=est_secs,
+                    convert_procedurals=convert_procedurals,
+                    export_skeletons=export_skeletons,
+                    scene_name=scene_name,
+                )
+                keepalive.append(gn_stage)
+                wrapped = wrap_source_stage(gn_stage, instanced=instanced, node_scale=node_scale)
+                inputs = [('gn-output', wrapped)]
+            elif isinstance(selections, list) and len(selections) == 0:
                 if not inputs:
                     stage, _ = empty_stage()
                     results[id] = stage
@@ -3417,7 +4390,7 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
                 inputs.insert(0, ('own-source', source_stage(usd_dep, instanced=instanced, node_scale=node.get('scale', 1.0))))
             elif not inputs:
                 raise ValueError(f'Blender node "{node.get("label", id)}" needs a linked .blend file.')
-        elif operation not in ('source', 'blender', 'transform', 'group', 'restructure', 'output', 'assetOverride', 'materialx', 'material_bind', 'light', 'hdri', 'fog', 'postfx', 'hair', 'fur', 'cache_edit', 'camera', 'delete', 'scatter', 'instancer', 'character', 'pose', 'animation'):
+        elif operation not in ('source', 'blender', 'substance_painter', 'marvelous_designer', 'transform', 'group', 'restructure', 'output', 'assetOverride', 'materialx', 'material_bind', 'light', 'hdri', 'fog', 'postfx', 'hair', 'fur', 'cache_edit', 'camera', 'delete', 'scatter', 'instancer', 'character', 'pose', 'animation'):
             raise ValueError(f'Unsupported USD graph operation: {operation}')
         if not inputs:
             raise ValueError(f'{operation.title()} node needs a linked USD file or incoming USD connection')
@@ -3525,6 +4498,18 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
                 from fur_node import apply_fur, apply_fur_bounds
                 if id not in fur_bounds_nodes or not apply_fur_bounds(stage, node.get('fur')):
                     apply_fur(stage, node.get('fur'), dep_paths=files, node_id=str(node.get('id') or ''))
+            else:
+                fur_cfg = node.get('fur') or {}
+                for entry in (fur_cfg.get('grooms') or []):
+                    if not isinstance(entry, dict) or not entry.get('enabled', True):
+                        continue
+                    if str(entry.get('mode') or 'generate').strip().lower() == 'existing':
+                        continue
+                    op_str = str(entry.get('outputPrimPath') or '').strip()
+                    if not op_str or not op_str.startswith('/'):
+                        safe_name = ''.join(ch if (ch.isalnum() or ch == '_') else '_' for ch in str(entry.get('name') or 'Fur'))
+                        op_str = f"/Scene/{safe_name or 'Fur'}"
+                    UsdGeom.BasisCurves.Define(stage, op_str)
             keepalive.extend([upstream, overlay, stage])
             results[id] = stage
             return
@@ -3695,12 +4680,30 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
             if not globals().get('_SKIP_SIMULATION', False):
                 from fur_node import apply_fur
                 apply_fur(stage, node.get('fur'), dep_paths=files, node_id=str(node.get('id') or ''))
+            else:
+                fur_cfg = node.get('fur') or {}
+                for entry in (fur_cfg.get('grooms') or []):
+                    if not isinstance(entry, dict) or not entry.get('enabled', True):
+                        continue
+                    if str(entry.get('mode') or 'generate').strip().lower() == 'existing':
+                        continue
+                    op_str = str(entry.get('outputPrimPath') or '').strip()
+                    if not op_str or not op_str.startswith('/'):
+                        safe_name = ''.join(ch if (ch.isalnum() or ch == '_') else '_' for ch in str(entry.get('name') or 'Fur'))
+                        op_str = f"/Scene/{safe_name or 'Fur'}"
+                    UsdGeom.BasisCurves.Define(stage, op_str)
         if operation == 'cache_edit':apply_cache_edit(stage,node.get('cacheEdit'))
         if operation == 'pose':
             from pose_node import apply_pose
             apply_pose(stage, node, files, keepalive, reload, live_poses=live_poses)
         results[id] = stage
 
+    _DISK_UNSAFE_OPS = (
+        'blender', 'metahuman', 'instancer', 'fog', 'fur', 'animation',
+        'application', 'substance_painter', 'marvelous_designer',
+        'light', 'hdri', 'assetOverride', 'pose', 'character',
+    )
+    node_disk_safe = {}
     for id in order:
         if id not in needed:
             continue
@@ -3721,13 +4724,24 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
         can_node_cache = (
             id not in live_carrier_nodes
             and id not in live_hair_nodes
-            and op not in ('application', 'assetOverride', 'light', 'hdri')
+            and op not in ('application', 'substance_painter', 'marvelous_designer', 'assetOverride', 'light', 'hdri')
             and can_cache_fur
             and not (live_poses is not None and op == 'pose')
             and not (live_grooms is not None and op == 'character')
-            and not skip_sim_active
+            and not (skip_sim_active and op == 'hair')
             and not (mx_selections_out is not None and node.get('materialXRules') is not None)
         )
+        upstream_disk_safe = all(node_disk_safe.get(e['source'], False) for e in incoming[id])
+        can_node_disk_cache = (
+            not bounds_preview
+            and can_node_cache
+            and upstream_disk_safe
+            and op not in _DISK_UNSAFE_OPS
+            and node.get('loadPayloads', True) is not False
+            and not node.get('useAsPayload')
+            and 'sourceFrame' not in node
+        )
+        node_disk_safe[id] = can_node_disk_cache
         sig = _node_cache_sig(id) + animation_environment_revision({"nodes": [node]})
         node_hashes[id] = sig
         if can_node_cache and not reload and sig in _NODE_RESULT_CACHE:
@@ -3736,12 +4750,30 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
             results[id] = c_stage
             keepalive.extend(c_keep)
             continue
+        node_cache_dir, node_cache_usdc = _node_disk_cache_path(sig) if can_node_disk_cache else (None, None)
+        if reload and node_cache_usdc and os.path.isfile(node_cache_usdc):
+            try:
+                os.remove(node_cache_usdc)
+            except Exception:
+                pass
+        elif not reload and node_cache_usdc and graph_cache_paths is None:
+            disk_stage = _load_node_disk_cache(node_cache_usdc)
+            if disk_stage is not None:
+                while len(_NODE_RESULT_CACHE) >= _MAX_NODE_RESULT_CACHE:
+                    _NODE_RESULT_CACHE.pop(next(iter(_NODE_RESULT_CACHE)), None)
+                _NODE_RESULT_CACHE[sig] = (disk_stage, [disk_stage])
+                results[id] = disk_stage
+                keepalive.append(disk_stage)
+                continue
         before_keep = len(keepalive)
+        node_t0 = time.perf_counter()
         _eval_node(id)
         if can_node_cache:
             while len(_NODE_RESULT_CACHE) >= _MAX_NODE_RESULT_CACHE:
                 _NODE_RESULT_CACHE.pop(next(iter(_NODE_RESULT_CACHE)), None)
             _NODE_RESULT_CACHE[sig] = (results[id], keepalive[before_keep:])
+        if can_node_disk_cache and graph_cache_paths is None and node_cache_usdc and (time.perf_counter() - node_t0) >= _disk_cache_threshold:
+            _save_node_disk_cache(node_cache_dir, node_cache_usdc, results[id])
     result = results[target]
     point_instance_count = 0
     scene_instances = 0
@@ -4532,7 +5564,7 @@ def coordinate_preflight(request, include_stage=False):
     if not math.isfinite(factor) or factor <= 1e-100 or factor >= 1e100:
         raise ValueError('Application conversion factor is outside the supported numeric range')
     graph = request.get('graph')
-    if not isinstance(graph, dict) or any(n.get('id') == graph.get('targetNodeId') and n.get('operation') == 'application' for n in graph.get('nodes', [])):
+    if not isinstance(graph, dict) or any(n.get('id') == graph.get('targetNodeId') and n.get('operation') in ('application', 'substance_painter', 'marvelous_designer') for n in graph.get('nodes', [])):
         raise ValueError('Coordinate preparation requires the application INPUT graph, not its publication')
     stage, alive, stats = compile_graph(graph, reload=bool(request.get('reload', True)))
     selection=normalize_handoff_selection(request.get('selection'))

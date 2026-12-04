@@ -1,5 +1,7 @@
 import { useFloatingWindow } from "./useFloatingWindow";
 import { CanvasReferenceContext, useCanvasReferencePicker } from "./CanvasReferencePicker";
+import { MarvelousDesignerInspector } from "./MarvelousDesignerInspector";
+import { SubstancePainterInspector } from "./SubstancePainterInspector";
 import { FogInspector } from "./FogInspector";
 import { OutputInspector, DEFAULT_OUTPUT_SETTINGS, type OutputSettings, type RenderOutputResult } from "./OutputInspector";
 import { MagiInspector, DEFAULT_MAGI_SETTINGS, type MagiJob, type MagiRun } from "./MagiInspector";
@@ -445,7 +447,11 @@ const Card = memo(function Card({ id, data, selected }: NodeProps<StageNode>) {
             ? "Combined USD inputs"
             : data.operation === "blender"
               ? (data.nativeProject?.split(/[\\/]/).pop() || "No .blend linked")
-              : data.operation === "application"
+              : data.operation === "substance_painter"
+              ? (data.nativeProject?.split(/[\\/]/).pop() || "No .spp linked")
+              : data.operation === "marvelous_designer"
+              ? (data.nativeProject?.split(/[\\/]/).pop() || "No .zprj linked")
+              : ["application", "substance_painter", "marvelous_designer"].includes(data.operation)
               ? data.nativeProject?.split(/[\\/]/).pop() || data.app || "No profile selected"
               : data.path.split(/[\\/]/).pop() || "No stage assigned"}
         </p>
@@ -464,12 +470,16 @@ const Card = memo(function Card({ id, data, selected }: NodeProps<StageNode>) {
                       }
                     }
                   }
-                  return objs.length > 0
-                    ? `${cols.size} collection(s) · ${selSet.size} obj`
+                  return data.blenderGeometryNodeObject
+                    ? `GN · ${data.blenderGeometryNodeObject}`
+                    : objs.length > 0
+                    ? (selSet.size > 0
+                        ? `${cols.size} collection(s) · ${selSet.size} obj`
+                        : `Ready to import · ${objs.length} obj`)
                     : `${selSet.size} objects · in memory`;
                 })()
               : "No .blend linked")
-          : data.operation === "application"
+          : ["application", "substance_painter", "marvelous_designer"].includes(data.operation)
           ? data.liveAdjustment
             ? `Applied · ${Array.isArray(data.liveAdjustment.report?.applied) ? data.liveAdjustment.report.applied.length : 0} edit(s)`
             : data.manualBaseline || data.nativeImport
@@ -561,6 +571,7 @@ function Workspace() {
   }, [activeTab]);
   const [graphModeRequest,setGraphModeRequest]=useState(0);
   const [cameraModeRequest, setCameraModeRequest] = useState(0);
+  const [viewportReloadRequest, setViewportReloadRequest] = useState(0);
   const [pinnedNodeId, setPinnedNodeId] = useState<string | null>(null);
   const [viewportPrefs, setViewportPrefs] = useState<Omit<ViewportSettings, "pinnedNodeId">>({});
   const [proceduralGraph, setProceduralGraph] = useState<ProceduralGraph | null>(null);
@@ -856,7 +867,7 @@ function Workspace() {
   useEffect(() => {
     if (!mediaSelected && previewId && target.path) setLastScenePreviewId(previewId);
   }, [mediaSelected, previewId, target.path]);
-  const comparisonHandoff=previewNode?.data.operation==="application" ? previewNode.data.handoff : null;
+  const comparisonHandoff=["application","substance_painter","marvelous_designer"].includes(previewNode?.data.operation ?? "") ? previewNode?.data.handoff : null;
   const comparisonPath=projectModel.dependencies.find(d=>d.id===comparisonHandoff?.dependencyId)?.path;
   const comparison = useMemo(
     () =>
@@ -1246,10 +1257,10 @@ function Workspace() {
       const position=flowInstance.current?.screenToFlowPosition({x:event.clientX,y:event.clientY});
       if(!position)return;
       const id=crypto.randomUUID();
-      const label=operation === "magi2"?"MAGI-2":operation === "comfyui"?"ComfyUI":operation === "materialx"?"MaterialX":operation === "material_bind"?"Material Bind":operation === "light"?"Light":operation === "hdri"?"HDRI":operation === "postfx"?"PostFX":operation === "hair"?"Hair":operation === "fur"?"Fur":operation === "cache_edit"?"Cache Sculptor":operation === "character"?"Character":operation === "camera"?"Camera":operation === "metahuman"?"MetaHuman":operation === "blender"?"Blender":operation === "assetOverride"?"Asset Override":operation === "source"?"Source stage":operation[0].toUpperCase()+operation.slice(1);
+      const label=operation === "magi2"?"MAGI-2":operation === "comfyui"?"ComfyUI":operation === "materialx"?"MaterialX":operation === "material_bind"?"Material Bind":operation === "light"?"Light":operation === "hdri"?"HDRI":operation === "postfx"?"PostFX":operation === "hair"?"Hair":operation === "fur"?"Fur":operation === "cache_edit"?"Cache Sculptor":operation === "character"?"Character":operation === "camera"?"Camera":operation === "metahuman"?"MetaHuman":operation === "blender"?"Blender":operation === "substance_painter"?"Substance Painter":operation === "marvelous_designer"?"Marvelous Designer":operation === "assetOverride"?"Asset Override":operation === "source"?"Source stage":operation[0].toUpperCase()+operation.slice(1);
       const defaultCamera = { yaw: 35, pitch: 20, zoom: 1, panX: 0, panY: 0, fov: 45, dofEnabled: false, focusDistance: 5, fStop: 5.6 };
       const initialCamera = { ...defaultCamera, ...(projectRef.current.viewport?.camera ?? {}) };
-      const added=storeProject([{...seed[0],id,position,data:{...seed[0].data,label,operation,transform:structuredClone(identityTransform),...(operation === "application" ? defaultApplicationFields() : {}),...(operation === "fog" ? { fog: structuredClone(defaultFog) } : {}),...(operation === "postfx" ? { postFx: structuredClone(defaultPostFx) } : {}),...(operation === "fur" ? { fur: structuredClone(defaultFurSettings) } : {}),...(operation === "cache_edit" ? { cacheEdit: structuredClone(defaultCacheEditSettings) } : {}),...(operation === "character" ? { character: structuredClone(defaultCharacterSettings) } : {}),...(operation === "camera" ? { cameraViews: [{ id: crypto.randomUUID(), name: "Camera 1", camera: initialCamera }] } : {})}}],[],[]).nodes[0];
+      const added=storeProject([{...seed[0],id,position,data:{...seed[0].data,label,operation,transform:structuredClone(identityTransform),...(operation === "application" ? defaultApplicationFields() : {}),...(operation === "blender" ? { scale: 100 } : {}),...(operation === "substance_painter" ? { app: "Substance Painter", applicationProfileId: "substance-painter" } : {}),...(operation === "marvelous_designer" ? { app: "Marvelous Designer", applicationProfileId: "marvelous-designer" } : {}),...(operation === "fog" ? { fog: structuredClone(defaultFog) } : {}),...(operation === "postfx" ? { postFx: structuredClone(defaultPostFx) } : {}),...(operation === "fur" ? { fur: structuredClone(defaultFurSettings) } : {}),...(operation === "cache_edit" ? { cacheEdit: structuredClone(defaultCacheEditSettings) } : {}),...(operation === "character" ? { character: structuredClone(defaultCharacterSettings) } : {}),...(operation === "camera" ? { cameraViews: [{ id: crypto.randomUUID(), name: "Camera 1", camera: initialCamera }] } : {})}}],[],[]).nodes[0];
       try {
         const target=isMediaNode(operation) ? null : targetAt(event.target);
         applyProject(insertToolbarNode(projectRef.current,added,target),"Insert node");select(id);
@@ -1374,7 +1385,7 @@ function Workspace() {
         data: {
           ...seed[0].data,
           label:
-            operation === "magi2" ? "MAGI-2" : operation === "comfyui" ? "ComfyUI" : operation === "materialx" ? "MaterialX" : operation === "material_bind" ? "Material Bind" : operation === "light" ? "Light" : operation === "hdri" ? "HDRI" : operation === "postfx" ? "PostFX" : operation === "hair" ? "Hair" : operation === "fur" ? "Fur" : operation === "cache_edit" ? "Cache Sculptor" : operation === "character" ? "Character" : operation === "camera" ? "Camera" : operation === "metahuman" ? "MetaHuman" : operation === "blender" ? "Blender" : operation === "source"
+            operation === "magi2" ? "MAGI-2" : operation === "comfyui" ? "ComfyUI" : operation === "materialx" ? "MaterialX" : operation === "material_bind" ? "Material Bind" : operation === "light" ? "Light" : operation === "hdri" ? "HDRI" : operation === "postfx" ? "PostFX" : operation === "hair" ? "Hair" : operation === "fur" ? "Fur" : operation === "cache_edit" ? "Cache Sculptor" : operation === "character" ? "Character" : operation === "camera" ? "Camera" : operation === "metahuman" ? "MetaHuman" : operation === "blender" ? "Blender" : operation === "substance_painter" ? "Substance Painter" : operation === "marvelous_designer" ? "Marvelous Designer" : operation === "source"
               ? "Source stage"
               : operation === "transform"
                 ? "Transform"
@@ -1385,7 +1396,7 @@ function Workspace() {
                   : "Application",
           operation,
           transform: structuredClone(identityTransform),
-          ...(operation === "application" ? defaultApplicationFields() : {}),
+          ...(operation === "application" ? defaultApplicationFields() : {}),...(operation === "blender" ? { scale: 100 } : {}),...(operation === "substance_painter" ? { app: "Substance Painter", applicationProfileId: "substance-painter" } : {}),...(operation === "marvelous_designer" ? { app: "Marvelous Designer", applicationProfileId: "marvelous-designer" } : {}),
           ...(operation === "fog" ? { fog: structuredClone(defaultFog) } : {}),...(operation === "postfx" ? { postFx: structuredClone(defaultPostFx) } : {}),
           ...(operation === "fur" ? { fur: structuredClone(defaultFurSettings) } : {}),
           ...(operation === "cache_edit" ? { cacheEdit: structuredClone(defaultCacheEditSettings) } : {}),
@@ -1473,6 +1484,7 @@ function Workspace() {
     if (!targetNode || targetNode.data.operation === operation) return;
     const patch: Partial<Data> = {
       operation,
+      ...(operation === "blender" && targetNode.data.scale === 1 ? { scale: 100 } : {}),
       ...(operation === "application" && !targetNode.data.applicationProfileId
         ? defaultApplicationFields()
         : {}),
@@ -1809,7 +1821,7 @@ function Workspace() {
                 else if (op === "instancer") settings = { instancer: d.instancer ?? defaultInstancer };
                 else if (op === "delete") settings = { deletePaths: d.deletePaths ?? [] };
                 else if (op === "camera") settings = { camera: d.camera ?? null, cameraViews: d.cameraViews ?? [] };
-                else if (op === "blender") settings = { blenderScene: d.blenderScene ?? null, blenderSelections: d.blenderSelections ?? [], blenderMaterialMode: d.blenderMaterialMode ?? null, blenderExportSkeletons: d.blenderExportSkeletons ?? null, scale: d.scale ?? 1 };
+                else if (op === "blender") settings = { blenderScene: d.blenderScene ?? null, blenderSelections: d.blenderSelections ?? [], blenderMaterialMode: d.blenderMaterialMode ?? null, blenderExportSkeletons: d.blenderExportSkeletons ?? null, blenderGeometryNodeObject: d.blenderGeometryNodeObject ?? null, blenderGeometryNodeParams: d.blenderGeometryNodeParams ?? null, scale: d.scale ?? 1 };
                 else if (op === "hair" && d.hair) {
                   const { groomDeltas: _g, ...hairSummary } = d.hair as Record<string, unknown>;
                   settings = { hair: hairSummary };
@@ -2052,7 +2064,7 @@ function Workspace() {
             onDragStart={e=>{setGraphModeRequest(n=>n+1);e.dataTransfer.setData("application/orchflow-node",operation);e.dataTransfer.effectAllowed="copy";}}
             onDragEnd={()=>setDropTarget(null)} onClick={()=>addNode(operation)}>
             <span className="drag-grip" aria-hidden="true" />
-            ＋ {operation === "magi2"?"MAGI-2":operation === "comfyui"?"ComfyUI":operation === "materialx"?"MaterialX":operation === "material_bind"?"Material Bind":operation === "light"?"Light":operation === "hdri"?"HDRI":operation === "postfx"?"PostFX":operation === "hair"?"Hair":operation === "fur"?"Fur":operation === "cache_edit"?"Cache Sculptor":operation === "character"?"Character":operation === "camera"?"Camera":operation === "metahuman"?"MetaHuman":operation === "blender"?"Blender":operation === "assetOverride"?"Asset Override":operation[0].toUpperCase()+operation.slice(1)}
+            ＋ {operation === "magi2"?"MAGI-2":operation === "comfyui"?"ComfyUI":operation === "materialx"?"MaterialX":operation === "material_bind"?"Material Bind":operation === "light"?"Light":operation === "hdri"?"HDRI":operation === "postfx"?"PostFX":operation === "hair"?"Hair":operation === "fur"?"Fur":operation === "cache_edit"?"Cache Sculptor":operation === "character"?"Character":operation === "camera"?"Camera":operation === "metahuman"?"MetaHuman":operation === "blender"?"Blender":operation === "substance_painter"?"Substance Painter":operation === "marvelous_designer"?"Marvelous Designer":operation === "assetOverride"?"Asset Override":operation[0].toUpperCase()+operation.slice(1)}
           </button>)}
         </div>
       </header>
@@ -2141,7 +2153,7 @@ function Workspace() {
               graph={target.graph}
               emptyTitle={target.title}
               emptyMessage={target.message}
-              previewControls={previewNode?.data.operation === "application" ? (
+              previewControls={["application", "substance_painter", "marvelous_designer"].includes(previewNode?.data.operation ?? "") ? (
                 <div className="application-preview-controls" role="group" aria-label="Application preview mode">
                   <button
                     type="button"
@@ -2166,6 +2178,7 @@ function Workspace() {
               canvasModeHeld={canvasModeHeld}
               graphModeRequest={graphModeRequest}
               cameraModeRequest={cameraModeRequest}
+              reloadRequest={viewportReloadRequest}
               viewportSettings={projectModel.viewport}
               onViewportSettingsChange={(patch) =>
                 applyProject(
@@ -2396,7 +2409,7 @@ function Workspace() {
                 const points = isBrow ? brow.points : isLock ? activeLock!.points : isUpper ? lash.upperPoints : lash.lowerPoints;
                 const updatePoints = (nextPts: typeof points, prim?: string | null, group?: string) => {
                   const curNode = projectRef.current.nodes.find((n) => n.id === node.id);
-                  const curHair = { ...defaultHairSettings, ...(curNode?.data.hair || {}) };
+                  const curHair = (curNode?.data.hair ? { ...curNode.data.hair } : {}) as typeof defaultHairSettings;
                   if (isBrow) {
                     const curBrow = { ...defaultEyebrowSettings, ...(curHair.eyebrow || {}) };
                     const nextBrow = {
@@ -2421,7 +2434,10 @@ function Workspace() {
                 };
                 return {
                   nodeId: node.id,
+                  toolKey: `${node.id}:${hairSplineTool}`,
                   label: isBrow ? "Eyebrow Spline" : isLock ? `${activeLock!.name} Spline` : isUpper ? "Upper Eyelash Spline" : "Lower Eyelash Spline",
+                  targetPrim: isBrow ? brow.targetPrim : isLock ? undefined : lash.targetPrim,
+                  allowAirDrag: isLock,
                   points,
                   mirrorEnabled: isBrow ? brow.mirrorEnabled : isLock ? activeLock!.mirrorEnabled : lash.mirrorEnabled,
                   mirrorAxis: isBrow ? brow.mirrorAxis : isLock ? activeLock!.mirrorAxis : lash.mirrorAxis,
@@ -3046,7 +3062,7 @@ function Workspace() {
                     />
                   </>
                 )}
-                {["source", "application"].includes(node.data.operation) && (
+                {["source", "application", "substance_painter", "marvelous_designer"].includes(node.data.operation) && (
                   <>
                     {node.data.operation==="source"&&<>
                       {(() => {
@@ -3232,8 +3248,10 @@ function Workspace() {
                         </tbody>
                       </table>
                     </>}
+                    {node.data.operation === "marvelous_designer" && <MarvelousDesignerInspector key={node.id} project={projectModel} projectName={projectName} nodeId={node.id} data={node.data} onConfigure={()=>{setSettingsTarget(v=>({id:node.data.applicationProfileId || "marvelous-designer",visit:v.visit+1}));setActiveTab("applications");}} onMdBridgePulled={()=>setApplicationPreviews(p=>({...p,[node.id]:"published"}))} onChange={patch => applyProject(editNodeData(projectRef.current, node.id, patch),"Edit node",`field:${node.id}:${Object.keys(patch).join()}`)} onStatus={reportStatus}/>}
+                    {node.data.operation === "substance_painter" && <SubstancePainterInspector key={node.id} project={projectModel} projectName={projectName} nodeId={node.id} data={node.data} onConfigure={()=>{setSettingsTarget(v=>({id:node.data.applicationProfileId || "substance-painter",visit:v.visit+1}));setActiveTab("applications");}} onChange={patch => applyProject(editNodeData(projectRef.current, node.id, patch),"Edit node",`field:${node.id}:${Object.keys(patch).join()}`)} onHandoff={created=>{const next=recordHandoff(projectRef.current,node.id,created);applyProject(next);setApplicationPreviews(p=>({...p,[node.id]:"handoff"}));return next;}} onNativeCreated={created=>{const next=recordNativeCreation(projectRef.current,node.id,created);applyProject(next);return next;}} onLive={(edited,result)=>{applyProject(recordLiveAdjustment(projectRef.current,node.id,edited,result));setApplicationPreviews(p=>({...p,[node.id]:"published"}));}} onStatus={reportStatus}/>}
                     {node.data.operation === "application" && <NativeProjectPanel projectName={projectName} onConfigure={()=>{setSettingsTarget(v=>({id:node.data.applicationProfileId || "",visit:v.visit+1}));setActiveTab("applications");}} key={node.id} project={projectModel} nodeId={node.id} data={node.data}
-                      onMdBridgePulled={()=>setApplicationPreviews(p=>({...p,[node.id]:"published"}))}
+
                       onChange={patch => applyProject(editNodeData(projectRef.current, node.id, patch),"Edit node",`field:${node.id}:${Object.keys(patch).join()}`)} onLive={(edited,result)=>{applyProject(recordLiveAdjustment(projectRef.current,node.id,edited,result));setApplicationPreviews(p=>({...p,[node.id]:"published"}));}} onPublished={(edited,result)=>{applyProject(recordPublication(projectRef.current,node.id,edited,result));setApplicationPreviews(p=>({...p,[node.id]:"published"}));}} onBaseline={result=>applyProject(recordManualBaseline(projectRef.current,node.id,result))} onQuickstartCreated={(original,prepared)=>commitQuickstart(node.id,original,prepared)} onNativeCreated={created=>{const next=recordNativeCreation(projectRef.current,node.id,created);applyProject(next);return next;}} onHandoff={created=>{const next=recordHandoff(projectRef.current,node.id,created);applyProject(next);setApplicationPreviews(p=>({...p,[node.id]:"handoff"}));return next;}} onStatus={reportStatus}/>}
 
                     {node.data.operation === "source" && <>
@@ -3813,6 +3831,7 @@ function Workspace() {
                       project={projectModel}
                       nodeId={node.id}
                       onProjectChange={(p) => applyProject(p, "Update Blender node")}
+                      onRequestReload={() => setViewportReloadRequest((n) => n + 1)}
                       onStatus={reportStatus}
                     />
                   </Suspense>

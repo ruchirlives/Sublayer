@@ -110,8 +110,8 @@ export function previewTarget(project: StoredProject, id: string, mode: "handoff
     if (!hasBlendOrUsd && !hasIncoming) {
       return {path:"",graph:undefined,title:"No Blender file linked",message:"Choose a .blend project in the node inspector to preview.",label:node.data.label};
     }
-    if (!hasIncoming && Array.isArray(node.data.blenderSelections) && node.data.blenderSelections.length === 0) {
-      return {path:"",graph:undefined,title:"No Blender objects selected",message:"Select one or more objects or collections in the Blender inspector to preview.",label:node.data.label};
+    if (!hasIncoming && !node.data.blenderGeometryNodeObject && Array.isArray(node.data.blenderSelections) && node.data.blenderSelections.length === 0) {
+      return {path:"",graph:undefined,title:"No Blender objects imported",message:"Select collections and click Import in the Blender inspector to preview.",label:node.data.label};
     }
   }
   const graph = graphPreview(project,id,app && input);

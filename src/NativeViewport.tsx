@@ -171,6 +171,7 @@ export function NativeViewport({
   previewControls,
   graphModeRequest,
   cameraModeRequest,
+  reloadRequest,
   selectedPrim,
   isolatedPrim: isolatedPrimProp,
   onIsolatedPrimChange,
@@ -220,6 +221,7 @@ export function NativeViewport({
   previewControls?: ReactNode;
   graphModeRequest?: number;
   cameraModeRequest?: number;
+  reloadRequest?: number;
   selectedPrim?:string;
   isolatedPrim?: string | null;
   onIsolatedPrimChange?: (next: string | null) => void;
@@ -277,6 +279,8 @@ export function NativeViewport({
     falloff: number;
     value: number;
     hideFurWhilePainting: boolean;
+    mirrorX?: boolean;
+    showMaskOnMesh?: boolean;
   } | null;
   furRefreshSeq?: number;
 }) {
@@ -323,11 +327,16 @@ export function NativeViewport({
     id: number;
     context: string;
     coords: [number, number];
+    meshOnly?: boolean;
+    targetPrim?: string;
+    path?: string;
+    renderer?: string;
     resolve: (result: PickResult | null) => void;
   } | null>(null);
   const [isolatedPrimState, setIsolatedPrimState] = useState<string | null>(null);
   const [hiddenPrimsState, setHiddenPrimsState] = useState<string[]>([]);
   const furDragRef = useRef(false);
+  const furPaintInFlightRef = useRef(false);
   const lastFurPaintMsRef = useRef(0);
   useEffect(() => {
     if (furRefreshSeq && furRefreshSeq > 0) {
@@ -677,6 +686,11 @@ export function NativeViewport({
   useEffect(() => {
     if (cameraModeRequest) setSceneMode(true);
   }, [cameraModeRequest]);
+  useEffect(() => {
+    if (!reloadRequest) return;
+    setReloadTrigger((r) => r + 1);
+    setRevision((r) => r + 1);
+  }, [reloadRequest]);
 
 
   useEffect(() => {
@@ -764,6 +778,23 @@ export function NativeViewport({
       }
       activeObjectUrl.current = nextUrl;
     };
+    const resolvePendingPick = (result: Frame) => {
+      const pick = pendingPick.current;
+      if (pick && pick.id === result.pickId) {
+        pendingPick.current = null;
+        pick.resolve(
+          result.pickedPrim
+            ? {
+                ...result.pickedObject,
+                prim: result.pickedPrim,
+                material: result.pickedMaterial,
+                point: result.pickedPoint,
+                distance: result.pickedDistance ?? null,
+              }
+            : null,
+        );
+      }
+    };
     const scheduler = new LatestRenderQueue<Record<string, unknown>, Frame>({
       render: async (request) => {
         const {graph,...cameraRequest}=request;
@@ -811,7 +842,14 @@ export function NativeViewport({
           hb?.nodeId === activeHairNodeIdRef.current && brushDragRef.current) {
           brushDragRef.current = { nx: hb.nx, ny: hb.ny };
         }
-        const pick = !hb && pendingPick.current?.context === latestContextKeyRef.current ? pendingPick.current : null;
+        const curPick = pendingPick.current;
+        const pick =
+          !hb &&
+          curPick &&
+          (curPick.context === latestContextKeyRef.current ||
+            (curPick.meshOnly && curPick.path === request.path && curPick.renderer === request.renderer))
+            ? curPick
+            : null;
         if (request.renderer === "OmniverseRTX") {
           cameraRequest.viewportImageId = `${cameraSession}:${++nextImageId}`;
           cameraRequest.presentedViewportImageId = presentedImage?.id;
@@ -821,6 +859,8 @@ export function NativeViewport({
           const viewportRequest = {
             ...cameraRequest,
             pick: pick?.coords,
+            ...(pick?.meshOnly ? { pickMeshOnly: true } : {}),
+            ...(pick?.targetPrim ? { pickTargetPrim: pick.targetPrim } : {}),
             cameraAnchor: retainedAnchor,
             ...(handle ? { graphKey: handle } : {}),
             ...(register ? { graph } : {}),
@@ -1044,16 +1084,13 @@ export function NativeViewport({
             hairSolveStats: result.hairSolveStats,
           }));
         }
-        const pick = pendingPick.current;
-        if (pick && pick.id === result.pickId) {
-          pendingPick.current = null;
-          pick.resolve(result.pickedPrim ? { ...result.pickedObject, prim: result.pickedPrim, material: result.pickedMaterial, point: result.pickedPoint, distance: result.pickedDistance ?? null } : null);
-        }
+        resolvePendingPick(result);
         setPresentedContext(latestContextKeyRef.current);
         setActiveStatus(null);
         setError("");
       },
       discard: (result) => {
+        resolvePendingPick(result);
         if (result.imageBitmap && result.imageBitmap !== presentedImage?.bitmap) result.imageBitmap.close();
         if (result.image.startsWith("blob:") && result.image !== activeObjectUrl.current) {
           URL.revokeObjectURL(result.image);
@@ -1621,6 +1658,7 @@ export function NativeViewport({
       motionPluginRevision,
       materials,
       activeHairNodeId: activeHairNodeId || undefined,
+      prepareHairSession: (combMode || livePhysics) && Boolean(activeHairNodeId),
       activeCacheEditNodeId: activeCacheEditNodeId || undefined,
       hairEditing: (combMode || livePhysics || hairPopupOpen) && Boolean(activeHairNodeId),
       nativePopup: renderer === "OmniverseRTX" && (nativePopup || hairPopupOpen),
@@ -1921,7 +1959,13 @@ export function NativeViewport({
 
   const clickStart = useRef<{ x: number; y: number; ctrl: boolean; button: number; dolly?: boolean } | null>(null);
   const pickPrimAtClientPoint = useCallback(
-    async (clientX: number, clientY: number, select = true, pickCamera?: ViewportCamera): Promise<PickResult | null> => {
+    async (
+      clientX: number,
+      clientY: number,
+      select = true,
+      pickCamera?: ViewportCamera,
+      options?: { meshOnly?: boolean; targetPrim?: string },
+    ): Promise<PickResult | null> => {
       if (!host.current || !queue.current || !capabilities?.viewport || !path || !renderer) return null;
       const rect = host.current.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return null;
@@ -1930,7 +1974,16 @@ export function NativeViewport({
       const scheduler = queue.current;
       const picked = await new Promise<PickResult | null>((resolve) => {
         pendingPick.current?.resolve(null);
-        pendingPick.current = { id: ++nextPickId.current, context: currentContextKey, coords: [u, v], resolve };
+        pendingPick.current = {
+          id: ++nextPickId.current,
+          context: currentContextKey,
+          coords: [u, v],
+          meshOnly: options?.meshOnly,
+          targetPrim: options?.targetPrim,
+          path,
+          renderer,
+          resolve,
+        };
         scheduler.enqueue(context, { ...request, ...pickCamera, interactive: false });
       });
       if (picked && select) onSelectPrim?.(picked.prim);
@@ -2119,9 +2172,10 @@ export function NativeViewport({
         const nx = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
         const ny = Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height));
         furDragRef.current = true;
+        furPaintInFlightRef.current = true;
         lastFurPaintMsRef.current = performance.now();
         setInteracting(true);
-        void invoke("usd_request", {
+        void invoke<{ previewDataUrl?: string }>("usd_request", {
           request: {
             operation: "fur_mask_action",
             nodeId: furPaint.nodeId,
@@ -2133,10 +2187,26 @@ export function NativeViewport({
             strength: furPaint.strength,
             falloff: furPaint.falloff,
             value: furPaint.value,
+            mirrorX: Boolean(furPaint.mirrorX),
+            showMaskOnMesh: Boolean(furPaint.showMaskOnMesh),
+            skipOverlay: true,
             newStroke: true,
-            frame,
+            frame: time,
           },
-        }).then(() => setRevision((r) => r + 1)).catch(() => {});
+        })
+          .then((res) => {
+            if (res?.previewDataUrl) {
+              window.dispatchEvent(
+                new CustomEvent("sublayer:fur-mask-preview", {
+                  detail: { nodeId: furPaint.nodeId, assignmentId: furPaint.assignmentId, url: res.previewDataUrl },
+                }),
+              );
+            }
+          })
+          .catch(() => {})
+          .finally(() => {
+            furPaintInFlightRef.current = false;
+          });
         event.currentTarget.setPointerCapture(event.pointerId);
         return;
       }
@@ -2262,7 +2332,39 @@ export function NativeViewport({
     if (furDragRef.current) {
       furDragRef.current = false;
       setInteracting(false);
-      setRevision((r) => r + 1);
+      if (furPaint) {
+        void invoke<{ previewDataUrl?: string; inlineMaskPng?: string }>("usd_request", {
+          request: {
+            operation: "fur_mask_action",
+            nodeId: furPaint.nodeId,
+            assignmentId: furPaint.assignmentId,
+            action: "preview",
+            showMaskOnMesh: Boolean(furPaint.showMaskOnMesh),
+            forceOverlay: true,
+            frame: time,
+          },
+        })
+          .then((res) => {
+            if (res?.previewDataUrl || res?.inlineMaskPng) {
+              window.dispatchEvent(
+                new CustomEvent("sublayer:fur-mask-preview", {
+                  detail: {
+                    nodeId: furPaint.nodeId,
+                    assignmentId: furPaint.assignmentId,
+                    url: res.previewDataUrl || "",
+                    inlineMaskPng: res.inlineMaskPng,
+                  },
+                }),
+              );
+            }
+            setRevision((r) => r + 1);
+          })
+          .catch(() => {
+            setRevision((r) => r + 1);
+          });
+      } else {
+        setRevision((r) => r + 1);
+      }
       return;
     }
     if (drawCurveRef.current) {
@@ -2413,21 +2515,23 @@ export function NativeViewport({
     }
   }
   function pointerMove(event: PointerEvent<HTMLDivElement>) {
-    if ((combMode && hasSimulatedHair) || (cacheSculptMode && hasCacheEdit)) {
+    if ((combMode && hasSimulatedHair) || (cacheSculptMode && hasCacheEdit) || Boolean(furPaint)) {
       const rect = host.current?.getBoundingClientRect();
       if (rect && rect.width > 0 && rect.height > 0) {
         setBrushCursor({ x: event.clientX - rect.left, y: event.clientY - rect.top });
       }
     }
     if (furDragRef.current && furPaint) {
+      if (furPaintInFlightRef.current) return;
       const now = performance.now();
-      if (now - lastFurPaintMsRef.current < 45) return;
+      if (now - lastFurPaintMsRef.current < 40) return;
       lastFurPaintMsRef.current = now;
       const rect = host.current?.getBoundingClientRect();
       if (!rect || rect.width <= 0 || rect.height <= 0) return;
       const nx = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
       const ny = Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height));
-      void invoke("usd_request", {
+      furPaintInFlightRef.current = true;
+      void invoke<{ previewDataUrl?: string }>("usd_request", {
         request: {
           operation: "fur_mask_action",
           nodeId: furPaint.nodeId,
@@ -2439,10 +2543,26 @@ export function NativeViewport({
           strength: furPaint.strength,
           falloff: furPaint.falloff,
           value: furPaint.value,
+          mirrorX: Boolean(furPaint.mirrorX),
+          showMaskOnMesh: Boolean(furPaint.showMaskOnMesh),
+          skipOverlay: true,
           newStroke: false,
-          frame,
+          frame: time,
         },
-      }).catch(() => {});
+      })
+        .then((res) => {
+          if (res?.previewDataUrl) {
+            window.dispatchEvent(
+              new CustomEvent("sublayer:fur-mask-preview", {
+                detail: { nodeId: furPaint.nodeId, assignmentId: furPaint.assignmentId, url: res.previewDataUrl },
+              }),
+            );
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          furPaintInFlightRef.current = false;
+        });
       return;
     }
     if (cacheDragRef.current) {
@@ -2740,6 +2860,78 @@ export function NativeViewport({
             />
           </svg>
         )}
+        {furPaint && brushCursor && (() => {
+          const anchorRadius = Math.max(0.05, cameraAnchor.current?.radius ?? 0.5);
+          const unitScale = Math.max(1e-4, cameraAnchor.current?.unitScale ?? 1.0);
+          const aspectMin = Math.min(size.width / Math.max(1, size.height), 1);
+          const fitTan = Math.tan((22.5 * Math.PI) / 180);
+          const baseFovRad = Math.atan(fitTan * aspectMin);
+          const camDist = (anchorRadius / Math.sin(baseFovRad)) * 1.15 * Math.max(0.002, camera.zoom);
+          const tanHalfFov =
+            camera.projection === "orthographic"
+              ? fitTan
+              : Math.tan((((camera.fov ?? 45) * 0.5) * Math.PI) / 180);
+          const worldRad = Math.max(1e-4, furPaint.radius) * unitScale;
+          const pxRad = Math.max(
+            6,
+            Math.min(size.height * 0.45, (worldRad / Math.max(1e-4, camDist * tanHalfFov)) * (size.height * 0.5)),
+          );
+          const innerPxRad = pxRad * Math.max(0, 1 - Math.max(0, Math.min(1, furPaint.falloff)));
+          const rgb =
+            furPaint.tool === "erase"
+              ? "244, 63, 94"
+              : furPaint.tool === "smooth"
+                ? "56, 189, 248"
+                : "16, 185, 129";
+          return (
+            <>
+              <div
+                style={{
+                  position: "absolute",
+                  left: brushCursor.x - pxRad,
+                  top: brushCursor.y - pxRad,
+                  width: pxRad * 2,
+                  height: pxRad * 2,
+                  borderRadius: "50%",
+                  border: `1.5px solid rgba(${rgb}, 0.95)`,
+                  background: `radial-gradient(circle, rgba(${rgb}, 0.2) 0%, rgba(${rgb}, 0.06) 55%, rgba(${rgb}, 0) 100%)`,
+                  boxShadow: "0 0 0 1px rgba(0, 0, 0, 0.5)",
+                  pointerEvents: "none",
+                  zIndex: 8,
+                }}
+              />
+              {innerPxRad >= 4 && innerPxRad < pxRad - 3 && (
+                <div
+                  style={{
+                    position: "absolute",
+                    left: brushCursor.x - innerPxRad,
+                    top: brushCursor.y - innerPxRad,
+                    width: innerPxRad * 2,
+                    height: innerPxRad * 2,
+                    borderRadius: "50%",
+                    border: `1px dashed rgba(${rgb}, 0.65)`,
+                    pointerEvents: "none",
+                    zIndex: 8,
+                  }}
+                />
+              )}
+              <div
+                style={{
+                  position: "absolute",
+                  left: brushCursor.x - 2,
+                  top: brushCursor.y - 2,
+                  width: 4,
+                  height: 4,
+                  borderRadius: "50%",
+                  background: `rgba(${rgb}, 0.95)`,
+                  boxShadow: "0 0 0 1px rgba(0, 0, 0, 0.7)",
+                  pointerEvents: "none",
+                  zIndex: 9,
+                }}
+              />
+            </>
+          );
+        })()}
         {cacheSculptMode && hasCacheEdit && brushCursor && (() => {
           let patchFalloff = 1.4;
           if (graph && activeCacheEditNodeId) {
@@ -2885,15 +3077,6 @@ export function NativeViewport({
             onInteractingChange={onGizmoInteractingChange}
           />
         )}
-        {eyebrowOverlay && frame?.viewProjection && (
-          <EyebrowViewportOverlay
-            overlay={eyebrowOverlay}
-            matrix={frame.viewProjection}
-            width={size.width}
-            height={size.height}
-            pick={(x, y) => pickPrimAtClientPoint(x, y, false)}
-          />
-        )}
         {transformGizmo && gizmoNodeId && frame?.cameraAnchor?.transformTarget === gizmoNodeId && (
           <TransformGizmo
             transform={transformGizmo.transform}
@@ -2916,7 +3099,7 @@ export function NativeViewport({
             matrix={frame.viewProjection}
             width={size.width}
             height={size.height}
-            pick={(x, y) => pickPrimAtClientPoint(x, y, false)}
+            pick={(x, y, opts) => pickPrimAtClientPoint(x, y, false, undefined, { meshOnly: true, targetPrim: opts?.targetPrim })}
           />
         )}
         {sceneMode && contextMenu && (

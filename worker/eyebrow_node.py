@@ -117,6 +117,7 @@ def _extract_world_mesh(mesh_prim, time_code=None):
         "centroids": centroids,
         "local_to_world": mat,
         "world_to_local": inv_mat,
+        "sig": cache_key,
     }
     if len(_MESH_EXTRACT_CACHE) > 8:
         _MESH_EXTRACT_CACHE.clear()
@@ -202,7 +203,10 @@ def project_points_to_mesh(mesh_data: dict, query_pts: np.ndarray, k_candidates:
     try:
         from scipy.spatial import cKDTree
 
-        tree = cKDTree(centroids)
+        tree = mesh_data.get("_projection_tree")
+        if tree is None:
+            tree = cKDTree(centroids)
+            mesh_data["_projection_tree"] = tree
         _, cand_idx = tree.query(query_pts, k=k)
         if k == 1:
             cand_idx = cand_idx[:, None]
@@ -836,85 +840,189 @@ def _generate_single_lash_row(
     seed: int,
     unit_scale: float = 1.0,
 ):
-    """Generate one eyelid row (upper or lower) of curved, clumped eyelashes."""
+    """Generate one eyelid row (upper or lower) of realistic multi-tier, clumped eyelashes."""
     rng = np.random.default_rng(int(seed))
     n_guides = max(8, min(int(count), 600))
     children_per_guide = max(1, min(int(cfg.get("childrenCount", 2)), 6))
+    total_strands = n_guides * children_per_guide
     clump = float(np.clip(cfg.get("clump", 0.55), 0.0, 1.0))
     tilt_noise = float(np.clip(cfg.get("tiltNoise", 0.22), 0.0, 1.0))
-    length_peak = float(np.clip(cfg.get("lengthPeak", 0.62), 0.2, 0.85))
+    length_peak = float(np.clip(cfg.get("lengthPeak", 0.66), 0.2, 0.85))
+    length_var = float(np.clip(cfg.get("lengthVariation", 0.55), 0.0, 1.0))
+    base_clumps = max(3, min(40, int(cfg.get("clumpCount", 14))))
     length_base = max(1e-5, float(length_base)) * unit_scale
     hair_w_scale = max(0.05, float(cfg.get("widthScale", 1.0)))
     root_radius = max(1e-6, float(cfg.get("rootRadius", 0.0001))) * unit_scale * hair_w_scale
-    tip_radius = max(1e-6, float(cfg.get("tipRadius", 0.000025))) * unit_scale * hair_w_scale
+    tip_radius = max(1e-6, float(cfg.get("tipRadius", 0.000016))) * unit_scale * hair_w_scale
 
     local_mesh = _crop_mesh_to_bbox(mesh_data, ctrl_pts, pad=max(length_base * 4.0, 0.03 * unit_scale))
-    spline_p, spline_ws = _catmull_rom_sample(ctrl_pts, ctrl_widths, n_samples=n_guides)
-    roots_g, nrm_g, _, _ = project_points_to_mesh(local_mesh, spline_p)
+    dense_p, dense_ws = _catmull_rom_sample(ctrl_pts, ctrl_widths, n_samples=256)
 
-    # Tangent along eyelid spline
-    tan_g = np.zeros_like(roots_g)
-    tan_g[0] = roots_g[1] - roots_g[0]
-    tan_g[-1] = roots_g[-1] - roots_g[-2]
-    if n_guides > 2:
-        tan_g[1:-1] = roots_g[2:] - roots_g[:-2]
-    tan_g = tan_g - np.einsum("ij,ij->i", tan_g, nrm_g)[:, None] * nrm_g
-    tan_g /= np.maximum(np.linalg.norm(tan_g, axis=1, keepdims=True), 1e-12)
+    # Irregular stratified follicle placement along eyelid spline with mild inner-corner sparsity
+    t_s = np.clip((np.arange(total_strands) + rng.uniform(0.08, 0.92, total_strands)) / total_strands, 0.0, 1.0)
+    t_s = np.sort(np.power(t_s, 0.92))
+    u_dense = t_s * (len(dense_p) - 1)
+    i0 = np.floor(u_dense).astype(np.int32)
+    i1 = np.minimum(len(dense_p) - 1, i0 + 1)
+    frac = (u_dense - i0)[:, None]
+    base_pts = dense_p[i0] * (1.0 - frac) + dense_p[i1] * frac
+    base_ws = dense_ws[i0] * (1.0 - frac[:, 0]) + dense_ws[i1] * frac[:, 0]
 
-    # Vertical curl axis: +up_vec for upper lashes, -up_vec for lower lashes, orthogonalized to normal
+    tan_dense = np.zeros_like(dense_p)
+    tan_dense[0] = dense_p[1] - dense_p[0]
+    tan_dense[-1] = dense_p[-1] - dense_p[-2]
+    if len(dense_p) > 2:
+        tan_dense[1:-1] = dense_p[2:] - dense_p[:-2]
+    tan_s = tan_dense[i0] * (1.0 - frac) + tan_dense[i1] * frac
+
+    _, nrm_base, _, _ = project_points_to_mesh(local_mesh, base_pts, k_candidates=10)
+    tan_s = tan_s - np.einsum("ij,ij->i", tan_s, nrm_base)[:, None] * nrm_base
+    tan_s /= np.maximum(np.linalg.norm(tan_s, axis=1, keepdims=True), 1e-12)
+
     curl_dir_base = up_vec if is_upper else -up_vec
-    curl_axis = np.broadcast_to(curl_dir_base[None, :], (n_guides, 3)).copy()
-    curl_axis = curl_axis - np.einsum("ij,ij->i", curl_axis, nrm_g)[:, None] * nrm_g
-    curl_axis /= np.maximum(np.linalg.norm(curl_axis, axis=1, keepdims=True), 1e-12)
+    curl_axis_base = np.broadcast_to(curl_dir_base[None, :], (total_strands, 3)).copy()
+    curl_axis_base = curl_axis_base - np.einsum("ij,ij->i", curl_axis_base, nrm_base)[:, None] * nrm_base
+    curl_axis_base /= np.maximum(np.linalg.norm(curl_axis_base, axis=1, keepdims=True), 1e-12)
 
-    t_g = np.linspace(0.0, 1.0, n_guides)
-    # Peaked length profile: shorter at inner corner (t=0) and outer corner (t=1), longest at length_peak
-    left_env = np.sin(0.5 * math.pi * np.clip(t_g / max(length_peak, 1e-4), 0.0, 1.0))
-    right_env = np.sin(0.5 * math.pi * np.clip((1.0 - t_g) / max(1.0 - length_peak, 1e-4), 0.0, 1.0))
-    peak_env = np.where(t_g <= length_peak, left_env, right_env)
-    len_profile = (0.35 + 0.65 * peak_env) * np.maximum(spline_ws, 0.2)
+    # Multi-row staggered lash line (3 rows on upper lid, 2 on lower lid)
+    if is_upper:
+        row_val = rng.choice([-1.0, 0.0, 1.0], size=total_strands, p=[0.30, 0.42, 0.28]) + rng.normal(0.0, 0.18, total_strands)
+        row_band = 0.00042 * unit_scale
+    else:
+        row_val = rng.choice([-0.5, 0.5], size=total_strands) + rng.normal(0.0, 0.15, total_strands)
+        row_band = 0.00024 * unit_scale
 
-    total_strands = n_guides * children_per_guide
-    n_cvs = 6
-    s_vals = np.linspace(0.0, 1.0, n_cvs)
+    roots = (
+        base_pts
+        + (row_val * row_band)[:, None] * curl_axis_base
+        + rng.normal(0.0, 0.00012 * unit_scale, total_strands)[:, None] * tan_s
+    )
+    roots, root_n, _, _ = project_points_to_mesh(local_mesh, roots, k_candidates=10)
 
-    # Expand guides to children with small root offset along tangent/normal
-    g_idx = np.repeat(np.arange(n_guides), children_per_guide)
-    child_off_t = rng.normal(0.0, length_base * 0.035, size=total_strands)
-    child_off_u = rng.normal(0.0, length_base * 0.02, size=total_strands)
-    roots = roots_g[g_idx] + child_off_t[:, None] * tan_g[g_idx] + child_off_u[:, None] * curl_axis[g_idx]
-    roots, root_n, _, _ = project_points_to_mesh(local_mesh, roots, k_candidates=8)
+    root_t = tan_s - np.einsum("ij,ij->i", tan_s, root_n)[:, None] * root_n
+    root_t /= np.maximum(np.linalg.norm(root_t, axis=1, keepdims=True), 1e-12)
+    root_u = np.broadcast_to(curl_dir_base[None, :], (total_strands, 3)).copy()
+    root_u = root_u - np.einsum("ij,ij->i", root_u, root_n)[:, None] * root_n
+    root_u /= np.maximum(np.linalg.norm(root_u, axis=1, keepdims=True), 1e-12)
 
-    root_t = tan_g[g_idx]
-    root_u = curl_axis[g_idx]
-    t_s = t_g[g_idx]
+    # Macro-clump / hero-spike structure with irregularly spaced clump centers
+    n_clumps = max(3, min(max(3, total_strands // 2), int(round(base_clumps if is_upper else base_clumps * 0.72))))
+    clump_t = np.sort(np.clip((np.arange(n_clumps) + rng.uniform(0.18, 0.82, n_clumps)) / n_clumps, 0.02, 0.98))
+    clump_id = np.argmin(np.abs(t_s[:, None] - clump_t[None, :]), axis=1)
+    prox = np.clip(1.0 - np.abs(t_s - clump_t[clump_id]) / max(0.68 / max(n_clumps, 1), 1e-4), 0.0, 1.0)
 
-    # Subtle outward fan toward outer corner + tilt noise
-    fan = (t_s - 0.35) * 0.35 + rng.normal(0.0, tilt_noise * 0.28, size=total_strands)
-    out_dir = root_n + fan[:, None] * root_t + (0.12 if is_upper else 0.08) * root_u
+    perm = rng.permutation(n_clumps)
+    n_hero = max(1, int(round(0.28 * n_clumps)))
+    n_mid = min(max(1, int(round(0.44 * n_clumps))), max(0, n_clumps - n_hero))
+    n_short = max(0, n_clumps - n_hero - n_mid)
+    raw_clump_mult = np.empty(n_clumps, dtype=np.float64)
+    raw_clump_mult[perm[:n_hero]] = rng.uniform(1.18, 1.42, size=n_hero)
+    if n_mid > 0:
+        raw_clump_mult[perm[n_hero : n_hero + n_mid]] = rng.uniform(0.84, 1.08, size=n_mid)
+    if n_short > 0:
+        raw_clump_mult[perm[n_hero + n_mid :]] = rng.uniform(0.58, 0.82, size=n_short)
+    raw_clump_mult = np.where(clump_t < 0.18, raw_clump_mult * 0.5 + 0.95 * 0.5, raw_clump_mult)
+    clump_len_mult = 1.0 + (raw_clump_mult - 1.0) * length_var
+
+    clump_curl_mult = 1.0 + rng.uniform(-0.18, 0.20, n_clumps) * (0.4 + 0.6 * length_var)
+    clump_lean = rng.normal(0.0, 0.14 * (0.4 + 0.6 * tilt_noise), n_clumps)
+
+    # Asymmetric eyelid length envelope + biological growth-cycle length tiers
+    left_env = np.sin(0.5 * math.pi * np.clip(t_s / max(length_peak, 1e-4), 0.0, 1.0)) ** 1.15
+    right_env = np.sin(0.5 * math.pi * np.clip((1.0 - t_s) / max(1.0 - length_peak, 1e-4), 0.0, 1.0)) ** 0.75
+    inner_floor = 0.20
+    outer_floor = 0.44 if is_upper else 0.34
+    peak_env = np.where(
+        t_s <= length_peak,
+        inner_floor + (1.0 - inner_floor) * left_env,
+        outer_floor + (1.0 - outer_floor) * right_env,
+    )
+    len_profile = peak_env * np.maximum(base_ws, 0.2)
+
+    cycle_u = rng.random(total_strands)
+    raw_cycle = np.where(
+        cycle_u < 0.22,
+        rng.uniform(0.36, 0.64, total_strands),
+        np.where(cycle_u < 0.78, rng.uniform(0.74, 1.02, total_strands), rng.uniform(1.02, 1.18, total_strands)),
+    )
+    cycle_mult = 1.0 + (raw_cycle - 1.0) * length_var
+    core_taper = 1.0 + ((0.84 + 0.22 * prox) - 1.0) * clump
+    strand_len = np.maximum(
+        length_base * len_profile * clump_len_mult[clump_id] * cycle_mult * core_taper,
+        length_base * 0.12,
+    )
+
+    # Natural J/C-curl, outward fan, row pitch, and crisscrossing strays
+    is_stray = rng.random(total_strands) < (0.06 + 0.14 * tilt_noise)
+    fan_base = np.interp(t_s, [0.0, 0.25, 0.70, 1.0], [-0.20, 0.0, 0.28, 0.58])
+    fan = (
+        fan_base
+        + clump_lean[clump_id]
+        + rng.normal(0.0, tilt_noise * 0.30, total_strands)
+        + np.where(is_stray, rng.normal(0.0, 0.26 * max(tilt_noise, 0.15), total_strands), 0.0)
+    )
+    pitch = ((-0.06 + 0.10 * row_val) if is_upper else (0.08 + 0.06 * row_val)) + rng.normal(0.0, 0.06, total_strands)
+    out_dir = root_n + fan[:, None] * root_t + pitch[:, None] * root_u
     out_dir /= np.maximum(np.linalg.norm(out_dir, axis=1, keepdims=True), 1e-12)
 
-    strand_len = length_base * len_profile[g_idx] * (1.0 + rng.uniform(-0.18, 0.18, size=total_strands))
-    strand_len = np.maximum(strand_len, length_base * 0.15)
+    strand_curl = np.maximum(
+        0.0,
+        curl_amount * clump_curl_mult[clump_id] * rng.uniform(0.86, 1.16, total_strands) * (1.0 - 0.10 * row_val),
+    )
+    tip_splay = rng.normal(0.0, 0.05 * (0.3 + 0.7 * tilt_noise), total_strands)
 
+    n_cvs = 8
+    s_vals = np.linspace(0.0, 1.0, n_cvs)
     cvs = np.zeros((total_strands, n_cvs, 3), dtype=np.float64)
     cvs[:, 0, :] = roots
     for ci in range(1, n_cvs):
         s = s_vals[ci]
-        # Quadratic curl sweep: starts outward along out_dir, sweeps smoothly toward curl_axis (up/down)
-        sweep_out = s * (1.0 - 0.35 * curl_amount * s)
-        sweep_curl = (s * s) * curl_amount * 0.85
-        cvs[:, ci, :] = roots + (sweep_out * strand_len)[:, None] * out_dir + (sweep_curl * strand_len)[:, None] * root_u
+        sweep_out = s * (1.0 - 0.42 * np.minimum(strand_curl, 1.4) * (s ** 1.35))
+        sweep_curl = (s ** 1.95) * strand_curl * 0.92
+        cvs[:, ci, :] = (
+            roots
+            + (sweep_out * strand_len)[:, None] * out_dir
+            + (sweep_curl * strand_len)[:, None] * root_u
+            + ((s ** 2.2) * tip_splay * strand_len)[:, None] * root_t
+        )
 
-    # Clump children toward their parent guide (first child of each guide)
-    if children_per_guide > 1 and clump > 1e-4:
-        parent_cvs = cvs[g_idx * children_per_guide]
-        ramp = (s_vals ** 1.3)[None, :, None] * clump
-        cvs = cvs * (1.0 - ramp) + parent_cvs * ramp
+    # Length-preserving A-frame clump convergence toward each clump's hero leader
+    if clump > 1e-4:
+        for k in range(n_clumps):
+            members = np.flatnonzero(clump_id == k)
+            if len(members) <= 1:
+                continue
+            non_stray = members[~is_stray[members]]
+            pool = non_stray if len(non_stray) > 0 else members
+            leader = int(pool[int(np.argmax(strand_len[pool]))])
+            leader_len = max(float(strand_len[leader]), 1e-6)
+            leader_cvs = cvs[leader]
+            for i in members:
+                if i == leader:
+                    continue
+                if is_stray[i]:
+                    pull = clump * 0.12
+                elif cycle_u[i] < 0.22:
+                    pull = clump * 0.35
+                else:
+                    pull = clump * (0.45 + 0.50 * prox[i])
+                ratio = float(np.clip(strand_len[i] / leader_len, 0.25, 1.0))
+                u_match = (s_vals * ratio) * (n_cvs - 1)
+                idx_lo = np.floor(u_match).astype(np.int32)
+                idx_hi = np.minimum(n_cvs - 1, idx_lo + 1)
+                alpha = (u_match - idx_lo)[:, None]
+                target_cvs = leader_cvs[idx_lo] * (1.0 - alpha) + leader_cvs[idx_hi] * alpha
+                ramp = ((s_vals ** 1.55) * pull)[:, None]
+                cvs[i] = cvs[i] * (1.0 - ramp) + target_cvs * ramp
 
-    r_profile = root_radius * (1.0 - s_vals) + tip_radius * s_vals
-    widths = np.broadcast_to((2.0 * r_profile).astype(np.float32)[None, :], (total_strands, n_cvs)).copy()
-    return cvs.astype(np.float32), widths
+    # Bulb-to-needle width taper & length-correlated thickness
+    rel_len = np.clip(strand_len / max(length_base, 1e-6), 0.25, 1.35)
+    strand_w_mult = (0.58 + 0.48 * rel_len) * rng.uniform(0.88, 1.12, total_strands) * (1.0 if is_upper else 0.78)
+    taper = (1.0 - s_vals) ** 1.65
+    r_profile = tip_radius + (root_radius - tip_radius) * taper
+    widths = (2.0 * r_profile[None, :] * strand_w_mult[:, None]).astype(np.float32)
+    strand_ids = rng.random(total_strands).astype(np.float32)
+    return cvs.astype(np.float32), widths, strand_ids
 
 
 def apply_eyelash(stage, eyelash_cfg: dict | None, node_id: str = "", time_code=None, mesh_stage=None) -> dict:
@@ -965,6 +1073,7 @@ def apply_eyelash(stage, eyelash_cfg: dict | None, node_id: str = "", time_code=
 
     all_cvs = []
     all_widths = []
+    all_ids = []
 
     rows = []
     if len(upper_pts_raw) >= 2:
@@ -976,17 +1085,19 @@ def apply_eyelash(stage, eyelash_cfg: dict | None, node_id: str = "", time_code=
         pts, ws = _resolve_pts(raw_pts)
         if len(pts) < 2:
             continue
-        cvs_l, w_l = _generate_single_lash_row(mesh_data, pts, ws, cnt, length_val, curl_val, is_upper, eyelash_cfg, up_vec, r_seed, unit_scale=unit_scale)
+        cvs_l, w_l, id_l = _generate_single_lash_row(mesh_data, pts, ws, cnt, length_val, curl_val, is_upper, eyelash_cfg, up_vec, r_seed, unit_scale=unit_scale)
         all_cvs.append(cvs_l)
         all_widths.append(w_l)
+        all_ids.append(id_l)
         if mirror_enabled:
             loc = pts @ w2l[:3, :3] + w2l[3, :3]
             loc[:, axis_idx] = -loc[:, axis_idx]
             mir_pts = loc @ l2w[:3, :3] + l2w[3, :3]
             if mirror_before:
-                cvs_r, w_r = _generate_single_lash_row(mesh_data, mir_pts, ws, cnt, length_val, curl_val, is_upper, eyelash_cfg, up_vec, r_seed + 1009, unit_scale=unit_scale)
+                cvs_r, w_r, id_r = _generate_single_lash_row(mesh_data, mir_pts, ws, cnt, length_val, curl_val, is_upper, eyelash_cfg, up_vec, r_seed + 1009, unit_scale=unit_scale)
                 all_cvs.append(cvs_r)
                 all_widths.append(w_r)
+                all_ids.append(id_r)
             else:
                 flat = cvs_l.reshape(-1, 3).astype(np.float64)
                 floc = flat @ w2l[:3, :3] + w2l[3, :3]
@@ -994,12 +1105,14 @@ def apply_eyelash(stage, eyelash_cfg: dict | None, node_id: str = "", time_code=
                 mir = (floc @ l2w[:3, :3] + l2w[3, :3]).reshape(cvs_l.shape).astype(np.float32)
                 all_cvs.append(mir)
                 all_widths.append(w_l.copy())
+                all_ids.append(id_l.copy())
 
     if not all_cvs:
         return {"strandCount": 0}
 
     cvs_cat = np.concatenate(all_cvs, axis=0)
     widths_cat = np.concatenate(all_widths, axis=0)
+    ids_cat = np.concatenate(all_ids, axis=0)
     n_strands, n_cvs, _ = cvs_cat.shape
 
     from pxr import Gf, Sdf, UsdGeom, UsdShade, Vt
@@ -1027,6 +1140,15 @@ def apply_eyelash(stage, eyelash_cfg: dict | None, node_id: str = "", time_code=
     curves.CreateExtentAttr().Set(Vt.Vec3fArray([Gf.Vec3f(float(p_min[0]), float(p_min[1]), float(p_min[2])), Gf.Vec3f(float(p_max[0]), float(p_max[1]), float(p_max[2]))]))
 
     col = eyelash_cfg.get("color") or [0.03, 0.025, 0.02]
+    c_root = np.asarray(col, dtype=np.float32)
+    c_tip = np.clip(c_root * 1.35 + 0.015, 0.0, 1.0).astype(np.float32)
+    s_grad = np.linspace(0.0, 1.0, n_cvs, dtype=np.float32) ** 1.4
+    var_scale = (1.0 + (ids_cat - 0.5) * 0.24)[:, None, None]
+    v_colors = (c_root[None, None, :] * (1.0 - s_grad[None, :, None]) + c_tip[None, None, :] * s_grad[None, :, None]) * var_scale
+    v_colors = np.clip(v_colors, 0.0, 1.0).astype(np.float32)
+    pv_api = UsdGeom.PrimvarsAPI(curves)
+    dc_pv = pv_api.CreatePrimvar("displayColor", Sdf.ValueTypeNames.Color3fArray, UsdGeom.Tokens.vertex)
+    dc_pv.Set(Vt.Vec3fArray.FromNumpy(v_colors.reshape(-1, 3)))
     mat_path = f"{scope_path}/EyelashMaterial"
     mat = UsdShade.Material.Define(stage, mat_path)
     shader = UsdShade.Shader.Define(stage, f"{mat_path}/PreviewSurface")
@@ -1046,6 +1168,8 @@ def _generate_single_hair_lock(
     seed: int,
     unit_scale: float = 1.0,
     mesh_data: dict | None = None,
+    parting_axis: int | None = None,
+    parting_side: float = 1.0,
 ):
     """Generate a tapered, clumped, micro-curled bundle of hair strands along a 3D Catmull-Rom spline."""
     rng = np.random.default_rng(int(seed))
@@ -1077,6 +1201,30 @@ def _generate_single_hair_lock(
         if np.any(needs_lift):
             center[1:] = np.where(needs_lift[:, None], surf_p[1:] + min_clear * surf_n[1:], center[1:])
     s_vals = np.linspace(0.0, 1.0, n_cvs)
+
+    parting_weight = 0.0
+    if parting_axis is not None:
+        root_width = lock_radius * max(float(ws[0]), 0.15)
+        # Root ribbons meet when their spread reaches the mirror plane.
+        proximity = np.clip(1.0 - abs(center[0, parting_axis]) / max(root_width, 1e-8), 0.0, 1.0)
+        parting_weight = float(proximity * proximity * (3.0 - 2.0 * proximity))
+        if parting_weight > 0.0:
+            direction = np.zeros(3, dtype=np.float64)
+            direction[parting_axis] = parting_side
+            if surf_n is not None:
+                direction -= surf_n[0] * np.dot(direction, surf_n[0])
+            direction_length = float(np.linalg.norm(direction))
+            first_edge = center[1] - center[0]
+            first_length = float(np.linalg.norm(first_edge))
+            if direction_length > 1e-8 and first_length > 1e-8:
+                desired_edge = direction * (first_length / direction_length)
+                correction = (desired_edge - first_edge) * parting_weight
+                # Match the outgoing root tangent and fade the change with
+                # zero derivative into the authored lock.
+                blend_end = min(5, n_cvs - 1)
+                for ci in range(1, blend_end):
+                    u = (ci - 1) / float(blend_end - 1)
+                    center[ci] += correction * ci * (1.0 - u) ** 2
 
     # Orthonormal frame (T, U_across_surface, V_surface_normal) along centerline
     tangents = np.zeros_like(center)
@@ -1114,7 +1262,9 @@ def _generate_single_hair_lock(
     phase = rng.uniform(0.0, 2.0 * math.pi, size=n_strands)
     # Optional random start jitter along tangent so hairline isn't a straight razor edge
     total_len = float(np.sum(np.linalg.norm(np.diff(center, axis=0), axis=1)))
-    root_t_jitter = rng.uniform(-0.5, 0.5, size=n_strands) * (root_jitter * min(lock_radius * 1.4, total_len * 0.12))
+    root_t_jitter = rng.uniform(-0.5, 0.5, size=n_strands) * (
+        root_jitter * min(lock_radius * 1.4, total_len * 0.12)
+    )
     braid_group = np.arange(n_strands) % 3 if braid_enabled else None
 
     # Cross-section width profile along s: tapers toward tip + clump pull
@@ -1144,23 +1294,80 @@ def _generate_single_hair_lock(
             theta = phase + s * curl_freq * 2.0 * math.pi
             off_u = off_u + w_amp * np.cos(theta)
             off_v = off_v + w_amp * 0.3 * np.abs(np.sin(theta))
-        # Fade root tangent jitter smoothly out by s=0.35
-        t_jit = root_t_jitter * max(0.0, 1.0 - s / 0.35)
         cvs[:, ci, :] = (
             center[ci][None, :]
             + off_u[:, None] * u_axes[ci][None, :]
             + off_v[:, None] * v_axes[ci][None, :]
-            + t_jit[:, None] * tangents[ci][None, :]
         )
+
+    if parting_weight > 0.0:
+        # Keep the two banks of roots on their own side of the part. Apply
+        # the root correction smoothly so it doesn't create an isolated kink.
+        root_axis = cvs[:, 0, parting_axis]
+        clearance = root_radius
+        corrected = parting_side * np.maximum(parting_side * root_axis, clearance)
+        shift = (corrected - root_axis) * parting_weight
+        envelope = np.maximum(0.0, 1.0 - s_vals / 0.25) ** 2
+        cvs[:, :, parting_axis] += shift[:, None] * envelope[None, :]
 
     # Snap every individual strand's root directly onto the scalp surface
     if local_mesh is not None:
-        snapped_roots, _, _, _ = project_points_to_mesh(local_mesh, cvs[:, 0, :], k_candidates=12)
+        snapped_roots, root_normals, _, _ = project_points_to_mesh(local_mesh, cvs[:, 0, :], k_candidates=12)
         cvs[:, 0, :] = snapped_roots
+
+    if parting_weight > 0.0:
+        directions = np.zeros((n_strands, 3), dtype=np.float64)
+        directions[:, parting_axis] = parting_side
+        if local_mesh is not None:
+            directions -= np.einsum("ij,ij->i", directions, root_normals)[:, None] * root_normals
+        direction_lengths = np.linalg.norm(directions, axis=1, keepdims=True)
+        first_edges = cvs[:, 1, :] - cvs[:, 0, :]
+        first_lengths = np.linalg.norm(first_edges, axis=1, keepdims=True)
+        desired = directions * first_lengths / np.maximum(direction_lengths, 1e-12)
+        corrections = np.where(direction_lengths > 1e-8, desired - first_edges, 0.0) * parting_weight
+        for ci in range(1, 5):
+            u = (ci - 1) / 4.0
+            cvs[:, ci, :] += corrections * ci * (1.0 - u) ** 2
+
+    # Apply signed start jitter after aligning the parting so individual roots
+    # can cross the seam while retaining the bank's outward strand direction.
+    strand_tangents = np.zeros_like(cvs)
+    strand_tangents[:, 0] = cvs[:, 1] - cvs[:, 0]
+    strand_tangents[:, -1] = cvs[:, -1] - cvs[:, -2]
+    strand_tangents[:, 1:-1] = cvs[:, 2:] - cvs[:, :-2]
+    strand_tangents /= np.maximum(np.linalg.norm(strand_tangents, axis=2, keepdims=True), 1e-12)
+    jitter_envelope = np.maximum(0.0, 1.0 - s_vals / 0.35) ** 2
+    cvs += root_t_jitter[:, None, None] * jitter_envelope[None, :, None] * strand_tangents
+
+    if local_mesh is not None:
+        roots, root_normals, _, _ = project_points_to_mesh(local_mesh, cvs[:, 0], k_candidates=12)
+        cvs[:, 0] = roots
+    else:
+        root_normals = np.broadcast_to(v_axes[0], (n_strands, 3))
+
+    # Rise gently from the anchored root, crest over the next two CVs, and
+    # return to the authored lock over the following few points.
+    first_lengths = np.linalg.norm(cvs[:, 1] - cvs[:, 0], axis=1)
+    lift = np.minimum(first_lengths * 0.25, min(lock_radius * 0.15, 0.002 * unit_scale))
+    lift *= 0.8 + 0.2 * (oy_fixed / (0.0012 * unit_scale))
+    lift_envelope = np.array([0.0, 0.8, 1.0, 0.6, 0.2], dtype=np.float64)
+    cvs[:, :5] += lift[:, None, None] * lift_envelope[None, :, None] * root_normals[:, None, :]
+    if local_mesh is not None:
+        root_section = cvs[:, 1:5, :].reshape(-1, 3)
+        surface, normals, _, _ = project_points_to_mesh(local_mesh, root_section, k_candidates=12)
+        clearance = 0.0005 * unit_scale
+        height = np.einsum("ij,ij->i", root_section - surface, normals)
+        cvs[:, 1:5, :] = (
+            root_section + np.maximum(clearance - height, 0.0)[:, None] * normals
+        ).reshape(n_strands, 4, 3)
 
     r_profile = root_radius * (1.0 - s_vals) + tip_radius * s_vals
     widths = np.broadcast_to((2.0 * r_profile).astype(np.float32)[None, :], (n_strands, n_cvs)).copy()
     return cvs.astype(np.float32), widths
+
+
+_LOCK_GEOM_CACHE: dict[tuple, tuple] = {}
+_MAX_LOCK_GEOM_CACHE = 64
 
 
 def apply_hair_locks(stage, hair_locks: list | None, node_id: str = "", mesh_stage=None) -> dict:
@@ -1190,32 +1397,92 @@ def apply_hair_locks(stage, hair_locks: list | None, node_id: str = "", mesh_sta
     color_tip = [0.14, 0.1, 0.075]
     roughness = 0.38
 
+    import hashlib, json as _json, os as _os, tempfile as _tempfile
+    mesh_sig = mesh_data.get("sig") if isinstance(mesh_data, dict) else None
+    lock_cache_dir = _os.path.join(_tempfile.gettempdir(), "sublayer_hair_lock_cache")
     for idx, lock in enumerate(hair_locks):
         if not isinstance(lock, dict) or not lock.get("enabled", True):
             continue
         raw_pts = lock.get("points") or []
         if len(raw_pts) < 2:
             continue
+        seed = int(lock.get("seed", idx + 1))
+        mirror_enabled = bool(lock.get("mirrorEnabled", False))
+        lock_key_str = _json.dumps(
+            ["v1", lock, seed, round(float(unit_scale), 6), mesh_sig],
+            sort_keys=True,
+            default=str,
+        )
+        lock_digest = hashlib.sha256(lock_key_str.encode("utf-8")).hexdigest()[:24]
+        lock_key = (lock_digest,)
+        cached_lock = _LOCK_GEOM_CACHE.get(lock_key)
+        if cached_lock is None:
+            disk_path = _os.path.join(lock_cache_dir, f"lock_{lock_digest}.npz")
+            if _os.path.isfile(disk_path):
+                try:
+                    with np.load(disk_path) as data:
+                        n_parts = int(data["n_parts"][0])
+                        parts = tuple((data[f"c{i}"], data[f"w{i}"]) for i in range(n_parts))
+                    if len(_LOCK_GEOM_CACHE) >= _MAX_LOCK_GEOM_CACHE:
+                        _LOCK_GEOM_CACHE.pop(next(iter(_LOCK_GEOM_CACHE)), None)
+                    _LOCK_GEOM_CACHE[lock_key] = parts
+                    cached_lock = parts
+                except Exception:
+                    cached_lock = None
+        if cached_lock is not None:
+            _LOCK_GEOM_CACHE[lock_key] = _LOCK_GEOM_CACHE.pop(lock_key)
+            for c_arr, w_arr in cached_lock:
+                all_cvs.append(c_arr)
+                all_widths.append(w_arr)
+            color_root = lock.get("colorRoot") or color_root
+            color_tip = lock.get("colorTip") or color_tip
+            roughness = float(lock.get("roughness", roughness))
+            continue
         pts = np.asarray([p.get("worldPos") or [0.0, 0.0, 0.0] for p in raw_pts if isinstance(p, dict)], dtype=np.float64)
         ws = np.asarray([float(p.get("widthScale", 1.0)) for p in raw_pts if isinstance(p, dict)], dtype=np.float64)
         if len(pts) < 2:
             continue
-        seed = int(lock.get("seed", idx + 1))
-        cvs_l, w_l = _generate_single_hair_lock(pts, ws, lock, seed=seed, unit_scale=unit_scale, mesh_data=mesh_data)
+        axis_idx = {"x": 0, "y": 1, "z": 2}.get(str(lock.get("mirrorAxis", "x")).lower(), 0)
+        # The outgoing controls identify the bank when the root is on the seam.
+        side_values = pts[:, axis_idx]
+        side_value = side_values[int(np.argmax(np.abs(side_values)))]
+        parting_side = -1.0 if side_value < 0.0 else 1.0
+        cvs_l, w_l = _generate_single_hair_lock(
+            pts, ws, lock, seed=seed, unit_scale=unit_scale, mesh_data=mesh_data,
+            parting_axis=axis_idx if mirror_enabled else None, parting_side=parting_side,
+        )
+        lock_parts = [(cvs_l, w_l)]
         all_cvs.append(cvs_l)
         all_widths.append(w_l)
         color_root = lock.get("colorRoot") or color_root
         color_tip = lock.get("colorTip") or color_tip
         roughness = float(lock.get("roughness", roughness))
 
-        if bool(lock.get("mirrorEnabled", False)):
-            axis = str(lock.get("mirrorAxis", "x")).lower()
-            axis_idx = {"x": 0, "y": 1, "z": 2}.get(axis, 0)
+        if mirror_enabled:
             mir_pts = pts.copy()
             mir_pts[:, axis_idx] = -mir_pts[:, axis_idx]
-            cvs_r, w_r = _generate_single_hair_lock(mir_pts, ws, lock, seed=seed + 1009, unit_scale=unit_scale, mesh_data=mesh_data)
+            cvs_r, w_r = _generate_single_hair_lock(
+                mir_pts, ws, lock, seed=seed + 1009, unit_scale=unit_scale, mesh_data=mesh_data,
+                parting_axis=axis_idx, parting_side=-parting_side,
+            )
+            lock_parts.append((cvs_r, w_r))
             all_cvs.append(cvs_r)
             all_widths.append(w_r)
+        if len(_LOCK_GEOM_CACHE) >= _MAX_LOCK_GEOM_CACHE:
+            _LOCK_GEOM_CACHE.pop(next(iter(_LOCK_GEOM_CACHE)), None)
+        _LOCK_GEOM_CACHE[lock_key] = tuple(lock_parts)
+        try:
+            _os.makedirs(lock_cache_dir, exist_ok=True)
+            disk_path = _os.path.join(lock_cache_dir, f"lock_{lock_digest}.npz")
+            tmp_path = f"{disk_path}.{_os.getpid()}.tmp.npz"
+            payload = {"n_parts": np.asarray([len(lock_parts)], dtype=np.int32)}
+            for i_p, (c_arr, w_arr) in enumerate(lock_parts):
+                payload[f"c{i_p}"] = c_arr
+                payload[f"w{i_p}"] = w_arr
+            np.savez(tmp_path, **payload)
+            _os.replace(tmp_path, disk_path)
+        except Exception:
+            pass
 
     if not all_cvs:
         return {"strandCount": 0}
@@ -1231,7 +1498,11 @@ def apply_hair_locks(stage, hair_locks: list | None, node_id: str = "", mesh_sta
     scope_path = f"/Scene/{scope_name}"
     UsdGeom.Scope.Define(stage, scope_path)
 
-    cfg_tag = hashlib.md5(_json.dumps(hair_locks, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:8]
+    active_locks = [
+        lk for lk in hair_locks
+        if isinstance(lk, dict) and lk.get("enabled", True) and len(lk.get("points") or []) >= 2
+    ]
+    cfg_tag = hashlib.md5(_json.dumps(active_locks, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:8]
     curves_path = f"{scope_path}/Curves_{cfg_tag}"
     curves = UsdGeom.BasisCurves.Define(stage, curves_path)
     curves.GetPrim().SetActive(True)

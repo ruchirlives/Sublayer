@@ -326,6 +326,135 @@ class MetaHumanTests(unittest.TestCase):
             self.assertEqual(src_name, 'a')
             self.assertAlmostEqual(prev.GetInput('opacityThreshold').Get(), 0.05, places=4)
 
+    def test_metahuman_srmf_unpacking_directx_normals_tearline_and_cache(self):
+        from pxr import Sdr, UsdShade
+        from metahuman import apply_metahuman_materials
+        from usd_graph import compile_graph
+
+        class MultiSlotReader(Reader):
+            def getMeshIndicesForLOD(self, lod): return [0, 1, 2, 3]
+            def getMeshCount(self): return 4
+            def getMeshName(self, i):
+                return ['head_lod0_mesh', 'body_lod0_mesh', 'eyeLeft_lod0_mesh', 'eyeEdge_lod0_mesh'][i]
+
+        stage = stage_from_reader(MultiSlotReader(), 0, SDK)
+        with tempfile.TemporaryDirectory() as tmp:
+            dna_path = os.path.join(tmp, 'head.dna')
+            maps_dir = os.path.join(tmp, 'Maps')
+            os.makedirs(maps_dir)
+            with open(dna_path, 'wb') as f:
+                f.write(b'dna')
+            for fname in (
+                'Head_Basecolor.png',
+                'Head_Normal.png',
+                'Head_SRMF.png',
+                'Body_Basecolor.png',
+                'Body_Underwear_Basecolor.png',
+                'Body_Normal.png',
+                'Body_SRMF.png',
+                'Eyes_Color.png',
+                'Eyes_Normal.png',
+            ):
+                with open(os.path.join(maps_dir, fname), 'wb') as f:
+                    f.write(b'png')
+
+            apply_metahuman_materials(stage, [dna_path])
+
+            # 1. Head: SRMF unpacked (R->specular, G->roughness, B->metalness, A->sheen) + DirectX normal Y flip + ND_normalmap_float
+            head_mat, _ = UsdShade.MaterialBindingAPI(stage.GetPrimAtPath('/MetaHuman/head_lod0_mesh_0')).ComputeBoundMaterial()
+            head_mp = head_mat.GetPath()
+            head_std = UsdShade.Shader(stage.GetPrimAtPath(head_mp.AppendChild('StandardSurface')))
+            self.assertTrue(head_std.GetInput('specular').HasConnectedSource())
+            roughness, _, _ = head_std.GetInput('specular_roughness').GetConnectedSource()
+            self.assertEqual(roughness.GetPrim().GetName(), 'MtlxSRMF_Roughness')
+            self.assertFalse(head_std.GetInput('coat'))
+            self.assertTrue(head_std.GetInput('metalness').HasConnectedSource())
+            self.assertTrue(head_std.GetInput('sheen').HasConnectedSource())
+            self.assertEqual(UsdShade.Shader(stage.GetPrimAtPath(head_mp.AppendChild('MtlxSRMF_Specular'))).GetInput('index').Get(), 0)
+            self.assertEqual(UsdShade.Shader(stage.GetPrimAtPath(head_mp.AppendChild('MtlxSRMF_Roughness'))).GetInput('index').Get(), 1)
+            self.assertEqual(UsdShade.Shader(stage.GetPrimAtPath(head_mp.AppendChild('MtlxSRMF_Metallic'))).GetInput('index').Get(), 2)
+            self.assertEqual(UsdShade.Shader(stage.GetPrimAtPath(head_mp.AppendChild('MtlxSRMF_Fuzz'))).GetInput('index').Get(), 3)
+
+            head_prev = UsdShade.Shader(stage.GetPrimAtPath(head_mp.AppendChild('PreviewSurface')))
+            _, r_out, _ = head_prev.GetInput('roughness').GetConnectedSource()
+            _, m_out, _ = head_prev.GetInput('metallic').GetConnectedSource()
+            self.assertEqual(r_out, 'g')
+            self.assertEqual(m_out, 'b')
+
+            head_nmap = UsdShade.Shader(stage.GetPrimAtPath(head_mp.AppendChild('MtlxNormalMap')))
+            self.assertEqual(head_nmap.GetIdAttr().Get(), 'ND_normalmap_float')
+            self.assertTrue(stage.GetPrimAtPath(head_mp.AppendChild('MtlxFlipNormalY_Mul')).IsValid())
+            self.assertTrue(stage.GetPrimAtPath(head_mp.AppendChild('MtlxFlipNormalY_Add')).IsValid())
+            head_pnorm = UsdShade.Shader(stage.GetPrimAtPath(head_mp.AppendChild('PreviewNormal')))
+            self.assertEqual(head_pnorm.GetInput('scale').Get(), Gf.Vec4f(2.0, -2.0, 2.0, 1.0))
+
+            # 2. Body: Body_Underwear_Basecolor.png must NOT hijack bare Body_Basecolor.png
+            body_mat, _ = UsdShade.MaterialBindingAPI(stage.GetPrimAtPath('/MetaHuman/body_lod0_mesh_1')).ComputeBoundMaterial()
+            body_bc = UsdShade.Shader(stage.GetPrimAtPath(body_mat.GetPath().AppendChild('MtlxBaseColor')))
+            self.assertTrue(body_bc.GetInput('file').Get().path.lower().endswith('body_basecolor.png'))
+
+            # 3. Eye: OpenGL normal map must NOT flip Y
+            eye_mat, _ = UsdShade.MaterialBindingAPI(stage.GetPrimAtPath('/MetaHuman/eyeLeft_lod0_mesh_2')).ComputeBoundMaterial()
+            eye_mp = eye_mat.GetPath()
+            self.assertFalse(stage.GetPrimAtPath(eye_mp.AppendChild('MtlxFlipNormalY_Mul')).IsValid())
+            eye_pnorm = UsdShade.Shader(stage.GetPrimAtPath(eye_mp.AppendChild('PreviewNormal')))
+            self.assertEqual(eye_pnorm.GetInput('scale').Get(), Gf.Vec4f(2.0, 2.0, 2.0, 1.0))
+
+            # 4. EyeEdge uses translucent coverage with the Unreal 5.9 fade,
+            # independent of the packed skin textures.
+            edge_mat, _ = UsdShade.MaterialBindingAPI(stage.GetPrimAtPath('/MetaHuman/eyeEdge_lod0_mesh_3')).ComputeBoundMaterial()
+            edge_std = UsdShade.Shader(stage.GetPrimAtPath(edge_mat.GetPath().AppendChild('StandardSurface')))
+            self.assertAlmostEqual(edge_std.GetInput('metalness').Get(), 1.0)
+            self.assertFalse(edge_std.GetInput('transmission'))
+            opacity, _, _ = edge_std.GetInput('opacity').GetConnectedSource()
+            self.assertEqual(opacity.GetPrim().GetName(), 'TearlineOpacity')
+            fade = UsdShade.Shader(stage.GetPrimAtPath(edge_mat.GetPath().AppendChild('TearlineFade')))
+            self.assertAlmostEqual(fade.GetInput('low').Get(), 0.2)
+            self.assertAlmostEqual(fade.GetInput('high').Get(), 0.5)
+            coverage = UsdShade.Shader(stage.GetPrimAtPath(edge_mat.GetPath().AppendChild('TearlineCoverage')))
+            self.assertAlmostEqual(coverage.GetInput('in2').Get(), 0.015)
+            fallback = UsdShade.Shader(stage.GetPrimAtPath(edge_mat.GetPath().AppendChild('PreviewSurface')))
+            self.assertAlmostEqual(fallback.GetInput('opacity').Get(), 0.00975)
+            self.assertAlmostEqual(fallback.GetInput('metallic').Get(), 1.0)
+
+            # 5. Verify all emitted ND_* shader IDs resolve in OpenUSD Sdr when stdlib is available
+            reg = Sdr.Registry()
+            if reg.GetShaderNodeByIdentifier('ND_standard_surface_surfaceshader'):
+                for prim in stage.Traverse():
+                    if prim.IsA(UsdShade.Shader):
+                        sid = UsdShade.Shader(prim).GetIdAttr().Get()
+                        if sid and sid.startswith('ND_'):
+                            self.assertIsNotNone(reg.GetShaderNodeByIdentifier(sid), f'Missing Sdr node: {sid}')
+
+        # 6. Verify compile_graph invalidates MetaHuman cache when a new SRMF texture lands after first load
+        with tempfile.TemporaryDirectory() as tmp2:
+            dna2 = os.path.join(tmp2, 'head.dna')
+            maps2 = os.path.join(tmp2, 'Maps')
+            os.makedirs(maps2)
+            with open(dna2, 'wb') as f:
+                f.write(b'dna')
+            graph = {
+                'targetNodeId': 'mh',
+                'dependencies': [{'id': 'h', 'path': dna2}],
+                'nodes': [{'id': 'mh', 'operation': 'metahuman', 'inputDependencyId': 'h', 'metahumanLod': 0}],
+                'edges': [],
+            }
+            with (
+                patch('metahuman.load_dna', side_effect=lambda *args: stage_from_reader(Reader(), 0, SDK)) as load,
+                patch('tempfile.tempdir', tmp2),
+            ):
+                st1, *_ = compile_graph(graph, reload=False)
+                self.assertFalse(st1.GetPrimAtPath('/Scene/MetaHuman/_Materials/MH_head/MtlxSRMF').IsValid())
+                with open(os.path.join(maps2, 'Head_SRMF.png'), 'wb') as f:
+                    f.write(b'srmf')
+                st2, *_ = compile_graph(graph, reload=False)
+                self.assertTrue(st2.GetPrimAtPath('/Scene/MetaHuman/_Materials/MH_head/MtlxSRMF').IsValid())
+                graph['nodes'][0]['metahumanMaterials'] = False
+                st3, *_ = compile_graph(graph, reload=False)
+                self.assertFalse(st3.GetPrimAtPath('/Scene/MetaHuman/_Materials').IsValid())
+                self.assertTrue(st3.GetPrimAtPath('/Scene/MetaHuman/Skeleton').IsValid())
+                load.assert_called_once_with(dna2, 0)
+
     @unittest.skipUnless(os.environ.get('ORCHFLOW_TEST_DNA'), 'No real Epic DNA fixture selected')
     def test_real_epic_dna_read_only(self):
         path = os.environ['ORCHFLOW_TEST_DNA']

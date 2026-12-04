@@ -277,6 +277,187 @@ def isolate_prim_in_stage(stage, isolated_path_str):
             _apply(child)
 
 
+def _ray_hits_aabb(ro, rd, bmin, bmax, max_t: float) -> bool:
+    """Slab intersection test against axis-aligned bounding box [bmin, bmax] for t in (1e-5, max_t]."""
+    tmin = 1e-5
+    tmax = max_t
+    for i in range(3):
+        origin = float(ro[i])
+        direction = float(rd[i])
+        lo = float(bmin[i]) - 1e-5
+        hi = float(bmax[i]) + 1e-5
+        if abs(direction) < 1e-12:
+            if origin < lo or origin > hi:
+                return False
+        else:
+            inv = 1.0 / direction
+            t1 = (lo - origin) * inv
+            t2 = (hi - origin) * inv
+            if t1 > t2:
+                t1, t2 = t2, t1
+            tmin = max(tmin, t1)
+            tmax = min(tmax, t2)
+            if tmin > tmax:
+                return False
+    return tmax > 1e-5
+
+
+def _raycast_single_mesh_prim(p, ro_w, rd_w, time_code, xform_cache, *, check_visibility: bool = False):
+    """Raycast a single UsdGeom.Mesh prim; returns (t_world, hit_dict) or None."""
+    import numpy as np
+    from pxr import Gf, UsdGeom
+
+    if not p or not p.IsValid() or not p.IsActive() or not p.IsA(UsdGeom.Mesh):
+        return None
+    if check_visibility:
+        try:
+            if UsdGeom.Imageable(p).ComputeVisibility(time_code) == UsdGeom.Tokens.invisible:
+                return None
+        except Exception:
+            pass
+
+    mesh = UsdGeom.Mesh(p)
+    pts_vt = mesh.GetPointsAttr().Get(time_code)
+    counts_vt = mesh.GetFaceVertexCountsAttr().Get(time_code)
+    indices_vt = mesh.GetFaceVertexIndicesAttr().Get(time_code)
+    if not pts_vt or not counts_vt or not indices_vt:
+        return None
+    pts = np.asarray(pts_vt, dtype=np.float64)
+    if len(pts) == 0:
+        return None
+
+    l2w = xform_cache.GetLocalToWorldTransform(p)
+    w2l = l2w.GetInverse()
+    ro_l = w2l.Transform(ro_w)
+    rd_l = w2l.TransformDir(rd_w)
+    ro = np.array([ro_l[0], ro_l[1], ro_l[2]], dtype=np.float64)
+    rd = np.array([rd_l[0], rd_l[1], rd_l[2]], dtype=np.float64)
+
+    if not _ray_hits_aabb(ro, rd, pts.min(axis=0), pts.max(axis=0), float("inf")):
+        return None
+
+    counts = np.asarray(counts_vt, dtype=np.int32)
+    indices = np.asarray(indices_vt, dtype=np.int32)
+    tris = []
+    tri_faces = []
+    offset = 0
+    for face_idx, c in enumerate(counts):
+        if c >= 3 and offset + c <= len(indices):
+            i0 = indices[offset]
+            for k in range(1, c - 1):
+                tris.append((i0, indices[offset + k], indices[offset + k + 1]))
+                tri_faces.append(face_idx)
+        offset += int(c)
+    if not tris:
+        return None
+    tri_arr = np.asarray(tris, dtype=np.int32)
+
+    v0 = pts[tri_arr[:, 0]]
+    v1 = pts[tri_arr[:, 1]]
+    v2 = pts[tri_arr[:, 2]]
+    e1 = v1 - v0
+    e2 = v2 - v0
+    h = np.cross(rd[None, :], e2)
+    a = np.einsum("ij,ij->i", e1, h)
+    valid = np.abs(a) > 1e-10
+    if not np.any(valid):
+        return None
+    f = np.zeros_like(a)
+    f[valid] = 1.0 / a[valid]
+    s = ro[None, :] - v0
+    u = f * np.einsum("ij,ij->i", s, h)
+    valid &= (u >= -1e-5) & (u <= 1.0 + 1e-5)
+    if not np.any(valid):
+        return None
+    q = np.cross(s, e1)
+    v = f * np.einsum("ij,ij->i", rd[None, :], q)
+    valid &= (v >= -1e-5) & (u + v <= 1.0 + 1e-5)
+    if not np.any(valid):
+        return None
+    t = f * np.einsum("ij,ij->i", e2, q)
+    valid &= t > 1e-5
+    if not np.any(valid):
+        return None
+    valid_indices = np.flatnonzero(valid)
+    best_local = int(valid_indices[int(np.argmin(t[valid_indices]))])
+    t_min = float(t[best_local])
+    hit_l = ro + rd * t_min
+    hit_w = l2w.Transform(Gf.Vec3d(float(hit_l[0]), float(hit_l[1]), float(hit_l[2])))
+    t_world = float(Gf.Dot(hit_w - ro_w, rd_w))
+    if t_world <= 1e-5:
+        return None
+    return t_world, {
+        "point": [float(hit_w[0]), float(hit_w[1]), float(hit_w[2])],
+        "meshPath": str(p.GetPath()),
+        "faceIndex": int(tri_faces[best_local]),
+    }
+
+
+def is_excluded_mesh_pick(stage, prim_path, exclude_substrings=("_groom", "light", "hdri")) -> bool:
+    """Return True if prim_path is missing, matches excluded substrings, or is not a valid UsdGeom.Mesh."""
+    if not stage or not prim_path:
+        return True
+    path_str = str(prim_path)
+    low = path_str.lower()
+    if any(sub in low for sub in exclude_substrings):
+        return True
+    from pxr import Sdf, UsdGeom
+
+    prim = stage.GetPrimAtPath(Sdf.Path(path_str))
+    if not prim or not prim.IsValid() or not prim.IsActive():
+        return True
+    if prim.IsA(UsdGeom.BasisCurves):
+        return True
+    return not prim.IsA(UsdGeom.Mesh)
+
+
+def raycast_stage_mesh_hit(
+    stage,
+    ray_origin,
+    ray_dir,
+    time_code,
+    preferred_prim=None,
+    exclude_substrings=("_groom", "light", "hdri"),
+):
+    """Return closest hit dict {point, meshPath, faceIndex} across visible UsdGeom.Mesh prims on stage."""
+    if not stage:
+        return None
+    from pxr import Gf, Sdf, Usd, UsdGeom
+
+    ro_w = Gf.Vec3d(float(ray_origin[0]), float(ray_origin[1]), float(ray_origin[2]))
+    rd_w = Gf.Vec3d(float(ray_dir[0]), float(ray_dir[1]), float(ray_dir[2])).GetNormalized()
+    xform_cache = UsdGeom.XformCache(time_code)
+
+    def _excluded(path_str: str) -> bool:
+        low = path_str.lower()
+        return any(sub in low for sub in exclude_substrings)
+
+    best_t = float("inf")
+    best_hit = None
+    tested_path = None
+
+    if preferred_prim:
+        pref_str = str(preferred_prim)
+        if not _excluded(pref_str):
+            pref = stage.GetPrimAtPath(Sdf.Path(pref_str))
+            res = _raycast_single_mesh_prim(pref, ro_w, rd_w, time_code, xform_cache, check_visibility=True)
+            if res is not None:
+                best_t, best_hit = res
+            tested_path = str(pref.GetPath()) if pref and pref.IsValid() else pref_str
+
+    for p in Usd.PrimRange(stage.GetPseudoRoot(), Usd.TraverseInstanceProxies()):
+        if not p.IsA(UsdGeom.Mesh):
+            continue
+        p_path = str(p.GetPath())
+        if p_path == tested_path or _excluded(p_path):
+            continue
+        res = _raycast_single_mesh_prim(p, ro_w, rd_w, time_code, xform_cache, check_visibility=True)
+        if res is not None and res[0] < best_t:
+            best_t, best_hit = res
+
+    return best_hit
+
+
 def raycast_prim_hit(stage, prim_path, ray_origin, ray_dir, time_code):
     """Return closest hit dict {point, meshPath, faceIndex} on prim_path (or descendants), or None."""
     if not stage or not prim_path:
@@ -297,76 +478,9 @@ def raycast_prim_hit(stage, prim_path, ray_origin, ray_dir, time_code):
 
     for p in Usd.PrimRange(root_prim, Usd.TraverseInstanceProxies()):
         if p.IsA(UsdGeom.Mesh):
-            mesh = UsdGeom.Mesh(p)
-            pts_vt = mesh.GetPointsAttr().Get(time_code)
-            counts_vt = mesh.GetFaceVertexCountsAttr().Get(time_code)
-            indices_vt = mesh.GetFaceVertexIndicesAttr().Get(time_code)
-            if not pts_vt or not counts_vt or not indices_vt:
-                continue
-            pts = np.asarray(pts_vt, dtype=np.float64)
-            counts = np.asarray(counts_vt, dtype=np.int32)
-            indices = np.asarray(indices_vt, dtype=np.int32)
-            # Fan-triangulate faces while tracking original face index
-            tris = []
-            tri_faces = []
-            offset = 0
-            for face_idx, c in enumerate(counts):
-                if c >= 3 and offset + c <= len(indices):
-                    i0 = indices[offset]
-                    for k in range(1, c - 1):
-                        tris.append((i0, indices[offset + k], indices[offset + k + 1]))
-                        tri_faces.append(face_idx)
-                offset += int(c)
-            if not tris:
-                continue
-            tri_arr = np.asarray(tris, dtype=np.int32)
-
-            l2w = xform_cache.GetLocalToWorldTransform(p)
-            w2l = l2w.GetInverse()
-            ro_l = w2l.Transform(ro_w)
-            rd_l = w2l.TransformDir(rd_w)
-            ro = np.array([ro_l[0], ro_l[1], ro_l[2]], dtype=np.float64)
-            rd = np.array([rd_l[0], rd_l[1], rd_l[2]], dtype=np.float64)
-
-            v0 = pts[tri_arr[:, 0]]
-            v1 = pts[tri_arr[:, 1]]
-            v2 = pts[tri_arr[:, 2]]
-            e1 = v1 - v0
-            e2 = v2 - v0
-            h = np.cross(rd[None, :], e2)
-            a = np.einsum("ij,ij->i", e1, h)
-            valid = np.abs(a) > 1e-10
-            if not np.any(valid):
-                continue
-            f = np.zeros_like(a)
-            f[valid] = 1.0 / a[valid]
-            s = ro[None, :] - v0
-            u = f * np.einsum("ij,ij->i", s, h)
-            valid &= (u >= -1e-5) & (u <= 1.0 + 1e-5)
-            if not np.any(valid):
-                continue
-            q = np.cross(s, e1)
-            v = f * np.einsum("ij,ij->i", rd[None, :], q)
-            valid &= (v >= -1e-5) & (u + v <= 1.0 + 1e-5)
-            if not np.any(valid):
-                continue
-            t = f * np.einsum("ij,ij->i", e2, q)
-            valid &= t > 1e-5
-            if not np.any(valid):
-                continue
-            valid_indices = np.flatnonzero(valid)
-            best_local = int(valid_indices[int(np.argmin(t[valid_indices]))])
-            t_min = float(t[best_local])
-            hit_l = ro + rd * t_min
-            hit_w = l2w.Transform(Gf.Vec3d(float(hit_l[0]), float(hit_l[1]), float(hit_l[2])))
-            t_world = float(Gf.Dot(hit_w - ro_w, rd_w))
-            if t_world > 1e-5 and t_world < best_t:
-                best_t = t_world
-                best_hit = {
-                    "point": [float(hit_w[0]), float(hit_w[1]), float(hit_w[2])],
-                    "meshPath": str(p.GetPath()),
-                    "faceIndex": int(tri_faces[best_local]),
-                }
+            res = _raycast_single_mesh_prim(p, ro_w, rd_w, time_code, xform_cache, check_visibility=False)
+            if res is not None and res[0] < best_t:
+                best_t, best_hit = res
 
         elif p.IsA(UsdGeom.BasisCurves):
             curves = UsdGeom.BasisCurves(p)

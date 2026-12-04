@@ -143,6 +143,117 @@ class EyebrowAndEyelashTests(unittest.TestCase):
         max_err = float(np.max(np.linalg.norm(roots - proj, axis=1)))
         self.assertLess(max_err, 1e-4)
 
+    def test_raycast_stage_mesh_hit_ignores_groom_and_hair_curves(self):
+        from eyebrow_node import apply_eyebrow, project_eyebrow_point
+        from viewport_bounds import is_excluded_mesh_pick, raycast_stage_mesh_hit
+        from pxr import Gf, Usd, UsdGeom, Vt
+
+        stage = _build_curved_brow_stage()
+        p0 = project_eyebrow_point(stage, "/Scene/Head", [0.015, 0.012, 0.10])
+        p1 = project_eyebrow_point(stage, "/Scene/Head", [0.045, 0.015, 0.095])
+        brow_res = apply_eyebrow(
+            stage,
+            {
+                "targetPrim": "/Scene/Head",
+                "points": [
+                    {"worldPos": p0["worldPos"], "triIndex": p0["triIndex"], "barycentric": p0["barycentric"], "widthScale": 1.0},
+                    {"worldPos": p1["worldPos"], "triIndex": p1["triIndex"], "barycentric": p1["barycentric"], "widthScale": 1.0},
+                ],
+                "density": 120,
+            },
+            node_id="Groom",
+        )
+        # Also author scalp BasisCurves, an invisible mesh, and a light mesh directly in front of /Scene/Head
+        scalp_hair = UsdGeom.BasisCurves.Define(stage, "/Scene/ScalpHair")
+        scalp_hair.CreateCurveVertexCountsAttr(Vt.IntArray([2]))
+        scalp_hair.CreatePointsAttr(Vt.Vec3fArray([Gf.Vec3f(0.03, 0.013, 0.14), Gf.Vec3f(0.03, 0.013, 0.12)]))
+
+        hidden_mesh = UsdGeom.Mesh.Define(stage, "/Scene/HiddenProxy")
+        hidden_mesh.CreatePointsAttr(Vt.Vec3fArray([Gf.Vec3f(-0.1, -0.1, 0.2), Gf.Vec3f(0.1, -0.1, 0.2), Gf.Vec3f(0.0, 0.1, 0.2)]))
+        hidden_mesh.CreateFaceVertexCountsAttr(Vt.IntArray([3]))
+        hidden_mesh.CreateFaceVertexIndicesAttr(Vt.IntArray([0, 1, 2]))
+        hidden_mesh.MakeInvisible()
+
+        light_mesh = UsdGeom.Mesh.Define(stage, "/Scene/StudioLightCard")
+        light_mesh.CreatePointsAttr(Vt.Vec3fArray([Gf.Vec3f(-0.1, -0.1, 0.22), Gf.Vec3f(0.1, -0.1, 0.22), Gf.Vec3f(0.0, 0.1, 0.22)]))
+        light_mesh.CreateFaceVertexCountsAttr(Vt.IntArray([3]))
+        light_mesh.CreateFaceVertexIndicesAttr(Vt.IntArray([0, 1, 2]))
+
+        self.assertTrue(is_excluded_mesh_pick(stage, brow_res["curvesPath"]))
+        self.assertTrue(is_excluded_mesh_pick(stage, "/Scene/ScalpHair"))
+        self.assertTrue(is_excluded_mesh_pick(stage, "/Scene/StudioLightCard"))
+        self.assertFalse(is_excluded_mesh_pick(stage, "/Scene/Head"))
+
+        hit = raycast_stage_mesh_hit(
+            stage,
+            (0.03, 0.013, 0.5),
+            (0.0, 0.0, -1.0),
+            Usd.TimeCode.Default(),
+            preferred_prim="/Scene/Head",
+        )
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["meshPath"], "/Scene/Head")
+        expected_z = 0.10 - 0.8 * (0.03 ** 2) - 0.4 * (0.013 ** 2)
+        self.assertAlmostEqual(hit["point"][0], 0.03, places=4)
+        self.assertAlmostEqual(hit["point"][1], 0.013, places=4)
+        self.assertAlmostEqual(hit["point"][2], expected_z, places=4)
+
+    def test_eyelash_length_variation_and_clump_spikes(self):
+        from eyebrow_node import apply_eyelash, project_eyebrow_point
+        from pxr import UsdGeom
+
+        stage = _build_curved_brow_stage()
+        u0 = project_eyebrow_point(stage, "/Scene/Head", [0.018, 0.002, 0.10])
+        u1 = project_eyebrow_point(stage, "/Scene/Head", [0.035, 0.005, 0.095])
+        u2 = project_eyebrow_point(stage, "/Scene/Head", [0.050, 0.002, 0.090])
+        base_pts = [
+            {"worldPos": u0["worldPos"], "triIndex": u0["triIndex"], "barycentric": u0["barycentric"], "widthScale": 1.0},
+            {"worldPos": u1["worldPos"], "triIndex": u1["triIndex"], "barycentric": u1["barycentric"], "widthScale": 1.0},
+            {"worldPos": u2["worldPos"], "triIndex": u2["triIndex"], "barycentric": u2["barycentric"], "widthScale": 1.0},
+        ]
+
+        def _arc_lengths(cfg_extra):
+            cfg = {
+                "targetPrim": "/Scene/Head",
+                "upperPoints": base_pts,
+                "lowerPoints": [],
+                "upperCount": 60,
+                "childrenCount": 2,
+                "mirrorEnabled": False,
+                "clump": 0.65,
+                "clumpCount": 10,
+                "seed": 7,
+                **cfg_extra,
+            }
+            res = apply_eyelash(stage, cfg, node_id="lash_var")
+            curves = UsdGeom.BasisCurves(stage.GetPrimAtPath(res["curvesPath"]))
+            counts = np.asarray(curves.GetCurveVertexCountsAttr().Get(), dtype=np.int32)
+            pts = np.asarray(curves.GetPointsAttr().Get(), dtype=np.float64).reshape(len(counts), int(counts[0]), 3)
+            widths = np.asarray(curves.GetWidthsAttr().Get(), dtype=np.float64).reshape(len(counts), int(counts[0]))
+            dc = np.asarray(UsdGeom.PrimvarsAPI(curves).GetPrimvar("displayColor").Get(), dtype=np.float32)
+            lens = np.sum(np.linalg.norm(np.diff(pts, axis=1), axis=2), axis=1)
+            return lens, widths, dc, pts
+
+        lens_var, widths_var, dc_var, pts_var = _arc_lengths({"lengthVariation": 0.6})
+        lens_uni, _, _, _ = _arc_lengths({"lengthVariation": 0.0})
+
+        self.assertTrue(np.all(np.isfinite(pts_var)))
+        # Multi-tier length variation produces tall hero spikes vs short filler lashes
+        p95_var = float(np.percentile(lens_var, 95))
+        p25_var = float(np.percentile(lens_var, 25))
+        self.assertGreater(p95_var, p25_var * 1.45)
+        self.assertGreater(float(np.std(lens_var)), float(np.std(lens_uni)) * 1.15)
+
+        # Widths taper monotonically from root to tip and vary across strands
+        self.assertTrue(np.all(np.diff(widths_var, axis=1) <= 1e-9))
+        self.assertGreater(float(np.std(widths_var[:, 0])), 0.0)
+
+        # displayColor primvar matches vertex count and stays within [0, 1]
+        self.assertEqual(dc_var.shape[0], pts_var.shape[0] * pts_var.shape[1])
+        self.assertTrue(np.all(np.isfinite(dc_var)))
+        self.assertGreaterEqual(float(np.min(dc_var)), 0.0)
+        self.assertLessEqual(float(np.max(dc_var)), 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -8,6 +8,10 @@ pub struct LaunchSpec {
     native_project: PathBuf,
 }
 
+fn is_application_op(op: &str) -> bool {
+    matches!(op, "application" | "substance_painter" | "marvelous_designer")
+}
+
 fn existing_file(path: &str, role: &str) -> Result<PathBuf, String> {
     let path = Path::new(path);
     if !path.is_absolute() {
@@ -101,7 +105,7 @@ pub fn publication_request(
         .iter()
         .find(|n| n.id == node_id)
         .ok_or("Application node no longer exists")?;
-    if node.data.operation != "application" {
+    if !is_application_op(&node.data.operation) {
         return Err("Publication requires an Application node".into());
     }
     let native = node
@@ -187,7 +191,7 @@ pub fn reconciliation_request(
         .iter()
         .find(|n| n.id == node_id)
         .ok_or("Application node no longer exists")?;
-    if node.data.operation != "application" {
+    if !is_application_op(&node.data.operation) {
         return Err("Reconciliation requires an Application node".into());
     }
     let publication = node
@@ -273,7 +277,7 @@ pub fn prepare_with_catalog(
         .iter()
         .find(|n| n.id == node_id)
         .ok_or("Application node no longer exists")?;
-    if node.data.operation != "application" {
+    if !is_application_op(&node.data.operation) {
         return Err("Open in App requires an Application node".into());
     }
     let allowed_extensions: &[&str] = match node.data.app.as_str() {
@@ -379,7 +383,7 @@ pub fn evaluation_graph(
         }
         let item = project.nodes.iter().find(|n| n.id == id).unwrap();
         if (id == node_id && application_input)
-            || item.data.operation != "application"
+            || !is_application_op(&item.data.operation)
             || item.data.live_adjustment.is_some()
         {
             pending.extend(
@@ -454,7 +458,7 @@ pub fn evaluation_graph(
                 value["metahumanBodyDependencyId"] = serde_json::json!(body_id);
             }
         }
-        if n.data.operation=="blender"{if let Some(scene)=&n.data.blender_scene{value["blenderScene"]=serde_json::to_value(scene).unwrap();}if let Some(sel)=&n.data.blender_selections{value["blenderSelections"]=serde_json::to_value(sel).unwrap();}if let Some(mode)=&n.data.blender_material_mode{value["blenderMaterialMode"]=serde_json::to_value(mode).unwrap();}if let Some(cp)=n.data.blender_convert_procedurals{value["blenderConvertProcedurals"]=serde_json::to_value(cp).unwrap();}if let Some(es)=n.data.blender_export_skeletons{value["blenderExportSkeletons"]=serde_json::to_value(es).unwrap();}if let Some(secs)=n.data.last_extraction_seconds{value["lastExtractionSeconds"]=serde_json::to_value(secs).unwrap();}}
+        if n.data.operation=="blender"{if let Some(scene)=&n.data.blender_scene{value["blenderScene"]=serde_json::to_value(scene).unwrap();}if let Some(sel)=&n.data.blender_selections{value["blenderSelections"]=serde_json::to_value(sel).unwrap();}if let Some(mode)=&n.data.blender_material_mode{value["blenderMaterialMode"]=serde_json::to_value(mode).unwrap();}if let Some(cp)=n.data.blender_convert_procedurals{value["blenderConvertProcedurals"]=serde_json::to_value(cp).unwrap();}if let Some(es)=n.data.blender_export_skeletons{value["blenderExportSkeletons"]=serde_json::to_value(es).unwrap();}if let Some(gn_obj)=&n.data.blender_geometry_node_object{value["blenderGeometryNodeObject"]=serde_json::to_value(gn_obj).unwrap();}if let Some(gn_params)=&n.data.blender_geometry_node_params{value["blenderGeometryNodeParams"]=serde_json::to_value(gn_params).unwrap();}if let Some(secs)=n.data.last_extraction_seconds{value["lastExtractionSeconds"]=serde_json::to_value(secs).unwrap();}}
 if n.data.operation=="camera"{if let Some(cam)=&n.data.camera{value["camera"]=serde_json::to_value(cam).unwrap();}if let Some(views)=&n.data.camera_views{value["cameraViews"]=serde_json::to_value(views).unwrap();}}
         if !(n.id==node_id && application_input) {if let Some(live)=&n.data.live_adjustment {value["liveAdjustment"]=serde_json::to_value(live).unwrap();value["publishedDependencyId"]=serde_json::Value::Null;value["publication"]=serde_json::Value::Null;}}
         if n.data.operation == "scatter" {
@@ -582,7 +586,7 @@ pub fn handoff_request(
         .iter()
         .find(|n| n.id == node_id)
         .ok_or("Application node no longer exists")?;
-    if node.data.operation != "application" || node.data.app.is_empty() {
+    if !is_application_op(&node.data.operation) || node.data.app.is_empty() {
         return Err("Choose an application on an Application node first".into());
     }
     if project.nodes.iter().filter(|n| n.id != node_id).any(|n| {
@@ -709,7 +713,7 @@ pub fn create_blender_project(
         .iter()
         .find(|n| n.id == node_id)
         .ok_or("Application node no longer exists")?;
-    if node.data.operation != "application" || node.data.app != "Blender" {
+    if !is_application_op(&node.data.operation) || node.data.app != "Blender" {
         return Err(
             "First import is currently implemented for Blender Application nodes only".into(),
         );
@@ -1282,7 +1286,7 @@ pub fn manual_baseline_request(
         .iter()
         .find(|n| n.id == node_id)
         .ok_or("Node missing")?;
-    if node.data.operation != "application" || node.data.app.is_empty() {
+    if !is_application_op(&node.data.operation) || node.data.app.is_empty() {
         return Err("Choose a configured application profile before linking a baseline".into());
     }
     let native_id: Option<&str> = None;
@@ -1341,7 +1345,7 @@ pub fn reuse_handoff_request(
     let node = project
         .nodes
         .iter()
-        .find(|n| n.id == node_id && n.data.operation == "application")
+        .find(|n| n.id == node_id && is_application_op(&n.data.operation))
         .ok_or("Choose an Application node")?;
     if node.data.native_project_dependency_id.is_some() {
         return Err("This node already has a native project; changing its handoff requires explicit new preparation".into());

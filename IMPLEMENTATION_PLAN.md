@@ -2056,3 +2056,45 @@ Runtime note: rebuilt `I:/AI/Sublayer/build/debug/Sublayer.exe` without launchin
 
 - [x] Wire the selected Node Graph icon into the desktop executable, NSIS installer and uninstaller settings, and web favicon. The frontend build passed, the generated assets decoded at their expected sizes, and all six Windows icon sizes were found in the built executable.
 - [ ] Verify the selected icon in the Windows taskbar and installer.
+
+
+## MetaHuman SRMF Packed Maps, DirectX Normal Flip & Tearline Fix — 2026-12-04
+
+- [x] Extended `worker/metahuman.py` (`_classify_texture`, `_author_metahuman_material`, `_is_directx_normal_map`, `metahuman_material_signature`) for UE 5.9+ `DCC Export` PBR fidelity:
+  - **Packed `*_SRMF` extraction**: Discovers `Head_SRMF` / `Body_SRMF` and unpacks `R` → UE-matched dielectric `specular` (`clamp(R * 1.6, 0, 1)` at `specular_IOR = 1.58`, preserving pore/nostril cavity specular occlusion and $F_0 \approx 0.08 \times R$), `G` → `specular_roughness` (and `UsdPreviewSurface` `roughness`), `B` → `metalness` (and `UsdPreviewSurface` `metallic`), and `A` → skin peach-fuzz `sheen` (`A * 0.12`, `sheen_roughness = 0.35`). Excludes `*_Underwear_*` maps from hijacking bare body skin.
+  - **DirectX vs. OpenGL normal convention**: Replaced non-existent `ND_normalmap` ID with `ND_normalmap_float` (`Sdr`-verified) and added surface-curl integrability auto-detection (`_is_directx_normal_map`, with slot fallback) so UE TextureGraph DirectX (`-Y` green-down) normal maps (`Head_Normal`, `Body_Normal`, `Teeth_Normal`) flip `G → 1.0 - G` in both MaterialX and `UsdPreviewSurface` while OpenGL (`+Y` green-up) `Eyes_Normal` stays unflipped.
+  - **Thin-walled transmission trial (`eyeedge` / `saliva`)**: Replaced the diffuse tint with thin-walled water transmission to reduce the lower-eyelid highlight. The later lacrimal material supersedes this trial for `eyeedge`.
+- [x] Updated `worker/usd_graph.py` (`_node_cache_sig` and `sublayer_metahuman_cache` `"v2"`) to include `metahumanBodyDependencyId` and `metahuman_material_signature` (schema version + discovered texture mtimes/sizes) so both in-memory and disk MetaHuman caches invalidate automatically when textures are exported or updated.
+- [x] Verified:
+  - `worker/test_metahuman.py`: 10/10 passed (including `test_metahuman_srmf_unpacking_directx_normals_tearline_and_cache` with `Sdr` node validation and live `I:\CGPROJECTS\Athlete\NewMetaHumanCharacter\head.dna` + `Maps/` discovery and curl verification).
+  - `npm run build`, `cargo check`, and `cargo test` (`project::tests`: 26/26 passed in both `tauri_app_lib` and `sublayer_mcp`) passed cleanly.
+- [ ] **Remaining manual/desktop verification**: Close the running `Sublayer.exe` instance, run `.\scripts\build-and-launch.ps1` so the embedded worker scripts recompile into `Sublayer.exe`, and inspect the `Athlete` MetaHuman skin roughness/specular, pore normal relief, and lower-eyelid tearline in Omniverse RTX and Storm.
+
+## MetaHuman baked skin, tearline and import performance — 2026-12-04
+
+- [x] Follow the UE baked skin inputs. Both USD render contexts use packed SRMF green for roughness, and MaterialX uses alpha only for fuzz. The removed inverse-fuzz coat was a Sublayer heuristic. Unreal's unbaked `MF_skin_wet` uses a dedicated region texture, which Athlete's DCC export does not supply.
+- [x] Use the separate translucent lacrimal material on EyeEdge. Inspection of Unreal 5.9's installed material verified the UV repeat, fade edges and 1.5% peak opacity. The MaterialX translation uses those coverage settings and a reflective lobe without refraction. UsdPreviewSurface approximates the fade with its mean coverage. Eyes and eye occlusion keep separate bindings.
+- [x] Read positions, UVs, normals and sparse morph offsets in bulk when Epic's reader provides component arrays. Keep scalar-reader support and validation. Discover materials once per DNA pair per graph evaluation, and cache the neutral rig separately so texture edits and toggles reuse geometry and the unified skeleton. Materials remain in private anonymous USD layers with external texture links.
+- [x] Headless verification used Athlete's actual UE 5.9 DNA and maps. Head plus body LOD 0 DNA conversion took about 2.3 s, down from about 3.0 s. Graph compilation with materials enabled and cached geometry took 44 ms after clearing the in-process graph cache. This excludes renderer startup and shading. All 11 MetaHuman worker tests passed, including all 12 Athlete LODs and source integrity, along with the frontend build, targeted MetaHuman frontend tests and Rust project tests.
+- [ ] Compare Athlete's lips and lower eyelids against the Unreal reference in Storm and RTX. Full Unreal skin shader parity and pixel-level matching remain unverified.
+
+## RTX live light edits and subsurface scattering — 2026-12-04
+
+- [x] Preserve the preview snapshot's root USD metadata when replaying RTX overlays. USD reads the units from the root, so a blank wrapper fell back to centimeters and changed the rendered scattering distance. Keep the MetaHuman subsurface defaults.
+- [x] Evaluate light edits from upstream when intensity or position scaling depends on inherited values. Replaying those multipliers over an already-edited snapshot compounded the scaling. Explicit light parameters still use the fast delta.
+- [x] Rendered Athlete's head and body with the saved camera and three lights on the RTX 3090. After editing key-light exposure, the fast path and a fresh population differed by 0.60 RGB levels on average out of 255 at the same sample count. All 17 RTX preview and light tests passed, including the GPU tests and new USD regressions.
+- [ ] Verify the live edit in the desktop viewport.
+
+## Mirrored spline hair parting — 2026-12-04
+
+- [x] When mirrored hair-lock root ribbons reach their mirror plane, blend their initial flow toward opposite directions along the mirror axis, projected onto the scalp tangent plane. For the default X mirror this creates an X-aligned departure on both banks.
+- [x] Form the two root banks and blend the root tangent into the existing lock. Apply signed start jitter after shaping the parting so individual roots can cross the mirror line, then reproject them onto the scalp.
+- [x] Add a small outward rise through the next few strand points, capped by root segment length, lock radius and 2 mm in stage units. Fade the lift into the lock and keep the adjusted root section outside the scalp.
+- [x] Frontend and desktop compilation passed. Rust formatting check reported existing differences in unrelated Rust files. Runtime tests were omitted at the user's request.
+- [ ] Verify the parting shape and transition in the desktop viewport. Runtime testing remains assigned to the user.
+- [x] Reuse the scalp centroid lookup tree across projection calls. For root-jitter-only edits, preserve the existing curve path and topology and update live RTX points plus a small preview overlay. On the first edit after scene loading, install an overlay containing only the existing curves' points and extent. Other changes retain the overlay replacement path.
+- [x] Log jitter update duration and initial-overlay status, plus changed graph field names when the groom fast path rejects an edit.
+- [ ] Measure Root Jitter update latency on the production groom. The point-update path has compiled but remains runtime-unverified.
+- [x] Opening Spline Groom changes editor selection only. Initialize eyebrow/lash settings on actual edits and create locks through + Lock. Preserve existing Hair fields when adding an empty lock.
+- [x] Request a physics grooming session only for the brush tools. Selecting a Hair node for spline editing leaves the already-rendered stage available in Storm and RTX.
+- [ ] Verify opening Spline Groom and adding an empty lock in the running desktop app without a scene compile.

@@ -58,11 +58,19 @@ pub fn inspect_blender_file(
     }
 
     let script = r#"
-import bpy, json
+import bpy, json, math
 
 EXPORTABLE_TYPES = {'MESH', 'CURVE', 'CURVES', 'SURFACE', 'META', 'FONT', 'VOLUME', 'HAIR', 'POINTCLOUD', 'GPENCIL', 'GREASEPENCIL'}
 
+def has_geometry_nodes(obj):
+    return any(
+        getattr(m, 'type', None) == 'NODES' and getattr(m, 'node_group', None) is not None
+        for m in getattr(obj, 'modifiers', ())
+    )
+
 def is_exportable(obj):
+    if has_geometry_nodes(obj):
+        return True
     if obj.type == 'CURVE':
         data = getattr(obj, 'data', None)
         has_geo = bool(
@@ -140,6 +148,138 @@ def get_inst_stats(col, visited=None):
     inst_stats_cache[ckey] = (v_total, p_total)
     return (v_total, p_total)
 
+def _map_gn_socket_type(raw_type):
+    if not raw_type:
+        return None
+    if raw_type == 'NodeSocketGeometry':
+        return 'GEOMETRY'
+    for prefix, mapped in (
+        ('NodeSocketFloat', 'FLOAT'),
+        ('NodeSocketInt', 'INT'),
+        ('NodeSocketBool', 'BOOLEAN'),
+        ('NodeSocketVector', 'VECTOR'),
+        ('NodeSocketRotation', 'ROTATION'),
+        ('NodeSocketColor', 'RGBA'),
+        ('NodeSocketString', 'STRING'),
+        ('NodeSocketObject', 'OBJECT'),
+        ('NodeSocketCollection', 'COLLECTION'),
+        ('NodeSocketMaterial', 'MATERIAL'),
+    ):
+        if raw_type.startswith(prefix):
+            return mapped
+    return None
+
+def _gn_value_to_json(val, mapped_type):
+    if val is None:
+        return None
+    if mapped_type in ('OBJECT', 'COLLECTION', 'MATERIAL'):
+        return getattr(val, 'name', None) if not isinstance(val, str) else val
+    if mapped_type == 'BOOLEAN':
+        return bool(val)
+    if mapped_type == 'INT':
+        try:
+            return int(val)
+        except Exception:
+            return None
+    if mapped_type == 'FLOAT':
+        try:
+            f = float(val)
+            return f if math.isfinite(f) else None
+        except Exception:
+            return None
+    if mapped_type in ('VECTOR', 'ROTATION', 'RGBA'):
+        try:
+            seq = [float(x) for x in val]
+            if all(math.isfinite(x) for x in seq):
+                return seq
+        except Exception:
+            return None
+        return None
+    if mapped_type == 'STRING':
+        return str(val)
+    return None
+
+def _gn_finite_bound(val):
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+        if math.isfinite(f) and abs(f) < 1e30:
+            return f
+    except Exception:
+        pass
+    return None
+
+def extract_geometry_nodes(obj):
+    mods = []
+    for m in getattr(obj, 'modifiers', ()):
+        if getattr(m, 'type', None) != 'NODES':
+            continue
+        ng = getattr(m, 'node_group', None)
+        if ng is None:
+            continue
+        has_geo_in = False
+        mod_inputs = []
+        iface = getattr(ng, 'interface', None)
+        if iface is not None and hasattr(iface, 'items_tree'):
+            raw_items = [
+                it for it in iface.items_tree
+                if getattr(it, 'item_type', None) == 'SOCKET' and getattr(it, 'in_out', None) == 'INPUT'
+            ]
+        else:
+            raw_items = list(getattr(ng, 'inputs', ()))
+        for item in raw_items:
+            raw_type = getattr(item, 'socket_type', '') or getattr(item, 'bl_socket_idname', '') or ''
+            mapped = _map_gn_socket_type(raw_type)
+            if mapped == 'GEOMETRY':
+                has_geo_in = True
+                continue
+            if mapped is None:
+                continue
+            ident = getattr(item, 'identifier', None) or getattr(item, 'name', None)
+            if not ident:
+                continue
+            default_raw = getattr(item, 'default_value', None)
+            has_mod_val = False
+            try:
+                cur_raw = m[ident]
+                has_mod_val = True
+            except Exception:
+                cur_raw = default_raw
+            default_val = _gn_value_to_json(default_raw, mapped)
+            cur_val = _gn_value_to_json(cur_raw, mapped)
+            if (not has_mod_val) or (cur_val is None and mapped not in ('OBJECT', 'COLLECTION', 'MATERIAL')):
+                cur_val = default_val
+            entry = {
+                'identifier': str(ident),
+                'name': str(getattr(item, 'name', None) or ident),
+                'socketType': mapped,
+            }
+            subtype = getattr(item, 'subtype', None)
+            if isinstance(subtype, str) and subtype and subtype != 'NONE':
+                entry['subtype'] = subtype
+            if cur_val is not None:
+                entry['value'] = cur_val
+            if default_val is not None:
+                entry['defaultValue'] = default_val
+            min_v = _gn_finite_bound(getattr(item, 'min_value', None))
+            max_v = _gn_finite_bound(getattr(item, 'max_value', None))
+            if min_v is not None:
+                entry['min'] = min_v
+            if max_v is not None:
+                entry['max'] = max_v
+            desc = getattr(item, 'description', None)
+            if isinstance(desc, str) and desc.strip():
+                entry['description'] = desc.strip()
+            mod_inputs.append(entry)
+        mods.append({
+            'name': m.name,
+            'nodeGroup': ng.name,
+            'hasGeometryInput': has_geo_in,
+            'inputs': mod_inputs,
+        })
+    return mods
+
 items = []
 for s in scenes:
     col_vis, ancestors_map = get_collection_visibility(s)
@@ -190,7 +330,7 @@ for s in scenes:
                 if anc_col is not None and len(anc_col.objects) == 0 and bool(col_vis.get(anc, True)) == bool(scene_visible):
                     if anc not in cols:
                         cols.append(anc)
-        items.append({
+        item = {
             'name': obj.name,
             'type': obj_type,
             'vertices': v,
@@ -199,7 +339,11 @@ for s in scenes:
             'scene': s.name,
             'sceneVisible': bool(scene_visible),
             'activeScene': bool(is_active_scene),
-        })
+        }
+        gn_mods = extract_geometry_nodes(obj)
+        if gn_mods:
+            item['geometryNodes'] = gn_mods
+        items.append(item)
 
 print('ORCHFLOW_BLENDER_INSPECT:' + json.dumps(items))
 "#;
@@ -686,13 +830,95 @@ mod tests {
     fn test_blender_object_info_deserialization() {
         let payload = r#"[
             {"name": "Head.001", "type": "MESH", "vertices": 1200, "polygons": 1100, "collections": ["Scene Collection"]},
-            {"name": "Curves.001", "type": "CURVES", "vertices": 0, "polygons": 0, "collections": ["Hair"]}
+            {"name": "Curves.001", "type": "CURVES", "vertices": 0, "polygons": 0, "collections": ["Hair"]},
+            {
+                "name": "ScatterGN",
+                "type": "MESH",
+                "vertices": 4,
+                "polygons": 1,
+                "collections": ["Generators"],
+                "scene": "Scene",
+                "sceneVisible": true,
+                "activeScene": true,
+                "geometryNodes": [
+                    {
+                        "name": "GeometryNodes",
+                        "nodeGroup": "ScatterGroup",
+                        "hasGeometryInput": true,
+                        "inputs": [
+                            {"identifier": "Socket_2", "name": "Density", "socketType": "FLOAT", "value": 12.5, "defaultValue": 10.0, "min": 0.0, "max": 100.0},
+                            {"identifier": "Socket_3", "name": "Seed", "socketType": "INT", "value": 42, "defaultValue": 0},
+                            {"identifier": "Socket_4", "name": "Target", "socketType": "OBJECT", "value": "Cube"}
+                        ]
+                    }
+                ]
+            }
         ]"#;
         let parsed: Vec<BlenderObjectInfo> =
             serde_json::from_str(payload).expect("Valid BlenderObjectInfo JSON");
-        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed.len(), 3);
         assert_eq!(parsed[0].name, "Head.001");
         assert_eq!(parsed[0].collections, vec!["Scene Collection"]);
         assert_eq!(parsed[1].r#type, "CURVES");
+        assert_eq!(parsed[2].geometry_nodes.len(), 1);
+        assert_eq!(parsed[2].geometry_nodes[0].node_group, "ScatterGroup");
+        assert!(parsed[2].geometry_nodes[0].has_geometry_input);
+        assert_eq!(parsed[2].geometry_nodes[0].inputs.len(), 3);
+        assert_eq!(parsed[2].geometry_nodes[0].inputs[0].socket_type, "FLOAT");
+    }
+
+    #[test]
+    fn test_blender_geometry_node_project_validation_and_round_trip() {
+        let json_val = serde_json::json!({
+            "version": 2,
+            "nodes": [
+                {
+                    "id": "b_gn",
+                    "type": "stage",
+                    "position": { "x": 100, "y": 100 },
+                    "data": {
+                        "label": "Blender GN",
+                        "operation": "blender",
+                        "app": "Blender",
+                        "axis": "preserve",
+                        "scale": 1.0,
+                        "nativeProjectDependencyId": "dep_blend",
+                        "blenderScene": "Scene",
+                        "blenderSelections": [],
+                        "blenderGeometryNodeObject": "ScatterGN",
+                        "blenderGeometryNodeParams": {
+                            "GeometryNodes": {
+                                "Socket_2": 15.0,
+                                "Socket_3": 7
+                            }
+                        }
+                    }
+                }
+            ],
+            "edges": [],
+            "dependencies": [
+                { "id": "dep_blend", "kind": "nativeProject", "path": "I:/models/gn.blend" }
+            ]
+        });
+
+        let project = crate::project::Project::from_value(json_val).expect("Valid GN project");
+        project
+            .validate()
+            .expect("Project validation must succeed for blender GN node");
+        let saved = serde_json::to_value(&project).unwrap();
+        assert_eq!(
+            saved["nodes"][0]["data"]["blenderGeometryNodeObject"],
+            "ScatterGN"
+        );
+        let graph = crate::application::evaluation_graph(&project, "b_gn", false).unwrap();
+        assert_eq!(graph["nodes"][0]["blenderGeometryNodeObject"], "ScatterGN");
+        assert_eq!(
+            graph["nodes"][0]["blenderGeometryNodeParams"]["GeometryNodes"]["Socket_2"],
+            15.0
+        );
+
+        let mut invalid = project;
+        invalid.nodes[0].data.blender_geometry_node_object = Some("   ".into());
+        assert!(invalid.validate().is_err());
     }
 }

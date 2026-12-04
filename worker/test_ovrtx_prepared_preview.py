@@ -250,6 +250,80 @@ class PreparedPreviewTests(unittest.TestCase):
             layer = Sdf.Layer.FindOrOpen(viewport.overlay_path)
             self.assertEqual(layer.GetAttributeAtPath("/Scene/OrchFlowHDRI.inputs:intensity").default, intensity)
 
+    def test_light_preview_does_not_scale_inherited_values_again(self):
+        from copy import deepcopy
+        from ovrtx_worker import OvrtxViewport
+        from pxr import Usd, UsdGeom, UsdLux
+        from usd_graph import compile_graph
+
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        path = Path(directory) / "light.usda"
+        source = Usd.Stage.CreateNew(path.as_posix())
+        light = UsdLux.RectLight.Define(source, "/Key")
+        source.SetDefaultPrim(light.GetPrim())
+        light.CreateIntensityAttr(5.0)
+        light.AddTranslateOp().Set((3, 0, 0))
+        source.GetRootLayer().Save()
+
+        light_node = {
+            "id": "light", "operation": "light", "lightIntensityScale": 2.0, "scale": 2.0,
+            "lightOverrides": [{"mode": "override", "lightPath": "/Scene/Key", "exposure": 0.0}],
+        }
+        graph = {
+            "targetNodeId": "light",
+            "nodes": [{"id": "source", "operation": "source", "inputDependencyId": "asset"}, light_node],
+            "edges": [{"id": "scene", "source": "source", "target": "light"}],
+            "dependencies": [{"id": "asset", "path": path.as_posix()}],
+        }
+        stage, alive, _ = compile_graph(graph)
+        viewport = object.__new__(OvrtxViewport)
+        viewport.base_layer = stage.Flatten()
+        viewport.overlay_path = None
+        for exposure in (1.0, -1.0):
+            edited = deepcopy(graph)
+            edited["nodes"][1]["lightOverrides"][0]["exposure"] = exposure
+            self.assertIsNone(viewport._try_fast_light_delta(graph, edited))
+            composed, alive, _ = compile_graph(edited)
+            key_light = UsdLux.RectLight.Get(composed, "/Scene/Key")
+            self.assertAlmostEqual(key_light.GetIntensityAttr().Get(), 10.0)
+            self.assertAlmostEqual(key_light.GetExposureAttr().Get(), exposure)
+            transform = UsdGeom.Xformable(key_light).GetLocalTransformation()
+            self.assertAlmostEqual(transform.ExtractTranslation()[0], 6.0)
+            graph = edited
+
+    def test_live_delta_preserves_population_stage_metrics(self):
+        from unittest.mock import patch
+        from ovrtx_worker import OvrtxViewport
+        from pxr import Sdf, Usd, UsdGeom
+
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        base_path = Path(directory) / "preview.usda"
+        base = Usd.Stage.CreateNew(base_path.as_posix())
+        base.SetDefaultPrim(UsdGeom.Xform.Define(base, "/Scene").GetPrim())
+        UsdGeom.SetStageMetersPerUnit(base, 1.0)
+        UsdGeom.SetStageUpAxis(base, UsdGeom.Tokens.z)
+        base.SetTimeCodesPerSecond(48.0)
+        base.GetRootLayer().Save()
+
+        viewport = object.__new__(OvrtxViewport)
+        viewport.base_layer = base.GetRootLayer()
+        viewport.current_usd_stage = base
+        viewport.temp_usd_path = base_path.as_posix()
+        viewport.stage = Mock()
+        viewport.ordinal = 0
+        viewport._restore_population_overlays = Mock()
+        viewport._write_viewport_resolution = Mock()
+        with patch("ovrtx_worker.ovstage.population.open_usd_from_string") as populate:
+            viewport._apply_material_delta_path(None)
+
+        wrapper = Sdf.Layer.CreateAnonymous()
+        self.assertTrue(wrapper.ImportFromString(populate.call_args.args[1]))
+        replay = Usd.Stage.Open(wrapper)
+        self.assertEqual(UsdGeom.GetStageMetersPerUnit(replay), 1.0)
+        self.assertEqual(UsdGeom.GetStageUpAxis(replay), UsdGeom.Tokens.z)
+        self.assertEqual(replay.GetTimeCodesPerSecond(), 48.0)
+        self.assertEqual(replay.GetDefaultPrim().GetName(), "Scene")
+
     def test_procedural_frame_reuse_requires_static_stage_and_matching_render_settings(self):
         from ovrtx_worker import OvrtxViewport
         from pxr import Sdf, Usd

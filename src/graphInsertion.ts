@@ -1,5 +1,5 @@
 import type { StoredProject } from "./fileRegistry.ts";
-export const toolbarOperations = ["source","metahuman","blender","transform","group","restructure","delete","scatter","instancer","assetOverride","materialx","material_bind","light","hdri","fog","postfx","hair","fur","cache_edit","character","pose","animation","camera","output","application","comfyui","magi2"];
+export const toolbarOperations = ["source","metahuman","blender","substance_painter","marvelous_designer","transform","group","restructure","delete","scatter","instancer","assetOverride","materialx","material_bind","light","hdri","fog","postfx","hair","fur","cache_edit","character","pose","animation","camera","output","application","comfyui","magi2"];
 
 export function isMediaNode(operation: string) {
   return operation === "comfyui" || operation === "magi2";

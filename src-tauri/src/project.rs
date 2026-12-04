@@ -735,6 +735,12 @@ pub struct NodeData {
     pub blender_convert_procedurals: Option<bool>,
     #[serde(default)]
     pub blender_export_skeletons: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blender_geometry_node_object: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blender_geometry_node_params: Option<
+        std::collections::HashMap<String, std::collections::HashMap<String, serde_json::Value>>,
+    >,
     #[serde(default)]
     pub last_extraction_seconds: Option<f64>,
     #[serde(default)]
@@ -774,6 +780,35 @@ pub struct NodeData {
 }
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BlenderGeometryNodeInput {
+    pub identifier: String,
+    pub name: String,
+    pub socket_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtype: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_value: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BlenderGeometryNodeModifier {
+    pub name: String,
+    pub node_group: String,
+    #[serde(default)]
+    pub has_geometry_input: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<BlenderGeometryNodeInput>,
+}
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BlenderObjectInfo {
     pub name: String,
     #[serde(default)]
@@ -790,6 +825,8 @@ pub struct BlenderObjectInfo {
     pub scene_visible: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_scene: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub geometry_nodes: Vec<BlenderGeometryNodeModifier>,
 }
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1192,6 +1229,8 @@ pub struct FurTextureAssignment {
     pub strength: f64,
     #[serde(default = "default_fur_mask_res")]
     pub resolution: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_mask_png: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -1475,6 +1514,10 @@ pub struct EyelashSettings {
     pub tilt_noise: f64,
     #[serde(default = "default_eyelash_length_peak")]
     pub length_peak: f64,
+    #[serde(default = "default_eyelash_length_variation")]
+    pub length_variation: f64,
+    #[serde(default = "default_eyelash_clump_count")]
+    pub clump_count: u32,
     #[serde(default = "default_eyelash_children")]
     pub children_count: u32,
     #[serde(default = "default_eyelash_clump")]
@@ -1512,6 +1555,8 @@ impl Default for EyelashSettings {
             lower_curl: default_eyelash_lower_curl(),
             tilt_noise: default_eyelash_tilt_noise(),
             length_peak: default_eyelash_length_peak(),
+            length_variation: default_eyelash_length_variation(),
+            clump_count: default_eyelash_clump_count(),
             children_count: default_eyelash_children(),
             clump: default_eyelash_clump(),
             root_radius: default_eyelash_root_radius(),
@@ -1546,7 +1591,13 @@ fn default_eyelash_tilt_noise() -> f64 {
     0.22
 }
 fn default_eyelash_length_peak() -> f64 {
-    0.62
+    0.66
+}
+fn default_eyelash_length_variation() -> f64 {
+    0.55
+}
+fn default_eyelash_clump_count() -> u32 {
+    14
 }
 fn default_eyelash_children() -> u32 {
     2
@@ -1558,7 +1609,7 @@ fn default_eyelash_root_radius() -> f64 {
     0.0001
 }
 fn default_eyelash_tip_radius() -> f64 {
-    0.000025
+    0.000016
 }
 fn default_eyelash_color() -> [f64; 3] {
     [0.03, 0.025, 0.02]
@@ -2712,6 +2763,16 @@ impl Project {
                 return Err("Blender scene must be a non-empty name of at most 1024 bytes".into());
             }
             if n.data
+                .blender_geometry_node_object
+                .as_ref()
+                .is_some_and(|obj| obj.trim().is_empty() || obj.len() > 1024 || obj.contains('\0'))
+            {
+                return Err(
+                    "Blender geometry node object must be a non-empty name of at most 1024 bytes"
+                        .into(),
+                );
+            }
+            if n.data
                 .transform
                 .translation
                 .iter()
@@ -2737,6 +2798,8 @@ impl Project {
                 || ![
                     "source",
                     "blender",
+                    "substance_painter",
+                    "marvelous_designer",
                     "metahuman",
                     "application",
                     "transform",
@@ -3040,7 +3103,10 @@ impl Project {
                     return Err("Group name must be 128 characters or fewer".into());
                 }
             }
-            if n.data.operation == "application"
+            if matches!(
+                n.data.operation.as_str(),
+                "application" | "substance_painter" | "marvelous_designer"
+            )
                 && n.data.published_dependency_id.is_some()
                 && n.data.publication.is_none()
             {
@@ -3053,7 +3119,10 @@ impl Project {
                 policy.validate()?;
             }
             if let Some(live) = &n.data.live_adjustment {
-                if n.data.operation != "application"
+                if !matches!(
+                    n.data.operation.as_str(),
+                    "application" | "substance_painter" | "marvelous_designer"
+                )
                     || live.revision.is_empty()
                     || !live.layer.starts_with("#usda")
                 {

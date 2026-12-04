@@ -12,78 +12,146 @@ def iter_scene_and_prototype_prims(stage):
             yield prim
 
 
-def missing_shader_assets(stage, frame, mdl_search_paths=(), *, referenced_files=None):
-    """Audit composed shader input assets without changing layers or guessing paths."""
+def _audit_stage_shaders(stage, frame, mdl_search_paths=(), *, referenced_files=None, check_assets=True, check_issues=True):
+    """Single-pass audit of shader input assets and Storm-invalid primvar readers."""
     from pathlib import PurePosixPath
     from pxr import Ar, Sdf, Usd, UsdShade
+
+    tc = Usd.TimeCode(frame)
+    asset_types = (Sdf.ValueTypeNames.Asset, Sdf.ValueTypeNames.AssetArray)
     missing = {}
-    with Ar.ResolverContextBinder(stage.GetPathResolverContext()):
+    issues = []
+    materials = [] if check_issues else None
+    isfile_cache = {}
+    mdl_cache = {}
+    udim_cache = {}
+
+    def _is_file(path):
+        cached = isfile_cache.get(path)
+        if cached is None:
+            cached = os.path.isfile(path)
+            isfile_cache[path] = cached
+        return cached
+
+    def _has_mdl(raw_path):
+        cached = mdl_cache.get(raw_path)
+        if cached is None:
+            module = PurePosixPath(raw_path)
+            cached = (
+                module.as_posix() == raw_path
+                and module.suffix == '.mdl'
+                and not module.is_absolute()
+                and '..' not in module.parts
+                and ':' not in raw_path
+                and any((folder / module).is_file() for folder in mdl_search_paths)
+            )
+            mdl_cache[raw_path] = cached
+        return cached
+
+    def _resolve_udim(raw_path, attr):
+        stack = attr.GetPropertyStack(tc)
+        layer = next((spec.layer for spec in stack if spec.HasInfo('default') or spec.HasInfo('timeSamples')), stage.GetRootLayer())
+        key = (raw_path, layer.identifier)
+        if key not in udim_cache:
+            udim_cache[key] = UsdShade.UdimUtils.ResolveUdimTilePaths(raw_path, layer)
+        return udim_cache[key]
+
+    def _scan():
         for prim in iter_scene_and_prototype_prims(stage):
+            if materials is not None and prim.IsA(UsdShade.Material):
+                materials.append(prim)
+                continue
             if not prim.IsA(UsdShade.Shader):
                 continue
+            if check_issues:
+                identifier = UsdShade.Shader(prim).GetIdAttr().Get() or ''
+                if identifier.startswith('UsdPrimvarReader_'):
+                    attr = prim.GetAttribute('inputs:varname')
+                    if attr and not attr.GetConnections():
+                        name = attr.Get(tc)
+                        if name is None or str(name) in ('', '_'):
+                            issues.append({
+                                'path': str(attr.GetPath()),
+                                'reason': 'UV/primvar reader uses an empty or Storm-invalid name: ' + repr(name),
+                            })
+            if not check_assets:
+                continue
             for attr in prim.GetAttributes():
-                if not (attr.GetName().startswith('inputs:') or (attr.GetName().startswith('info:') and attr.GetName().endswith('sourceAsset'))):
+                attr_name = attr.GetName()
+                if not (attr_name.startswith('inputs:') or (attr_name.startswith('info:') and attr_name.endswith('sourceAsset'))):
                     continue
-                if attr.GetTypeName() not in (Sdf.ValueTypeNames.Asset, Sdf.ValueTypeNames.AssetArray):
+                if attr.GetTypeName() not in asset_types:
                     continue
-                value = attr.Get(Usd.TimeCode(frame))
+                value = attr.Get(tc)
                 assets = [value] if isinstance(value, Sdf.AssetPath) else value or []
                 for asset in assets:
-                    if referenced_files is not None and asset.path:
-                        path = asset.resolvedPath or asset.path
-                        if os.path.isabs(path):
-                            referenced_files.add(path)
-                    if not asset.path or asset.resolvedPath or (os.path.isabs(asset.path) and os.path.isfile(asset.path)):
+                    raw = asset.path
+                    if referenced_files is not None and raw:
+                        rpath = asset.resolvedPath or raw
+                        if os.path.isabs(rpath):
+                            referenced_files.add(rpath)
+                    if not raw or asset.resolvedPath or (os.path.isabs(raw) and _is_file(raw)):
                         continue
-                    if mdl_search_paths and attr.GetName() == 'info:mdl:sourceAsset':
-                        module = PurePosixPath(asset.path)
-                        if (module.as_posix() == asset.path and module.suffix == '.mdl' and
-                            not module.is_absolute() and '..' not in module.parts and ':' not in asset.path and
-                            any((folder / module).is_file() for folder in mdl_search_paths)):
-                            continue
-                    if UsdShade.UdimUtils.IsUdimIdentifier(asset.path):
-                        # Resolve tile patterns relative to the layer that authored the value.
-                        stack = attr.GetPropertyStack(Usd.TimeCode(frame))
-                        layer = next((spec.layer for spec in stack if spec.HasInfo('default') or spec.HasInfo('timeSamples')), stage.GetRootLayer())
-                        tiles = UsdShade.UdimUtils.ResolveUdimTilePaths(asset.path, layer)
+                    if mdl_search_paths and attr_name == 'info:mdl:sourceAsset' and _has_mdl(raw):
+                        continue
+                    if UsdShade.UdimUtils.IsUdimIdentifier(raw):
+                        tiles = _resolve_udim(raw, attr)
                         if tiles:
                             if referenced_files is not None:
                                 referenced_files.update(path for path, _ in tiles if os.path.isabs(path))
                             continue
-                    missing.setdefault(asset.path, []).append(str(attr.GetPath()))
-    return [{'path': path, 'usedBy': properties} for path, properties in sorted(missing.items())]
+                    missing.setdefault(raw, []).append(str(attr.GetPath()))
+
+    if check_assets:
+        with Ar.ResolverContextBinder(stage.GetPathResolverContext()):
+            _scan()
+    else:
+        _scan()
+
+    if issues and materials:
+        connected = set()
+
+        def visit(attr):
+            path = str(attr.GetPath())
+            if path in connected:
+                return
+            connected.add(path)
+            for target in attr.GetConnections():
+                other = stage.GetAttributeAtPath(target)
+                if other:
+                    visit(other)
+            prim = attr.GetPrim()
+            if attr.GetName().startswith('outputs:') and prim.IsA(UsdShade.Shader):
+                for other in prim.GetAttributes():
+                    if other.GetName().startswith('inputs:'):
+                        visit(other)
+
+        for prim in materials:
+            for output in UsdShade.Material(prim).GetOutputs():
+                visit(output.GetAttr())
+        issues = [issue for issue in issues if issue['path'] in connected]
+
+    missing_list = [{'path': path, 'usedBy': properties} for path, properties in sorted(missing.items())]
+    return missing_list, issues
 
 
-def invalid_shader_inputs(stage,frame):
+def audit_stage_shaders(stage, frame, mdl_search_paths=(), *, referenced_files=None):
+    """Audit composed shader input assets and Storm-invalid primvar readers in one pass."""
+    return _audit_stage_shaders(stage, frame, mdl_search_paths, referenced_files=referenced_files)
+
+
+def missing_shader_assets(stage, frame, mdl_search_paths=(), *, referenced_files=None):
+    """Audit composed shader input assets without changing layers or guessing paths."""
+    missing_list, _ = _audit_stage_shaders(
+        stage, frame, mdl_search_paths, referenced_files=referenced_files, check_assets=True, check_issues=False
+    )
+    return missing_list
+
+
+def invalid_shader_inputs(stage, frame):
     """Known Storm-invalid primvar readers; never guess another UV set."""
-    from pxr import Usd,UsdShade
-    issues=[]
-    for prim in iter_scene_and_prototype_prims(stage):
-        if not prim.IsA(UsdShade.Shader):continue
-        shader=UsdShade.Shader(prim);identifier=shader.GetIdAttr().Get() or ''
-        if not identifier.startswith('UsdPrimvarReader_'):continue
-        attr=prim.GetAttribute('inputs:varname')
-        if not attr or attr.GetConnections():continue
-        name=attr.Get(Usd.TimeCode(frame))
-        if name is None or str(name) in ('','_'):
-            issues.append({'path':str(attr.GetPath()),'reason':'UV/primvar reader uses an empty or Storm-invalid name: '+repr(name)})
-    if not issues:return issues
-    connected=set()
-    def visit(attr):
-        path=str(attr.GetPath())
-        if path in connected:return
-        connected.add(path)
-        for target in attr.GetConnections():
-            other=stage.GetAttributeAtPath(target)
-            if other:visit(other)
-        prim=attr.GetPrim()
-        if attr.GetName().startswith('outputs:') and prim.IsA(UsdShade.Shader):
-            for other in prim.GetAttributes():
-                if other.GetName().startswith('inputs:'):visit(other)
-    for prim in iter_scene_and_prototype_prims(stage):
-        if prim.IsA(UsdShade.Material):
-            for output in UsdShade.Material(prim).GetOutputs():visit(output.GetAttr())
-    return [issue for issue in issues if issue['path'] in connected]
+    _, issues = _audit_stage_shaders(stage, frame, check_assets=False, check_issues=True)
+    return issues
 
 
 def shader_depends_on(stage, attr, broken, seen):
