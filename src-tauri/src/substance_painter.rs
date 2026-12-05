@@ -3,7 +3,7 @@
 
 use crate::application;
 use crate::application_profiles::Catalog;
-use crate::project::Project;
+use crate::project::{Project, file_key};
 use crate::usd::UsdService;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -252,7 +252,10 @@ pub fn create_sp_project(
         .iter()
         .find(|n| n.id == node_id)
         .ok_or("Application node no longer exists")?;
-    if !matches!(node.data.operation.as_str(), "application" | "substance_painter") {
+    if !matches!(
+        node.data.operation.as_str(),
+        "application" | "substance_painter"
+    ) {
         return Err("Target node must be an Application node".into());
     }
     let handoff = node
@@ -422,10 +425,22 @@ pub fn send_upstream_pbr_maps(
     usd_service: &UsdService,
 ) -> Result<serde_json::Value, String> {
     project.validate()?;
+    let node = project
+        .nodes
+        .iter()
+        .find(|n| n.id == node_id)
+        .ok_or("Application node no longer exists")?;
+    let selection = node.data.handoff_selection.as_ref().or_else(|| {
+        node.data
+            .handoff
+            .as_ref()
+            .and_then(|h| h.selection.as_ref())
+    });
     let graph = application::evaluation_graph(project, node_id, true)?;
     let extracted = usd_service.request(serde_json::json!({
         "operation": "sp_extract_pbr_maps",
         "graph": graph,
+        "selection": selection,
     }))?;
     if let Some(err) = extracted.get("error").and_then(|v| v.as_str()) {
         return Err(err.to_string());
@@ -460,44 +475,80 @@ pub fn sync_sp_materials(
         .iter()
         .find(|n| n.id == node_id)
         .ok_or("Application node no longer exists")?;
-    if !matches!(node.data.operation.as_str(), "application" | "substance_painter") {
+    if !matches!(
+        node.data.operation.as_str(),
+        "application" | "substance_painter"
+    ) {
         return Err("Target node must be an Application node".into());
     }
 
-    let (resolved_manifest_path, manifest): (String, serde_json::Value) =
-        if let Some(mp) = manifest_path.filter(|s| !s.trim().is_empty()) {
-            let raw = std::fs::read_to_string(mp)
-                .map_err(|e| format!("Failed to read SP manifest {mp}: {e}"))?;
-            let parsed: serde_json::Value =
-                serde_json::from_str(&raw).map_err(|e| format!("Invalid SP manifest JSON: {e}"))?;
-            (mp.to_string(), parsed)
-        } else {
-            let dir = export_dir
-                .filter(|s| !s.trim().is_empty())
-                .ok_or("Choose an export folder for Substance Painter textures.")?;
-            let exported = bridge_request(
-                "POST",
-                "/export/textures",
-                Some(&serde_json::json!({ "exportDir": dir })),
-                300,
-            )?;
-            let mp = exported
-                .get("manifestPath")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let mf = exported
-                .get("manifest")
-                .cloned()
-                .ok_or("Substance Painter bridge did not return a manifest.")?;
-            (mp, mf)
-        };
+    let linked_project = node
+        .data
+        .native_project_dependency_id
+        .as_ref()
+        .and_then(|id| project.dependencies.iter().find(|dep| &dep.id == id))
+        .map(|dep| dep.path.as_str());
+    let policy = catalog.policy(&node.data)?;
+    let (resolved_manifest_path, manifest): (String, serde_json::Value) = if let Some(mp) =
+        manifest_path.filter(|s| !s.trim().is_empty())
+    {
+        let raw = std::fs::read_to_string(mp)
+            .map_err(|e| format!("Failed to read SP manifest {mp}: {e}"))?;
+        let parsed: serde_json::Value =
+            serde_json::from_str(&raw).map_err(|e| format!("Invalid SP manifest JSON: {e}"))?;
+        (mp.to_string(), parsed)
+    } else {
+        let dir = export_dir
+            .filter(|s| !s.trim().is_empty())
+            .ok_or("Choose an export folder for Substance Painter textures.")?;
+        let linked_project = linked_project
+            .ok_or("Link this node's .spp project before syncing from Substance Painter.")?;
+        let health = bridge_request("GET", "/health", None, 3)?;
+        if health.get("scopedTextureExport").and_then(|v| v.as_bool()) != Some(true) {
+            return Err("Install the updated Sublayer Bridge plugin and restart Substance Painter before syncing.".into());
+        }
+        let exported = bridge_request(
+            "POST",
+            "/export/textures",
+            Some(&serde_json::json!({
+                "exportDir": dir,
+                "expectedProjectPath": linked_project,
+                "nodeId": node_id,
+            })),
+            300,
+        )?;
+        let mp = exported
+            .get("manifestPath")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let mf = exported
+            .get("manifest")
+            .cloned()
+            .ok_or("Substance Painter bridge did not return a manifest.")?;
+        (mp, mf)
+    };
+    if let Some(linked_project) = linked_project {
+        let exported_project = manifest
+            .get("projectPath")
+            .and_then(|v| v.as_str())
+            .filter(|path| !path.is_empty());
+        if !exported_project.is_some_and(|path| file_key(path) == file_key(linked_project)) {
+            return Err("The texture manifest does not belong to this node's linked .spp. Open that project and sync again.".into());
+        }
+    }
 
     let graph = application::evaluation_graph(project, node_id, true)?;
+    let selection = match &node.data.handoff {
+        Some(handoff) => handoff.selection.as_ref(),
+        None => node.data.handoff_selection.as_ref(),
+    };
     let built = usd_service.request(serde_json::json!({
         "operation": "sp_build_materials",
         "graph": graph,
         "manifest": manifest,
+        "selection": selection,
+        "nodeId": node_id,
     }))?;
     if let Some(err) = built.get("error").and_then(|v| v.as_str()) {
         return Err(err.to_string());
@@ -512,7 +563,6 @@ pub fn sync_sp_materials(
         .cloned()
         .unwrap_or_else(|| serde_json::json!({}));
 
-    let policy = catalog.policy(&node.data)?;
     let conversion = node
         .data
         .handoff

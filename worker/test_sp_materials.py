@@ -5,6 +5,84 @@ from sp_materials import build_sp_material_layer
 
 
 class SubstancePainterMaterialsTest(unittest.TestCase):
+    def compose_layer(self, upstream, result):
+        edit_layer = Sdf.Layer.CreateAnonymous("sp_edit.usda")
+        self.assertTrue(edit_layer.ImportFromString(result["layer"]))
+        composed = Usd.Stage.Open(edit_layer)
+        handoff = composed.GetPrimAtPath("/Handoff")
+        handoff.GetReferences().AddReference(upstream.GetRootLayer().identifier, "/Scene")
+        return composed
+
+    def bound_material(self, stage, path):
+        material, _ = UsdShade.MaterialBindingAPI(stage.GetPrimAtPath(path)).ComputeBoundMaterial()
+        self.assertTrue(material)
+        return material
+
+    def make_textured_stage(self, mesh_names):
+        stage = Usd.Stage.CreateInMemory()
+        UsdGeom.Xform.Define(stage, "/Scene")
+        material = UsdShade.Material.Define(stage, "/Scene/Looks/Armor")
+        stray = UsdShade.Shader.Define(stage, "/Scene/Looks/Armor/AA_UnusedReader")
+        stray.CreateIdAttr("UsdPrimvarReader_float2")
+        stray.CreateInput("varname", Sdf.ValueTypeNames.Token).Set("unused")
+
+        preview = UsdShade.Shader.Define(stage, "/Scene/Looks/Armor/Preview")
+        preview.CreateIdAttr("UsdPreviewSurface")
+        material.CreateSurfaceOutput().ConnectToSource(
+            preview.CreateOutput("surface", Sdf.ValueTypeNames.Token)
+        )
+        preview_reader = UsdShade.Shader.Define(stage, "/Scene/Looks/Armor/PreviewReader")
+        preview_reader.CreateIdAttr("UsdPrimvarReader_float2")
+        preview_reader.CreateInput("varname", Sdf.ValueTypeNames.Token).Set("UVMap")
+        preview_image = UsdShade.Shader.Define(stage, "/Scene/Looks/Armor/PreviewImage")
+        preview_image.CreateIdAttr("UsdUVTexture")
+        preview_image.CreateInput("st", Sdf.ValueTypeNames.Float2).ConnectToSource(
+            preview_reader.CreateOutput("result", Sdf.ValueTypeNames.Float2)
+        )
+        preview.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).ConnectToSource(
+            preview_image.CreateOutput("rgb", Sdf.ValueTypeNames.Float3)
+        )
+
+        mtlx = UsdShade.Shader.Define(stage, "/Scene/Looks/Armor/StandardSurface")
+        mtlx.CreateIdAttr("ND_standard_surface_surfaceshader")
+        material.CreateSurfaceOutput("mtlx").ConnectToSource(
+            mtlx.CreateOutput("out", Sdf.ValueTypeNames.Token)
+        )
+        graph = UsdShade.NodeGraph.Define(stage, "/Scene/Looks/Armor/Textures")
+        uv_name = graph.CreateInput("uvName", Sdf.ValueTypeNames.String)
+        uv_name.Set("map1")
+        mtlx_reader = UsdShade.Shader.Define(stage, "/Scene/Looks/Armor/Textures/Reader")
+        mtlx_reader.CreateIdAttr("ND_geompropvalue_vector2")
+        mtlx_reader.CreateInput("geomprop", Sdf.ValueTypeNames.String).ConnectToSource(uv_name)
+        mtlx_image = UsdShade.Shader.Define(stage, "/Scene/Looks/Armor/Textures/Image")
+        mtlx_image.CreateIdAttr("ND_image_color3")
+        mtlx_image.CreateInput("texcoord", Sdf.ValueTypeNames.Float2).ConnectToSource(
+            mtlx_reader.CreateOutput("out", Sdf.ValueTypeNames.Float2)
+        )
+        color = graph.CreateOutput("color", Sdf.ValueTypeNames.Color3f)
+        color.ConnectToSource(mtlx_image.CreateOutput("out", Sdf.ValueTypeNames.Color3f))
+        mtlx.CreateInput("base_color", Sdf.ValueTypeNames.Color3f).ConnectToSource(color)
+
+        for name in mesh_names:
+            mesh = UsdGeom.Mesh.Define(stage, f"/Scene/{name}")
+            primvars = UsdGeom.PrimvarsAPI(mesh)
+            for uv in ("map1", "UVMap"):
+                primvars.CreatePrimvar(uv, Sdf.ValueTypeNames.TexCoord2fArray).Set([Gf.Vec2f(0, 0)])
+            UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim()).Bind(material)
+        return stage
+
+    def assert_texture_mapping(self, material, expected_path, mtlx_uv, preview_uv):
+        for context, color_input, uv_input, name_input, expected_uv in (
+            ("mtlx", "base_color", "texcoord", "geomprop", mtlx_uv),
+            ("", "diffuseColor", "st", "varname", preview_uv),
+        ):
+            with self.subTest(context=context, texture=expected_path):
+                surface, _, _ = material.ComputeSurfaceSource(context)
+                image, _, _ = surface.GetInput(color_input).GetConnectedSource()
+                self.assertEqual(image.GetInput("file").Get().path, expected_path)
+                reader, _, _ = image.GetInput(uv_input).GetConnectedSource()
+                self.assertEqual(reader.GetInput(name_input).Get(), expected_uv)
+
     def test_build_sp_material_layer_matches_material_and_authors_dual_context(self):
         stage = Usd.Stage.CreateInMemory()
         UsdGeom.Xform.Define(stage, "/Scene")
@@ -36,21 +114,80 @@ class SubstancePainterMaterialsTest(unittest.TestCase):
         self.assertEqual(result["report"]["boundPrimCount"], 1)
         self.assertEqual(result["report"]["unmatchedTextureSets"], [])
 
-        # Compose the sparse layer over the upstream stage and verify bindings
-        edit_layer = Sdf.Layer.CreateAnonymous("sp_edit.usda")
-        self.assertTrue(edit_layer.ImportFromString(result["layer"]))
-        composed = Usd.Stage.CreateInMemory()
-        composed.GetRootLayer().subLayerPaths.append(edit_layer.identifier)
-        composed.GetRootLayer().subLayerPaths.append(stage.GetRootLayer().identifier)
-
-        hero = composed.GetPrimAtPath("/Scene/Hero")
-        bound_mat, _ = UsdShade.MaterialBindingAPI(hero).ComputeBoundMaterial()
-        self.assertEqual(str(bound_mat.GetPath()), "/Scene/Looks/SP_Armor")
+        composed = self.compose_layer(stage, result)
+        bound_mat = self.bound_material(composed, "/Handoff/Hero")
+        self.assertEqual(str(bound_mat.GetPath()), "/Handoff/Looks/SP_Armor")
 
         mtlx_surf, _, _ = bound_mat.ComputeSurfaceSource("mtlx")
         self.assertEqual(mtlx_surf.GetIdAttr().Get(), "ND_standard_surface_surfaceshader")
         prev_surf, _, _ = bound_mat.ComputeSurfaceSource()
         self.assertEqual(prev_surf.GetIdAttr().Get(), "UsdPreviewSurface")
+        self.assert_texture_mapping(bound_mat, "C:/Textures/Armor_BaseColor.<UDIM>.png", "st", "st")
+
+    def test_in_place_override_keeps_each_connected_uv_primvar(self):
+        stage = self.make_textured_stage(["Hero"])
+        original = stage.GetRootLayer().ExportToString()
+        result = build_sp_material_layer(stage, {
+            "textureSets": {"Armor": {"channels": {"baseColor": "armor.png"}}},
+        })
+        self.assertEqual(result["report"]["applied"][0]["mode"], "override_textures")
+        composed = self.compose_layer(stage, result)
+        bound_mat = self.bound_material(composed, "/Handoff/Hero")
+        self.assertEqual(str(bound_mat.GetPath()), "/Handoff/Looks/Armor")
+        self.assert_texture_mapping(bound_mat, "armor.png", "map1", "UVMap")
+        self.assertEqual(stage.GetRootLayer().ExportToString(), original)
+
+    def test_split_shared_material_keeps_uvs_and_each_texture_set(self):
+        stage = self.make_textured_stage(["Hero", "Shield", "Unpainted"])
+        original = stage.GetRootLayer().ExportToString()
+        result = build_sp_material_layer(stage, {"textureSets": {
+            "Hero": {"channels": {"baseColor": "hero.png"}},
+            "Shield": {"channels": {"baseColor": "shield.png"}},
+        }})
+        self.assertEqual([item["mode"] for item in result["report"]["applied"]], ["new_material"] * 2)
+        composed = self.compose_layer(stage, result)
+        for name in ("Hero", "Shield"):
+            bound_mat = self.bound_material(composed, f"/Handoff/{name}")
+            self.assertEqual(str(bound_mat.GetPath()), f"/Handoff/Looks/SP_{name}")
+            self.assert_texture_mapping(bound_mat, f"{name.lower()}.png", "map1", "UVMap")
+        unpainted = self.bound_material(composed, "/Handoff/Unpainted")
+        self.assertEqual(str(unpainted.GetPath()), "/Handoff/Looks/Armor")
+        self.assertEqual(stage.GetRootLayer().ExportToString(), original)
+
+    def test_two_painter_nodes_with_the_same_texture_set_keep_their_materials(self):
+        stage = self.make_textured_stage(["Character", "Garment", "Unpainted"])
+        makeup = {"textureSets": {"DefaultMaterial": {"channels": {"baseColor": "makeup.png"}}}}
+        clothing = {"textureSets": {"DefaultMaterial": {"channels": {"baseColor": "clothing.png"}}}}
+        with self.assertRaisesRegex(ValueError, "No Substance Painter texture sets matched uniquely"):
+            build_sp_material_layer(stage, makeup, node_id="makeup")
+
+        first = build_sp_material_layer(stage, makeup, selection=["/Scene/Character"], node_id="makeup")
+        first_handoff = self.compose_layer(stage, first)
+        first_scene = Usd.Stage.CreateInMemory()
+        root = UsdGeom.Xform.Define(first_scene, "/Scene")
+        root.GetPrim().GetReferences().AddReference(first_handoff.GetRootLayer().identifier, "/Handoff")
+
+        second = build_sp_material_layer(
+            first_scene, clothing, selection=["/Scene/Garment"], node_id="clothing",
+        )
+        self.assertEqual(second["report"]["applied"][0]["boundPrims"], ["/Scene/Garment"])
+        output = self.compose_layer(first_scene, second)
+        character = self.bound_material(output, "/Handoff/Character")
+        garment = self.bound_material(output, "/Handoff/Garment")
+        self.assertNotEqual(character.GetPath(), garment.GetPath())
+        self.assert_texture_mapping(character, "makeup.png", "map1", "UVMap")
+        self.assert_texture_mapping(garment, "clothing.png", "map1", "UVMap")
+        self.assertEqual(str(self.bound_material(output, "/Handoff/Unpainted").GetPath()), "/Handoff/Looks/Armor")
+
+    def test_same_material_name_on_distinct_objects_requires_a_unique_scope(self):
+        stage = self.make_textured_stage(["Character", "Garment"])
+        other = UsdShade.Material.Define(stage, "/Scene/OtherLooks/Armor")
+        UsdShade.MaterialBindingAPI(stage.GetPrimAtPath("/Scene/Garment")).Bind(other)
+        manifest = {"textureSets": {"Armor": {"channels": {"baseColor": "paint.png"}}}}
+        with self.assertRaisesRegex(ValueError, "Ambiguous: Armor"):
+            build_sp_material_layer(stage, manifest, node_id="paint")
+        result = build_sp_material_layer(stage, manifest, selection=["/Scene/Garment"], node_id="paint")
+        self.assertEqual(result["report"]["applied"][0]["boundPrims"], ["/Scene/Garment"])
 
 
 if __name__ == "__main__":

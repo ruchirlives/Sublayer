@@ -9,7 +9,10 @@ pub struct LaunchSpec {
 }
 
 fn is_application_op(op: &str) -> bool {
-    matches!(op, "application" | "substance_painter" | "marvelous_designer")
+    matches!(
+        op,
+        "application" | "substance_painter" | "marvelous_designer"
+    )
 }
 
 fn existing_file(path: &str, role: &str) -> Result<PathBuf, String> {
@@ -385,6 +388,7 @@ pub fn evaluation_graph(
         if (id == node_id && application_input)
             || !is_application_op(&item.data.operation)
             || item.data.live_adjustment.is_some()
+            || item.data.md_bridge_dependency_id.is_some()
         {
             pending.extend(
                 project
@@ -403,6 +407,7 @@ pub fn evaluation_graph(
         used.extend(n.data.input_dependency_id.iter()); used.extend(published);
         if !(n.id == node_id && application_input) {
             used.extend(n.data.native_project_dependency_id.iter());
+            used.extend(n.data.md_bridge_dependency_id.iter());
         }
         used.extend(n.data.asset_overrides.iter().map(|o| &o.replacement_dependency_id));
         if let Some(h) = &n.data.hdri { if let Some(tid) = &h.texture_dependency_id { used.insert(tid); } }
@@ -434,7 +439,20 @@ pub fn evaluation_graph(
         }
         if !(n.id==node_id && application_input) {if let Some(live)=&n.data.live_adjustment {used.insert(&live.edited_dependency_id);used.insert(&live.baseline_dependency_id);used.insert(&live.handoff_dependency_id);}}
         if let Some(id) = &n.data.metahuman_body_dependency_id { used.insert(id); }
-        let mut value=serde_json::json!({"id":n.id,"operation":operation,"inputDependencyId":n.data.input_dependency_id,"publishedDependencyId":published,"nativeProjectDependencyId":if n.id == node_id && application_input { None } else { n.data.native_project_dependency_id.as_ref() },"instanced":n.data.instanced.unwrap_or(false),"axis":n.data.axis,"frontAxis":n.data.front_axis,"scale":n.data.scale,"transform":n.data.transform,"assetOverrides":n.data.asset_overrides,"publication":if n.id == node_id && application_input {None} else {n.data.publication.as_ref().map(|p|serde_json::json!({"sourceRevisions":p.source_revisions}))}});
+        let mut value=serde_json::json!({"id":n.id,"operation":operation,"inputDependencyId":n.data.input_dependency_id,"publishedDependencyId":published,"nativeProjectDependencyId":if n.id == node_id && application_input { None } else { n.data.native_project_dependency_id.as_ref() },"mdBridgeDependencyId":if n.id == node_id && application_input { None } else { n.data.md_bridge_dependency_id.as_ref() },"instanced":n.data.instanced.unwrap_or(false),"axis":n.data.axis,"frontAxis":n.data.front_axis,"scale":n.data.scale,"transform":n.data.transform,"assetOverrides":n.data.asset_overrides,"publication":if n.id == node_id && application_input {None} else {n.data.publication.as_ref().map(|p|serde_json::json!({"sourceRevisions":p.source_revisions}))}});
+        if operation == "marvelous_designer"
+            && n.data.md_bridge_dependency_id.is_some()
+            && n.data.md_unify_material == Some(true)
+        {
+            value["mdUnifyMaterial"] = serde_json::Value::Bool(true);
+        }
+        if operation == "marvelous_designer" && n.data.md_bridge_dependency_id.is_some() {
+            if let Some(settings) = &n.data.md_solidify {
+                if settings.thickness_mm > 0.0 {
+                    value["mdSolidify"] = serde_json::json!(settings);
+                }
+            }
+        }
         if n.data.operation == "source" {
             if !n.data.source_variable_overrides.is_empty() {
                 value["sourceVariableOverrides"] = serde_json::to_value(&n.data.source_variable_overrides).unwrap();
@@ -1169,6 +1187,48 @@ mod tests {
         );
         std::fs::remove_file(executable).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn marvelous_designer_unified_material_is_saved_and_only_affects_output() {
+        let project = Project::from_value(serde_json::json!({
+            "version": 2,
+            "nodes": [{
+                "id": "md",
+                "type": "stage",
+                "position": {"x": 0, "y": 0},
+                "data": {
+                    "label": "Marvelous Designer",
+                    "operation": "marvelous_designer",
+                    "app": "Marvelous Designer",
+                    "axis": "preserve",
+                    "scale": 1,
+                    "mdBridgeDependencyId": "garment",
+                    "mdUnifyMaterial": true,
+                    "mdSolidify": {
+                        "thicknessMm": 2,
+                        "offset": -1,
+                        "edgeMode": "rimOnly",
+                        "rimSegments": 2
+                    }
+                }
+            }],
+            "edges": [],
+            "dependencies": [{"id": "garment", "kind": "asset", "path": "I:/garment.obj"}]
+        }))
+        .unwrap();
+        let saved = serde_json::to_value(&project).unwrap();
+        assert_eq!(saved["nodes"][0]["data"]["mdUnifyMaterial"], true);
+        let mut invalid = saved.clone();
+        invalid["nodes"][0]["data"]["mdSolidify"]["rimSegments"] = serde_json::json!(9);
+        assert!(Project::from_value(invalid).is_err());
+        let restored = Project::from_value(saved).unwrap();
+        let output = evaluation_graph(&restored, "md", false).unwrap();
+        assert_eq!(output["nodes"][0]["mdUnifyMaterial"], true);
+        assert_eq!(output["nodes"][0]["mdSolidify"]["edgeMode"], "rimOnly");
+        let input = evaluation_graph(&restored, "md", true).unwrap();
+        assert!(input["nodes"][0].get("mdUnifyMaterial").is_none());
+        assert!(input["nodes"][0].get("mdSolidify").is_none());
     }
 
     #[test]

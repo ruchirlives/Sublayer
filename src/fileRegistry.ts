@@ -322,8 +322,16 @@ export type HdriSettings = {
   intensity: number;
   exposure: number;
   rotation: number;
+  blur?: number;
   color: [number, number, number];
   textureFormat: "latlong" | "automatic" | "angular" | "mirroredBall";
+};
+
+export type GarmentSolidifySettings = {
+  thicknessMm: number;
+  offset: number;
+  edgeMode: "closed" | "open" | "rimOnly";
+  rimSegments: number;
 };
 
 export type HairGroomDelta = {
@@ -1326,6 +1334,8 @@ export type Data = {
   appExecutable?: string;
   nativeProject: string;
   mdBridgePath?: string;
+  mdUnifyMaterial?: boolean;
+  mdSolidify?: GarmentSolidifySettings;
   publishedPath: string;
   assetDependencyIds?: string[];
   transform?: Transform;
@@ -1959,7 +1969,7 @@ export function graphPreview(
     if (needed.has(id)) continue;
     needed.add(id);
     const node = project.nodes.find(n => n.id === id);
-    if (node?.data.operation !== "application" || node?.data.liveAdjustment || node?.data.mdBridgeDependencyId || (id === targetNodeId && applicationInput))
+    if (!["application", "substance_painter", "marvelous_designer"].includes(node?.data.operation ?? "") || node?.data.liveAdjustment || node?.data.mdBridgeDependencyId || (id === targetNodeId && applicationInput))
       queue.push(...(incoming.get(id) || []));
   }
   const nodes = project.nodes
@@ -1991,6 +2001,10 @@ export function graphPreview(
       publishedDependencyId: applicationInput && n.id === targetNodeId ? null : n.data.publishedDependencyId,
       nativeProjectDependencyId: n.data.nativeProjectDependencyId,
       mdBridgeDependencyId: applicationInput && n.id === targetNodeId ? null : n.data.mdBridgeDependencyId,
+      ...(n.data.operation === "marvelous_designer" && n.data.mdBridgeDependencyId && n.data.mdUnifyMaterial === true && !(applicationInput && n.id === targetNodeId)
+        ? { mdUnifyMaterial: true } : {}),
+      ...(n.data.operation === "marvelous_designer" && n.data.mdBridgeDependencyId && n.data.mdSolidify && n.data.mdSolidify.thicknessMm > 0 && !(applicationInput && n.id === targetNodeId)
+        ? { mdSolidify: n.data.mdSolidify } : {}),
       applicationMetersPerUnit: n.data.applicationMetersPerUnit,
       blenderSelections: n.data.blenderSelections,
       blenderScene: n.data.blenderScene,

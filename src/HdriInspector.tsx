@@ -10,6 +10,7 @@ export const defaultHdri: HdriSettings = {
   intensity: 1.0,
   exposure: 0.0,
   rotation: 0.0,
+  blur: 0.0,
   color: [1, 1, 1],
   textureFormat: "latlong",
 };
@@ -182,6 +183,45 @@ export function HdriInspector({
             </select>
           </label>
         </div>
+
+        <label style={{ margin: 0, fontSize: "11px" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "4px" }}>
+            <span>Background Blur</span>
+            <span style={{ color: "#93aaa9", fontVariantNumeric: "tabular-nums" }}>
+              {Math.round((hdri.blur ?? 0) * 100)}%
+            </span>
+          </div>
+          <div style={{ display: "flex", gap: "6px", alignItems: "center" }}>
+            <input
+              type="range"
+              aria-label="HDRI Background Blur"
+              min="0"
+              max="1"
+              step="0.01"
+              value={hdri.blur ?? 0}
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                if (Number.isFinite(v) && v >= 0 && v <= 1) {
+                  onChange({ ...hdri, blur: v });
+                }
+              }}
+              style={{ flex: 1, margin: 0 }}
+            />
+            <NumberInput
+              min="0"
+              max="1"
+              step="0.05"
+              value={hdri.blur ?? 0}
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                if (Number.isFinite(v) && v >= 0 && v <= 1) {
+                  onChange({ ...hdri, blur: v });
+                }
+              }}
+              style={{ width: "58px", padding: "4px", fontSize: "11px" }}
+            />
+          </div>
+        </label>
 
         <label style={{ margin: 0, fontSize: "11px" }}>
           Tint Color

@@ -99,6 +99,7 @@ def _disk_cache_dirs():
         os.path.join(tmp, 'sublayer_project_cache'),
         os.path.join(tmp, 'sublayer_gltf_cache'),
         os.path.join(tmp, 'sublayer_metahuman_cache'),
+        os.path.join(tmp, 'sublayer_hdri_blur_cache'),
     )
 
 
@@ -3433,117 +3434,15 @@ os._exit(0)
                 pass
 
 
-def _compiled_graph_cache_paths(graph, needed, lookup, files, target):
-    import hashlib, json, tempfile
-    cache_dir = os.path.join(tempfile.gettempdir(), 'sublayer_graph_cache')
-    dep_stamps = []
-    for nid in sorted(needed):
-        n = lookup[nid]
-        dep_stamps.extend(_pose_dependency_stamps(n, files))
-        for key_name in ('inputDependencyId', 'publishedDependencyId', 'nativeProjectDependencyId', 'mdBridgeDependencyId'):
-            did = n.get(key_name)
-            if did and did in files:
-                p = files[did]
-                np_path = os.path.normcase(os.path.realpath(p))
-                if os.path.isfile(np_path):
-                    ext = os.path.splitext(np_path)[1].lower()
-                    mt = _sublayer_project_stamp(np_path) if ext in ('.sublayer', '.orchflow') else os.path.getmtime(np_path)
-                    sz = os.path.getsize(np_path)
-                else:
-                    mt, sz = 0.0, -1
-                dep_stamps.append((did, np_path, mt, sz))
-        for ov in (n.get('assetOverrides') or []):
-            did = ov.get('replacementDependencyId') if isinstance(ov, dict) else None
-            if did and did in files:
-                p = files[did]
-                np_path = os.path.normcase(os.path.realpath(p))
-                mt = os.path.getmtime(np_path) if os.path.isfile(np_path) else 0.0
-                sz = os.path.getsize(np_path) if os.path.isfile(np_path) else -1
-                dep_stamps.append((did, np_path, mt, sz))
-    payload = {
-        'v': 2 if any(lookup[nid].get('operation') == 'blender' for nid in needed) else 1,
-        'target': target,
-        'nodes': [lookup[nid] for nid in sorted(needed)],
-        'edges': sorted(
-            [e for e in (graph.get('edges') or []) if e.get('source') in needed and e.get('target') in needed],
-            key=lambda e: str(e.get('id') or ''),
-        ),
-        'deps': sorted(set(dep_stamps)),
-    }
-    procedural = [(nid, _material_cache_signature(graph, lookup[nid])) for nid in sorted(needed)]
-    procedural = [(nid, signature) for nid, signature in procedural if signature]
-    if procedural:
-        payload['procedural'] = procedural
-    if any(entry[1].lower().endswith(('.sublayer', '.orchflow')) for entry in dep_stamps):
-        payload['nestedProjectVersion'] = 2
-    digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode('utf-8')).hexdigest()[:32]
-    return cache_dir, os.path.join(cache_dir, f"{digest}.usdc"), os.path.join(cache_dir, f"{digest}.json")
-
-
-def _load_compiled_graph_cache(cache_usdc, cache_json):
-    import json
-    from pxr import Sdf, Usd
-    if not (os.path.isfile(cache_usdc) and os.path.isfile(cache_json)):
-        return None, None, None
-    try:
-        with open(cache_json, 'r', encoding='utf-8') as f:
-            meta = json.load(f)
-        if isinstance(meta, dict) and 'stats' in meta:
-            stats = meta['stats']
-            mx_sel = meta.get('mxSelections') or {}
-        else:
-            stats = meta
-            mx_sel = {}
-        disk_layer = Sdf.Layer.FindOrOpen(cache_usdc)
-        if not disk_layer:
-            return None, None, None
-        mem_layer = Sdf.Layer.CreateAnonymous('compiled_graph_cache.usdc')
-        mem_layer.TransferContent(disk_layer)
-        del disk_layer
-        stage = Usd.Stage.Open(mem_layer)
-        if stage is None:
-            return None, None, None
-        return stage, stats, mx_sel
-    except Exception:
-        return None, None, None
-
-
-def _save_compiled_graph_cache(cache_dir, cache_usdc, cache_json, stage, stats, mx_selections=None):
-    import json
-    tmp_usdc = f"{cache_usdc}.tmp.{os.getpid()}.usdc"
-    tmp_json = f"{cache_json}.tmp.{os.getpid()}.json"
-    try:
-        os.makedirs(cache_dir, exist_ok=True)
-        flat = stage.Flatten()
-        if not flat or not flat.Export(tmp_usdc):
-            raise RuntimeError('Export failed')
-        meta = {'stats': stats, 'mxSelections': mx_selections or {}}
-        with open(tmp_json, 'w', encoding='utf-8') as f:
-            json.dump(meta, f)
-        os.replace(tmp_usdc, cache_usdc)
-        os.replace(tmp_json, cache_json)
-        usdc_files = [
-            os.path.join(cache_dir, name)
-            for name in os.listdir(cache_dir)
-            if name.endswith('.usdc') and '.tmp.' not in name
-        ]
-        if len(usdc_files) > 12:
-            usdc_files.sort(key=lambda p: os.path.getmtime(p))
-            for old_usdc in usdc_files[:-12]:
-                old_json = old_usdc[:-5] + '.json'
-                for p in (old_usdc, old_json):
-                    if os.path.isfile(p):
-                        try:
-                            os.remove(p)
-                        except Exception:
-                            pass
-    except Exception:
-        for p in (tmp_usdc, tmp_json):
-            if os.path.isfile(p):
-                try:
-                    os.remove(p)
-                except Exception:
-                    pass
+def _generated_stage_cache_versions(nodes):
+    versions = {}
+    for node in nodes:
+        if node.get('mdSolidify'):
+            versions['garmentSolidifyVersion'] = 2
+        hdri = node.get('hdri')
+        if isinstance(hdri, dict) and hdri.get('blur'):
+            versions['hdriBlurVersion'] = 2
+    return versions
 
 
 def _compiled_graph_cache_paths(graph, needed, lookup, files, target):
@@ -3588,7 +3487,10 @@ def _compiled_graph_cache_paths(graph, needed, lookup, files, target):
     if procedural:
         payload['procedural'] = procedural
     if any(entry[1].lower().endswith(('.sublayer', '.orchflow')) for entry in dep_stamps):
-        payload['nestedProjectVersion'] = 2
+        payload['nestedProjectVersion'] = 3
+    if any(entry[1].lower().endswith('.obj') for entry in dep_stamps):
+        payload['objMaterialVersion'] = 2
+    payload.update(_generated_stage_cache_versions(lookup[nid] for nid in needed))
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode('utf-8')).hexdigest()[:32]
     return cache_dir, os.path.join(cache_dir, f"{digest}.usdc"), os.path.join(cache_dir, f"{digest}.json")
 
@@ -4022,6 +3924,7 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
         megascans_normal_convention='opengl',
         source_variable_overrides=None,
         source_frame=None,
+        unify_obj_material=False,
     ):
         if not dependency_id or dependency_id not in files:
             raise ValueError('Source USD or published USD file link is missing')
@@ -4051,6 +3954,7 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
             load_flag,
             payload_flag,
             ms_opts,
+            unify_obj_material,
         )
         if key in assets:
             return assets[key]
@@ -4058,6 +3962,8 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
         cache_key = (norm_path, load_flag, ms_opts, source_options, source_frame) if (
             ms_opts is not None or source_options or source_frame is not None
         ) else (norm_path, load_flag)
+        if unify_obj_material:
+            cache_key = (*cache_key, 'unified-obj-material')
         source = None
         reload_source = reload
         if reload:
@@ -4080,6 +3986,7 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
                 megascans_normal_convention=megascans_normal_convention,
                 source_variable_overrides=dict(source_options),
                 source_frame=source_frame,
+                unify_obj_material=unify_obj_material,
             )
             while len(_SOURCE_STAGE_CACHE) >= _MAX_SOURCE_STAGE_CACHE:
                 _SOURCE_STAGE_CACHE.pop(next(iter(_SOURCE_STAGE_CACHE)), None)
@@ -4134,7 +4041,8 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
         in_sigs = [(edge['id'], node_hashes.get(edge['source'], edge['source'])) for edge in incoming[nid]]
         extra = _material_cache_signature(graph, n)
         cache_node = {k: v for k, v in n.items() if k != 'postFx'} if n.get('operation') == 'postfx' else n
-        return hashlib.sha256(_json.dumps({'n': cache_node, 'in': in_sigs, 'deps': dep_stamps, 'pg': extra, 'furBounds': nid in fur_bounds_nodes}, sort_keys=True).encode('utf-8')).hexdigest()
+        cache_versions = _generated_stage_cache_versions((n,))
+        return hashlib.sha256(_json.dumps({'n': cache_node, 'in': in_sigs, 'deps': dep_stamps, 'pg': extra, 'furBounds': nid in fur_bounds_nodes, **cache_versions}, sort_keys=True).encode('utf-8')).hexdigest()
 
     def author_node_materials(stage, node, inputs):
         rules = node.get('materialXRules')
@@ -4181,7 +4089,17 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
                     instanced=False,
                     axis='preserve',
                     node_scale=md_scale,
+                    unify_obj_material=(
+                        operation == 'marvelous_designer'
+                        and node.get('mdUnifyMaterial') is True
+                        and os.path.splitext(files[md_dep])[1].lower() == '.obj'
+                    ),
                 )
+                if operation == 'marvelous_designer' and node.get('mdSolidify') is not None:
+                    from garment_solidify import solidify_garment
+
+                    garment_stage = solidify_garment(garment_stage, node['mdSolidify'])
+                    keepalive.append(garment_stage)
             if garment_stage is not None and len(inputs) == 1:
                 upstream = inputs[0][1]
                 overlay = Sdf.Layer.CreateAnonymous('md_bridge.usda')
@@ -6895,24 +6813,42 @@ def _apply_material_param_overrides(stage, targets, mat_settings, override_param
                     if not is_preview and inp_name == 'opacity' and not existing:
                         target_type = Sdf.ValueTypeNames.Color3f
                     inp = existing if existing else shader.CreateInput(inp_name, target_type)
-                    if inp.HasConnectedSource():
-                        inp.DisconnectSource()
+                    was_connected = inp.HasConnectedSource()
                     if target_type == Sdf.ValueTypeNames.Color3f:
                         if isinstance(val, (list, tuple)) and len(val) >= 3:
                             c0, c1, c2 = float(val[0]), float(val[1]), float(val[2])
                             if inp_name == 'subsurface_radius':
                                 c0, c1, c2 = max(0.005, c0), max(0.005, c1), max(0.005, c2)
-                            inp.Set(Gf.Vec3f(c0, c1, c2))
+                            resolved_val = Gf.Vec3f(c0, c1, c2)
                         else:
                             fv = float(val)
                             if inp_name == 'subsurface_radius':
                                 fv = max(0.005, fv)
-                            inp.Set(Gf.Vec3f(fv, fv, fv))
+                            resolved_val = Gf.Vec3f(fv, fv, fv)
                     else:
                         fv = float(val[0]) if isinstance(val, (list, tuple)) else float(val)
                         if inp_name == 'subsurface_scale':
                             fv = max(1e-4, fv)
-                        inp.Set(fv)
+                        resolved_val = fv
+
+                    if was_connected and not is_preview:
+                        # Replace the upstream texture connection with a MaterialX constant node
+                        # so both Storm and Omniverse RTX incremental material deltas apply in ~1-2s
+                        # without needing a full stage rebuild to clear weaker-layer connections.
+                        const_shader = UsdShade.Shader.Define(stage, clone_path.AppendChild(f'OverrideConst_{inp_name}'))
+                        if target_type == Sdf.ValueTypeNames.Color3f:
+                            const_shader.CreateIdAttr('ND_constant_color3')
+                            const_shader.CreateInput('value', Sdf.ValueTypeNames.Color3f).Set(resolved_val)
+                            const_out = const_shader.CreateOutput('out', Sdf.ValueTypeNames.Color3f)
+                        else:
+                            const_shader.CreateIdAttr('ND_constant_float')
+                            const_shader.CreateInput('value', Sdf.ValueTypeNames.Float).Set(resolved_val)
+                            const_out = const_shader.CreateOutput('out', Sdf.ValueTypeNames.Float)
+                        inp.ConnectToSource(const_out)
+                    else:
+                        if was_connected:
+                            inp.GetAttr().SetConnections([])
+                        inp.Set(resolved_val)
         clone = overrides[cache_key]
         if clone:
             if (
@@ -7480,6 +7416,278 @@ def reuse_handoff(request):
     return {'path':request['path'],'layerPaths':request['layerPaths'],'policy':request['policy'],'draft':checked['draft'],'inputEdges':edges,'selection':request.get('selection')}
 
 
+def _read_radiance_hdr(path):
+    import numpy as np
+
+    with open(path, 'rb') as fh:
+        data = fh.read()
+    # Parse header up to blank line
+    pos = 0
+    n = len(data)
+    while pos < n:
+        nl = data.find(b'\n', pos)
+        if nl < 0:
+            raise ValueError('Invalid HDR header')
+        line = data[pos:nl].strip()
+        pos = nl + 1
+        if not line:
+            break
+    # Resolution line, e.g. "-Y 1024 +X 2048"
+    nl = data.find(b'\n', pos)
+    if nl < 0:
+        raise ValueError('Missing HDR resolution line')
+    res_tokens = data[pos:nl].decode('ascii', errors='replace').strip().split()
+    pos = nl + 1
+    if len(res_tokens) != 4:
+        raise ValueError(f'Unsupported HDR resolution: {res_tokens}')
+    h = int(res_tokens[1])
+    w = int(res_tokens[3])
+    rgbe = np.empty((h, w, 4), dtype=np.uint8)
+    raw = memoryview(data)
+    for y in range(h):
+        if (
+            8 <= w <= 0x7FFF
+            and pos + 4 <= n
+            and raw[pos] == 2
+            and raw[pos + 1] == 2
+            and ((raw[pos + 2] << 8) | raw[pos + 3]) == w
+        ):
+            pos += 4
+            for ch in range(4):
+                x = 0
+                while x < w:
+                    if pos >= n:
+                        raise ValueError('Truncated HDR RLE scanline')
+                    code = raw[pos]
+                    pos += 1
+                    if code == 0:
+                        raise ValueError(f'Invalid HDR RLE code: {code}')
+                    # 128 is the longest literal packet. Only larger codes repeat a byte.
+                    if code > 128:
+                        run = code - 128
+                        if pos >= n or x + run > w:
+                            raise ValueError('Invalid HDR RLE run')
+                        val = raw[pos]
+                        pos += 1
+                        rgbe[y, x : x + run, ch] = val
+                        x += run
+                    else:
+                        run = code
+                        if pos + run > n or x + run > w:
+                            raise ValueError('Invalid HDR RLE literal run')
+                        rgbe[y, x : x + run, ch] = np.frombuffer(
+                            raw[pos : pos + run], dtype=np.uint8
+                        )
+                        pos += run
+                        x += run
+        else:
+            row_bytes = w * 4
+            if pos + row_bytes > n:
+                raise ValueError('Truncated uncompressed HDR scanline')
+            rgbe[y] = np.frombuffer(raw[pos : pos + row_bytes], dtype=np.uint8).reshape(w, 4)
+            pos += row_bytes
+    if res_tokens[0] == '+Y':
+        rgbe = rgbe[::-1]
+    if res_tokens[2] == '-X':
+        rgbe = rgbe[:, ::-1]
+    e = rgbe[..., 3].astype(np.float32)
+    mask = e > 0
+    rgb = np.zeros((h, w, 3), dtype=np.float32)
+    if np.any(mask):
+        scale = np.ldexp(np.ones_like(e), (e - 136.0).astype(np.int32))
+        rgb[mask] = (rgbe[mask, :3].astype(np.float32) + 0.5) * scale[mask, None]
+    return rgb
+
+
+def _write_radiance_hdr(path, rgb):
+    import numpy as np
+
+    h, w = rgb.shape[:2]
+    arr = np.maximum(np.asarray(rgb, dtype=np.float32)[..., :3], 0.0)
+    v = np.max(arr, axis=-1)
+    mask = v >= 1e-32
+    rgbe = np.zeros((h, w, 4), dtype=np.uint8)
+    if np.any(mask):
+        mant, exp = np.frexp(v[mask])
+        scale = (mant * 256.0) / v[mask]
+        rgbe[mask, :3] = np.clip(arr[mask] * scale[:, None], 0.0, 255.0).astype(np.uint8)
+        rgbe[mask, 3] = np.clip(exp + 128, 1, 255).astype(np.uint8)
+    header = f'#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y {h} +X {w}\n'.encode('ascii')
+    tmp_path = f'{path}.{os.getpid()}.tmp'
+    with open(tmp_path, 'wb') as fh:
+        fh.write(header)
+        fh.write(rgbe.tobytes())
+    os.replace(tmp_path, path)
+
+
+def _load_hdri_rgb_float(path):
+    import numpy as np
+
+    ext = os.path.splitext(path)[1].lower()
+    if ext == '.exr':
+        import OpenEXR
+
+        with OpenEXR.File(path) as image:
+            channels = image.channels()
+            rgb = channels.get('RGB') or channels.get('RGBA')
+            if rgb is not None:
+                return np.asarray(rgb.pixels[..., :3], dtype=np.float32), True
+            if 'Y' in channels:
+                luminance = np.asarray(channels['Y'].pixels, dtype=np.float32)
+                return np.repeat(luminance[..., None], 3, axis=-1), True
+        raise ValueError('EXR environment needs RGB or luminance channels')
+
+    try:
+        import OpenImageIO as oiio  # type: ignore
+
+        inp = oiio.ImageInput.open(path)
+        if inp is not None:
+            try:
+                pixels = inp.read_image('float')
+            finally:
+                inp.close()
+            if pixels is not None:
+                arr = np.asarray(pixels, dtype=np.float32)
+                if arr.ndim == 2:
+                    arr = np.repeat(arr[..., None], 3, axis=-1)
+                elif arr.shape[-1] >= 3:
+                    arr = arr[..., :3]
+                return arr, ext in ('.hdr', '.exr')
+    except Exception:
+        pass
+
+    if ext == '.hdr':
+        return _read_radiance_hdr(path), True
+
+    from PIL import Image
+
+    with Image.open(path) as im:
+        rgb = im.convert('RGB')
+        arr = np.asarray(rgb, dtype=np.float32) / 255.0
+    return arr, False
+
+
+def _gaussian_blur_equirectangular(rgb, blur_amount):
+    import math
+    import numpy as np
+
+    h, w = rgb.shape[:2]
+    if h < 2 or w < 2:
+        return rgb
+    # Cap working resolution to 1024px wide since blurred HDRIs have no fine detail
+    target_w = min(w, 1024)
+    target_h = max(2, int(round(h * (target_w / float(w)))))
+    sigma = (float(blur_amount) ** 1.5) * (target_w * 0.06)
+    if sigma < 0.35:
+        return rgb
+
+    # Downsample when sigma is large so the 1D kernel stays compact and fast
+    work_scale = max(1.0, sigma / 4.0)
+    work_w = max(16, int(round(target_w / work_scale)))
+    work_h = max(8, int(round(target_h / work_scale)))
+    sigma_work = sigma * (work_w / float(target_w))
+
+    def _resize_bilinear(img, out_h, out_w):
+        ih, iw = img.shape[:2]
+        if ih == out_h and iw == out_w:
+            return img
+        ys = np.linspace(0.0, ih - 1.0, out_h, dtype=np.float32)
+        xs = np.linspace(0.0, iw - 1.0, out_w, dtype=np.float32)
+        y0 = np.floor(ys).astype(np.int32)
+        x0 = np.floor(xs).astype(np.int32)
+        y1 = np.minimum(y0 + 1, ih - 1)
+        x1 = np.minimum(x0 + 1, iw - 1)
+        wy = (ys - y0)[:, None, None]
+        wx = (xs - x0)[None, :, None]
+        top = img[y0][:, x0] * (1.0 - wx) + img[y0][:, x1] * wx
+        bot = img[y1][:, x0] * (1.0 - wx) + img[y1][:, x1] * wx
+        return top * (1.0 - wy) + bot * wy
+
+    work = _resize_bilinear(rgb, work_h, work_w)
+    radius = max(1, int(math.ceil(sigma_work * 3.0)))
+    offsets = np.arange(-radius, radius + 1, dtype=np.float32)
+    kernel = np.exp(-0.5 * (offsets / max(sigma_work, 1e-4)) ** 2)
+    kernel /= np.sum(kernel)
+
+    # Horizontal pass with wrap-around for 360-degree seamless equirectangular maps
+    pad_x = np.pad(work, ((0, 0), (radius, radius), (0, 0)), mode='wrap')
+    out_x = np.zeros_like(work)
+    for k_idx, weight in enumerate(kernel):
+        out_x += weight * pad_x[:, k_idx : k_idx + work_w, :]
+
+    # Vertical pass with edge clamping at poles
+    pad_y = np.pad(out_x, ((radius, radius), (0, 0), (0, 0)), mode='edge')
+    out_y = np.zeros_like(work)
+    for k_idx, weight in enumerate(kernel):
+        out_y += weight * pad_y[k_idx : k_idx + work_h, :, :]
+
+    return _resize_bilinear(out_y, target_h, target_w)
+
+
+def _blur_hdri_texture(src_path, blur_amount):
+    import hashlib
+    import os
+    import sys
+    import tempfile
+
+    blur = max(0.0, min(1.0, float(blur_amount or 0.0)))
+    if blur <= 1e-4 or not src_path or not os.path.isfile(src_path):
+        return src_path
+    try:
+        abs_path = os.path.abspath(src_path)
+        st = os.stat(abs_path)
+        key = hashlib.sha256(
+            f'v2|{os.path.normcase(abs_path)}|{st.st_mtime_ns}|{st.st_size}|{blur:.3f}'.encode('utf-8')
+        ).hexdigest()[:20]
+        cache_dir = os.path.join(tempfile.gettempdir(), 'sublayer_hdri_blur_cache')
+        os.makedirs(cache_dir, exist_ok=True)
+        ext = os.path.splitext(abs_path)[1].lower()
+        cand_exts = (ext,) if ext in ('.hdr', '.exr') else ('.png',)
+        for cand_ext in cand_exts:
+            cand_path = os.path.join(cache_dir, f'hdri_{key}{cand_ext}')
+            if os.path.isfile(cand_path):
+                _touch_cache_file(cand_path)
+                return cand_path
+        rgb, is_hdr = _load_hdri_rgb_float(abs_path)
+        blurred = _gaussian_blur_equirectangular(rgb, blur)
+        out_ext = ext if is_hdr else '.png'
+        out_path = os.path.join(cache_dir, f'hdri_{key}{out_ext}')
+        if out_ext == '.exr':
+            import numpy as np
+            import OpenEXR
+
+            tmp_path = f'{out_path}.{os.getpid()}.tmp.exr'
+            with OpenEXR.File({}, {'RGB': np.ascontiguousarray(blurred, dtype=np.float32)}) as image:
+                image.write(tmp_path)
+            os.replace(tmp_path, out_path)
+        elif is_hdr:
+            _write_radiance_hdr(out_path, blurred)
+        else:
+            import numpy as np
+            from PIL import Image
+
+            u8 = np.clip(np.round(blurred * 255.0), 0, 255).astype(np.uint8)
+            tmp_path = f'{out_path}.{os.getpid()}.tmp.png'
+            Image.fromarray(u8, mode='RGB').save(tmp_path)
+            os.replace(tmp_path, out_path)
+        hdri_files = [
+            os.path.join(cache_dir, name)
+            for name in os.listdir(cache_dir)
+            if name.startswith('hdri_') and '.tmp' not in name
+        ]
+        if len(hdri_files) > 24:
+            hdri_files.sort(key=lambda p: os.path.getmtime(p))
+            for old_file in hdri_files[:-24]:
+                try:
+                    os.remove(old_file)
+                except OSError:
+                    pass
+        return out_path
+    except Exception as err:
+        sys.stderr.write(f'HDRI blur fallback to original texture ({src_path}): {err}\n')
+        return src_path
+
+
 def apply_hdri(stage, hdri_cfg, files):
     from pxr import Gf, Sdf, UsdGeom, UsdLux
     cfg = hdri_cfg if isinstance(hdri_cfg, dict) else {}
@@ -7500,7 +7708,8 @@ def apply_hdri(stage, hdri_cfg, files):
     dome.CreateTextureFormatAttr().Set(fmt)
     dep_id = cfg.get('textureDependencyId')
     if dep_id and dep_id in files:
-        dome.CreateTextureFileAttr().Set(Sdf.AssetPath(files[dep_id]))
+        tex_path = _blur_hdri_texture(files[dep_id], cfg.get('blur', 0.0))
+        dome.CreateTextureFileAttr().Set(Sdf.AssetPath(tex_path))
     dome.ClearXformOpOrder()
     dome.OrientToStageUpAxis()
     rot = float(cfg.get('rotation', 0.0))
@@ -10015,19 +10224,25 @@ def _parse_mtl_file(mtl_path):
                     current['d'] = max(0.0, min(1.0, 1.0 - float(vals[0])))
                 except ValueError:
                     pass
-            elif tok in ('map_Kd', 'map_Ks', 'map_Ke', 'map_d', 'map_Bump', 'bump', 'map_Pr', 'map_Roughness', 'map_Pm', 'map_Metallic') and vals:
+            elif tok in ('map_Kd', 'map_Ks', 'map_Ke', 'map_d', 'map_Bump', 'map_bump', 'bump', 'map_Pr', 'map_Roughness', 'map_Pm', 'map_Metallic') and vals:
                 # Handle optional MTL texture flags like -bm 1.0 before the filename
                 tex_rel = vals[-1]
                 tex_abs = os.path.abspath(os.path.join(base_dir, tex_rel))
                 if os.path.isfile(tex_abs):
-                    key = 'map_Bump' if tok == 'bump' else ('map_Pr' if tok == 'map_Roughness' else ('map_Pm' if tok == 'map_Metallic' else tok))
-                    current[key] = tex_abs
+                    key = {
+                        'bump': 'map_Bump',
+                        'map_bump': 'map_Bump',
+                        'map_Roughness': 'map_Pr',
+                        'map_Metallic': 'map_Pm',
+                    }.get(tok, tok)
+                    current[key] = tex_abs.replace(os.sep, '/')
     return materials
 
 
-def _open_obj_source_stage(path):
+def _open_obj_source_stage(path, *, unify_material=False):
     import hashlib
     import math
+    from collections import Counter
     from pxr import Gf, Sdf, Tf, Usd, UsdGeom, UsdShade, Vt
 
     abs_path = os.path.abspath(path)
@@ -10117,13 +10332,24 @@ def _open_obj_source_stage(path):
     if not objects:
         raise ValueError('OBJ contains no polygon meshes')
 
+    if unify_material:
+        use_counts = Counter(
+            material
+            for face_entries in objects.values()
+            for _, material in face_entries
+            if material in mtl_defs
+        )
+        # Prefer a diffuse atlas if the export also has color-only materials.
+        chosen = max(use_counts, key=lambda name: ('map_Kd' in mtl_defs[name], use_counts[name]), default=None)
+        mtl_defs = {'Garment': mtl_defs.get(chosen, {})}
+
     stage = Usd.Stage.CreateInMemory('source-obj.usda')
     UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.y)
     UsdGeom.SetStageMetersPerUnit(stage, 1.0)
     root = UsdGeom.Xform.Define(stage, '/OBJ')
     stage.SetDefaultPrim(root.GetPrim())
 
-    # Author UsdPreviewSurface materials from MTL definitions
+    # Author MTL materials with a MaterialX surface for textured RTX previews.
     usd_materials = {}
     if mtl_defs:
         UsdGeom.Scope.Define(stage, '/OBJ/_Materials')
@@ -10158,32 +10384,82 @@ def _open_obj_source_stage(path):
             if 'Ke' in mdata:
                 sh.CreateInput('emissiveColor', Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(*mdata['Ke']))
 
-            def _bind_tex(slot_key, input_name, value_type, out_name, colorspace='sRGB'):
-                tex_fp = mdata.get(slot_key)
-                if not tex_fp:
-                    return
-                st_reader = stage.GetPrimAtPath(f'{mat_path}/PrimvarSt')
-                if not st_reader:
-                    reader = UsdShade.Shader.Define(stage, f'{mat_path}/PrimvarSt')
-                    reader.CreateIdAttr('UsdPrimvarReader_float2')
-                    reader.CreateInput('varname', Sdf.ValueTypeNames.Token).Set('st')
-                    reader.CreateOutput('result', Sdf.ValueTypeNames.Float2)
-                else:
-                    reader = UsdShade.Shader(st_reader)
-                tex = UsdShade.Shader.Define(stage, f'{mat_path}/Tex_{input_name}')
-                tex.CreateIdAttr('UsdUVTexture')
-                tex.CreateInput('file', Sdf.ValueTypeNames.Asset).Set(Sdf.AssetPath(tex_fp))
-                tex.CreateInput('sourceColorSpace', Sdf.ValueTypeNames.Token).Set(colorspace)
-                tex.CreateInput('st', Sdf.ValueTypeNames.Float2).ConnectToSource(reader.ConnectableAPI(), 'result')
-                tex.CreateOutput(out_name, value_type)
-                sh.CreateInput(input_name, value_type).ConnectToSource(tex.ConnectableAPI(), out_name)
+            texture_slots = (
+                ('map_Kd', 'diffuseColor', 'base_color', Sdf.ValueTypeNames.Color3f, 'color3', 'sRGB'),
+                ('map_Pr', 'roughness', 'specular_roughness', Sdf.ValueTypeNames.Float, 'float', 'raw'),
+                ('map_Pm', 'metallic', 'metalness', Sdf.ValueTypeNames.Float, 'float', 'raw'),
+                ('map_d', 'opacity', 'opacity', Sdf.ValueTypeNames.Float, 'color3', 'raw'),
+                ('map_Ke', 'emissiveColor', 'emission_color', Sdf.ValueTypeNames.Color3f, 'color3', 'sRGB'),
+                ('map_Bump', 'normal', 'normal', Sdf.ValueTypeNames.Normal3f, 'vector3', 'raw'),
+            )
+            if any(key in mdata for key, *_ in texture_slots):
+                surface = UsdShade.Shader.Define(stage, f'{mat_path}/StandardSurface')
+                surface.CreateIdAttr('ND_standard_surface_surfaceshader')
+                mat.CreateSurfaceOutput('mtlx').ConnectToSource(
+                    surface.CreateOutput('out', Sdf.ValueTypeNames.Token)
+                )
+                surface.CreateInput('base', Sdf.ValueTypeNames.Float).Set(1.0)
+                surface.CreateInput('base_color', Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(*kd))
+                surface.CreateInput('specular_roughness', Sdf.ValueTypeNames.Float).Set(float(rough))
+                if 'Pm' in mdata:
+                    surface.CreateInput('metalness', Sdf.ValueTypeNames.Float).Set(sh.GetInput('metallic').Get())
+                if 'd' in mdata:
+                    surface.CreateInput('opacity', Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(sh.GetInput('opacity').Get()))
+                if 'Ni' in mdata:
+                    surface.CreateInput('specular_IOR', Sdf.ValueTypeNames.Float).Set(sh.GetInput('ior').Get())
+                if 'Ke' in mdata or 'map_Ke' in mdata:
+                    surface.CreateInput('emission', Sdf.ValueTypeNames.Float).Set(1.0)
+                if 'Ke' in mdata:
+                    surface.CreateInput('emission_color', Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(*mdata['Ke']))
 
-            _bind_tex('map_Kd', 'diffuseColor', Sdf.ValueTypeNames.Color3f, 'rgb', 'sRGB')
-            _bind_tex('map_Pr', 'roughness', Sdf.ValueTypeNames.Float, 'r', 'raw')
-            _bind_tex('map_Pm', 'metallic', Sdf.ValueTypeNames.Float, 'r', 'raw')
-            _bind_tex('map_d', 'opacity', Sdf.ValueTypeNames.Float, 'r', 'raw')
-            _bind_tex('map_Ke', 'emissiveColor', Sdf.ValueTypeNames.Color3f, 'rgb', 'sRGB')
-            _bind_tex('map_Bump', 'normal', Sdf.ValueTypeNames.Normal3f, 'rgb', 'raw')
+                preview_uv = UsdShade.Shader.Define(stage, f'{mat_path}/PrimvarSt')
+                preview_uv.CreateIdAttr('UsdPrimvarReader_float2')
+                preview_uv.CreateInput('varname', Sdf.ValueTypeNames.Token).Set('st')
+                preview_st = preview_uv.CreateOutput('result', Sdf.ValueTypeNames.Float2)
+                mtlx_uv = UsdShade.Shader.Define(stage, f'{mat_path}/MtlxSt')
+                mtlx_uv.CreateIdAttr('ND_geompropvalue_vector2')
+                mtlx_uv.CreateInput('geomprop', Sdf.ValueTypeNames.String).Set('st')
+                mtlx_st = mtlx_uv.CreateOutput('out', Sdf.ValueTypeNames.Float2)
+
+                mtlx_types = {
+                    'float': Sdf.ValueTypeNames.Float,
+                    'color3': Sdf.ValueTypeNames.Color3f,
+                    'vector3': Sdf.ValueTypeNames.Vector3f,
+                }
+                for slot_key, preview_input, mtlx_input, preview_type, mtlx_kind, colorspace in texture_slots:
+                    tex_fp = mdata.get(slot_key)
+                    if not tex_fp:
+                        continue
+                    asset = Sdf.AssetPath(tex_fp)
+                    tex = UsdShade.Shader.Define(stage, f'{mat_path}/Tex_{preview_input}')
+                    tex.CreateIdAttr('UsdUVTexture')
+                    tex.CreateInput('file', Sdf.ValueTypeNames.Asset).Set(asset)
+                    tex.CreateInput('sourceColorSpace', Sdf.ValueTypeNames.Token).Set(colorspace)
+                    tex.CreateInput('st', Sdf.ValueTypeNames.Float2).ConnectToSource(preview_st)
+                    if preview_input == 'normal':
+                        tex.CreateInput('scale', Sdf.ValueTypeNames.Float4).Set(Gf.Vec4f(2, 2, 2, 1))
+                        tex.CreateInput('bias', Sdf.ValueTypeNames.Float4).Set(Gf.Vec4f(-1, -1, -1, 0))
+                    preview_output = (
+                        tex.CreateOutput('r', Sdf.ValueTypeNames.Float)
+                        if preview_type == Sdf.ValueTypeNames.Float
+                        else tex.CreateOutput('rgb', Sdf.ValueTypeNames.Float3)
+                    )
+                    sh.CreateInput(preview_input, preview_type).ConnectToSource(preview_output)
+
+                    image = UsdShade.Shader.Define(stage, f'{mat_path}/MtlxTex_{preview_input}')
+                    image.CreateIdAttr(f'ND_image_{mtlx_kind}')
+                    file_input = image.CreateInput('file', Sdf.ValueTypeNames.Asset)
+                    file_input.Set(asset)
+                    file_input.GetAttr().SetColorSpace('srgb_texture' if colorspace == 'sRGB' else 'raw')
+                    image.CreateInput('texcoord', Sdf.ValueTypeNames.Float2).ConnectToSource(mtlx_st)
+                    mtlx_type = mtlx_types[mtlx_kind]
+                    output = image.CreateOutput('out', mtlx_type)
+                    if mtlx_input == 'normal':
+                        normal = UsdShade.Shader.Define(stage, f'{mat_path}/MtlxNormalMap')
+                        normal.CreateIdAttr('ND_normalmap_float')
+                        normal.CreateInput('in', mtlx_type).ConnectToSource(output)
+                        output = normal.CreateOutput('out', mtlx_type)
+                    surface.CreateInput(mtlx_input, mtlx_type).ConnectToSource(output)
             usd_materials[mname] = mat
 
     used_names = set()
@@ -10211,6 +10487,10 @@ def _open_obj_source_stage(path):
         if all(c[2] is not None for c in corners) and corners:
             mesh.CreateNormalsAttr(Vt.Vec3fArray([Gf.Vec3f(*normals[c[2]]) for c in corners]))
             mesh.SetNormalsInterpolation(UsdGeom.Tokens.faceVarying)
+
+        if unify_material:
+            UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim()).Bind(usd_materials['Garment'])
+            continue
 
         mtls_used = {m for _, m in face_entries if m in usd_materials}
         if len(mtls_used) == 1 and all(m in usd_materials for _, m in face_entries):
@@ -10827,6 +11107,7 @@ def _open_source_stage(
     megascans_normal_convention='opengl',
     source_variable_overrides=None,
     source_frame=None,
+    unify_obj_material=False,
 ):
     from pxr import Usd
     import megascans
@@ -10835,7 +11116,7 @@ def _open_source_stage(
     if ext == '.abc':
         return megascans._ensure_static_default_samples(_open_alembic_source_stage(path, reload=reload))
     if ext == '.obj':
-        return _open_obj_source_stage(path)
+        return _open_obj_source_stage(path, unify_material=unify_obj_material)
     if ext == '.vdb':
         return _open_vdb_source_stage(path)
     if ext == '.goz':

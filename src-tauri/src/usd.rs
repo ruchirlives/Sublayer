@@ -155,9 +155,16 @@ fn ensure_worker_script_dir() -> Result<std::path::PathBuf, String> {
             include_str!("../../worker/cloth_proxy.py"),
         ),
         ("cache_edit.py", include_str!("../../worker/cache_edit.py")),
+        (
+            "garment_solidify.py",
+            include_str!("../../worker/garment_solidify.py"),
+        ),
         ("megascans.py", include_str!("../../worker/megascans.py")),
         ("usd_graph.py", include_str!("../../worker/usd_graph.py")),
-        ("eyebrow_node.py", include_str!("../../worker/eyebrow_node.py")),
+        (
+            "eyebrow_node.py",
+            include_str!("../../worker/eyebrow_node.py"),
+        ),
         ("pose_node.py", include_str!("../../worker/pose_node.py")),
         (
             "animation_node.py",

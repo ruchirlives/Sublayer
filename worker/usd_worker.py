@@ -2065,7 +2065,9 @@ def dispatch(request):
         if not graph or not manifest:
             raise ValueError('sp_build_materials requires graph and manifest')
         stage, _keepalive, _ = compile_graph(json.loads(graph) if isinstance(graph, str) else graph)
-        return build_sp_material_layer(stage, manifest)
+        return build_sp_material_layer(
+            stage, manifest, selection=request.get('selection'), node_id=request.get('nodeId'),
+        )
     if operation == 'sp_extract_normal_maps':
         from sp_materials import extract_stage_normal_maps
         graph = request.get('graph')
@@ -2078,8 +2080,9 @@ def dispatch(request):
         graph = request.get('graph')
         if not graph:
             raise ValueError('sp_extract_pbr_maps requires graph')
+        selection = request.get('selection')
         stage, _keepalive, _ = compile_graph(json.loads(graph) if isinstance(graph, str) else graph)
-        return {'pbrMaps': extract_stage_pbr_maps(stage)}
+        return {'pbrMaps': extract_stage_pbr_maps(stage, selection=selection)}
     if operation != 'inspect':
         raise ValueError('Unsupported USD worker operation')
     path = request.get('path')

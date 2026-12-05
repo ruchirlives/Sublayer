@@ -2098,3 +2098,63 @@ Runtime note: rebuilt `I:/AI/Sublayer/build/debug/Sublayer.exe` without launchin
 - [x] Opening Spline Groom changes editor selection only. Initialize eyebrow/lash settings on actual edits and create locks through + Lock. Preserve existing Hair fields when adding an empty lock.
 - [x] Request a physics grooming session only for the brush tools. Selecting a Hair node for spline editing leaves the already-rendered stage available in Storm and RTX.
 - [ ] Verify opening Spline Groom and adding an empty lock in the running desktop app without a scene compile.
+
+## Substance Painter UV mapping
+
+- [x] Follow connected shader inputs to find each render context's named UV primvar. Use those mappings for in-place texture overrides and for separate materials created when meshes share an upstream material.
+- [x] Verified the default `st` fallback, independent MaterialX and Preview Surface UV names, separate bindings and texture files for two painted meshes, and unchanged upstream USD in all relevant tests. The three Substance Painter material tests passed with both the pinned OpenUSD 25.08 runtime and the RTX Python environment. The frontend build and Rust compilation passed.
+- [ ] Verify a live Substance Painter sync with distinct UV primvars in the Storm and RTX desktop viewports.
+
+## Marvelous Designer garment selection
+
+- [x] Add Choose Garment and Change Garment to the node inspector. Store the selected export as the node's existing external garment link and retain Pull Garment into Scene for bridge exports.
+- [x] Verified that changing one of two nodes sharing a garment updates only its own saved link and preview, and retains its native project link. The frontend build, Rust check and Marvelous Designer native-project validation test passed.
+- [x] Pull Garment into Scene reloads the active link. Verified that the inspector requests a reload without changing the selected file when a different bridge export is present, and only links that export when there is no active garment.
+- [ ] Verify the Windows file picker and garment preview in the desktop app.
+
+## Marvelous Designer OBJ textures in RTX
+
+- [x] Author a MaterialX Standard Surface alongside USD Preview Surface when the imported MTL references supported texture maps. Resolve CLO's lowercase `map_bump` alias, keep texture files external and invalidate old compiled OBJ graph caches.
+- [x] Rendered the existing `garment.obj` through the Marvelous Designer node in headless Omniverse RTX and Storm with visible garment color and no missing texture assets. The OBJ material regression, material worker tests, frontend build and Rust check passed.
+- [ ] Verify the saved scene in the rebuilt desktop app with the original camera and lighting.
+
+## Marvelous Designer single garment material
+
+- [x] Add an opt-in checkbox to the Marvelous Designer node for garment OBJs that already share a packed atlas. Assign one `Garment` material to every imported garment mesh using the diffuse-textured fabric with the most faces, or the most-used fabric for color-only exports. Keep UVs, geometry and source files intact.
+- [x] Verified persistence and output-only evaluation, reversible bindings and unchanged UVs with frontend, Rust and OpenUSD tests. The existing bridge export composed with one material using `garment_diffuse_1001.png` and rendered in headless RTX without missing assets. The frontend build passed.
+- [ ] Verify the checkbox in the rebuilt desktop app and the exported garment in Substance 3D Designer.
+
+## Substance Painter sync isolation
+
+- [x] Check the active Painter project against the node's linked .spp before exporting. Use distinct bridge manifests and texture revisions per node and keep earlier textures available.
+- [x] Match textures inside the saved handoff selection, require a unique target for ambiguous names, and author replacement materials under a separate USD path for each node. Preserve shared material consumers outside the handoff.
+- [x] Verified two consecutive live-adjustment nodes with the same texture-set name. Makeup remained on the character and clothing remained on the garment. Mocked bridge tests verified wrong-project rejection and file isolation in a shared export folder. The frontend build, Rust bridge tests and focused worker tests passed.
+- [ ] Update the installed Painter plugin and verify live sync for both linked .spp projects in the rebuilt desktop app.
+
+## Marvelous Designer garment solidify
+
+- [x] Add node-local thickness in millimetres, shell offset, closed/open/rim-only edge modes and rim segments. Apply the shell only to the pulled garment in a private USD layer. Retain the source UVs and material subsets, including the material on each adjacent rim. Zero thickness uses the original geometry.
+- [x] Verify scene-unit thickness, indexed UVs, material subsets, rim winding and fixed-topology animation in OpenUSD. The existing garment rendered in headless RTX at 2 mm with its unified material and no missing assets. Frontend and Rust tests passed.
+- [ ] Verify the controls on the rebuilt desktop app and preview a production animated garment cache.
+
+## Rounded garment rims
+
+- [x] Round rims with two or more segments by moving the intermediate loops along a shallow elliptical profile. Smooth rim normals into both skins, preserve their positions and keep one-segment rims flat.
+- [x] Verified the profile, winding, UVs, and skin positions under non-uniform and mirrored scale in the solidify tests. The existing garment kept all 472,644 skin points unchanged when going from one segment to four.
+
+## Radiance HDRI blur
+
+- [x] Accept Radiance's 128-byte literal packets in the HDR decoder and invalidate cached blurred stages that could still use the original texture. Keep rejecting zero-length and truncated packets.
+- [x] Reproduced the fallback with the saved scene's `app_living.hdr`. Verified its corrected blur through the live RTX update at the saved scene's light intensity and compared the result with a fresh population.
+
+## EXR environment blur
+
+- [x] Decode EXR environments in the shared USD worker, preserve floating-point light values in the blurred texture, and install OpenEXR for both renderer runtimes.
+- [x] Verify distinct blur strengths, reuse of a matching cached texture, and restoration of the original texture at zero blur in both USD runtimes.
+- [ ] Verify the visible blur in the desktop viewport with the user's HDRI.
+
+## Windows release verification — 2026-12-05
+
+- [x] Production frontend build, Rust formatting, separate debug executable build, 60 Rust library tests, 29 registry tests and 19 targeted Python tests passed. Four opt-in Rust tests were ignored and four Blender-named tests were excluded. The active desktop and MCP sessions stayed open.
+- [ ] Desktop verification of the packaged installer and visible HDRI blur remains with the user.
+- [x] NSIS release bundle passed archive testing and payload inspection. It includes the installer runtime scripts, pinned RTX requirements, garment worker and Aurora plugin hierarchy. SHA-256: cad879706b44cd84f1a14ccc9db7d0edf40e1ccff4a39686390ab790942d563a.

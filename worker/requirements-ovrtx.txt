@@ -4,3 +4,4 @@ ovstage==0.3.0.1791986420
 usd-core==26.11
 numpy==2.5.4
 pillow==13.0.0
+OpenEXR==3.5.5

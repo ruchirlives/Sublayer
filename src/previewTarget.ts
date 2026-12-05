@@ -81,7 +81,7 @@ export function previewTarget(project: StoredProject, id: string, mode: "handoff
     label: node.data.label,
   };
   const input = mode === "input";
-  const app = node.data.operation === "application";
+  const app = node.data.operation === "application" || node.data.operation === "substance_painter" || node.data.operation === "marvelous_designer";
   if(app && mode === "handoff") {
     const dependency=project.dependencies.find(d=>d.id===node.data.handoff?.dependencyId);
     return dependency ? {path:dependency.path,graph:undefined,title:"",message:"",label:`${node.data.label} · Handoff USD`} : {

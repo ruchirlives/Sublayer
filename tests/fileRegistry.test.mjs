@@ -10,7 +10,36 @@ import {
   editNodeData,
   overrideDependency,
   overrideInputs,
+  graphPreview,
 } from "../src/fileRegistry.ts";
+
+test("Marvelous Designer unifies the linked OBJ material only on output", () => {
+  const entry = node("md");
+  entry.data.operation = "marvelous_designer";
+  entry.data.mdBridgePath = "I:/garment.obj";
+  const project = storeProject([entry], [], [], () => "garment");
+  assert.equal(JSON.parse(graphPreview(project, "md")).nodes[0].mdUnifyMaterial, undefined);
+  const enabled = editNodeData(project, "md", { mdUnifyMaterial: true });
+  assert.equal(expandProject(enabled).nodes[0].data.mdUnifyMaterial, true);
+  assert.equal(JSON.parse(graphPreview(enabled, "md")).nodes[0].mdUnifyMaterial, true);
+  assert.equal(JSON.parse(graphPreview(enabled, "md", true)).nodes[0].mdUnifyMaterial, undefined);
+  const disabled = editNodeData(enabled, "md", { mdUnifyMaterial: false });
+  assert.equal(graphPreview(disabled, "md"), graphPreview(project, "md"));
+});
+
+test("Marvelous Designer solidify settings affect the garment output only", () => {
+  const entry = node("md");
+  entry.data.operation = "marvelous_designer";
+  entry.data.mdBridgePath = "I:/garment.obj";
+  const project = storeProject([entry], [], [], () => "garment");
+  const settings = { thicknessMm: 2, offset: -1, edgeMode: "closed", rimSegments: 2 };
+  const enabled = editNodeData(project, "md", { mdSolidify: settings });
+  assert.deepEqual(expandProject(enabled).nodes[0].data.mdSolidify, settings);
+  assert.deepEqual(JSON.parse(graphPreview(enabled, "md")).nodes[0].mdSolidify, settings);
+  assert.equal(JSON.parse(graphPreview(enabled, "md", true)).nodes[0].mdSolidify, undefined);
+  const disabled = editNodeData(enabled, "md", { mdSolidify: { ...settings, thicknessMm: 0 } });
+  assert.equal(graphPreview(disabled, "md"), graphPreview(project, "md"));
+});
 
 test("MAGI-2 keeps first frame, last frame and saved video in the shared registry", () => {
   const entry = node("magi");
@@ -482,7 +511,7 @@ test("publication promotion keeps previous output on stale policy and persists a
  assert.equal(view.publishedPath,result.path);assert.equal(view.nativeProject,"I:/native.blend");assert.equal(view.publication.baselineDependencyId,baseline);
  assert.equal(prepared.nodes[0].data.publishedDependencyId,null);
  const changed=structuredClone(published);changed.nodes[0].data.publicationPolicy={...policy,editScope:["points"]};
- assert.throws(()=>recordPublication(changed,"app","I:/edited.usda",result),/previous output was preserved/);
+ assert.throws(()=>recordPublication(changed,"app","I:/edited.usda",result),/node output link was not updated/);
  assert.equal(expandProject(changed).nodes[0].data.publishedPath,result.path);
  const reconciled=recordPublication(changed,"app","I:/edited.usda",{...result,path:"I:/reconciled.usda",editLayerPath:"I:/reconciled.edits.usda",replacesPublicationDependencyId:changed.nodes[0].data.publication.dependencyId,reconciliation:{inputPath:"I:/reconciled.input.usda",layerPaths:["I:/reconciled.input.layers/layer.usda"],graphRevision:"a".repeat(64)}});
  assert.deepEqual(reconciled.nodes[0].data.nativeImport,prepared.nodes[0].data.nativeImport);

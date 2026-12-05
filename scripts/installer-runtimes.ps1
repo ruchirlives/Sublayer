@@ -51,7 +51,8 @@ function Test-OpenUsdInstalled {
     $py = Join-Path $script:RuntimesRoot 'venv-imaging\Scripts\python.exe'
     $numpy = Join-Path $script:RuntimesRoot 'venv-imaging\Lib\site-packages\numpy\__init__.py'
     $pil = Join-Path $script:RuntimesRoot 'venv-imaging\Lib\site-packages\PIL\__init__.py'
-    return ((Test-Path -LiteralPath $usd) -or ($env:ORCHFLOW_USD_ROOT -and (Test-Path -LiteralPath (Join-Path $env:ORCHFLOW_USD_ROOT 'lib\python\pxr\UsdImagingGL')))) -and (Test-Path -LiteralPath $py) -and (Test-Path -LiteralPath $numpy) -and (Test-Path -LiteralPath $pil)
+    $exr = Join-Path $script:RuntimesRoot 'venv-imaging\Lib\site-packages\OpenEXR*.pyd'
+    return ((Test-Path -LiteralPath $usd) -or ($env:ORCHFLOW_USD_ROOT -and (Test-Path -LiteralPath (Join-Path $env:ORCHFLOW_USD_ROOT 'lib\python\pxr\UsdImagingGL')))) -and (Test-Path -LiteralPath $py) -and (Test-Path -LiteralPath $numpy) -and (Test-Path -LiteralPath $pil) -and (Test-Path -Path $exr)
 }
 
 function Get-OvrtxRequirements {
@@ -326,7 +327,7 @@ if (-not (Test-Path -LiteralPath '$venvPy')) {
   if (`$LASTEXITCODE -ne 0) { throw 'Failed to create Python 3.12 venv' }
 }
 Write-Output 'Installing PySide6 and PyOpenGL...'
-& '$uv' pip install --python '$venvPy' 'PySide6>=6.7,<6.9' 'PyOpenGL>=3.1' 'numpy>=2.0' 'pillow>=10.0'
+& '$uv' pip install --python '$venvPy' 'PySide6>=6.7,<6.9' 'PyOpenGL>=3.1' 'numpy>=2.0' 'pillow>=10.0' 'OpenEXR>=3.3,<4'
 if (`$LASTEXITCODE -ne 0) { throw 'Failed to install imaging packages' }
 Write-Output 'OpenUSD 25.08 + Imaging Python ready.'
 "@

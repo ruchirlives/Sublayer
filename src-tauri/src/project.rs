@@ -713,6 +713,10 @@ pub struct NodeData {
     pub native_project_dependency_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub md_bridge_dependency_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub md_unify_material: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub md_solidify: Option<GarmentSolidifySettings>,
     #[serde(default)]
     pub published_dependency_id: Option<String>,
     #[serde(default)]
@@ -1971,6 +1975,23 @@ fn default_hair_friction() -> f64 {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GarmentSolidifySettings {
+    pub thickness_mm: f64,
+    pub offset: f64,
+    pub edge_mode: GarmentEdgeMode,
+    pub rim_segments: u8,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum GarmentEdgeMode {
+    Closed,
+    Open,
+    RimOnly,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HdriSettings {
     #[serde(default)]
     pub texture_dependency_id: Option<String>,
@@ -1980,6 +2001,8 @@ pub struct HdriSettings {
     pub exposure: f64,
     #[serde(default)]
     pub rotation: f64,
+    #[serde(default)]
+    pub blur: f64,
     #[serde(default = "default_hdri_color")]
     pub color: [f64; 3],
     #[serde(default = "default_hdri_format")]
@@ -2944,6 +2967,15 @@ impl Project {
             if let Some(id) = &n.data.md_bridge_dependency_id {
                 check(id, &DependencyKind::Asset)?;
             }
+            if let Some(settings) = &n.data.md_solidify {
+                if n.data.operation != "marvelous_designer"
+                    || !(0.0..=1000.0).contains(&settings.thickness_mm)
+                    || !(-1.0..=1.0).contains(&settings.offset)
+                    || !(1..=8).contains(&settings.rim_segments)
+                {
+                    return Err("Invalid Marvelous Designer garment solidify settings".into());
+                }
+            }
             if let Some(id) = &n.data.app_executable_dependency_id {
                 check(id, &DependencyKind::Executable)?;
             }
@@ -3106,8 +3138,7 @@ impl Project {
             if matches!(
                 n.data.operation.as_str(),
                 "application" | "substance_painter" | "marvelous_designer"
-            )
-                && n.data.published_dependency_id.is_some()
+            ) && n.data.published_dependency_id.is_some()
                 && n.data.publication.is_none()
             {
                 return Err(
@@ -3122,8 +3153,7 @@ impl Project {
                 if !matches!(
                     n.data.operation.as_str(),
                     "application" | "substance_painter" | "marvelous_designer"
-                )
-                    || live.revision.is_empty()
+                ) || live.revision.is_empty()
                     || !live.layer.starts_with("#usda")
                 {
                     return Err("Invalid live adjustment".into());
@@ -3287,7 +3317,9 @@ impl Project {
                             || tp.contains("//")
                             || tp.contains(['.', '{', '}', '[', ']']))
                     {
-                        return Err("Restructure targetParent must be an absolute USD prim path".into());
+                        return Err(
+                            "Restructure targetParent must be an absolute USD prim path".into()
+                        );
                     }
                 }
             }
@@ -3497,6 +3529,9 @@ impl Project {
                         || h.intensity < 0.0
                         || !h.exposure.is_finite()
                         || !h.rotation.is_finite()
+                        || !h.blur.is_finite()
+                        || h.blur < 0.0
+                        || h.blur > 1.0
                         || h.color.iter().any(|v| !v.is_finite() || *v < 0.0)
                         || !["latlong", "automatic", "angular", "mirroredBall"]
                             .contains(&h.texture_format.as_str())

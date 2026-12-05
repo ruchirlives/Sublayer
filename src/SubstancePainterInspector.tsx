@@ -84,6 +84,7 @@ export function SubstancePainterInspector({
         project={project}
         nodeId={nodeId}
         data={data}
+        onChange={onChange}
         onNativeCreated={onNativeCreated}
         onLive={onLive}
         onStatus={onStatus}

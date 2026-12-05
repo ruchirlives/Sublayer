@@ -3,8 +3,11 @@ import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useEffect, useState } from "react";
 import { InspectorHint } from "./InspectorHint";
+import { NumberInput } from "./NumberInput";
 import { OperationProgress } from "./OperationProgress";
-import type { Data, StoredProject } from "./fileRegistry";
+import type { Data, GarmentSolidifySettings, StoredProject } from "./fileRegistry";
+
+const defaultSolidify: GarmentSolidifySettings = { thicknessMm: 0, offset: -1, edgeMode: "closed", rimSegments: 1 };
 
 interface MdBridgeStatus {
   available: boolean;
@@ -29,7 +32,7 @@ export function MarvelousDesignerInspector({
   nodeId,
   data,
   onChange,
-  onMdBridgePulled,
+  onGarmentPreview,
   onConfigure,
   onStatus,
 }: {
@@ -38,7 +41,7 @@ export function MarvelousDesignerInspector({
   nodeId: string;
   data: Data;
   onChange: (patch: Partial<Data>) => void;
-  onMdBridgePulled?: () => void;
+  onGarmentPreview?: (reload: boolean) => void;
   onConfigure: () => void;
   onStatus: (text: string) => void;
 }) {
@@ -53,6 +56,15 @@ export function MarvelousDesignerInspector({
   const [copiedScript, setCopiedScript] = useState<"send" | "pull" | "abc" | null>(
     null,
   );
+  const bridgeGarmentPath = mdBridge?.available ? mdBridge.exportPath : undefined;
+  const garmentPath = data.mdBridgePath || bridgeGarmentPath;
+  const canUnifyGarmentMaterial = !garmentPath || /\.obj$/i.test(garmentPath);
+  const solidify = data.mdSolidify ?? defaultSolidify;
+
+  function changeSolidify(patch: Partial<GarmentSolidifySettings>) {
+    onChange({ mdSolidify: { ...solidify, ...patch } });
+    if (data.mdBridgePath) onGarmentPreview?.(false);
+  }
 
   useEffect(() => {
     if (!isTauri() || !busy) return;
@@ -150,6 +162,39 @@ export function MarvelousDesignerInspector({
     if (typeof selected === "string" && selected) {
       onChange({ nativeProject: selected });
       onStatus(`Linked ${selected.split(/[\\/]/).pop()}.`);
+    }
+  }
+
+  function linkGarment(path: string, nativeProject?: string) {
+    const patch: Partial<Data> = { mdBridgePath: path };
+    if (!data.nativeProject && nativeProject && /\.(zprj|zpac)$/i.test(nativeProject)) {
+      patch.nativeProject = nativeProject;
+    }
+    onChange(patch);
+    onGarmentPreview?.(path === data.mdBridgePath);
+    const msg = `Linked ${path.split(/[\\/]/).pop()} as this node's garment.`;
+    setBridgeFeedback(msg);
+    onStatus(msg);
+  }
+
+  async function browseGarment() {
+    const selected = await open({
+      title: "Choose Marvelous Designer garment",
+      defaultPath: data.mdBridgePath || mdBridge?.bridgeDir,
+      multiple: false,
+      filters: [{ name: "Garment files", extensions: ["obj", "abc", "usd", "usda", "usdc"] }],
+    });
+    if (typeof selected === "string" && selected) linkGarment(selected);
+  }
+
+  function pullGarment() {
+    if (data.mdBridgePath) {
+      onGarmentPreview?.(true);
+      const msg = `Reloading ${data.mdBridgePath.split(/[\\/]/).pop()}.`;
+      setBridgeFeedback(msg);
+      onStatus(msg);
+    } else if (bridgeGarmentPath) {
+      linkGarment(bridgeGarmentPath, mdBridge?.projectPath);
     }
   }
 
@@ -333,7 +378,7 @@ export function MarvelousDesignerInspector({
         <div className="app-section-heading">
           <h3>
             <span className="app-step-number">03</span> Pull Garment
-            <InspectorHint text="Export your simulated garment as garment.abc or garment.obj into the MD Bridge folder (or run sublayer_send_garment.py), then click Pull Garment into Scene." />
+            <InspectorHint text="Pulling reloads the active garment. Choose a file to change the link, or clear it to pull the detected bridge export." />
           </h3>
           <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
             <button
@@ -366,48 +411,89 @@ export function MarvelousDesignerInspector({
           </div>
         )}
 
-        {mdBridge?.available && mdBridge.exportPath ? (
-          <>
-            <div className="app-file" title={mdBridge.exportPath}>
+        <button
+          className={data.mdBridgePath ? "app-secondary" : "primary"}
+          type="button"
+          disabled={busy || !isTauri()}
+          onClick={() => void run(browseGarment)}
+        >
+          {data.mdBridgePath ? "Change Garment…" : "Choose Garment…"}
+        </button>
+
+        {!data.mdBridgePath && (
+          bridgeGarmentPath ? (
+            <div className="app-file" title={bridgeGarmentPath}>
               <span className="app-file-kind">
-                Bridge export · {mdBridge.projectName || "MD"}
+                Bridge export · {mdBridge?.projectName || "MD"}
               </span>
-              <strong>{mdBridge.exportPath.split(/[\\/]/).pop()}</strong>
+              <strong>{bridgeGarmentPath.split(/[\\/]/).pop()}</strong>
             </div>
-            <button
-              className="primary"
-              type="button"
-              disabled={busy || !isTauri()}
-              onClick={() => {
-                const patch: Partial<Data> = {
-                  mdBridgePath: mdBridge.exportPath!,
-                };
-                if (
-                  !data.nativeProject &&
-                  mdBridge.projectPath &&
-                  /\.(zprj|zpac)$/i.test(mdBridge.projectPath)
-                ) {
-                  patch.nativeProject = mdBridge.projectPath;
-                }
-                onChange(patch);
-                onMdBridgePulled?.();
-                const fileName =
-                  mdBridge.exportPath!.split(/[\\/]/).pop() || "garment";
-                const msg = `Pulled ${fileName} into scene output (combined with upstream avatar, mm → m).`;
-                setBridgeFeedback(msg);
-                onStatus(msg);
-              }}
-            >
-              Pull Garment into Scene
-            </button>
-          </>
-        ) : (
-          <p className="hint">
-            No MD bridge export yet. Export <code>garment.abc</code> /{" "}
-            <code>garment.obj</code> to the bridge folder, or run{" "}
-            <code>sublayer_send_garment.py</code> in MD.
-          </p>
+          ) : <p className="hint">No MD bridge export detected.</p>
         )}
+
+        <label className="checkbox-row">
+          <input
+            type="checkbox"
+            checked={canUnifyGarmentMaterial && data.mdUnifyMaterial === true}
+            disabled={busy || !canUnifyGarmentMaterial}
+            onChange={event => {
+              onChange({ mdUnifyMaterial: event.currentTarget.checked });
+              if (data.mdBridgePath) onGarmentPreview?.(false);
+            }}
+          />
+          Unify garment materials
+          <InspectorHint text="For an OBJ already UV-packed onto one shared atlas. Assigns one material to the whole garment using the most-used diffuse-textured fabric, or the most-used fabric when there is no diffuse texture." />
+        </label>
+
+        {garmentPath && (
+          <button
+            className="primary"
+            type="button"
+            disabled={busy || !isTauri()}
+            onClick={pullGarment}
+          >
+            Pull Garment into Scene
+          </button>
+        )}
+
+        <details className="node-options">
+          <summary>Solidify garment</summary>
+          <div className="axis-row">
+            <label>
+              <span>Thickness (mm) <InspectorHint text="Zero keeps the imported garment surface. Thickness is measured after converting the garment to scene units." /></span>
+              <NumberInput
+                value={solidify.thicknessMm} min={0} max={1000} step={0.1} disabled={busy}
+                onChange={event => changeSolidify({ thicknessMm: Math.min(1000, Math.max(0, Number(event.target.value) || 0)) })}
+              />
+            </label>
+            <label>
+              <span>Offset <InspectorHint text="−1 grows inward from the original surface, 0 centers the shell, and +1 grows outward." /></span>
+              <NumberInput
+                value={solidify.offset} min={-1} max={1} step={0.1} disabled={busy}
+                onChange={event => changeSolidify({ offset: Math.min(1, Math.max(-1, Number(event.target.value) || 0)) })}
+              />
+            </label>
+          </div>
+          <div className="axis-row">
+            <label>
+              <span>Edge mode <InspectorHint text="Rim only keeps the outer surface and adds sidewalls along the garment boundary." /></span>
+              <select value={solidify.edgeMode} disabled={busy} onChange={event => changeSolidify({ edgeMode: event.target.value as GarmentSolidifySettings["edgeMode"] })}>
+                <option value="closed">Fill rim</option>
+                <option value="open">Leave open</option>
+                <option value="rimOnly">Rim only</option>
+              </select>
+            </label>
+            {solidify.edgeMode !== "open" && (
+              <label>
+                <span>Rim segments <InspectorHint text="One segment gives a flat rim. Two or more round the edge while keeping the front and back surfaces in place." /></span>
+                <NumberInput
+                  value={solidify.rimSegments} min={1} max={8} step={1} disabled={busy}
+                  onChange={event => changeSolidify({ rimSegments: Math.min(8, Math.max(1, Math.round(Number(event.target.value) || 1))) })}
+                />
+              </label>
+            )}
+          </div>
+        </details>
 
         {mdBridge?.scriptPath && (
           <button

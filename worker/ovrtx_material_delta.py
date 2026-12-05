@@ -53,6 +53,22 @@ def _info_keys_changed(a, b):
     return {k for k in set(ia) | set(ib) if k not in ia or k not in ib or ia[k] != ib[k]}
 
 
+def _connection_removed(base, new, path):
+    """True when a non-PreviewSurface attribute had a connection in ``base`` that is absent in ``new``."""
+    a = base.GetAttributeAtPath(path)
+    b = new.GetAttributeAtPath(path)
+    if a is None or b is None:
+        return False
+    prim = base.GetPrimAtPath(path.GetPrimPath())
+    if prim is not None:
+        id_attr = base.GetAttributeAtPath(path.GetPrimPath().AppendProperty("info:id"))
+        if id_attr is not None and str(id_attr.default) == "UsdPreviewSurface":
+            return False
+    a_conns = list(a.connectionPathList.GetAddedOrExplicitItems())
+    b_conns = list(b.connectionPathList.GetAddedOrExplicitItems())
+    return bool(a_conns) and not bool(b_conns)
+
+
 def _type(layer, path):
     spec = layer.GetPrimAtPath(path)
     return str(spec.typeName) if spec else ""
@@ -201,6 +217,8 @@ def plan(base, new):
     for path in new_props & base_props:
         if not _differs(base.GetObjectAtPath(path), new.GetObjectAtPath(path)):
             continue
+        if _connection_removed(base, new, path):
+            return None
         if need_material(path):
             continue
         if _is_binding(path):

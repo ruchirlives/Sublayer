@@ -4087,7 +4087,7 @@ class OvrtxViewport:
                     base_nodes = [
                         n for n in graph.get("nodes", [])
                         if (n.get("operation") or (n.get("data") or {}).get("operation"))
-                        in ("source", "blender", "application", "metahuman")
+                        in ("source", "blender", "application", "substance_painter", "marvelous_designer", "metahuman")
                     ]
                     if base_nodes:
                         base_key = json.dumps(base_nodes, sort_keys=True) + scene_suffix

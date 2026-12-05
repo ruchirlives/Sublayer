@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
+import { fileKey } from "./fileRegistry";
 import type {
   Data,
   LiveAdjustmentResult,
@@ -30,6 +31,7 @@ export function SubstancePainterPanel({
   project,
   nodeId,
   data,
+  onChange,
   onNativeCreated,
   onLive,
   onStatus,
@@ -37,6 +39,7 @@ export function SubstancePainterPanel({
   project: StoredProject;
   nodeId: string;
   data: Data;
+  onChange: (patch: Partial<Data>) => void;
   onNativeCreated: (result: NativeCreationResult) => StoredProject;
   onLive: (edited: string, result: LiveAdjustmentResult) => void;
   onStatus: (message: string) => void;
@@ -128,6 +131,7 @@ export function SubstancePainterPanel({
       }
       if (status.saveCounter > lastSaveCounterRef.current) {
         lastSaveCounterRef.current = status.saveCounter;
+        if (!data.nativeProject || !status.projectPath || fileKey(status.projectPath) !== fileKey(data.nativeProject)) return;
         if (exportDir) {
           await runAction(() => syncToDir(exportDir));
         } else {
@@ -136,7 +140,7 @@ export function SubstancePainterPanel({
       }
     }, 2000);
     return () => window.clearInterval(timer);
-  }, [autoSync, exportDir, project, nodeId]);
+  }, [autoSync, exportDir, project, nodeId, data.nativeProject]);
 
   async function handleInstallPlugin() {
     await runAction(async () => {
@@ -271,18 +275,48 @@ export function SubstancePainterPanel({
         >
           Create .spp in SP
         </button>
-        {data.nativeProject && (
-          <button type="button" disabled={busy || !isTauri()} onClick={() => void handleOpenProject()}>
-            Open in SP
+        {!data.nativeProject && (
+          <button type="button" disabled={busy || !isTauri()} onClick={() => void runAction(async () => {
+            const path = await open({
+              title: "Link existing Substance Painter project",
+              filters: [{ name: "Substance Painter Project", extensions: ["spp"] }],
+            });
+            if (typeof path === "string") onChange({ nativeProject: path });
+          })}>
+            Link existing .spp
           </button>
+        )}
+        {data.nativeProject && (
+          <>
+            <button type="button" disabled={busy || !isTauri()} onClick={() => void handleOpenProject()}>
+              Open in SP
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              title="Unlink this .spp from the node (keeps the file on disk) so you can create a new .spp project"
+              onClick={() => {
+                onChange({
+                  nativeProject: "",
+                  nativePreparation: null,
+                  nativeImport: null,
+                });
+                const text = "Unlinked .spp project from this node (file kept on disk). You can now create a new .spp.";
+                setMessage(text);
+                onStatus(text);
+              }}
+            >
+              Unlink .spp
+            </button>
+          </>
         )}
       </div>
 
       <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
         <button
           type="button"
-          disabled={busy || !isTauri() || !bridge?.connected}
-          title={!bridge?.connected ? "Connect to Substance Painter bridge first." : exportDir ? `Sync to ${exportDir}` : "Choose export folder and sync"}
+          disabled={busy || !isTauri() || !bridge?.connected || !data.nativeProject}
+          title={!bridge?.connected ? "Connect to Substance Painter bridge first." : !data.nativeProject ? "Link this node's .spp first." : exportDir ? `Sync to ${exportDir}` : "Choose export folder and sync"}
           onClick={() => void handleSyncMaterials()}
         >
           Sync Materials from SP

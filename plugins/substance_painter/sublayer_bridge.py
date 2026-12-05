@@ -15,6 +15,7 @@ Or load automatically by setting SUBSTANCE_PAINTER_PLUGINS_PATH to this director
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -286,6 +287,7 @@ def _handle_health() -> dict[str, Any]:
         "version": _sp_version(),
         "projectOpen": is_open,
         "projectPath": project_path,
+        "scopedTextureExport": True,
         "textureSets": _list_texture_sets(),
         "saveCounter": _save_counter,
         "lastSavedAt": _last_saved_at,
@@ -476,23 +478,27 @@ def _handle_export_textures(payload: dict[str, Any]) -> dict[str, Any]:
     if not sp_project.is_open():
         raise RuntimeError("No Substance Painter project is currently open.")
 
+    project_path = sp_project.file_path() or ""
+    expected_path = str(payload.get("expectedProjectPath") or "").strip()
+    node_id = str(payload.get("nodeId") or "").strip()
+    scope = ""
+    if expected_path or node_id:
+        if not expected_path or not node_id:
+            raise ValueError("A linked Painter project and Sublayer node are required for sync.")
+        expected_key = os.path.normcase(os.path.realpath(expected_path))
+        if not project_path or os.path.normcase(os.path.realpath(project_path)) != expected_key:
+            raise ValueError("Open this node's linked .spp in Substance Painter before syncing.")
+        scope = hashlib.sha256(f"{expected_key}\0{node_id}".encode("utf-8")).hexdigest()[:16]
+
     export_dir = str(payload.get("exportDir") or "").strip()
     if not export_dir:
         raise ValueError("exportDir is required")
     os.makedirs(export_dir, exist_ok=True)
 
-    manifest_path = os.path.join(export_dir, "sublayer_sp_manifest.json")
-    prev_files: set[str] = set()
-    if os.path.isfile(manifest_path):
-        try:
-            with open(manifest_path, "r", encoding="utf-8") as prev_handle:
-                prev_manifest = json.load(prev_handle)
-            for fp in prev_manifest.get("exportedFiles") or []:
-                prev_files.add(os.path.normcase(os.path.abspath(str(fp))))
-        except Exception:
-            pass
-
-    rev_tag = f"r{int(time.time())}"
+    manifest_name = f"sublayer_sp_manifest_{scope}.json" if scope else "sublayer_sp_manifest.json"
+    manifest_path = os.path.join(export_dir, manifest_name)
+    revision = f"r{time.time_ns()}"
+    rev_tag = f"{scope}_{revision}" if scope else revision
     config = _build_export_config(
         export_dir=export_dir,
         file_format=str(payload.get("fileFormat") or "png"),
@@ -533,22 +539,16 @@ def _handle_export_textures(payload: dict[str, Any]) -> dict[str, Any]:
         "schema": "sublayer.sp.manifest.v1",
         "app": "Substance 3D Painter",
         "version": _sp_version(),
-        "projectPath": (sp_project.file_path() or "").replace("\\", "/"),
+        "projectPath": project_path.replace("\\", "/"),
         "exportDir": os.path.abspath(export_dir).replace("\\", "/"),
         "textureSets": texture_sets,
         "exportedFiles": sorted(set(all_files)),
     }
-    with open(manifest_path, "w", encoding="utf-8") as handle:
+    # Earlier exports can still be used by other nodes or by project undo.
+    pending_manifest = f"{manifest_path}.{revision}.tmp"
+    with open(pending_manifest, "x", encoding="utf-8") as handle:
         json.dump(manifest, handle, indent=2)
-
-    # Clean up superseded PNGs from the previous sync so the folder stays tidy
-    new_files = {os.path.normcase(os.path.abspath(fp)) for fp in all_files}
-    for old_fp in prev_files - new_files:
-        try:
-            if os.path.isfile(old_fp):
-                os.remove(old_fp)
-        except Exception:
-            pass
+    os.replace(pending_manifest, manifest_path)
 
     return {
         "ok": True,

@@ -420,7 +420,7 @@ export function CoordinatePanel({
                   layerPaths: [],
                   policy: {
                     profile,
-                    editScope: data.editScope || {},
+                    editScope: Array.isArray(data.editScope) ? data.editScope : [],
                   } as HandoffResult["policy"],
                   draft: draft as HandoffResult["draft"],
                   selection: data.handoffSelection ?? null,
