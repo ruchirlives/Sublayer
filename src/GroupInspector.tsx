@@ -22,7 +22,7 @@ export function GroupInspector({
   const current = transform || identityTransform;
   const resolvedPrim = `/Scene/${sanitizeGroupIdentifier(groupName || "Group")}`;
 
-  function setAxis(field: keyof Transform, index: number, axisValue: number) {
+  function setAxis(field: "translation" | "rotation" | "scale", index: number, axisValue: number) {
     const vector: [number, number, number] = [...current[field]];
     vector[index] = Number.isFinite(axisValue) ? axisValue : field === "scale" ? 1 : 0;
     onTransformChange({ ...current, [field]: vector });

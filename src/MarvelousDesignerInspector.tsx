@@ -2,17 +2,22 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useEffect, useState } from "react";
+import { HandoffSelection } from "./HandoffSelection";
 import { InspectorHint } from "./InspectorHint";
 import { NumberInput } from "./NumberInput";
 import { OperationProgress } from "./OperationProgress";
-import type { Data, GarmentSolidifySettings, StoredProject } from "./fileRegistry";
+import { PrimSelectionPicker } from "./PrimSelectionPicker";
+import { editNodeData, fileLink, garmentCacheTargetGraph, graphPreview, type Data, type GarmentSolidifySettings, type StoredProject } from "./fileRegistry";
 
 const defaultSolidify: GarmentSolidifySettings = { thicknessMm: 0, offset: -1, edgeMode: "closed", rimSegments: 1 };
 
 interface MdBridgeStatus {
   available: boolean;
   bridgeDir: string;
-  scriptPath: string;
+  scriptPath?: string;
+  alembicScriptPath?: string;
+  alembicExportPath?: string;
+  alembicProjectPath?: string;
   pullScriptPath?: string;
   projectPath?: string;
   projectName?: string;
@@ -53,17 +58,68 @@ export function MarvelousDesignerInspector({
   }>({});
   const [mdBridge, setMdBridge] = useState<MdBridgeStatus | null>(null);
   const [bridgeFeedback, setBridgeFeedback] = useState("");
-  const [copiedScript, setCopiedScript] = useState<"send" | "pull" | "abc" | null>(
+  const [cacheError, setCacheError] = useState("");
+  const [copiedScript, setCopiedScript] = useState<"send" | "send-abc" | "pull" | "abc" | null>(
     null,
   );
   const bridgeGarmentPath = mdBridge?.available ? mdBridge.exportPath : undefined;
-  const garmentPath = data.mdBridgePath || bridgeGarmentPath;
+  const legacyAlembic = /\.abc$/i.test(data.mdBridgePath || "") ? data.mdBridgePath : undefined;
+  const detectedCache = mdBridge?.alembicExportPath;
+  const staticGarment = legacyAlembic ? undefined : data.mdBridgePath;
+  const garmentPath = staticGarment || bridgeGarmentPath;
+  const [chosenCache, setChosenCache] = useState("");
+  const savedCache = data.mdGarmentCache;
+  const [cacheTargets, setCacheTargets] = useState<string[]>([]);
+  const [cacheMaterial, setCacheMaterial] = useState("");
+  const [cacheStart, setCacheStart] = useState(data.mdGarmentCache?.startFrame ?? 0);
+  const [cacheTransferMode, setCacheTransferMode] = useState<"replace" | "wrap">(
+    data.mdGarmentCache && "transferMode" in data.mdGarmentCache && data.mdGarmentCache.transferMode === "wrap" ? "wrap" : "replace",
+  );
+  const [cacheSubdivide, setCacheSubdivide] = useState<boolean>(
+    Boolean(data.mdGarmentCache && "subdivide" in data.mdGarmentCache && data.mdGarmentCache.subdivide),
+  );
+  const [cacheSmoothNormals, setCacheSmoothNormals] = useState<boolean>(
+    Boolean(data.mdGarmentCache && "smoothNormals" in data.mdGarmentCache && data.mdGarmentCache.smoothNormals),
+  );
+  const [cachePicker, setCachePicker] = useState<"Mesh" | "Material" | null>(null);
+  const cachePath = chosenCache || data.mdGarmentCachePath || detectedCache || legacyAlembic;
+  const hasCacheTargetScene = Boolean(staticGarment || data.liveAdjustment || project.edges.some(edge => edge.target === nodeId));
   const canUnifyGarmentMaterial = !garmentPath || /\.obj$/i.test(garmentPath);
   const solidify = data.mdSolidify ?? defaultSolidify;
+  const canSendAvatar =
+    !busy && isTauri() && (data.handoffSelection == null || data.handoffSelection.length > 0);
+  const materialMismatch = cacheError.includes("Material matching");
+
+  useEffect(() => {
+    setCacheTargets(savedCache?.targetMeshPaths ?? (savedCache?.targetMeshPath ? [savedCache.targetMeshPath] : []));
+    setCacheMaterial(savedCache?.materialPath ?? "");
+    setCacheStart(savedCache?.startFrame ?? 0);
+    setCacheTransferMode(savedCache && "transferMode" in savedCache && savedCache.transferMode === "wrap" ? "wrap" : "replace");
+    setCacheSubdivide(Boolean(savedCache && "subdivide" in savedCache && savedCache.subdivide));
+    setCacheSmoothNormals(Boolean(savedCache && "smoothNormals" in savedCache && savedCache.smoothNormals));
+  }, [savedCache]);
+
+  useEffect(() => setCacheError(""), [cachePath, cacheTargets, cacheMaterial, cacheStart, cacheTransferMode, cacheSubdivide, cacheSmoothNormals, staticGarment]);
+
+  function changeCacheShading(patch: { subdivide?: boolean; smoothNormals?: boolean }) {
+    const nextSubdivide = patch.subdivide ?? cacheSubdivide;
+    const nextSmooth = patch.smoothNormals ?? cacheSmoothNormals;
+    setCacheSubdivide(nextSubdivide);
+    setCacheSmoothNormals(nextSmooth);
+    if (data.mdGarmentCachePath && data.mdGarmentCache && !chosenCache && "targetMeshPaths" in data.mdGarmentCache && data.mdGarmentCache.targetMeshPaths) {
+      const updated = { ...data.mdGarmentCache };
+      if (nextSubdivide) updated.subdivide = true;
+      else delete updated.subdivide;
+      if (nextSmooth) updated.smoothNormals = true;
+      else delete updated.smoothNormals;
+      onChange({ mdGarmentCache: updated });
+      onGarmentPreview?.(false);
+    }
+  }
 
   function changeSolidify(patch: Partial<GarmentSolidifySettings>) {
     onChange({ mdSolidify: { ...solidify, ...patch } });
-    if (data.mdBridgePath) onGarmentPreview?.(false);
+    if (data.mdBridgePath || data.mdGarmentCachePath) onGarmentPreview?.(false);
   }
 
   useEffect(() => {
@@ -111,7 +167,9 @@ export function MarvelousDesignerInspector({
     void refreshMdBridge();
   }, [nodeId]);
 
-  async function copyBridgeScript(kind: "send" | "pull" | "abc", text: string) {
+  async function copyBridgeScript(kind: "send" | "send-abc" | "pull" | "abc", path: string) {
+    const normalized = fileLink(path);
+    const text = normalized === path ? path : normalized.split("/").join("\\");
     let copied = false;
     try {
       await navigator.clipboard.writeText(text);
@@ -137,7 +195,7 @@ export function MarvelousDesignerInspector({
     onStatus(msg);
   }
 
-  async function run(action: () => Promise<void>, label = "") {
+  async function run(action: () => Promise<void>, label = "", onError = setBridgeFeedback) {
     setBusy(true);
     setBusyLabel(label);
     setExportProgress({});
@@ -145,7 +203,7 @@ export function MarvelousDesignerInspector({
       await action();
     } catch (error) {
       const msg = String(error);
-      setBridgeFeedback(msg);
+      onError(msg);
       onStatus(msg);
     } finally {
       setBusy(false);
@@ -184,18 +242,58 @@ export function MarvelousDesignerInspector({
       multiple: false,
       filters: [{ name: "Garment files", extensions: ["obj", "abc", "usd", "usda", "usdc"] }],
     });
-    if (typeof selected === "string" && selected) linkGarment(selected);
+    if (typeof selected === "string" && selected) {
+      if (/\.abc$/i.test(selected)) setChosenCache(selected);
+      else linkGarment(selected);
+    }
   }
 
   function pullGarment() {
-    if (data.mdBridgePath) {
+    if (staticGarment) {
       onGarmentPreview?.(true);
-      const msg = `Reloading ${data.mdBridgePath.split(/[\\/]/).pop()}.`;
+      const msg = `Reloading ${staticGarment.split(/[\\/]/).pop()}.`;
       setBridgeFeedback(msg);
       onStatus(msg);
     } else if (bridgeGarmentPath) {
       linkGarment(bridgeGarmentPath, mdBridge?.projectPath);
     }
+  }
+
+  function pullGarmentCache() {
+    if (!cachePath || !cacheTargets.length) return;
+    setCacheError("");
+    setBridgeFeedback("");
+    void run(async () => {
+      const patch: Partial<Data> = {
+        mdGarmentCachePath: cachePath,
+        mdGarmentCache: {
+          targetMeshPaths: cacheTargets,
+          startFrame: cacheStart,
+          ...(cacheTransferMode === "wrap"
+            ? { transferMode: "wrap" }
+            : cacheMaterial ? { materialPath: cacheMaterial } : {}),
+          ...(cacheSubdivide ? { subdivide: true } : {}),
+          ...(cacheSmoothNormals ? { smoothNormals: true } : {}),
+        },
+        ...(legacyAlembic ? { mdBridgePath: "" } : {}),
+      };
+      const nativeProject = mdBridge?.alembicProjectPath;
+      if (!data.nativeProject && cachePath === detectedCache && nativeProject && /\.(zprj|zpac)$/i.test(nativeProject))
+        patch.nativeProject = nativeProject;
+      const candidate = editNodeData(project, nodeId, patch);
+      const reload = cachePath === data.mdGarmentCachePath;
+      await invoke("usd_request", {
+        request: { operation: "validate_md_garment_cache", graph: JSON.parse(graphPreview(candidate, nodeId)), reload },
+      });
+      onChange(patch);
+      setChosenCache("");
+      onGarmentPreview?.(reload);
+      const message = cacheTransferMode === "wrap"
+        ? `Transferred ${cachePath.split(/[\\/]/).pop()} animation onto ${cacheTargets.length} target mesh(es) at frame ${cacheStart}.`
+        : `Replaced ${cacheTargets.length} mesh(es) with ${cachePath.split(/[\\/]/).pop()} at frame ${cacheStart}.`;
+      setBridgeFeedback(message);
+      onStatus(message);
+    }, "Validating Alembic garment cache...", setCacheError);
   }
 
   return (
@@ -253,10 +351,19 @@ export function MarvelousDesignerInspector({
           </div>
         )}
 
+        <HandoffSelection
+          graph={graphPreview(project, nodeId, true)}
+          selection={data.handoffSelection}
+          onChange={(handoffSelection) => onChange({ handoffSelection })}
+          disabled={busy}
+          pickerTitle="Choose avatar objects"
+          selectionHint="Choose a character group or individual meshes. Both avatar export formats include meshes under the selected objects."
+        />
+
         <button
           className="primary"
           type="button"
-          disabled={busy || !isTauri()}
+          disabled={!canSendAvatar}
           title="Export an Alembic (.abc) that starts in the default rest pose at frame 0 and animates over 30 frames into the current pose"
           onClick={() =>
             run(async () => {
@@ -284,7 +391,7 @@ export function MarvelousDesignerInspector({
         <button
           className="app-secondary"
           type="button"
-          disabled={busy || !isTauri()}
+          disabled={!canSendAvatar}
           onClick={() =>
             run(async () => {
               const res = await invoke<{
@@ -388,16 +495,16 @@ export function MarvelousDesignerInspector({
             >
               Refresh
             </button>
-            <span className={"app-state " + (data.mdBridgePath ? "ready" : "")}>
-              {data.mdBridgePath ? "Active" : mdBridge?.available ? "Ready" : "Waiting"}
+            <span className={"app-state " + (staticGarment || data.mdGarmentCachePath ? "ready" : "")}>
+              {staticGarment || data.mdGarmentCachePath ? "Active" : mdBridge?.available || cachePath ? "Ready" : "Waiting"}
             </span>
           </div>
         </div>
 
-        {data.mdBridgePath && (
-          <div className="app-file" title={data.mdBridgePath}>
+        {staticGarment && (
+          <div className="app-file" title={staticGarment}>
             <span className="app-file-kind">Active MD garment</span>
-            <strong>{data.mdBridgePath.split(/[\\/]/).pop()}</strong>
+            <strong>{staticGarment.split(/[\\/]/).pop()}</strong>
             <button
               type="button"
               className="app-text-action"
@@ -412,24 +519,120 @@ export function MarvelousDesignerInspector({
         )}
 
         <button
-          className={data.mdBridgePath ? "app-secondary" : "primary"}
+          className={staticGarment || cachePath ? "app-secondary" : "primary"}
           type="button"
           disabled={busy || !isTauri()}
           onClick={() => void run(browseGarment)}
         >
-          {data.mdBridgePath ? "Change Garment…" : "Choose Garment…"}
+          {staticGarment || cachePath ? "Choose Another Garment File…" : "Choose Garment…"}
         </button>
 
-        {!data.mdBridgePath && (
-          bridgeGarmentPath ? (
-            <div className="app-file" title={bridgeGarmentPath}>
+        {!staticGarment && (
+          garmentPath ? (
+            <div className="app-file" title={garmentPath}>
               <span className="app-file-kind">
                 Bridge export · {mdBridge?.projectName || "MD"}
               </span>
-              <strong>{bridgeGarmentPath.split(/[\\/]/).pop()}</strong>
+              <strong>{garmentPath.split(/[\\/]/).pop()}</strong>
             </div>
-          ) : <p className="hint">No MD bridge export detected.</p>
+          ) : !cachePath && <p className="hint">No MD bridge export detected.</p>
         )}
+
+        {cachePath && <div className="node-options">
+          <div className="app-file" title={cachePath}>
+            <span className="app-file-kind">{cachePath === data.mdGarmentCachePath ? "Active Alembic cache" : "Alembic cache"}</span>
+            <strong>{cachePath.split(/[\\/]/).pop()}</strong>
+            {(chosenCache || cachePath === data.mdGarmentCachePath || cachePath === legacyAlembic) && <button
+              type="button" className="app-text-action" disabled={busy}
+              onClick={() => {
+                if (chosenCache) setChosenCache("");
+                else if (cachePath === data.mdGarmentCachePath) onChange({ mdGarmentCachePath: "", mdGarmentCache: undefined });
+                else if (cachePath === legacyAlembic) onChange({ mdBridgePath: "" });
+              }}
+            >{chosenCache ? "Cancel" : "Clear"}</button>}
+          </div>
+          {detectedCache && detectedCache !== cachePath && <button type="button" disabled={busy} onClick={() => setChosenCache(detectedCache)}>
+            Use detected Alembic…
+          </button>}
+          <label>
+            Apply mode
+            <InspectorHint text="Replace swaps the target meshes with the Alembic meshes. Transfer animation (MD Retopo wrap) keeps your MD-retopologized quad mesh, UVs, and materials and deforms them using the animated triangle Alembic cache." />
+            <select
+              value={cacheTransferMode}
+              disabled={busy}
+              onChange={(event) => setCacheTransferMode(event.target.value as "replace" | "wrap")}
+            >
+              <option value="replace">Replace meshes with Alembic</option>
+              <option value="wrap">Transfer animation to target (MD Retopo wrap)</option>
+            </select>
+          </label>
+          <div className="app-file" title={cacheTargets.join("\n")}>
+            <span className="app-file-kind">{cacheTransferMode === "wrap" ? "Target meshes (MD retopo)" : "Meshes to replace"}</span>
+            <strong>{cacheTargets.length === 1 ? cacheTargets[0].split("/").pop() : `${cacheTargets.length} selected`}</strong>
+          </div>
+          <button type="button" disabled={busy || !isTauri() || !hasCacheTargetScene} onClick={() => setCachePicker("Mesh")}>
+            {cacheTransferMode === "wrap" ? "Choose Target Meshes to Deform…" : "Choose Meshes to Replace…"}
+          </button>
+          {!hasCacheTargetScene && <p className="hint">Connect a garment mesh or pull its rest garment first.</p>}
+          {cacheTransferMode === "replace" && (
+            <>
+              <div className="app-file" title={cacheMaterial}>
+                <span className="app-file-kind">Replacement materials</span>
+                <strong>{cacheMaterial ? cacheMaterial.split("/").pop() : "Match mesh and face-set names"}</strong>
+                {cacheMaterial && <button type="button" className="app-text-action" disabled={busy} onClick={() => setCacheMaterial("")}>Use matching</button>}
+              </div>
+              <button type="button" disabled={busy || !isTauri() || !hasCacheTargetScene} onClick={() => setCachePicker("Material")}>Choose One Material for All…</button>
+            </>
+          )}
+          <label className="checkbox-row">
+            <input
+              type="checkbox"
+              checked={cacheSmoothNormals}
+              disabled={busy || cacheSubdivide}
+              onChange={(event) => changeCacheShading({ smoothNormals: event.currentTarget.checked })}
+            />
+            Set smooth normals
+            <InspectorHint text="Computes smooth area-weighted vertex normals across all frames (welding coincident positions) to remove faceted shading from Marvelous Designer Alembic exports. Superseded when Catmull-Clark smooth is enabled." />
+          </label>
+          <label className="checkbox-row">
+            <input
+              type="checkbox"
+              checked={cacheSubdivide}
+              disabled={busy}
+              onChange={(event) => changeCacheShading({ subdivide: event.currentTarget.checked })}
+            />
+            Catmull-Clark smooth
+            <InspectorHint text="Enables OpenSubdiv Catmull-Clark subdivision on the garment mesh while pinning pattern seams for smooth silhouettes and limit normals." />
+          </label>
+          <label>
+            Start frame <InspectorHint text="The first Alembic sample plays at this Sublayer frame. Garment positions are read in Marvelous Designer millimetres." />
+            <NumberInput value={cacheStart} min={-1e9} max={1e9} step={1} disabled={busy} onChange={(event) => {
+              const value = Number(event.currentTarget.value);
+              if (event.currentTarget.value !== "" && Number.isFinite(value) && Math.abs(value) <= 1e9) setCacheStart(value);
+            }} />
+          </label>
+          <button type="button" className="primary" disabled={busy || !isTauri() || !hasCacheTargetScene || !cacheTargets.length} onClick={pullGarmentCache}>
+            {cacheTransferMode === "wrap" ? "Transfer Alembic Animation" : "Replace with Alembic"}
+          </button>
+          {cacheError && <div className="app-notice md-cache-error" role="alert">
+            <strong>{materialMismatch ? "Garment materials could not be matched" : "Alembic garment cache could not be applied"}</strong>
+            <div>{cacheError}</div>
+            {materialMismatch && <div>Use matching mesh and face-set names in the Alembic, or choose one material for the replacement.</div>}
+          </div>}
+        </div>}
+
+        {cachePicker && <PrimSelectionPicker
+          key={cachePicker}
+          open
+          graph={garmentCacheTargetGraph(project, nodeId)}
+          selection={cachePicker === "Mesh" ? cacheTargets : cacheMaterial ? [cacheMaterial] : []}
+          onChange={(paths) => cachePicker === "Mesh" ? setCacheTargets(paths) : setCacheMaterial(paths[0] ?? "")}
+          onClose={() => setCachePicker(null)}
+          title={cachePicker === "Mesh" ? "Choose garment meshes to replace" : "Choose a replacement material"}
+          description={cachePicker === "Mesh" ? "Select the existing meshes to remove from this branch when the Alembic is applied." : "Select one material to apply to every Alembic mesh."}
+          selectType={cachePicker}
+          single={cachePicker === "Material"}
+        />}
 
         <label className="checkbox-row">
           <input
@@ -499,13 +702,20 @@ export function MarvelousDesignerInspector({
           <button
             className="app-secondary"
             type="button"
-            onClick={() => void copyBridgeScript("send", mdBridge.scriptPath)}
+            onClick={() => void copyBridgeScript("send", mdBridge.scriptPath!)}
           >
             {copiedScript === "send"
               ? "Copied Send Garment script ✓"
-              : "Copy Send Garment script"}
+              : "Copy Send Garment OBJ script"}
           </button>
         )}
+        {mdBridge?.alembicScriptPath && <button
+          className="app-secondary"
+          type="button"
+          onClick={() => void copyBridgeScript("send-abc", mdBridge.alembicScriptPath!)}
+        >
+          {copiedScript === "send-abc" ? "Copied Send Garment Alembic script ✓" : "Copy Send Garment Alembic script"}
+        </button>}
 
         {bridgeFeedback && (
           <p className="app-notice" role="status">

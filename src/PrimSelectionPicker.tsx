@@ -4,7 +4,7 @@ import {invoke} from "@tauri-apps/api/core";
 type Prim = {path:string;name:string;type:string;instance:boolean;instanceProxy:boolean;hasChildren:boolean};
 type Children = {children:Prim[];nextOffset:number|null};
 
-export function PrimSelectionPicker({graph, selection, onChange, disabled, open, onClose, onDone, title, description}: {
+export function PrimSelectionPicker({graph, selection, onChange, disabled, open, onClose, onDone, title, description, selectType, single}: {
  graph: string;
  selection: string[];
  onChange: (selection: string[]) => void;
@@ -14,6 +14,8 @@ export function PrimSelectionPicker({graph, selection, onChange, disabled, open,
  onDone?: () => void;
  title: string;
  description: string;
+ selectType?: "Mesh" | "Material";
+ single?: boolean;
 }) {
  const [search,setSearch]=useState(""),[rows,setRows]=useState<Record<string,Children>>({}),[expanded,setExpanded]=useState<Set<string>>(new Set(["/"])),[busy,setBusy]=useState(false),[error,setError]=useState("");
  const generation=useRef(0);
@@ -34,23 +36,24 @@ export function PrimSelectionPicker({graph, selection, onChange, disabled, open,
  },[graph,search,open]);
  function toggle(path:string){
   const chosen=selection;
-  onChange(chosen.includes(path)?chosen.filter(p=>p!==path):[...chosen.filter(p=>!p.startsWith(path+"/")),path]);
+  onChange(chosen.includes(path) ? chosen.filter(p=>p!==path)
+   : single ? [path] : selectType ? [...chosen,path] : [...chosen.filter(p=>!p.startsWith(path+"/")),path]);
  }
  function tree(parent:string,depth:number):ReactNode{return <ul className="handoff-tree-list">{rows[parent]?.children.map(prim=>{
   const chosen=selection;
-  const ancestor=chosen.find(p=>prim.path.startsWith(p+"/"));
+  const ancestor=!selectType && chosen.find(p=>prim.path.startsWith(p+"/"));
   const direct=chosen.includes(prim.path);
-  const partial=!ancestor&&!direct&&chosen.some(p=>p.startsWith(prim.path+"/"));
+  const partial=!selectType&&!ancestor&&!direct&&chosen.some(p=>p.startsWith(prim.path+"/"));
   const isExpanded=expanded.has(prim.path);
-  const detail=ancestor?"Included by parent":prim.instanceProxy?"Select its containing instance":prim.instance?"Whole instance":partial?"Contains selections":"";
+  const detail=selectType?(prim.instanceProxy&&prim.type===selectType?"Instance proxy":""):ancestor?"Included by parent":prim.instanceProxy?"Select its containing instance":prim.instance?"Whole instance":partial?"Contains selections":"";
   return <li key={prim.path}>
    <div className={"handoff-object-row "+(direct||ancestor?"included":"")} style={{paddingLeft:search?8:8+depth*18}}>
     {!search&&prim.hasChildren?<button className="handoff-expand" type="button" aria-label={`${isExpanded?"Collapse":"Expand"} ${prim.name}`} aria-expanded={isExpanded} disabled={busy} onClick={()=>{
      setExpanded(old=>{const next=new Set(old);next.has(prim.path)?next.delete(prim.path):next.add(prim.path);return next;});
      if(!isExpanded&&!rows[prim.path])void load(prim.path);
     }}>{isExpanded?"▾":"▸"}</button>:<span className="handoff-expand-space" aria-hidden="true"/>}
-    <label className="handoff-object-label" title={ancestor?`Included by ${ancestor}. Remove that selection to choose its children individually.`:prim.instanceProxy?`${prim.path} · Select the containing instance instead.`:prim.path}>
-     <input type="checkbox" ref={input=>{if(input)input.indeterminate=partial;}} checked={!!ancestor||direct} disabled={disabled||!!ancestor||prim.instanceProxy} onChange={()=>toggle(prim.path)}/>
+    <label className="handoff-object-label" title={ancestor?`Included by ${ancestor}. Remove that selection to choose its children individually.`:prim.instanceProxy&&!selectType?`${prim.path} · Select the containing instance instead.`:prim.path}>
+     {(!selectType || prim.type===selectType) && <input type="checkbox" ref={input=>{if(input)input.indeterminate=partial;}} checked={!!ancestor||direct} disabled={disabled||!!ancestor||(!selectType&&prim.instanceProxy)} onChange={()=>toggle(prim.path)}/>}
      <span className="handoff-object-text"><span className="handoff-object-name">{prim.name}</span>{search&&<small className="handoff-object-path">{prim.path}</small>}</span>
      <span className="handoff-object-type">{prim.type}</span>
     </label>
@@ -75,11 +78,11 @@ export function PrimSelectionPicker({graph, selection, onChange, disabled, open,
     </section>
     <section className="handoff-selected" aria-label="Selected objects">
      <div className="handoff-selected-heading"><strong>Selected ({chosen.length})</strong><button type="button" disabled={disabled||!chosen.length} onClick={()=>onChange([])}>Clear all</button></div>
-     <p className="hint">Each selection includes its entire subtree.</p>
+     <p className="hint">{selectType ? (single ? `Choose one ${selectType.toLowerCase()}.` : `Choose the ${selectType.toLowerCase()} objects to replace.`) : "Each selection includes its entire subtree."}</p>
      {!chosen.length?<p className="handoff-selection-empty">Nothing selected yet.<br/>Tick objects in the scene list.</p>:<ul className="handoff-selected-list">{chosen.map(path=><li key={path}><div><strong>{path.split("/").pop()}</strong><small>{path}</small></div><button type="button" disabled={disabled} aria-label={`Remove ${path}`} onClick={()=>toggle(path)}>×</button></li>)}</ul>}
     </section>
    </div>
    {error&&<p role="alert">{error}</p>}
-   <div className="handoff-picker-footer"><span>{chosen.length?`${chosen.length} selections · children included`:"No objects selected"}</span><button className="primary" type="button" onClick={onDone || onClose}>{onDone ? "Apply picks" : "Done"}</button></div>
+   <div className="handoff-picker-footer"><span>{chosen.length?selectType?`${chosen.length} selected`:`${chosen.length} selections · children included`:"No objects selected"}</span><button className="primary" type="button" onClick={onDone || onClose}>{onDone ? "Apply picks" : "Done"}</button></div>
   </section></div> : null;
 }

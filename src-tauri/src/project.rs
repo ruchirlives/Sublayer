@@ -222,6 +222,59 @@ pub struct CameraView {
     pub name: String,
     pub camera: ViewportCamera,
 }
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SceneCameraOverride {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub projection: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub focal_length: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub horizontal_aperture: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vertical_aperture: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub horizontal_aperture_offset: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vertical_aperture_offset: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub focus_distance: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub f_stop: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clipping_range: Option<[f64; 2]>,
+}
+
+impl SceneCameraOverride {
+    fn is_valid(&self) -> bool {
+        self.projection
+            .as_deref()
+            .is_none_or(|value| matches!(value, "perspective" | "orthographic"))
+            && [
+                self.focal_length,
+                self.horizontal_aperture,
+                self.vertical_aperture,
+            ]
+            .into_iter()
+            .flatten()
+            .all(|value| value.is_finite() && value > 0.0 && value <= f32::MAX as f64)
+            && [self.focus_distance, self.f_stop]
+                .into_iter()
+                .flatten()
+                .all(|value| value.is_finite() && value >= 0.0 && value <= f32::MAX as f64)
+            && [
+                self.horizontal_aperture_offset,
+                self.vertical_aperture_offset,
+            ]
+            .into_iter()
+            .flatten()
+            .all(|value| value.is_finite() && value.abs() <= f32::MAX as f64)
+            && self
+                .clipping_range
+                .is_none_or(|[near, far]| near >= 0.0 && near < far && far <= f32::MAX as f64)
+    }
+}
 #[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ViewportSettings {
@@ -714,6 +767,10 @@ pub struct NodeData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub md_bridge_dependency_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub md_garment_cache_dependency_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub md_garment_cache: Option<GarmentCacheSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub md_unify_material: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub md_solidify: Option<GarmentSolidifySettings>,
@@ -781,6 +838,8 @@ pub struct NodeData {
     pub camera: Option<ViewportCamera>,
     #[serde(default)]
     pub camera_views: Option<Vec<CameraView>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_overrides: Option<BTreeMap<String, SceneCameraOverride>>,
 }
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1074,6 +1133,8 @@ pub struct PoseEntry {
     pub animation_path: String,
     pub mode: String,
     pub pose_time: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bvh: Option<PoseBvhSource>,
     #[serde(default)]
     pub joints: Option<Vec<PoseJoint>>,
     #[serde(default)]
@@ -1091,6 +1152,69 @@ pub struct PoseMapping {
     pub skeleton_path: String,
     #[serde(default)]
     pub entry_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retarget: Option<PoseRetarget>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PoseBvhSource {
+    pub meters_per_unit: f64,
+    pub up_axis: String,
+    pub forward_axis: String,
+    pub reference_frame: Option<u32>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PoseRetarget {
+    pub joints: Vec<PoseJointMapping>,
+    pub root_motion: String,
+    pub horizontal_scale: f64,
+    pub vertical_scale: f64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PoseJointMapping {
+    pub role: String,
+    pub source: String,
+    pub target: String,
+}
+
+impl PoseRetarget {
+    fn valid(&self) -> bool {
+        let mut roles = HashSet::new();
+        let mut sources = HashSet::new();
+        let mut targets = HashSet::new();
+        let valid_name = |name: &str| !name.trim().is_empty() && name.len() <= 4096;
+        matches!(
+            self.root_motion.as_str(),
+            "inPlace" | "preserveDistance" | "scaleToCharacter"
+        ) && [self.horizontal_scale, self.vertical_scale]
+            .into_iter()
+            .all(|v| v.is_finite() && (0.0..=1000.0).contains(&v))
+            && !self.joints.is_empty()
+            && self.joints.len() <= 1024
+            && self.joints.iter().all(|joint| {
+                valid_name(&joint.role)
+                    && valid_name(&joint.source)
+                    && valid_name(&joint.target)
+                    && roles.insert(&joint.role)
+                    && sources.insert(&joint.source)
+                    && targets.insert(&joint.target)
+            })
+            && (self.root_motion == "inPlace" || self.has_roles(&["pelvis"]))
+            && (self.root_motion != "scaleToCharacter"
+                || self.has_roles(&["leftUpperLeg", "leftLowerLeg", "leftFoot"])
+                || self.has_roles(&["rightUpperLeg", "rightLowerLeg", "rightFoot"]))
+    }
+
+    fn has_roles(&self, roles: &[&str]) -> bool {
+        roles
+            .iter()
+            .all(|role| self.joints.iter().any(|joint| joint.role == *role))
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -1106,6 +1230,14 @@ pub struct PoseJoint {
 
 fn default_unit_scale() -> [f64; 3] {
     [1.0, 1.0, 1.0]
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HairSurfaceBinding {
+    pub id: String,
+    pub groom_query: String,
+    pub target_mesh_path: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -1155,6 +1287,8 @@ pub struct HairSettings {
     pub sim_scale: f64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub surface_mesh_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_bindings: Option<Vec<HairSurfaceBinding>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub groom_deltas: BTreeMap<String, HairGroomDelta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1982,6 +2116,24 @@ pub struct GarmentSolidifySettings {
     pub rim_segments: u8,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GarmentCacheSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_mesh_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_mesh_paths: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material_path: Option<String>,
+    pub start_frame: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subdivide: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smooth_normals: Option<bool>,
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub enum GarmentEdgeMode {
@@ -1992,7 +2144,37 @@ pub enum GarmentEdgeMode {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HdriDomeItem {
+    pub id: String,
+    pub prim_path: String,
+    #[serde(default = "default_hdri_dome_mode")]
+    pub mode: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub texture_dependency_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intensity: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposure: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blur: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub texture_format: Option<String>,
+}
+fn default_hdri_dome_mode() -> String {
+    "override".into()
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HdriSettings {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     #[serde(default)]
     pub texture_dependency_id: Option<String>,
     #[serde(default = "default_hdri_intensity")]
@@ -2007,6 +2189,8 @@ pub struct HdriSettings {
     pub color: [f64; 3],
     #[serde(default = "default_hdri_format")]
     pub texture_format: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub domes: Vec<HdriDomeItem>,
 }
 fn default_hdri_intensity() -> f64 {
     1.0
@@ -2559,6 +2743,8 @@ pub struct Transform {
     pub translation: [f64; 3],
     pub rotation: [f64; 3],
     pub scale: [f64; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pivot: Option<[f64; 3]>,
 }
 fn validate_draft(draft: &CoordinateDraft) -> Result<(), String> {
     if draft.version != 1
@@ -2617,6 +2803,7 @@ impl Default for Transform {
             translation: [0.; 3],
             rotation: [0.; 3],
             scale: [1.; 3],
+            pivot: None,
         }
     }
 }
@@ -2801,6 +2988,7 @@ impl Project {
                 .iter()
                 .chain(n.data.transform.rotation.iter())
                 .chain(n.data.transform.scale.iter())
+                .chain(n.data.transform.pivot.iter().flatten())
                 .any(|value| !value.is_finite())
             {
                 return Err("Transform values must be finite".into());
@@ -2966,6 +3154,61 @@ impl Project {
             }
             if let Some(id) = &n.data.md_bridge_dependency_id {
                 check(id, &DependencyKind::Asset)?;
+            }
+            match (
+                &n.data.md_garment_cache_dependency_id,
+                &n.data.md_garment_cache,
+            ) {
+                (Some(id), Some(settings)) => {
+                    check(id, &DependencyKind::Asset)?;
+                    let valid_path = |path: &str| {
+                        path.starts_with('/')
+                            && !path.ends_with('/')
+                            && !path.contains("//")
+                            && !path.contains(['.', '{', '}', '[', ']'])
+                            && !path.chars().any(char::is_whitespace)
+                            && path.len() <= 4096
+                    };
+                    let valid_selection =
+                        match (&settings.target_mesh_path, &settings.target_mesh_paths) {
+                            (Some(path), None) => {
+                                valid_path(path) && settings.material_path.is_none()
+                            }
+                            (None, Some(paths)) => {
+                                !paths.is_empty()
+                                    && paths.len() <= 1000
+                                    && paths.iter().all(|path| valid_path(path))
+                                    && paths.iter().collect::<HashSet<_>>().len() == paths.len()
+                                    && settings.material_path.as_deref().is_none_or(valid_path)
+                            }
+                            _ => false,
+                        };
+                    let abc = self.dependencies.iter().any(|dep| {
+                        dep.id == *id
+                            && std::path::Path::new(&dep.path)
+                                .extension()
+                                .is_some_and(|extension| extension.eq_ignore_ascii_case("abc"))
+                    });
+                    let valid_mode = matches!(
+                        settings.transfer_mode.as_deref(),
+                        None | Some("replace") | Some("wrap")
+                    );
+                    if n.data.operation != "marvelous_designer"
+                        || !abc
+                        || !valid_selection
+                        || !valid_mode
+                        || !settings.start_frame.is_finite()
+                        || settings.start_frame.abs() > 1e9
+                    {
+                        return Err("Invalid Marvelous Designer garment cache settings".into());
+                    }
+                }
+                (None, None) => {}
+                _ => {
+                    return Err(
+                        "Marvelous Designer garment cache needs a file and target mesh".into(),
+                    );
+                }
             }
             if let Some(settings) = &n.data.md_solidify {
                 if n.data.operation != "marvelous_designer"
@@ -3349,6 +3592,17 @@ impl Project {
                 {
                     return Err("Invalid Pose library or active entry".into());
                 }
+                for row in &pose.mappings {
+                    if let Some(retarget) = &row.retarget {
+                        if !retarget.valid()
+                            || !pose.entries.iter().any(|entry| {
+                                Some(&entry.id) == row.entry_id.as_ref() && entry.bvh.is_some()
+                            })
+                        {
+                            return Err("Invalid BVH retarget mapping".into());
+                        }
+                    }
+                }
                 for entry in &pose.entries {
                     if let Some(joints) = &entry.joints {
                         let mut names = HashSet::new();
@@ -3376,7 +3630,26 @@ impl Project {
                     }
                 }
                 for entry in &pose.entries {
-                    if let Some(id) = &entry.dependency_id {
+                    if let Some(bvh) = &entry.bvh {
+                        let axes = ["X", "Y", "Z", "-X", "-Y", "-Z"];
+                        if entry.joints.is_some()
+                            || entry.dependency_id.is_some()
+                            || !entry.blend_shapes.is_empty()
+                            || !entry.blend_shape_weights.is_empty()
+                            || !bvh.meters_per_unit.is_finite()
+                            || !(1e-9..=1000.0).contains(&bvh.meters_per_unit)
+                            || !axes.contains(&bvh.up_axis.as_str())
+                            || !axes.contains(&bvh.forward_axis.as_str())
+                            || bvh.up_axis.trim_start_matches('-')
+                                == bvh.forward_axis.trim_start_matches('-')
+                            || bvh.reference_frame.is_some_and(|frame| frame >= 10_000)
+                            || entry.pose_time < 0.0
+                            || entry.pose_time >= 10_000.0
+                            || entry.pose_time.fract() != 0.0
+                        {
+                            return Err("Invalid BVH source, axes, units or frame index".into());
+                        }
+                    } else if let Some(id) = &entry.dependency_id {
                         check(id, &DependencyKind::Usd)?;
                     }
                 }
@@ -3537,6 +3810,33 @@ impl Project {
                             .contains(&h.texture_format.as_str())
                     {
                         return Err("Invalid HDRI settings".into());
+                    }
+                    let mut dome_ids = HashSet::new();
+                    for d in &h.domes {
+                        if let Some(tid) = &d.texture_dependency_id {
+                            if !tid.is_empty() {
+                                check(tid, &DependencyKind::Asset)?;
+                            }
+                        }
+                        if d.id.trim().is_empty()
+                            || !dome_ids.insert(&d.id)
+                            || d.prim_path.trim().is_empty()
+                            || !d.prim_path.starts_with('/')
+                            || !["override", "create"].contains(&d.mode.as_str())
+                            || d.intensity.map_or(false, |v| !v.is_finite() || v < 0.0)
+                            || d.exposure.map_or(false, |v| !v.is_finite())
+                            || d.rotation.map_or(false, |v| !v.is_finite())
+                            || d.blur
+                                .map_or(false, |v| !v.is_finite() || v < 0.0 || v > 1.0)
+                            || d.color
+                                .map_or(false, |c| c.iter().any(|v| !v.is_finite() || *v < 0.0))
+                            || d.texture_format.as_ref().map_or(false, |f| {
+                                !["latlong", "automatic", "angular", "mirroredBall"]
+                                    .contains(&f.as_str())
+                            })
+                        {
+                            return Err("Invalid HDRI dome settings".into());
+                        }
                     }
                 }
             }
@@ -3718,6 +4018,21 @@ impl Project {
             }
             if n.data.operation == "hair" {
                 if let Some(hair) = &n.data.hair {
+                    if let Some(rows) = &hair.surface_bindings {
+                        let mut ids = HashSet::new();
+                        if rows.len() > 256
+                            || rows.iter().any(|row| {
+                                row.id.is_empty()
+                                    || !ids.insert(&row.id)
+                                    || row.groom_query.len() > 4096
+                                    || row.target_mesh_path.len() > 4096
+                                    || (!row.target_mesh_path.is_empty()
+                                        && !row.target_mesh_path.starts_with('/'))
+                            })
+                        {
+                            return Err("Hair surface bindings require unique row IDs and absolute mesh paths (up to 256 rows)".into());
+                        }
+                    }
                     if !["multiply", "set"].contains(&hair.width_mode.as_str())
                         || !hair.width.is_finite()
                         || hair.width <= 0.0
@@ -3888,6 +4203,22 @@ impl Project {
             }
             if let Some(cam) = &n.data.camera {
                 validate_viewport_camera(cam)?;
+            }
+            if let Some(overrides) = &n.data.camera_overrides {
+                if n.data.operation != "camera"
+                    || overrides.len() > 1000
+                    || overrides.iter().any(|(path, settings)| {
+                        !path.starts_with('/')
+                            || path.ends_with('/')
+                            || path.contains("//")
+                            || path.contains(['.', '{', '}', '[', ']'])
+                            || path.chars().any(char::is_whitespace)
+                            || path.len() > 4096
+                            || !settings.is_valid()
+                    })
+                {
+                    return Err("Invalid scene camera override".into());
+                }
             }
             if let Some(views) = &n.data.camera_views {
                 let mut view_ids = HashSet::new();
@@ -4251,6 +4582,27 @@ pub fn load(path: &str) -> Result<Project, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn transform_pivot_round_trips_to_evaluation() {
+        let mut p = project();
+        p.nodes[0].data.operation = "transform".into();
+        p.nodes[0].data.transform.pivot = Some([3.5, -2.0, 1.0]);
+        let restored = Project::from_value(serde_json::to_value(&p).unwrap()).unwrap();
+        let graph = crate::application::evaluation_graph(&restored, &p.nodes[0].id, false).unwrap();
+        assert_eq!(
+            graph["nodes"][0]["transform"]["pivot"],
+            serde_json::json!([3.5, -2.0, 1.0])
+        );
+        assert!(
+            serde_json::to_value(Transform::default())
+                .unwrap()
+                .get("pivot")
+                .is_none()
+        );
+        p.nodes[0].data.transform.pivot = Some([f64::NAN, 0.0, 0.0]);
+        assert!(p.validate().is_err());
+    }
+
     #[test]
     fn instancer_validates_persists_and_serializes_domain_graph() {
         let mut p = project();
@@ -4799,6 +5151,7 @@ mod tests {
                 id: "body".into(),
                 skeleton_path: "/Scene/Rig/Skeleton".into(),
                 entry_id: Some("clip".into()),
+                retarget: None,
             }],
             entries: vec![PoseEntry {
                 id: "clip".into(),
@@ -4810,6 +5163,7 @@ mod tests {
                 animation_path: "/Rig/Animation".into(),
                 mode: "clip".into(),
                 pose_time: 13.0,
+                bvh: None,
             }],
         });
         p.validate().unwrap();
@@ -4819,6 +5173,42 @@ mod tests {
         let graph = crate::application::evaluation_graph(&p, &p.nodes[0].id, false).unwrap();
         assert_eq!(graph["nodes"][0]["pose"]["mappings"][0]["entryId"], "clip");
         p.nodes[0].data.pose.as_mut().unwrap().mappings[0].entry_id = Some("missing".into());
+        assert!(p.validate().is_err());
+    }
+
+    #[test]
+    fn bvh_pose_retarget_persists_exact_paths_and_checks_motion_roles() {
+        let mut p = project();
+        p.nodes[0].data.operation = "pose".into();
+        p.nodes[0].data.pose = Some(
+            serde_json::from_value(serde_json::json!({
+                "entries": [{
+                    "id": "clip", "name": "Walk",
+                    "animationPath": "/Scene/Motion/Animation", "mode": "clip", "poseTime": 0,
+                    "bvh": {"metersPerUnit": 0.01, "upAxis": "Y", "forwardAxis": "Z", "referenceFrame": null}
+                }],
+                "mappings": [{
+                    "id": "body", "skeletonPath": "/Scene/Rig/Skeleton", "entryId": "clip",
+                    "retarget": {
+                        "rootMotion": "preserveDistance", "horizontalScale": 0.75, "verticalScale": 1.0,
+                        "joints": [{"role": "pelvis", "source": "Actor/Hips", "target": "root/pelvis"}]
+                    }
+                }]
+            }))
+            .unwrap(),
+        );
+        let restored = Project::from_value(serde_json::to_value(&p).unwrap()).unwrap();
+        assert_eq!(restored.nodes[0].data.pose, p.nodes[0].data.pose);
+        let graph = crate::application::evaluation_graph(&restored, &p.nodes[0].id, false).unwrap();
+        assert_eq!(
+            graph["nodes"][0]["pose"]["mappings"][0]["retarget"]["joints"][0]["target"],
+            "root/pelvis"
+        );
+        let mapping = p.nodes[0].data.pose.as_mut().unwrap().mappings[0]
+            .retarget
+            .as_mut()
+            .unwrap();
+        mapping.root_motion = "scaleToCharacter".into();
         assert!(p.validate().is_err());
     }
 
@@ -4892,6 +5282,27 @@ mod tests {
         p.nodes[0].data.character.as_mut().unwrap().head_grooms[0].attach_mode = "joint".into();
         p.nodes[0].data.character.as_mut().unwrap().head_grooms[0].dependency_id =
             Some("missing-dep".into());
+        assert!(p.validate().is_err());
+    }
+
+    #[test]
+    fn scene_camera_overrides_are_sparse_and_validate() {
+        let mut p = project();
+        p.nodes[0].data.operation = "camera".into();
+        let overrides = serde_json::json!({"/Scene/Shot/Camera": {"focalLength": 65.0}});
+        p.nodes[0].data.camera_overrides = Some(serde_json::from_value(overrides.clone()).unwrap());
+        p.validate().unwrap();
+        let restored: Project = serde_json::from_value(serde_json::to_value(&p).unwrap()).unwrap();
+        assert_eq!(
+            serde_json::to_value(restored.nodes[0].data.camera_overrides.as_ref()).unwrap(),
+            overrides
+        );
+        p.nodes[0].data.camera_overrides = Some(
+            serde_json::from_value(serde_json::json!({
+                "/Scene/Shot/Camera": {"clippingRange": [100.0, 1.0]}
+            }))
+            .unwrap(),
+        );
         assert!(p.validate().is_err());
     }
 

@@ -196,6 +196,25 @@ async fn inspect_stage_lights(
     .map_err(|e| e.to_string())?
 }
 #[tauri::command]
+async fn place_transform(
+    project: Project,
+    node_id: String,
+    frame: f64,
+    point: Option<[f64; 3]>,
+    service: tauri::State<'_, std::sync::Arc<usd::UsdService>>,
+) -> Result<serde_json::Value, String> {
+    let graph = application::evaluation_graph(&project, &node_id, false)?;
+    let service = service.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        service.request(serde_json::json!({
+            "operation": "place_transform", "graph": graph, "frame": frame, "point": point,
+        }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn export_materialx(
     project: Project,
     node_id: String,
@@ -681,7 +700,8 @@ async fn open_native_project(
     .map_err(|e| e.to_string())?
 }
 #[tauri::command]
-async fn md_bridge_status() -> Result<serde_json::Value, String> {
+async fn md_bridge_status(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
+    let resources = app.path().resource_dir().ok();
     tauri::async_runtime::spawn_blocking(move || {
         let base = std::env::var_os("LOCALAPPDATA")
             .map(std::path::PathBuf::from)
@@ -689,21 +709,20 @@ async fn md_bridge_status() -> Result<serde_json::Value, String> {
         let bridge_dir = base.join("Sublayer").join("md_bridge");
         let manifest_path = bridge_dir.join("manifest.json");
         let handoff_manifest_path = bridge_dir.join("handoff_manifest.json");
-        let scripts_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .map(|p| p.join("scripts").join("md_bridge"));
-        let script_path = scripts_root
-            .as_ref()
-            .map(|p| p.join("sublayer_send_garment.py"))
-            .unwrap_or_else(|| {
-                std::path::PathBuf::from("scripts/md_bridge/sublayer_send_garment.py")
-            });
-        let pull_script_path = scripts_root
-            .as_ref()
-            .map(|p| p.join("sublayer_pull_avatar.py"))
-            .unwrap_or_else(|| {
-                std::path::PathBuf::from("scripts/md_bridge/sublayer_pull_avatar.py")
-            });
+        let script = |name: &str| {
+            resources
+                .iter()
+                .map(|root| root.join("scripts").join("md_bridge").join(name))
+                .chain(
+                    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .parent()
+                        .map(|root| root.join("scripts").join("md_bridge").join(name)),
+                )
+                .find(|path| path.is_file())
+        };
+        let script_path = script("sublayer_send_garment.py");
+        let alembic_script_path = script("sublayer_send_garment_alembic.py");
+        let pull_script_path = script("sublayer_pull_avatar.py");
 
         let mut available = false;
         let mut project_path = String::new();
@@ -717,7 +736,9 @@ async fn md_bridge_status() -> Result<serde_json::Value, String> {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                available = !export_path.is_empty() && std::path::Path::new(&export_path).is_file();
+                available = !export_path.is_empty()
+                    && !export_path.to_ascii_lowercase().ends_with(".abc")
+                    && std::path::Path::new(&export_path).is_file();
                 project_path = parsed
                     .get("projectPath")
                     .and_then(|v| v.as_str())
@@ -735,7 +756,42 @@ async fn md_bridge_status() -> Result<serde_json::Value, String> {
             }
         }
 
+        let legacy_alembic = export_path.to_ascii_lowercase().ends_with(".abc")
+            && std::path::Path::new(&export_path).is_file();
+        let mut alembic_export_path = if legacy_alembic {
+            std::mem::take(&mut export_path)
+        } else {
+            String::new()
+        };
+        let mut alembic_project_path = if legacy_alembic {
+            std::mem::take(&mut project_path)
+        } else {
+            String::new()
+        };
+        let mut alembic_exported_at = if legacy_alembic {
+            std::mem::take(&mut exported_at)
+        } else {
+            0
+        };
+        if let Ok(raw) = std::fs::read_to_string(bridge_dir.join("alembic_manifest.json")) {
+            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) {
+                let path = parsed["exportPath"].as_str().unwrap_or_default();
+                let timestamp = parsed["exportedAt"].as_u64().unwrap_or(0);
+                if path.to_ascii_lowercase().ends_with(".abc")
+                    && std::path::Path::new(path).is_file()
+                    && (alembic_export_path.is_empty() || timestamp >= alembic_exported_at)
+                {
+                    alembic_export_path = path.to_string();
+                    alembic_project_path = parsed["projectPath"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    alembic_exported_at = timestamp;
+                }
+            }
+        }
         let mut newest: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
+        let mut newest_alembic: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
         if let Ok(entries) = std::fs::read_dir(&bridge_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
@@ -760,8 +816,13 @@ async fn md_bridge_status() -> Result<serde_json::Value, String> {
                 if is_garment {
                     if let Ok(meta) = entry.metadata() {
                         if let Ok(modified) = meta.modified() {
-                            if newest.as_ref().is_none_or(|(prev, _)| modified > *prev) {
-                                newest = Some((modified, path));
+                            let slot = if lower.ends_with(".abc") {
+                                &mut newest_alembic
+                            } else {
+                                &mut newest
+                            };
+                            if slot.as_ref().is_none_or(|(prev, _)| modified > *prev) {
+                                *slot = Some((modified, path));
                             }
                         }
                     }
@@ -777,6 +838,18 @@ async fn md_bridge_status() -> Result<serde_json::Value, String> {
                 available = true;
                 export_path = path.to_string_lossy().into_owned();
                 exported_at = newest_ms;
+            }
+        }
+        if let Some((modified, path)) = newest_alembic {
+            let newest_ms = modified
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            if alembic_export_path.is_empty() || newest_ms > alembic_exported_at {
+                if std::path::Path::new(&alembic_export_path) != path {
+                    alembic_project_path.clear();
+                }
+                alembic_export_path = path.to_string_lossy().into_owned();
             }
         }
 
@@ -817,6 +890,9 @@ async fn md_bridge_status() -> Result<serde_json::Value, String> {
             "available": available,
             "bridgeDir": bridge_dir,
             "scriptPath": script_path,
+            "alembicScriptPath": alembic_script_path,
+            "alembicExportPath": alembic_export_path,
+            "alembicProjectPath": alembic_project_path,
             "pullScriptPath": pull_script_path,
             "projectPath": project_path,
             "projectName": project_name,
@@ -989,6 +1065,34 @@ async fn read_project_variables(path: String) -> Result<Vec<project::ProjectVari
     .await
     .map_err(|err| err.to_string())?
 }
+#[tauri::command]
+async fn export_pose_rig_profile(path: String, json: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use std::io::Write;
+        let file_path = std::path::Path::new(&path);
+        if !file_path.is_absolute()
+            || !file_path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+            || json.len() > 1024 * 1024
+        {
+            return Err("Select a new .json path for the rig profile".to_string());
+        }
+        let value: serde_json::Value = serde_json::from_str(&json).map_err(|e| e.to_string())?;
+        if value["version"] != 1 || !value["name"].is_string() || !value["roles"].is_object() {
+            return Err("Invalid version 1 rig profile".to_string());
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(file_path)
+            .map_err(|e| format!("Could not create rig profile: {e}"))?;
+        file.write_all(json.as_bytes()).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 async fn usd_request(
     service: tauri::State<'_, std::sync::Arc<usd::UsdService>>,
@@ -1756,6 +1860,7 @@ pub fn run() {
             materialx_rule_matches,
             inspect_stage_materials,
             inspect_stage_lights,
+            place_transform,
             reconcile_application_upstream,
             authorize_publication_scope,
             review_application_publication,
@@ -1795,6 +1900,7 @@ pub fn run() {
             open_md_bridge_folder,
             send_to_md_bridge,
             save_project,
+            export_pose_rig_profile,
             load_project,
             read_project_variables,
             find_dependency,

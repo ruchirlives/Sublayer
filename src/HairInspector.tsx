@@ -4,6 +4,7 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import {
   defaultHairSettings,
   type HairSettings,
+  type HairSurfaceBinding,
 } from "./fileRegistry";
 import type { SplineGroomTab } from "./SplineGroomPopup";
 import { NumberInput } from "./NumberInput";
@@ -244,6 +245,15 @@ export function HairInspector({ value, graph, onChange, activeSplineTool = null,
   }, []);
 
   const settings = draft;
+  const bindingRows = settings.surfaceBindings ?? (settings.surfaceMeshPath ? [{
+    id: "existing-binding", groomQuery: settings.targetQuery || "*", targetMeshPath: settings.surfaceMeshPath,
+  }] : []);
+  const updateBindings = (surfaceBindings: HairSurfaceBinding[]) => updateImmediate({
+    surfaceBindings, surfaceMeshPath: "",
+  });
+  const patchBinding = (id: string, patch: Partial<HairSurfaceBinding>) => updateBindings(
+    bindingRows.map(row => row.id === id ? { ...row, ...patch } : row),
+  );
   const updateImmediate = (patch: Partial<HairSettings>) => {
     if (debounceRef.current !== null) {
       window.clearTimeout(debounceRef.current);
@@ -445,62 +455,36 @@ export function HairInspector({ value, graph, onChange, activeSplineTool = null,
           : ""}
       </p>
 
-      <details className="inspector-section" open={Boolean(settings.surfaceMeshPath)}>
-        <summary style={{ cursor: "pointer", fontWeight: 600, fontSize: "12px", padding: "4px 0" }}>
-          Surface Binding (Deforming Mesh)
-        </summary>
+      <details className="inspector-section" open={bindingRows.length > 0}>
+        <summary>Surface Binding (Deforming Mesh)</summary>
         <div className="inspector-section-body">
-          <label>
-            <span className="field-label">Bind roots to mesh</span>
-            <select
-              value={
-                !settings.surfaceMeshPath
-                  ? ""
-                  : meshes?.some((m) => m.path === settings.surfaceMeshPath)
-                    ? settings.surfaceMeshPath
-                    : "__custom__"
-              }
-              onChange={(e) => {
-                if (e.target.value !== "__custom__") {
-                  updateImmediate({ surfaceMeshPath: e.target.value });
-                }
-              }}
-            >
-              <option value="">None (static world roots)</option>
-              {(meshes ?? []).map((m) => (
-                <option key={m.path} value={m.path}>
-                  {m.name} ({m.path})
-                </option>
-              ))}
-              {settings.surfaceMeshPath &&
-                !(meshes ?? []).some((m) => m.path === settings.surfaceMeshPath) && (
-                  <option value="__custom__">Custom: {settings.surfaceMeshPath}</option>
-                )}
-            </select>
-          </label>
-          <CanvasReferenceInput
-            type="text"
-            placeholder="Drop mesh prim path or leave empty..."
-            value={settings.surfaceMeshPath ?? ""}
-            onValueChange={path => update({ surfaceMeshPath: path })}
-            onDragOver={(e) => {
-              if (e.dataTransfer.types.includes("application/orchflow-prim-path")) {
-                e.preventDefault();
-              }
-            }}
-            onDrop={(e) => {
-              const primPath = e.dataTransfer.getData("application/orchflow-prim-path");
-              if (!primPath) return;
-              e.preventDefault();
-              updateImmediate({ surfaceMeshPath: primPath });
-            }}
-          />
-          <p className="muted" style={{ margin: 0, fontSize: "11px" }}>
-            Binds each strand root via barycentric triangle coordinates so hair or fur follows skinned characters and deforming cloth caches.
+          <div style={{ overflowX: "auto" }}>
+            <table style={{ width: "100%", tableLayout: "fixed", borderCollapse: "collapse" }}>
+              <thead><tr><th scope="col">Groom</th><th scope="col">Target mesh</th><th style={{ width: 32 }} /></tr></thead>
+              <tbody>{bindingRows.map((row) => (
+                <tr key={row.id}>
+                  <td style={{ padding: "6px 4px", verticalAlign: "top" }}>
+                    <CanvasReferenceInput aria-label="Groom selection" placeholder="Groom path or pattern" value={row.groomQuery}
+                      onValueChange={groomQuery => patchBinding(row.id, { groomQuery })} />
+                  </td>
+                  <td style={{ padding: "6px 4px", verticalAlign: "top" }}>
+                    <CanvasReferenceInput aria-label="Target mesh" placeholder="Deforming mesh path" value={row.targetMeshPath}
+                      onValueChange={targetMeshPath => patchBinding(row.id, { targetMeshPath })} />
+                  </td>
+                  <td style={{ verticalAlign: "top", paddingTop: 6 }}><button type="button" title="Remove binding" aria-label="Remove binding"
+                    onClick={() => updateBindings(bindingRows.filter(item => item.id !== row.id))}>×</button></td>
+                </tr>
+              ))}</tbody>
+            </table>
+          </div>
+          <button type="button" className="secondary-btn" onClick={() => updateBindings([...bindingRows, {
+            id: crypto.randomUUID(), groomQuery: "", targetMeshPath: bindingRows[bindingRows.length - 1]?.targetMeshPath || "",
+          }])}>+ Binding</button>
+          <p className="muted" style={{ margin: 0, fontSize: 11 }}>
+            Pick a groom and its deforming scalp or body mesh. Grooms generated by this node can be selected too.
           </p>
         </div>
       </details>
-
       <details className="inspector-section" open={settings.simEnabled}>
         <summary style={{ cursor: "pointer", fontWeight: 600, fontSize: "12px", padding: "4px 0" }}>
           GPU Physics Simulation (Warp)

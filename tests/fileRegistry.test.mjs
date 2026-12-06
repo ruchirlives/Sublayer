@@ -11,6 +11,7 @@ import {
   overrideDependency,
   overrideInputs,
   graphPreview,
+  garmentCacheTargetGraph,
 } from "../src/fileRegistry.ts";
 
 test("Marvelous Designer unifies the linked OBJ material only on output", () => {
@@ -39,6 +40,63 @@ test("Marvelous Designer solidify settings affect the garment output only", () =
   assert.equal(JSON.parse(graphPreview(enabled, "md", true)).nodes[0].mdSolidify, undefined);
   const disabled = editNodeData(enabled, "md", { mdSolidify: { ...settings, thicknessMm: 0 } });
   assert.equal(graphPreview(disabled, "md"), graphPreview(project, "md"));
+});
+
+test("Marvelous Designer Alembic wrap mode settings affect output only", () => {
+  const entry = node("md");
+  entry.data.operation = "marvelous_designer";
+  entry.data.mdGarmentCachePath = "I:/garment.abc";
+  entry.data.mdGarmentCache = { targetMeshPaths: ["/Scene/Dress"], startFrame: 0, transferMode: "wrap", subdivide: true, smoothNormals: true };
+  const project = storeProject([entry], [], [], () => "cache");
+  assert.deepEqual(expandProject(project).nodes[0].data.mdGarmentCache, entry.data.mdGarmentCache);
+  assert.equal(JSON.parse(graphPreview(project, "md")).nodes[0].mdGarmentCache.transferMode, "wrap");
+  assert.equal(JSON.parse(graphPreview(project, "md")).nodes[0].mdGarmentCache.subdivide, true);
+  assert.equal(JSON.parse(graphPreview(project, "md")).nodes[0].mdGarmentCache.smoothNormals, true);
+  assert.equal(JSON.parse(graphPreview(project, "md", true)).nodes[0].mdGarmentCache, undefined);
+  const solidified = editNodeData(project, "md", { mdSolidify: { thicknessMm: 2, offset: -1, edgeMode: "closed", rimSegments: 1 } });
+  assert.equal(JSON.parse(graphPreview(solidified, "md")).nodes[0].mdSolidify.thicknessMm, 2);
+  assert.equal(JSON.parse(graphPreview(solidified, "md", true)).nodes[0].mdSolidify, undefined);
+});
+
+test("Marvelous Designer retains the rest garment and links a separate Alembic cache", () => {
+  const entry = node("md");
+  entry.data.operation = "marvelous_designer";
+  entry.data.mdBridgePath = "I:/garment.obj";
+  entry.data.mdGarmentCachePath = "I:/garment.abc";
+  entry.data.mdGarmentCache = { targetMeshPaths: ["/Scene/Coat", "/Scene/Hem"], materialPath: "/Scene/Silk", startFrame: 40 };
+  const ids = ["rest", "cache"];
+  const stored = storeProject([entry], [], [], () => ids.shift());
+  const project = JSON.parse(JSON.stringify(stored));
+  assert.deepEqual(referencedBy(project, "cache").map(n => n.id), ["md"]);
+  const output = JSON.parse(graphPreview(project, "md"));
+  assert.deepEqual(output.nodes[0].mdGarmentCache, entry.data.mdGarmentCache);
+  assert.equal(output.nodes[0].mdBridgeDependencyId, "rest");
+  assert.deepEqual(output.dependencies.map(d => d.id), ["rest", "cache"]);
+  assert.equal(JSON.parse(graphPreview(project, "md", true)).nodes[0].mdGarmentCache, undefined);
+  const cleared = editNodeData(project, "md", { mdGarmentCachePath: "", mdGarmentCache: undefined });
+  assert.equal(expandProject(cleared).nodes[0].data.mdBridgePath, "I:/garment.obj");
+  assert.equal(expandProject(cleared).nodes[0].data.mdGarmentCachePath, "");
+});
+
+test("Marvelous Designer target picker keeps the connected scene before a garment is pulled", () => {
+  const md = node("md");
+  md.data.operation = "marvelous_designer";
+  const edge = { id: "input", source: "source", target: "md" };
+  const project = storeProject([node("source", "I:/scene.usda"), md], [edge], [], () => "scene");
+  const upstream = JSON.parse(garmentCacheTargetGraph(project, "md"));
+  assert.deepEqual(upstream.edges, [edge]);
+  assert.deepEqual(upstream.dependencies, [{ id: "scene", path: "I:/scene.usda" }]);
+  assert.equal(upstream.nodes.find(n => n.id === "md").operation, "output");
+
+  const withGarment = editNodeData(project, "md", {
+    mdBridgePath: "I:/rest.obj", mdGarmentCachePath: "I:/garment.abc",
+    mdGarmentCache: { targetMeshPath: "/Scene/Coat", startFrame: 20 },
+  });
+  const composed = JSON.parse(garmentCacheTargetGraph(withGarment, "md"));
+  assert.deepEqual(composed.edges, [edge]);
+  assert.deepEqual(composed.dependencies.map(d => d.path), ["I:/scene.usda", "I:/rest.obj"]);
+  assert.equal(composed.nodes.find(n => n.id === "md").operation, "marvelous_designer");
+  assert.equal(composed.nodes.find(n => n.id === "md").mdGarmentCacheDependencyId, undefined);
 });
 
 test("MAGI-2 keeps first frame, last frame and saved video in the shared registry", () => {

@@ -319,6 +319,19 @@ def apply_postfx_to_render_product(product_prim, cfg):
         product_prim.CreateAttribute(attr_name, sdf_type, custom=False).Set(val)
 
 
+def _graph_target_label(graph):
+    if not isinstance(graph, dict):
+        return None
+    target_id = graph.get("targetNodeId")
+    if not target_id:
+        return None
+    for node in graph.get("nodes") or ():
+        if isinstance(node, dict) and node.get("id") == target_id:
+            data = node.get("data") if isinstance(node.get("data"), dict) else node
+            return usd_graph._node_progress_label(data)
+    return None
+
+
 def phase(name, timeout=60, report=True):
     global _phase
     _phase = (name, time.monotonic(), timeout)
@@ -865,7 +878,8 @@ class OvrtxViewport:
         self._viewport_resolution_override = resolution_override
         if not retained:
             self.ordinal += 1
-            phase("populating NVIDIA scene")
+            target_label = _graph_target_label(request.get("graph"))
+            phase(f"populating NVIDIA scene ({target_label})" if target_label else "populating NVIDIA scene")
             ovstage.population.open_usd(self.stage, self.temp_usd_path, ordinal=self.ordinal,
                 time=float(request.get("frame", 0)) / stage.GetTimeCodesPerSecond())
             if getattr(self, "_initial_pose_points", None):
@@ -1579,26 +1593,34 @@ class OvrtxViewport:
         self.stage.advance_write_floor(self.ordinal).wait()
         self._viewport_camera_dirty = False
 
-    def _read_pick_hit(self, frame):
+    def _read_pick_hit(self, frame, surface=False):
         render_vars = frame.render_vars
+        point = None
         if "ovrtx_pick_hit" not in render_vars:
             sys.stderr.write(f"Ovrtx pick: no ovrtx_pick_hit render var (available: {list(render_vars.keys())})\n")
-            return None
+            return None, None
         try:
             with render_vars["ovrtx_pick_hit"].map(device=ovrtx.Device.CPU) as mapped:
                 ids = np.array(np.from_dlpack(mapped["primPath"]), copy=True).ravel()
+                if surface and ids.size and ids[0]:
+                    magic = int(np.from_dlpack(mapped.params["magic"]).item())
+                    version = int(np.from_dlpack(mapped.params["version"]).item())
+                    if (magic, version) == (ovrtx.OVRTX_PICK_HIT_MAGIC, ovrtx.OVRTX_PICK_HIT_VERSION):
+                        position = np.from_dlpack(mapped["worldPositionM"]).reshape(-1, 3)[0]
+                        if np.isfinite(position).all():
+                            point = position.tolist()
         except Exception as e:
             sys.stderr.write(f"Ovrtx read pick hit error: {e}\n")
-            return None
+            return None, None
         for hit_id in ids:
             if int(hit_id):
                 try:
                     path = self.renderer.resolve_prim_path_id(int(hit_id))
                 except Exception as e:
                     sys.stderr.write(f"Ovrtx resolve pick path error: {e}\n")
-                    return None
-                return self._scene_prim_for_pick(path)
-        return None
+                    return None, None
+                return self._scene_prim_for_pick(path), point
+        return None, None
 
     def _scene_prim_for_pick(self, path):
         # Map renderer-internal paths (e.g. prototype/proxy children) to the
@@ -2445,6 +2467,10 @@ class OvrtxViewport:
                     updates.append((mpath_str, pts, nrm))
         if updates:
             self._swap_pose_overlay(updates, apply_changes=True)
+        # The pose fast path bypasses graph evaluation; update attached curves
+        # from their saved bind frames alongside the skinned meshes.
+        hair_updates = usd_graph.update_surface_bound_hair(self.current_usd_stage, sample_frame)
+        self._write_hair_points_to_ovstage(hair_updates)
         return True
 
     def _write_ovstage_xforms(self, xform_map):
@@ -2746,6 +2772,22 @@ class OvrtxViewport:
                     return True
             return False
 
+        def _hdri_structure(node):
+            cfg = node.get("hdri") if isinstance(node.get("hdri"), dict) else {}
+            domes = cfg.get("domes") or []
+            return (
+                bool(cfg.get("enabled", True)),
+                [
+                    (
+                        str(d.get("primPath", "")).strip(),
+                        str(d.get("mode") or "override"),
+                        bool(d.get("enabled", True)),
+                    )
+                    for d in domes
+                    if isinstance(d, dict)
+                ],
+            )
+
         changed_lighting = False
         light_nodes = []
         hdri_nodes = []
@@ -2770,6 +2812,8 @@ class OvrtxViewport:
             else:
                 hdri_nodes.append(nn)
                 if pn != nn:
+                    if _hdri_structure(pn) != _hdri_structure(nn):
+                        return None
                     p_clean = {k: v for k, v in pn.items() if k != "hdri"}
                     n_clean = {k: v for k, v in nn.items() if k != "hdri"}
                     if p_clean != n_clean:
@@ -2809,21 +2853,28 @@ class OvrtxViewport:
                     intensity_scale=ln.get("lightIntensityScale", 1.0),
                 )
             for hn in hdri_nodes:
-                usd_graph.apply_hdri(tmp_stage, hn.get("hdri"), files)
-                hdri_prim = tmp_stage.GetPrimAtPath("/Scene/OrchFlowHDRI")
-                if hdri_prim and hdri_prim.IsValid():
-                    xf = UsdGeom.Xformable(hdri_prim)
-                    spin = 0.0
-                    for op_item in xf.GetOrderedXformOps():
-                        if op_item.GetOpType() == UsdGeom.XformOp.TypeRotateY:
-                            val = op_item.Get()
-                            if val is not None:
-                                spin = float(val)
-                    xf.ClearXformOpOrder()
-                    if str(up_axis).upper() == "Y":
-                        xf.AddRotateXOp(opSuffix="ovrtxUp").Set(-90.0)
-                    if abs(spin) > 1e-6:
-                        xf.AddRotateZOp(opSuffix="ovrtxSpin").Set(spin)
+                touched_domes = usd_graph.apply_hdri(tmp_stage, hn.get("hdri"), files) or []
+                for dome_path in touched_domes:
+                    hdri_prim = tmp_stage.GetPrimAtPath(dome_path)
+                    if hdri_prim and hdri_prim.IsValid():
+                        xf = UsdGeom.Xformable(hdri_prim)
+                        ops = xf.GetOrderedXformOps()
+                        simple_ops = all(
+                            op_item.GetOpName().endswith(":orientToStageUpAxis") or op_item.GetOpType() == UsdGeom.XformOp.TypeRotateY
+                            for op_item in ops
+                        )
+                        if simple_ops:
+                            spin = 0.0
+                            for op_item in ops:
+                                if op_item.GetOpType() == UsdGeom.XformOp.TypeRotateY:
+                                    val = op_item.Get()
+                                    if val is not None:
+                                        spin = float(val)
+                            xf.ClearXformOpOrder()
+                            if str(up_axis).upper() == "Y":
+                                xf.AddRotateXOp(opSuffix="ovrtxUp").Set(-90.0)
+                            if abs(spin) > 1e-6:
+                                xf.AddRotateZOp(opSuffix="ovrtxSpin").Set(spin)
             overlay.subLayerPaths.clear()
             overlay.ClearDefaultPrim()
             return overlay
@@ -3719,7 +3770,8 @@ class OvrtxViewport:
                 )
             if prepared_key is None:
                 prepared_key = self._prepared_preview_key(graph, graph_hash, request, width, height)
-            phase("compiling USD graph", timeout=300)
+            target_label = _graph_target_label(graph)
+            phase(f"compiling USD graph ({target_label})" if target_label else "compiling USD graph", timeout=300)
             compiled_mx_selections = {}
             self.live_poses = {}
             self.live_grooms = {}
@@ -3733,6 +3785,7 @@ class OvrtxViewport:
                     live_transforms=self.live_transforms,
                     mx_selections_out=compiled_mx_selections,
                     interactive_hair=editable_hair_id is not None,
+                    reload_node_id=request.get("reloadNodeId"),
                 )
                 preview = usd_graph.open_hair_preview_stage(stage, graph)
                 if preview != stage:
@@ -3993,7 +4046,8 @@ class OvrtxViewport:
                     is_transmissive, is_thin_walled = cached_flags
                     if is_transmissive and (render_mode == "realtime" or not is_thin_walled):
                         UsdGeom.PrimvarsAPI(prim).CreatePrimvar("doNotCastShadows", Sdf.ValueTypeNames.Bool, UsdGeom.Tokens.constant).Set(True)
-            phase("flattening private USD preview")
+            target_label = _graph_target_label(graph)
+            phase(f"flattening USD preview ({target_label})" if target_label else "flattening private USD preview")
             fog.sync_preview_visibility(stage, sample)
             bake_layer = self._bake_stage_skel_for_ovstage(stage, sample)
             try:
@@ -4108,7 +4162,8 @@ class OvrtxViewport:
                 flat_stage = Usd.Stage.Open(flat)
                 self.current_usd_stage = stage
                 self._update_camera(flat_stage, request, width, height)
-                phase("writing temporary preview snapshot")
+                target_label = _graph_target_label(graph)
+                phase(f"writing preview snapshot ({target_label})" if target_label else "writing temporary preview snapshot")
                 new_usd_path = export_preview_snapshot(flat)
                 self._populate_prepared_preview(
                     new_usd_path, stage, request, size_changed, retain=prepared_key is not None)
@@ -4350,6 +4405,7 @@ class OvrtxViewport:
 
         # Enqueue pick query if requested (e.g. Ctrl+click on viewport)
         pick_coord = request.get("pick")
+        pick_surface = bool(request.get("pickSurface"))
         if isinstance(pick_coord, (list, tuple)) and len(pick_coord) == 2:
             try:
                 u, v = float(pick_coord[0]), float(pick_coord[1])
@@ -4359,7 +4415,15 @@ class OvrtxViewport:
                 t = max(0.0, min(0.999, v - half_h))
                 r = max(0.001, min(1.0, u + half_w))
                 b = max(0.001, min(1.0, v + half_h))
-                self.renderer.enqueue_pick_query(active_product, l, t, r, b)
+                if pick_surface:
+                    x = max(0, min(width - 1, int(u * width)))
+                    y = max(0, min(height - 1, int(v * height)))
+                    self.renderer.enqueue_pick_query(
+                        active_product, x / width, y / height, (x + 1) / width, (y + 1) / height,
+                        flags=ovrtx.OVRTX_PICK_FLAG_INCLUDE_TRACKED_INFO,
+                    )
+                else:
+                    self.renderer.enqueue_pick_query(active_product, l, t, r, b)
             except Exception as e:
                 sys.stderr.write(f"Ovrtx enqueue pick query error: {e}\n")
 
@@ -5026,10 +5090,13 @@ class OvrtxViewport:
             if pick_pending:
                 # Pick hits are attached only to the step immediately after the
                 # query was enqueued; read them before further steps replace it.
-                picked_prim = fog.source_pick(self.current_usd_stage, self._read_pick_hit(result[active_product].frames[0]))
+                prim_path, surface_point = self._read_pick_hit(result[active_product].frames[0], pick_surface)
+                picked_prim = fog.source_pick(self.current_usd_stage, prim_path)
                 hit_mesh_path = None
                 hit_face_index = None
-                if (picked_prim or pick_mesh_only) and self.current_usd_stage and hasattr(self, "last_camera_basis") and isinstance(pick_coord, (list, tuple)) and len(pick_coord) == 2:
+                if pick_surface:
+                    picked_point = surface_point if prim_path == picked_prim else None
+                elif (picked_prim or pick_mesh_only) and self.current_usd_stage and hasattr(self, "last_camera_basis") and isinstance(pick_coord, (list, tuple)) and len(pick_coord) == 2:
                     cb = self.last_camera_basis
                     u_p = float(pick_coord[0])
                     v_p = float(pick_coord[1])
@@ -5088,7 +5155,7 @@ class OvrtxViewport:
                                 plane_dist = dx * float(fwd[0]) + dy * float(fwd[1]) + dz * float(fwd[2])
                                 euclid_dist = math.sqrt(dx * dx + dy * dy + dz * dz)
                                 picked_distance = float(plane_dist if plane_dist > 1e-4 else euclid_dist)
-                if picked_prim and self.current_usd_stage:
+                if picked_prim and self.current_usd_stage and not pick_surface:
                     picked_material = usd_graph.resolve_prim_material(
                         self._material_inspection_stage(),
                         picked_prim,

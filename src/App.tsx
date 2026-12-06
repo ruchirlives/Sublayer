@@ -7,6 +7,7 @@ import { OutputInspector, DEFAULT_OUTPUT_SETTINGS, type OutputSettings, type Ren
 import { MagiInspector, DEFAULT_MAGI_SETTINGS, type MagiJob, type MagiRun } from "./MagiInspector";
 import { ComfyOutputPreview, ComfyUIInspector, DEFAULT_COMFY_API_URL, isComfyJobActive, type ComfyJob, type ComfyRun } from "./ComfyUIInspector";
 import { FramingGateOverlay, findDownstreamOutputs } from "./FramingGateOverlay";
+import { SceneCameraOverrides } from "./SceneCameraOverrides";
 import type { PoseEditing } from "./PoseViewportEditor";
 import {InspectorHint} from "./InspectorHint";
 import {HdriInspector} from "./HdriInspector";
@@ -571,7 +572,7 @@ function Workspace() {
   }, [activeTab]);
   const [graphModeRequest,setGraphModeRequest]=useState(0);
   const [cameraModeRequest, setCameraModeRequest] = useState(0);
-  const [viewportReloadRequest, setViewportReloadRequest] = useState(0);
+  const [viewportReloadRequest, setViewportReloadRequest] = useState<{ seq: number; nodeId?: string }>({ seq: 0 });
   const [pinnedNodeId, setPinnedNodeId] = useState<string | null>(null);
   const [viewportPrefs, setViewportPrefs] = useState<Omit<ViewportSettings, "pinnedNodeId">>({});
   const [proceduralGraph, setProceduralGraph] = useState<ProceduralGraph | null>(null);
@@ -858,8 +859,10 @@ function Workspace() {
   const previewNode = pinnedNode || retainedScene || node;
   const previewId = previewNode?.id || "";
   const [applicationPreviews, setApplicationPreviews] = useState<Record<string,"handoff"|"published"|"input">>({});
-  const previewMode = applicationPreviews[previewId] || (previewNode?.data.liveAdjustment || previewNode?.data.mdBridgePath ? "published" : "handoff");
-  const activePreviewMode = pinnedNode && previewMode === "input" ? "handoff" : previewMode;
+  const mdPreview = previewNode?.data.operation === "marvelous_designer";
+  const hasApplicationOutput = previewNode?.data.liveAdjustment || previewNode?.data.mdBridgePath || previewNode?.data.mdGarmentCachePath;
+  const previewMode = applicationPreviews[previewId] || (hasApplicationOutput ? "published" : mdPreview ? "input" : "handoff");
+  const activePreviewMode = pinnedNode && !mdPreview && previewMode === "input" ? "handoff" : previewMode;
   const target = useMemo(
     () => previewTarget(projectModel, previewId, activePreviewMode),
     [projectModel, previewId, activePreviewMode],
@@ -895,6 +898,53 @@ function Workspace() {
   const [activeGroomGizmo, setActiveGroomGizmo] = useState<{ nodeId: string; groomId: string } | null>(null);
   const referencePicker = useCanvasReferencePicker(JSON.stringify([currentProjectSession, activeTab, node?.id, hierarchyKey, target.path]));
   const activeReference = referencePicker.active;
+  const surfaceScope = useMemo(() => ({}), [currentProjectSession, activeTab, node?.id, sceneKey, viewportPrefs.renderer]);
+  const [transformSurfacePick, setTransformSurfacePick] = useState<{ scope: typeof surfaceScope } | null>(null);
+  const [transformPlacementBusy, setTransformPlacementBusy] = useState(false);
+  const surfacePickActive = !activeReference && transformSurfacePick?.scope === surfaceScope;
+  const activeSurfacePick = useRef<typeof transformSurfacePick>(null);
+  activeSurfacePick.current = surfacePickActive ? transformSurfacePick : null;
+  const placementDisabled = !isTauri() ? "Open the desktop app to position a Transform"
+    : !edges.some(edge => edge.target === node?.id) ? "Connect geometry to the Transform node"
+      : ["translation", "rotation", "scale"].some(field => [0, 1, 2].some(axis => drivenParameters.has(`${field}.${axis}`)))
+        ? "Disconnect procedural Transform drivers to position this node" : undefined;
+  const cancelSurfacePick = useCallback(() => {
+    activeSurfacePick.current = null;
+    setTransformSurfacePick(null);
+  }, []);
+  useEffect(() => {
+    if (!surfacePickActive) {
+      cancelSurfacePick();
+      return;
+    }
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") cancelSurfacePick();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [surfacePickActive, cancelSurfacePick]);
+
+  async function placeTransform(nodeId: string, frame: number, point?: [number, number, number]) {
+    const original = projectRef.current;
+    const graph = graphPreview(original, nodeId);
+    const session = projectSession.current;
+    setTransformPlacementBusy(true);
+    try {
+      const placement = await invoke<{ pivot: [number, number, number]; translation: [number, number, number] }>(
+        "place_transform", { project: original, nodeId, frame, point: point ?? null },
+      );
+      const latest = projectRef.current;
+      if (projectSession.current !== session || graphPreview(latest, nodeId) !== graph) return;
+      const transform = latest.nodes.find(item => item.id === nodeId)?.data.transform ?? identityTransform;
+      applyProject(editNodeData(latest, nodeId, { transform: { ...transform, ...placement } }),
+        point ? "Place transform on surface" : "Snap transform origin to centre");
+      reportStatus(point ? "Moved Transform to the picked surface" : "Snapped Transform origin to the filtered input centre");
+    } catch (error) {
+      if (projectSession.current === session) reportStatus(String(error));
+    } finally {
+      setTransformPlacementBusy(false);
+    }
+  }
   const showComfyImage = Boolean(comfyImageKey && comfyImageKey !== dismissedComfyImage && !canvasModeHeld && !activeReference);
   useEffect(() => {
     if (activeReference?.kind === "node") setGraphModeRequest(value => value + 1);
@@ -1674,10 +1724,11 @@ function Workspace() {
       multiple: false,
       filters: [
         {
-          name: "Scene / Megascans / Fab / Volume source",
-          extensions: ["usd", "usda", "usdc", "usdz", "abc", "fbx", "glb", "gltf", "json", "obj", "vdb", "goz", "sublayer", "orchflow"],
+          name: "Scene, motion and asset sources",
+          extensions: ["usd", "usda", "usdc", "usdz", "bvh", "abc", "fbx", "glb", "gltf", "json", "obj", "vdb", "goz", "sublayer", "orchflow"],
         },
         { name: "USD stage", extensions: ["usd", "usda", "usdc", "usdz"] },
+        { name: "BVH motion", extensions: ["bvh"] },
         { name: "Megascans / Fab (JSON / GLB / FBX)", extensions: ["json", "glb", "gltf", "fbx"] },
         { name: "Sublayer project", extensions: ["sublayer", "orchflow"] },
         { name: "Alembic", extensions: ["abc"] },
@@ -1820,7 +1871,7 @@ function Workspace() {
                 else if (op === "animation") settings = { animation: d.animation ?? null };
                 else if (op === "instancer") settings = { instancer: d.instancer ?? defaultInstancer };
                 else if (op === "delete") settings = { deletePaths: d.deletePaths ?? [] };
-                else if (op === "camera") settings = { camera: d.camera ?? null, cameraViews: d.cameraViews ?? [] };
+                else if (op === "camera") settings = { camera: d.camera ?? null, cameraViews: d.cameraViews ?? [], cameraOverrides: d.cameraOverrides ?? {} };
                 else if (op === "blender") settings = { blenderScene: d.blenderScene ?? null, blenderSelections: d.blenderSelections ?? [], blenderMaterialMode: d.blenderMaterialMode ?? null, blenderExportSkeletons: d.blenderExportSkeletons ?? null, blenderGeometryNodeObject: d.blenderGeometryNodeObject ?? null, blenderGeometryNodeParams: d.blenderGeometryNodeParams ?? null, scale: d.scale ?? 1 };
                 else if (op === "hair" && d.hair) {
                   const { groomDeltas: _g, ...hairSummary } = d.hair as Record<string, unknown>;
@@ -2138,7 +2189,7 @@ function Workspace() {
             if (activeReference?.kind === "prim" || (activeReference?.kind === "material" && type === "Material")) referencePicker.complete(activeReference, path);
             else setPrimSelection({key:sceneKey,path});
           }} onAddToMaterialX={materialXEditorId && projectModel.nodes.some(n=>n.id===materialXEditorId && n.data.operation==="materialx") ? (primPath)=>setMaterialXPrimDrop(c=>({primPath,seq:(c?.seq ?? 0)+1})) : undefined} isolatedPrim={isolatedPrim} hiddenPrims={hiddenPrims} onHidePrim={p=>setHiddenPrims(prev=>prev.includes(p)?prev:[...prev,p])} onShowPrim={p=>setHiddenPrims(prev=>prev.filter(x=>x!==p))} onIsolatePrim={p=>setIsolatedPrim(cur=>cur===p?null:p)} onShowAll={()=>{setHiddenPrims([]);setIsolatedPrim(null);}} onStatus={reportStatus} width={outlinerWidth} resizing={resizingOutliner} onStartResize={startOutlinerResize}/>
-          <div className={"canvas " + (sceneMode ? "scene-mode" : "")} data-reference-pick={activeReference?.kind} onDrop={dropNode} onDragOver={e=>{
+          <div className={"canvas " + (sceneMode ? "scene-mode" : "")} data-reference-pick={surfacePickActive ? "surface" : activeReference?.kind} onDrop={dropNode} onDragOver={e=>{
             if(isExternalAssetDrag(e.dataTransfer)){e.preventDefault();e.dataTransfer.dropEffect="copy";const target=targetAt(e.target);setDropTarget(previous=>JSON.stringify(previous)===JSON.stringify(target)?previous:target);}
           }} onDragLeave={e=>{if(!e.currentTarget.contains(e.relatedTarget as Node))setDropTarget(null);}}>
             <NativeViewport key={currentProjectSession}
@@ -2155,10 +2206,18 @@ function Workspace() {
               emptyMessage={target.message}
               previewControls={["application", "substance_painter", "marvelous_designer"].includes(previewNode?.data.operation ?? "") ? (
                 <div className="application-preview-controls" role="group" aria-label="Application preview mode">
+                  {mdPreview && <button
+                    type="button"
+                    className={activePreviewMode === "input" ? "active" : undefined}
+                    aria-pressed={activePreviewMode === "input"}
+                    onClick={() => setApplicationPreviews(p => ({ ...p, [previewId]: "input" }))}
+                  >
+                    Incoming scene
+                  </button>}
                   <button
                     type="button"
-                    className={activePreviewMode !== "published" ? "active" : undefined}
-                    aria-pressed={activePreviewMode !== "published"}
+                    className={activePreviewMode === "handoff" ? "active" : undefined}
+                    aria-pressed={activePreviewMode === "handoff"}
                     onClick={() => setApplicationPreviews(p => ({ ...p, [previewId]: "handoff" }))}
                   >
                     Handoff USD
@@ -2522,6 +2581,15 @@ function Workspace() {
               hiddenPrims={hiddenPrims}
               onHiddenPrimsChange={setHiddenPrims}
               referencePickId={activeReference?.kind !== "node" ? activeReference?.id : undefined}
+              onSurfacePick={surfacePickActive && node ? point => {
+                if (activeSurfacePick.current !== transformSurfacePick || viewportFrameRef.current !== viewportFrame) return;
+                if (!point) {
+                  reportStatus("No surface hit. Click a visible surface or press Esc to cancel.");
+                  return;
+                }
+                cancelSurfacePick();
+                void placeTransform(node.id, viewportFrame, point);
+              } : undefined}
               onCanvasReferencePick={activeReference && activeReference.kind !== "node" ? (hit => {
                 referencePicker.complete(activeReference, activeReference.kind === "material" ? hit.material ?? "" : hit.prim);
               }) : undefined}
@@ -2547,6 +2615,9 @@ function Workspace() {
               <span aria-hidden="true">⌖</span>
               {activeReference.kind === "node" ? "Pick a graph node" : activeReference.kind === "material" ? "Pick a material" : "Pick a prim"}
               <kbd>Esc</kbd> to cancel
+            </div>}
+            {surfacePickActive && <div className="reference-pick-banner" role="status">
+              Click a surface to place the Transform <kbd>Esc</kbd> to cancel
             </div>}
             {pinnedNode && (
               <div className="viewport-pin-badge">
@@ -2935,6 +3006,23 @@ function Workspace() {
                     selectedPrim={selectedPrim}
                     onTransformChange={(transform) => update({ transform })}
                     onTargetsChange={(transformTargets) => update({ transformTargets })}
+                    placementBusy={transformPlacementBusy}
+                    placementDisabled={placementDisabled}
+                    surfacePickDisabled={previewId !== node.id ? "Preview this Transform node to pick a surface" : undefined}
+                    pickingSurface={surfacePickActive}
+                    onSnapCentre={() => {
+                      cancelSurfacePick();
+                      referencePicker.cancel();
+                      void placeTransform(node.id, viewportFrame);
+                    }}
+                    onPickSurface={() => {
+                      if (surfacePickActive) cancelSurfacePick();
+                      else {
+                        referencePicker.cancel();
+                        setTransformSurfacePick({ scope: surfaceScope });
+                        setCameraModeRequest(value => value + 1);
+                      }
+                    }}
                   />
                 )}
                 {node.data.operation === "group" && (
@@ -3092,7 +3180,7 @@ function Workspace() {
                           </div>
                         );
                       })()}
-                      <label>Source file (USD / FBX / GLB / ABC / OBJ / Megascans JSON / VDB / GoZ)<input placeholder="I:\\EpicGames\\Megascans\\...\\asset.json" value={node.data.path} onChange={e=>update({path:e.target.value})}/></label>
+                      <label>Source file (USD / BVH / FBX / GLB / ABC / OBJ / Megascans JSON / VDB / GoZ)<input placeholder="I:\\EpicGames\\Megascans\\...\\asset.json" value={node.data.path} onChange={e=>update({path:e.target.value})}/></label>
                       <div style={{ display: "flex", gap: "6px" }}>
                         <button style={{ flex: 1 }} disabled={busy || !isTauri()} onClick={()=>run(browse)}>Browse source...</button>
                         <button type="button" onClick={() => setMegascansOpen(true)}>Megascans / Fab...</button>
@@ -3100,7 +3188,9 @@ function Workspace() {
                       {/\.(abc|obj|vdb|goz|fbx|gltf|glb|json|sublayer|orchflow)$/i.test(node.data.path.trim()) && (
                         <button disabled={busy || !isTauri()} onClick={()=>run(convertSourceToUsd)}>Convert to USD...</button>
                       )}
-                      <table className="source-options-table">
+                      {/\.bvh$/i.test(node.data.path.trim())
+                        ? <p className="hint">Connect this motion source and the character rig to a Pose node, then scan inputs.</p>
+                        : <table className="source-options-table">
                         <tbody>
                           {/\.json$/i.test(node.data.path.trim()) && (
                             <>
@@ -3246,7 +3336,7 @@ function Workspace() {
                             </td>
                           </tr>
                         </tbody>
-                      </table>
+                      </table>}
                     </>}
                     {node.data.operation === "marvelous_designer" && <MarvelousDesignerInspector
                       key={node.id}
@@ -3257,12 +3347,12 @@ function Workspace() {
                       onConfigure={()=>{setSettingsTarget(v=>({id:node.data.applicationProfileId || "marvelous-designer",visit:v.visit+1}));setActiveTab("applications");}}
                       onGarmentPreview={reload=>{
                         setApplicationPreviews(p=>({...p,[node.id]:"published"}));
-                        if (reload) setViewportReloadRequest(n=>n+1);
+                        if (reload) setViewportReloadRequest((prev) => ({ seq: prev.seq + 1, nodeId: node.id }));
                       }}
                       onChange={patch => applyProject(editNodeData(projectRef.current, node.id, patch),"Edit node",`field:${node.id}:${Object.keys(patch).join()}`)}
                       onStatus={reportStatus}
                     />}
-                    {node.data.operation === "substance_painter" && <SubstancePainterInspector key={node.id} project={projectModel} projectName={projectName} nodeId={node.id} data={node.data} onConfigure={()=>{setSettingsTarget(v=>({id:node.data.applicationProfileId || "substance-painter",visit:v.visit+1}));setActiveTab("applications");}} onChange={patch => applyProject(editNodeData(projectRef.current, node.id, patch),"Edit node",`field:${node.id}:${Object.keys(patch).join()}`)} onHandoff={created=>{const next=recordHandoff(projectRef.current,node.id,created);applyProject(next);setApplicationPreviews(p=>({...p,[node.id]:"handoff"}));return next;}} onNativeCreated={created=>{const next=recordNativeCreation(projectRef.current,node.id,created);applyProject(next);return next;}} onLive={(edited,result)=>{applyProject(recordLiveAdjustment(projectRef.current,node.id,edited,result));setApplicationPreviews(p=>({...p,[node.id]:"published"}));setViewportReloadRequest((n)=>n+1);}} onStatus={reportStatus}/>}
+                    {node.data.operation === "substance_painter" && <SubstancePainterInspector key={node.id} project={projectModel} projectName={projectName} nodeId={node.id} data={node.data} onConfigure={()=>{setSettingsTarget(v=>({id:node.data.applicationProfileId || "substance-painter",visit:v.visit+1}));setActiveTab("applications");}} onChange={patch => applyProject(editNodeData(projectRef.current, node.id, patch),"Edit node",`field:${node.id}:${Object.keys(patch).join()}`)} onHandoff={created=>{const next=recordHandoff(projectRef.current,node.id,created);applyProject(next);setApplicationPreviews(p=>({...p,[node.id]:"handoff"}));return next;}} onNativeCreated={created=>{const next=recordNativeCreation(projectRef.current,node.id,created);applyProject(next);return next;}} onLive={(edited,result)=>{applyProject(recordLiveAdjustment(projectRef.current,node.id,edited,result));setApplicationPreviews(p=>({...p,[node.id]:"published"}));setViewportReloadRequest((prev)=>({ seq: prev.seq + 1, nodeId: node.id }));}} onStatus={reportStatus}/>}
                     {node.data.operation === "application" && <NativeProjectPanel projectName={projectName} onConfigure={()=>{setSettingsTarget(v=>({id:node.data.applicationProfileId || "",visit:v.visit+1}));setActiveTab("applications");}} key={node.id} project={projectModel} nodeId={node.id} data={node.data}
 
                       onChange={patch => applyProject(editNodeData(projectRef.current, node.id, patch),"Edit node",`field:${node.id}:${Object.keys(patch).join()}`)} onLive={(edited,result)=>{applyProject(recordLiveAdjustment(projectRef.current,node.id,edited,result));setApplicationPreviews(p=>({...p,[node.id]:"published"}));}} onPublished={(edited,result)=>{applyProject(recordPublication(projectRef.current,node.id,edited,result));setApplicationPreviews(p=>({...p,[node.id]:"published"}));}} onBaseline={result=>applyProject(recordManualBaseline(projectRef.current,node.id,result))} onQuickstartCreated={(original,prepared)=>commitQuickstart(node.id,original,prepared)} onNativeCreated={created=>{const next=recordNativeCreation(projectRef.current,node.id,created);applyProject(next);return next;}} onHandoff={created=>{const next=recordHandoff(projectRef.current,node.id,created);applyProject(next);setApplicationPreviews(p=>({...p,[node.id]:"handoff"}));return next;}} onStatus={reportStatus}/>}
@@ -3328,7 +3418,7 @@ function Workspace() {
                 )}
 
                 {node.data.operation === "hdri" && (
-                  <HdriInspector
+                  <HdriInspector project={projectModel} nodeId={node.id}
                     value={node.data.hdri}
                     dependencies={dependencies}
                     onChange={(hdri, nextDeps) => {
@@ -3359,6 +3449,17 @@ function Workspace() {
                     onChange={(postFx) => update({ postFx })}
                   />
                 )}
+
+                {node.data.operation === "camera" && <SceneCameraOverrides
+                  key={node.id}
+                  project={projectModel}
+                  nodeId={node.id}
+                  frame={viewportFrame}
+                  overrides={node.data.cameraOverrides}
+                  onChange={(cameraOverrides) => update({
+                    cameraOverrides: Object.keys(cameraOverrides).length ? cameraOverrides : undefined,
+                  })}
+                />}
 
                 {node.data.operation === "camera" && (() => {
                   const defaultCam: ViewportCamera = {
@@ -3844,7 +3945,7 @@ function Workspace() {
                       project={projectModel}
                       nodeId={node.id}
                       onProjectChange={(p) => applyProject(p, "Update Blender node")}
-                      onRequestReload={() => setViewportReloadRequest((n) => n + 1)}
+                      onRequestReload={() => setViewportReloadRequest((prev) => ({ seq: prev.seq + 1, nodeId: node.id }))}
                       onStatus={reportStatus}
                     />
                   </Suspense>

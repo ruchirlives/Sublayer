@@ -12,6 +12,7 @@ export type Transform = {
   translation: [number, number, number];
   rotation: [number, number, number];
   scale: [number, number, number];
+  pivot?: [number, number, number];
 };
 export const identityTransform: Transform = {
   translation: [0, 0, 0],
@@ -317,7 +318,22 @@ export type BlenderObjectInfo = {
   geometryNodes?: BlenderGeometryNodeModifier[];
 };
 
+export type HdriDomeItem = {
+  id: string;
+  primPath: string;
+  mode: "override" | "create";
+  enabled: boolean;
+  textureDependencyId?: string | null;
+  intensity?: number;
+  exposure?: number;
+  rotation?: number;
+  blur?: number;
+  color?: [number, number, number];
+  textureFormat?: "latlong" | "automatic" | "angular" | "mirroredBall";
+};
+
 export type HdriSettings = {
+  enabled?: boolean;
   textureDependencyId?: string | null;
   intensity: number;
   exposure: number;
@@ -325,6 +341,7 @@ export type HdriSettings = {
   blur?: number;
   color: [number, number, number];
   textureFormat: "latlong" | "automatic" | "angular" | "mirroredBall";
+  domes?: HdriDomeItem[];
 };
 
 export type GarmentSolidifySettings = {
@@ -342,6 +359,12 @@ export type HairGroomDelta = {
   countsZB64?: string;
   pointsZB64?: string;
   widthsZB64?: string;
+};
+
+export type HairSurfaceBinding = {
+  id: string;
+  groomQuery: string;
+  targetMeshPath: string;
 };
 
 export type HairSettings = {
@@ -367,6 +390,7 @@ export type HairSettings = {
   friction: number;
   simScale?: number;
   surfaceMeshPath?: string;
+  surfaceBindings?: HairSurfaceBinding[];
   groomDeltas?: Record<string, HairGroomDelta>;
   eyebrow?: EyebrowSettings;
   eyelash?: EyelashSettings;
@@ -980,8 +1004,18 @@ export type CharacterHeadGroom = {
 };
 
 export type PoseJoint = { name:string; translation:[number,number,number]; rotation:[number,number,number,number]; scale:[number,number,number]; rotationOffset:[number,number,number]; translationOffset:[number,number,number] };
-export type PoseEntry = { id: string; name: string; dependencyId?: string | null; animationPath: string; mode: "pose" | "clip"; poseTime: number; joints?: PoseJoint[]; blendShapes?:string[]; blendShapeWeights?:number[] };
-export type PoseSettings = { mappings: {id: string; enabled?: boolean; skeletonPath: string; entryId: string | null}[]; entries: PoseEntry[] };
+export type BvhAxis = "X" | "-X" | "Y" | "-Y" | "Z" | "-Z";
+export type BvhSource = { metersPerUnit: number; upAxis: BvhAxis; forwardAxis: BvhAxis; referenceFrame: number | null };
+export type PoseRetargetJoint = { role: string; source: string; target: string };
+export type PoseRetarget = {
+  joints: PoseRetargetJoint[];
+  rootMotion: "inPlace" | "preserveDistance" | "scaleToCharacter";
+  horizontalScale: number;
+  verticalScale: number;
+};
+export type PoseEntry = { id: string; name: string; dependencyId?: string | null; animationPath: string; mode: "pose" | "clip"; poseTime: number; bvh?: BvhSource; joints?: PoseJoint[]; blendShapes?:string[]; blendShapeWeights?:number[] };
+export type PoseMapping = { id: string; enabled?: boolean; skeletonPath: string; entryId: string | null; retarget?: PoseRetarget };
+export type PoseSettings = { mappings: PoseMapping[]; entries: PoseEntry[] };
 export type CharacterSettings = {
   clothingBodyPath?: string;
   skinnedClothing?: { id: string; primPath: string; transferWeights: boolean }[];
@@ -1304,6 +1338,7 @@ export type Data = {
   pose?: PoseSettings | null;
   camera?: ViewportCamera | null;
   cameraViews?: CameraView[];
+  cameraOverrides?: Record<string, SceneCameraOverride>;
   publicationPolicy?:PolicySnapshot | null;
  publication?:Publication | null;
   applicationProfileId?:string | null;
@@ -1334,6 +1369,8 @@ export type Data = {
   appExecutable?: string;
   nativeProject: string;
   mdBridgePath?: string;
+  mdGarmentCachePath?: string;
+  mdGarmentCache?: GarmentCacheSettings;
   mdUnifyMaterial?: boolean;
   mdSolidify?: GarmentSolidifySettings;
   publishedPath: string;
@@ -1345,7 +1382,7 @@ export type Data = {
 export type StageNode = Node<Data, "stage">;
 export type StoredData = Omit<
   Data,
-  "path" | "metahumanBodyPath" | "nativeProject" | "mdBridgePath" | "publishedPath" | "appExecutable" | "comfyWorkflowPath" | "comfyFirstFramePath" | "comfyLastFramePath" | "magiFirstFramePath" | "magiLastFramePath" | "magiVideoPath"
+  "path" | "metahumanBodyPath" | "nativeProject" | "mdBridgePath" | "mdGarmentCachePath" | "publishedPath" | "appExecutable" | "comfyWorkflowPath" | "comfyFirstFramePath" | "comfyLastFramePath" | "magiFirstFramePath" | "magiLastFramePath" | "magiVideoPath"
 > & {
   comfyWorkflowDependencyId?: string | null;
   comfyFirstFrameDependencyId?: string | null;
@@ -1358,8 +1395,20 @@ export type StoredData = Omit<
   metahumanBodyDependencyId?: string | null;
   nativeProjectDependencyId: string | null;
   mdBridgeDependencyId?: string | null;
+  mdGarmentCacheDependencyId?: string | null;
   publishedDependencyId: string | null;
 };
+export type GarmentCacheSettings = (
+  | { targetMeshPath: string; targetMeshPaths?: never; materialPath?: never }
+  | {
+      targetMeshPaths: string[];
+      targetMeshPath?: never;
+      materialPath?: string;
+      transferMode?: "replace" | "wrap";
+      subdivide?: boolean;
+      smoothNormals?: boolean;
+    }
+) & { startFrame: number };
 export type CameraProjection = "perspective" | "orthographic";
 
 export type ViewportCamera = {
@@ -1375,6 +1424,18 @@ export type ViewportCamera = {
   fStop?: number;
   anchorCenter?: [number, number, number];
   anchorRadius?: number;
+};
+
+export type SceneCameraOverride = {
+  projection?: "perspective" | "orthographic";
+  focalLength?: number;
+  horizontalAperture?: number;
+  verticalAperture?: number;
+  horizontalApertureOffset?: number;
+  verticalApertureOffset?: number;
+  focusDistance?: number;
+  fStop?: number;
+  clippingRange?: [number, number];
 };
 
 export type CameraView = {
@@ -1476,7 +1537,7 @@ export function storeProject(
     return result.ids[0] || null;
   }
   const stored = nodes.map((node) => {
-    const { path, metahumanBodyPath, nativeProject, mdBridgePath, publishedPath, appExecutable, comfyWorkflowPath, comfyFirstFramePath, comfyLastFramePath, magiFirstFramePath, magiLastFramePath, magiVideoPath, ...data } = node.data;
+    const { path, metahumanBodyPath, nativeProject, mdBridgePath, mdGarmentCachePath, publishedPath, appExecutable, comfyWorkflowPath, comfyFirstFramePath, comfyLastFramePath, magiFirstFramePath, magiLastFramePath, magiVideoPath, ...data } = node.data;
     return {
       ...node,
       data: {
@@ -1489,6 +1550,7 @@ export function storeProject(
         appExecutableDependencyId: register(appExecutable || "", "executable"),
         nativeProjectDependencyId: register(nativeProject, "nativeProject"),
         mdBridgeDependencyId: register(mdBridgePath || "", "asset"),
+        ...(mdGarmentCachePath ? { mdGarmentCacheDependencyId: register(mdGarmentCachePath, "asset") } : {}),
         publishedDependencyId: register(publishedPath, "usd"),
         ...(comfyWorkflowPath ? { comfyWorkflowDependencyId: register(comfyWorkflowPath, "asset") } : {}),
         ...(comfyFirstFramePath ? { comfyFirstFrameDependencyId: register(comfyFirstFramePath, "asset") } : {}),
@@ -1515,6 +1577,7 @@ export function expandProject(project: StoredProject): {
         appExecutableDependencyId,
         nativeProjectDependencyId,
         mdBridgeDependencyId,
+        mdGarmentCacheDependencyId,
         publishedDependencyId,
         comfyWorkflowDependencyId,
         comfyFirstFrameDependencyId,
@@ -1533,6 +1596,7 @@ export function expandProject(project: StoredProject): {
           appExecutable: path(appExecutableDependencyId),
           nativeProject: path(nativeProjectDependencyId),
           mdBridgePath: path(mdBridgeDependencyId),
+          mdGarmentCachePath: path(mdGarmentCacheDependencyId),
           publishedPath: path(publishedDependencyId),
           ...(comfyWorkflowDependencyId ? { comfyWorkflowPath: path(comfyWorkflowDependencyId) } : {}),
           ...(comfyFirstFrameDependencyId ? { comfyFirstFramePath: path(comfyFirstFrameDependencyId) } : {}),
@@ -1563,6 +1627,8 @@ export function referencedBy(project: StoredProject, dependencyId: string) {
           ...(n.data.materialXRules || []).flatMap(r => materialTextures(r.material)),
               n.data.inputDependencyId,
               n.data.metahumanBodyDependencyId,
+          n.data.mdBridgeDependencyId,
+          n.data.mdGarmentCacheDependencyId,
           n.data.nativeProjectDependencyId,
           n.data.appExecutableDependencyId,
           n.data.publishedDependencyId,
@@ -1705,6 +1771,8 @@ export function relinkDependency(
         ...(n.data.magiFirstFrameDependencyId === id ? { magiFirstFrameDependencyId: target } : {}),
         ...(n.data.magiLastFrameDependencyId === id ? { magiLastFrameDependencyId: target } : {}),
         ...(n.data.magiVideoDependencyId === id ? { magiVideoDependencyId: target } : {}),
+        ...(n.data.mdBridgeDependencyId === id ? { mdBridgeDependencyId: target } : {}),
+        ...(n.data.mdGarmentCacheDependencyId === id ? { mdGarmentCacheDependencyId: target } : {}),
         ...(n.data.metahumanBodyDependencyId !== undefined
           ? {
               metahumanBodyDependencyId:
@@ -1807,6 +1875,7 @@ export function editNodeData(
     ["appExecutable", "appExecutableDependencyId", "executable"],
     ["nativeProject", "nativeProjectDependencyId", "nativeProject"],
     ["mdBridgePath", "mdBridgeDependencyId", "asset"],
+    ["mdGarmentCachePath", "mdGarmentCacheDependencyId", "asset"],
     ["publishedPath", "publishedDependencyId", "usd"],
     ["comfyWorkflowPath", "comfyWorkflowDependencyId", "asset"],
     ["comfyFirstFramePath", "comfyFirstFrameDependencyId", "asset"],
@@ -1838,6 +1907,7 @@ export function editNodeData(
               n.data.metahumanBodyDependencyId,
               n.data.nativeProjectDependencyId,
               n.data.mdBridgeDependencyId,
+              n.data.mdGarmentCacheDependencyId,
           n.data.appExecutableDependencyId,
               n.data.publishedDependencyId,
               n.data.comfyWorkflowDependencyId,
@@ -1884,6 +1954,7 @@ export function editNodeData(
     metahumanBodyPath: _bodyPath,
     nativeProject: _native,
     mdBridgePath: _mdBridge,
+    mdGarmentCachePath: _mdGarmentCache,
     publishedPath: _published,
     comfyWorkflowPath: _comfyWorkflow,
     comfyFirstFramePath: _comfyFirstFrame,
@@ -1969,7 +2040,7 @@ export function graphPreview(
     if (needed.has(id)) continue;
     needed.add(id);
     const node = project.nodes.find(n => n.id === id);
-    if (!["application", "substance_painter", "marvelous_designer"].includes(node?.data.operation ?? "") || node?.data.liveAdjustment || node?.data.mdBridgeDependencyId || (id === targetNodeId && applicationInput))
+    if (!["application", "substance_painter", "marvelous_designer"].includes(node?.data.operation ?? "") || node?.data.liveAdjustment || node?.data.mdBridgeDependencyId || node?.data.mdGarmentCacheDependencyId || (id === targetNodeId && applicationInput))
       queue.push(...(incoming.get(id) || []));
   }
   const nodes = project.nodes
@@ -2001,9 +2072,11 @@ export function graphPreview(
       publishedDependencyId: applicationInput && n.id === targetNodeId ? null : n.data.publishedDependencyId,
       nativeProjectDependencyId: n.data.nativeProjectDependencyId,
       mdBridgeDependencyId: applicationInput && n.id === targetNodeId ? null : n.data.mdBridgeDependencyId,
+      ...(n.data.operation === "marvelous_designer" && n.data.mdGarmentCacheDependencyId && !(applicationInput && n.id === targetNodeId)
+        ? { mdGarmentCacheDependencyId: n.data.mdGarmentCacheDependencyId, mdGarmentCache: n.data.mdGarmentCache } : {}),
       ...(n.data.operation === "marvelous_designer" && n.data.mdBridgeDependencyId && n.data.mdUnifyMaterial === true && !(applicationInput && n.id === targetNodeId)
         ? { mdUnifyMaterial: true } : {}),
-      ...(n.data.operation === "marvelous_designer" && n.data.mdBridgeDependencyId && n.data.mdSolidify && n.data.mdSolidify.thicknessMm > 0 && !(applicationInput && n.id === targetNodeId)
+      ...(n.data.operation === "marvelous_designer" && (n.data.mdBridgeDependencyId || n.data.mdGarmentCacheDependencyId) && n.data.mdSolidify && n.data.mdSolidify.thicknessMm > 0 && !(applicationInput && n.id === targetNodeId)
         ? { mdSolidify: n.data.mdSolidify } : {}),
       applicationMetersPerUnit: n.data.applicationMetersPerUnit,
       blenderSelections: n.data.blenderSelections,
@@ -2030,6 +2103,8 @@ export function graphPreview(
       ...(n.data.operation==="restructure" && n.data.restructureRules ? {restructureRules: n.data.restructureRules}:{}),
       ...(n.data.operation==="material_bind" ? {materialBindings:n.data.materialBindings || []}:{}),
       ...(n.data.operation==="light" ? {lightOverrides:n.data.lightOverrides || [], ...(typeof n.data.lightIntensityScale === "number" && n.data.lightIntensityScale > 0 ? {lightIntensityScale: n.data.lightIntensityScale} : {})}:{}),
+      ...(n.data.operation === "camera" && n.data.cameraOverrides && Object.keys(n.data.cameraOverrides).length
+        ? { cameraOverrides: n.data.cameraOverrides } : {}),
       ...(n.data.operation==="hdri" && n.data.hdri ? {hdri: n.data.hdri}:{}),
       ...(n.data.operation==="fog" ? {fog: n.data.fog || defaultFog}:{}),
       ...(n.data.operation==="postfx" ? {postFx: n.data.postFx || defaultPostFx}:{}),
@@ -2064,12 +2139,14 @@ export function graphPreview(
         n.publishedDependencyId,
         n.nativeProjectDependencyId,
         n.mdBridgeDependencyId,
+        n.mdGarmentCacheDependencyId,
         ...n.assetOverrides.map(o => o.replacementDependencyId),
         ...materialTextures(n.materialX),
         n.liveAdjustment?.editedDependencyId,
         n.liveAdjustment?.baselineDependencyId,
         n.liveAdjustment?.handoffDependencyId,
         n.hdri?.textureDependencyId,
+        ...(n.hdri?.domes || []).map(d => d.textureDependencyId),
         ...(n.pose?.entries || []).map(e => e.dependencyId),
         ...(n.character?.clothCaches || []).map(c => c.dependencyId),
         ...(n.character?.headGrooms || []).filter(g => g.sourceMode === "file").map(g => g.dependencyId),
@@ -2101,6 +2178,19 @@ export function graphPreview(
     proceduralGraph,
     ...(Object.keys(globalValues).length ? { globalValues } : {}),
   });
+}
+
+export function garmentCacheTargetGraph(project: StoredProject, nodeId: string): string {
+  const node = project.nodes.find(({ id }) => id === nodeId);
+  const restPath = project.dependencies.find(({ id }) => id === node?.data.mdBridgeDependencyId)?.path;
+  const legacyAlembic = /\.abc$/i.test(restPath ?? "");
+  const base = editNodeData(project, nodeId, {
+    mdGarmentCachePath: "",
+    mdGarmentCache: undefined,
+    ...(legacyAlembic ? { mdBridgePath: "" } : {}),
+  });
+  // Before a rest garment is pulled, the cache target lives in the connected input.
+  return graphPreview(base, nodeId, !node?.data.liveAdjustment && (!restPath || legacyAlembic));
 }
 
 /** A replacement belongs to one graph branch; the original registry is immutable. */
@@ -2138,7 +2228,7 @@ export function overrideInputs(project: StoredProject, nodeId: string) {
       publishedDependencyId: string;
       materialX?: MaterialXSettings;
       materialXRules?: MaterialXRule[];
-      hdri?: { textureDependencyId?: string | null };
+      hdri?: { textureDependencyId?: string | null; domes?: { textureDependencyId?: string | null }[] };
       liveAdjustment?: { editedDependencyId?: string | null };
     }) => [
       n.inputDependencyId,
@@ -2146,6 +2236,7 @@ export function overrideInputs(project: StoredProject, nodeId: string) {
       ...materialTextures(n.materialX),
       ...(n.materialXRules || []).flatMap(r => materialTextures(r.material)),
       n.hdri?.textureDependencyId || "",
+      ...(n.hdri?.domes || []).map(d => d.textureDependencyId || ""),
       n.liveAdjustment?.editedDependencyId || "",
     ]).filter(Boolean)
   );

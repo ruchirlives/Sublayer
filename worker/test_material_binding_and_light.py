@@ -329,5 +329,80 @@ class MaterialBindingAndLightTests(unittest.TestCase):
         self.assertAlmostEqual(sun.GetAttribute('inputs:angle').Get(), 0.53, places=4)
         self.assertAlmostEqual(off.GetAttribute('inputs:intensity').Get(), 0.0, places=3)
 
+    def test_hdri_scan_override_toggle_and_add_dome(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            src_path = pathlib.Path(td) / 'with_dome.usda'
+            st = Usd.Stage.CreateNew(str(src_path))
+            UsdGeom.SetStageUpAxis(st, UsdGeom.Tokens.y)
+            UsdGeom.SetStageMetersPerUnit(st, 1.0)
+            root = UsdGeom.Xform.Define(st, '/World')
+            st.SetDefaultPrim(root.GetPrim())
+            up_dome = UsdLux.DomeLight.Define(st, '/World/UpstreamDome')
+            up_dome.CreateIntensityAttr().Set(42.0)
+            up_dome.CreateTextureFormatAttr().Set('angular')
+            st.GetRootLayer().Save()
+
+            # 1. Inspect upstream stage discovers DomeLight with format & intensity
+            scan_graph = {
+                'targetNodeId': 'geo',
+                'nodes': [{'id': 'geo', 'operation': 'source', 'inputDependencyId': 'asset'}],
+                'edges': [],
+                'dependencies': [{'id': 'asset', 'path': str(src_path)}],
+            }
+            report = inspect_stage_lights({'graph': scan_graph})
+            domes = [l for l in report['lights'] if l['type'] == 'DomeLight']
+            self.assertEqual(len(domes), 1)
+            self.assertEqual(domes[0]['path'], '/Scene/World/UpstreamDome')
+            self.assertAlmostEqual(domes[0]['intensity'], 42.0, places=3)
+            self.assertEqual(domes[0]['textureFormat'], 'angular')
+
+            # 2. Override upstream dome OFF, primary OFF, and add a new active dome
+            hdri_graph = {
+                'targetNodeId': 'h1',
+                'nodes': [
+                    {'id': 'geo', 'operation': 'source', 'inputDependencyId': 'asset'},
+                    {
+                        'id': 'h1',
+                        'operation': 'hdri',
+                        'hdri': {
+                            'enabled': False,
+                            'intensity': 10.0,
+                            'exposure': 0.0,
+                            'rotation': 0.0,
+                            'color': [1.0, 1.0, 1.0],
+                            'textureFormat': 'latlong',
+                            'domes': [
+                                {
+                                    'id': 'ov1',
+                                    'primPath': '/Scene/World/UpstreamDome',
+                                    'mode': 'override',
+                                    'enabled': False,
+                                },
+                                {
+                                    'id': 'new1',
+                                    'primPath': '/Scene/OrchFlowHDRI_2',
+                                    'mode': 'create',
+                                    'enabled': True,
+                                    'intensity': 250.0,
+                                    'rotation': 45.0,
+                                    'color': [0.9, 0.95, 1.0],
+                                    'textureFormat': 'latlong',
+                                },
+                            ],
+                        },
+                    },
+                ],
+                'edges': [{'id': 'e1', 'source': 'geo', 'target': 'h1'}],
+                'dependencies': [{'id': 'asset', 'path': str(src_path)}],
+            }
+            stage, _, _ = compile_graph(hdri_graph)
+            self.assertFalse(stage.GetPrimAtPath('/Scene/World/UpstreamDome').IsActive())
+            self.assertFalse(stage.GetPrimAtPath('/Scene/OrchFlowHDRI').IsValid())
+            new_dome = stage.GetPrimAtPath('/Scene/OrchFlowHDRI_2')
+            self.assertTrue(new_dome.IsValid() and new_dome.IsActive())
+            self.assertAlmostEqual(new_dome.GetAttribute('inputs:intensity').Get(), 250.0, places=3)
+            self.assertTrue(new_dome.HasAPI(UsdLux.ShadowAPI))
+
 if __name__ == '__main__':
     unittest.main()

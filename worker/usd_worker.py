@@ -317,7 +317,8 @@ def _viewport_evaluation_graph(graph, bounds, omit_lights=False):
             and re.fullmatch(r'/Scene/Lights/(?:[A-Za-z_][A-Za-z_0-9]*/)*[A-Za-z_][A-Za-z_0-9]*', item['lightPath'])
             for item in overrides
         )
-        if op != 'camera' and not (bounds and op == 'materialx') and not light_only:
+        camera_only = op == 'camera' and not lookup[target].get('cameraOverrides')
+        if not camera_only and not (bounds and op == 'materialx') and not light_only:
             break
         omitted_lights |= light_only
         removed.add(target)
@@ -817,6 +818,7 @@ class Viewport:
             self.current_graph = copy.deepcopy(graph)
             self.outline_key = json.dumps(graph, sort_keys=True)
         elif pose_only is not None and __import__('pose_node').update_live_pose(pose_only, self.live_poses[pose_only['id']]):
+            __import__('usd_graph').update_surface_bound_hair(self.stage, request.get('frame', 0.0))
             self.stage_cache.pop(self.path, None)
             self._pose_time_bump = 1e-4 if not getattr(self, '_pose_time_bump', 0.0) else 0.0
             if self.auto_preview is not None and self.auto_preview[0] != self.stage:
@@ -892,6 +894,7 @@ class Viewport:
                             evaluation_graph, request.get('reload', False) or dependencies_changed, live_transforms=self.live_transforms,
                             live_poses=self.live_poses, live_grooms=self.live_grooms,
                             interactive_hair=editable_hair_id is not None, bounds_preview=preview_bounds,
+                            reload_node_id=None if dependencies_changed else request.get('reloadNodeId'),
                         )
                     finally:
                         _ug._INTERACTIVE_MANUAL_SIM = _prev_manual
@@ -1667,11 +1670,15 @@ class Viewport:
         picked_point = None
         picked_distance = None
         pick = request.get('pick')
+        pick_surface = bool(request.get('pickSurface'))
         pick_mesh_only = bool(request.get('pickMeshOnly'))
         pick_target_prim = str(request.get('pickTargetPrim') or '').strip() or None
         if isinstance(pick, (list, tuple)) and len(pick) == 2:
-            picked_prim = self._pick(engine, stage, view, frustum, params, pick, width, height)
-            if picked_prim or pick_mesh_only:
+            picked_prim, surface_point = self._pick(engine, stage, view, frustum, params, pick, width, height)
+            if pick_surface:
+                if surface_point is not None and all(math.isfinite(v) for v in surface_point):
+                    picked_point = list(view_conversion.Transform(Gf.Vec3d(*surface_point)))
+            elif picked_prim or pick_mesh_only:
                 u_p = float(pick[0])
                 v_p = float(pick[1])
                 vc_inv = view_conversion.GetInverse()
@@ -1836,18 +1843,19 @@ class Viewport:
                                              stage.GetPseudoRoot(), params)
         except Exception as e:
             sys.stderr.write(f'Hydra pick error: {e}\n')
-            return None
+            return None, None
         if not result:
-            return None
+            return None, None
         values = result if isinstance(result, (list, tuple)) else [result]
         hit = next((x for x in values if isinstance(x, Sdf.Path) and not x.isEmpty), None)
         if hit is None:
-            return None
+            return None, None
         prim = stage.GetPrimAtPath(hit)
         while not prim and hit != Sdf.Path.absoluteRootPath:
             hit = hit.GetParentPath()
             prim = stage.GetPrimAtPath(hit)
-        return str(hit) if prim else None
+        point = next((x for x in values if isinstance(x, (Gf.Vec3d, Gf.Vec3f))), None)
+        return (str(hit), point) if prim else (None, None)
 
     def close(self):
         # Destroy Hydra resources before Qt tears down their owning context.
@@ -1976,6 +1984,17 @@ def dispatch(request):
         return inspect_stage_materials(request)
     if operation == 'inspect_stage_lights':
         return inspect_stage_lights(request)
+    if operation == 'place_transform':
+        return usd_graph.place_transform(request)
+    if operation == 'inspect_stage_cameras':
+        from scene_cameras import inspect_stage_cameras
+        with usd_graph._skip_non_mesh_simulation(skip_hair=True):
+            return inspect_stage_cameras(request)
+    if operation == 'validate_md_garment_cache':
+        graph = request['graph']
+        with usd_graph._skip_non_mesh_simulation(skip_hair=True):
+            compile_graph(graph, reload=bool(request.get('reload')))
+        return {'valid': True}
     if operation == 'inspect_stage_curves':
         return inspect_stage_curves(request)
     if operation == 'inspect_animation':
@@ -2064,7 +2083,8 @@ def dispatch(request):
         manifest = request.get('manifest')
         if not graph or not manifest:
             raise ValueError('sp_build_materials requires graph and manifest')
-        stage, _keepalive, _ = compile_graph(json.loads(graph) if isinstance(graph, str) else graph)
+        with usd_graph._skip_non_mesh_simulation(skip_hair=True):
+            stage, _keepalive, _ = compile_graph(json.loads(graph) if isinstance(graph, str) else graph)
         return build_sp_material_layer(
             stage, manifest, selection=request.get('selection'), node_id=request.get('nodeId'),
         )
@@ -2073,7 +2093,8 @@ def dispatch(request):
         graph = request.get('graph')
         if not graph:
             raise ValueError('sp_extract_normal_maps requires graph')
-        stage, _keepalive, _ = compile_graph(json.loads(graph) if isinstance(graph, str) else graph)
+        with usd_graph._skip_non_mesh_simulation(skip_hair=True):
+            stage, _keepalive, _ = compile_graph(json.loads(graph) if isinstance(graph, str) else graph)
         return {'normalMaps': extract_stage_normal_maps(stage)}
     if operation == 'sp_extract_pbr_maps':
         from sp_materials import extract_stage_pbr_maps
@@ -2081,7 +2102,8 @@ def dispatch(request):
         if not graph:
             raise ValueError('sp_extract_pbr_maps requires graph')
         selection = request.get('selection')
-        stage, _keepalive, _ = compile_graph(json.loads(graph) if isinstance(graph, str) else graph)
+        with usd_graph._skip_non_mesh_simulation(skip_hair=True):
+            stage, _keepalive, _ = compile_graph(json.loads(graph) if isinstance(graph, str) else graph)
         return {'pbrMaps': extract_stage_pbr_maps(stage, selection=selection)}
     if operation != 'inspect':
         raise ValueError('Unsupported USD worker operation')

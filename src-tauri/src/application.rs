@@ -389,6 +389,7 @@ pub fn evaluation_graph(
             || !is_application_op(&item.data.operation)
             || item.data.live_adjustment.is_some()
             || item.data.md_bridge_dependency_id.is_some()
+            || item.data.md_garment_cache_dependency_id.is_some()
         {
             pending.extend(
                 project
@@ -408,9 +409,15 @@ pub fn evaluation_graph(
         if !(n.id == node_id && application_input) {
             used.extend(n.data.native_project_dependency_id.iter());
             used.extend(n.data.md_bridge_dependency_id.iter());
+            used.extend(n.data.md_garment_cache_dependency_id.iter());
         }
         used.extend(n.data.asset_overrides.iter().map(|o| &o.replacement_dependency_id));
-        if let Some(h) = &n.data.hdri { if let Some(tid) = &h.texture_dependency_id { used.insert(tid); } }
+        if let Some(h) = &n.data.hdri {
+            if let Some(tid) = &h.texture_dependency_id { used.insert(tid); }
+            for d in &h.domes {
+                if let Some(tid) = &d.texture_dependency_id { used.insert(tid); }
+            }
+        }
         if let Some(pose) = &n.data.pose { for entry in &pose.entries { used.extend(entry.dependency_id.iter()); } }
         if let Some(ch) = &n.data.character {
             for cc in &ch.cloth_caches {
@@ -446,10 +453,23 @@ pub fn evaluation_graph(
         {
             value["mdUnifyMaterial"] = serde_json::Value::Bool(true);
         }
-        if operation == "marvelous_designer" && n.data.md_bridge_dependency_id.is_some() {
+        if operation == "marvelous_designer"
+            && (n.data.md_bridge_dependency_id.is_some()
+                || n.data.md_garment_cache_dependency_id.is_some())
+            && !(application_input && n.id == node_id)
+        {
             if let Some(settings) = &n.data.md_solidify {
                 if settings.thickness_mm > 0.0 {
                     value["mdSolidify"] = serde_json::json!(settings);
+                }
+            }
+        }
+        if operation == "marvelous_designer" && !(application_input && n.id == node_id) {
+            if let Some(cache) = &n.data.md_garment_cache {
+                value["mdGarmentCache"] = serde_json::json!(cache);
+                value["mdGarmentCacheDependencyId"] = serde_json::json!(n.data.md_garment_cache_dependency_id);
+                if let Some(units) = n.data.application_meters_per_unit {
+                    value["applicationMetersPerUnit"] = serde_json::json!(units);
                 }
             }
         }
@@ -477,7 +497,7 @@ pub fn evaluation_graph(
             }
         }
         if n.data.operation=="blender"{if let Some(scene)=&n.data.blender_scene{value["blenderScene"]=serde_json::to_value(scene).unwrap();}if let Some(sel)=&n.data.blender_selections{value["blenderSelections"]=serde_json::to_value(sel).unwrap();}if let Some(mode)=&n.data.blender_material_mode{value["blenderMaterialMode"]=serde_json::to_value(mode).unwrap();}if let Some(cp)=n.data.blender_convert_procedurals{value["blenderConvertProcedurals"]=serde_json::to_value(cp).unwrap();}if let Some(es)=n.data.blender_export_skeletons{value["blenderExportSkeletons"]=serde_json::to_value(es).unwrap();}if let Some(gn_obj)=&n.data.blender_geometry_node_object{value["blenderGeometryNodeObject"]=serde_json::to_value(gn_obj).unwrap();}if let Some(gn_params)=&n.data.blender_geometry_node_params{value["blenderGeometryNodeParams"]=serde_json::to_value(gn_params).unwrap();}if let Some(secs)=n.data.last_extraction_seconds{value["lastExtractionSeconds"]=serde_json::to_value(secs).unwrap();}}
-if n.data.operation=="camera"{if let Some(cam)=&n.data.camera{value["camera"]=serde_json::to_value(cam).unwrap();}if let Some(views)=&n.data.camera_views{value["cameraViews"]=serde_json::to_value(views).unwrap();}}
+if n.data.operation=="camera"{if let Some(cam)=&n.data.camera{value["camera"]=serde_json::to_value(cam).unwrap();}if let Some(views)=&n.data.camera_views{value["cameraViews"]=serde_json::to_value(views).unwrap();}if let Some(overrides)=&n.data.camera_overrides{value["cameraOverrides"]=serde_json::to_value(overrides).unwrap();}}
         if !(n.id==node_id && application_input) {if let Some(live)=&n.data.live_adjustment {value["liveAdjustment"]=serde_json::to_value(live).unwrap();value["publishedDependencyId"]=serde_json::Value::Null;value["publication"]=serde_json::Value::Null;}}
         if n.data.operation == "scatter" {
             value["scatter"] = serde_json::to_value(&n.data.scatter).unwrap();
@@ -1229,6 +1249,97 @@ mod tests {
         let input = evaluation_graph(&restored, "md", true).unwrap();
         assert!(input["nodes"][0].get("mdUnifyMaterial").is_none());
         assert!(input["nodes"][0].get("mdSolidify").is_none());
+    }
+
+    #[test]
+    fn marvelous_designer_wrap_mode_is_validated_and_output_only() {
+        let project = Project::from_value(serde_json::json!({
+            "version": 2,
+            "nodes": [{
+                "id": "md",
+                "type": "stage",
+                "position": {"x": 0, "y": 0},
+                "data": {
+                    "label": "Marvelous Designer",
+                    "operation": "marvelous_designer",
+                    "app": "Marvelous Designer",
+                    "axis": "preserve",
+                    "scale": 1,
+                    "mdGarmentCacheDependencyId": "cache",
+                    "mdGarmentCache": {
+                        "targetMeshPaths": ["/Scene/Shirt"],
+                        "startFrame": 1,
+                        "transferMode": "wrap",
+                        "subdivide": true,
+                        "smoothNormals": true
+                    }
+                }
+            }],
+            "edges": [],
+            "dependencies": [{"id": "cache", "kind": "asset", "path": "I:/garment.abc"}]
+        }))
+        .unwrap();
+        let saved = serde_json::to_value(&project).unwrap();
+        let mut invalid = saved.clone();
+        invalid["nodes"][0]["data"]["mdGarmentCache"]["transferMode"] = serde_json::json!("bogus");
+        assert!(Project::from_value(invalid).is_err());
+
+        let restored = Project::from_value(saved).unwrap();
+        let output = evaluation_graph(&restored, "md", false).unwrap();
+        assert_eq!(output["nodes"][0]["mdGarmentCache"]["transferMode"], "wrap");
+        assert_eq!(output["nodes"][0]["mdGarmentCache"]["subdivide"], true);
+        assert_eq!(output["nodes"][0]["mdGarmentCache"]["smoothNormals"], true);
+
+        let input = evaluation_graph(&restored, "md", true).unwrap();
+        assert!(input["nodes"][0].get("mdGarmentCache").is_none());
+    }
+
+    #[test]
+    fn marvelous_designer_cache_targets_the_output_only() {
+        let value = serde_json::json!({
+            "version": 2,
+            "nodes": [{
+                "id": "md", "type": "stage", "position": {"x": 0, "y": 0},
+                "data": {
+                    "label": "Marvelous Designer", "operation": "marvelous_designer",
+                    "app": "Marvelous Designer", "axis": "preserve", "scale": 1,
+                    "mdBridgeDependencyId": "rest", "mdGarmentCacheDependencyId": "cache",
+                    "mdGarmentCache": {"targetMeshPath": "/Scene/Coat", "startFrame": 30}
+                }
+            }],
+            "edges": [],
+            "dependencies": [
+                {"id": "rest", "kind": "asset", "path": "I:/rest.obj"},
+                {"id": "cache", "kind": "asset", "path": "I:/garment.abc"},
+            ]
+        });
+        let p = Project::from_value(value.clone()).unwrap();
+        let output = evaluation_graph(&p, "md", false).unwrap();
+        assert_eq!(output["nodes"][0]["mdGarmentCacheDependencyId"], "cache");
+        assert_eq!(
+            output["nodes"][0]["mdGarmentCache"]["targetMeshPath"],
+            "/Scene/Coat"
+        );
+        let handoff = evaluation_graph(&p, "md", true).unwrap();
+        assert!(handoff["nodes"][0].get("mdGarmentCache").is_none());
+        assert_eq!(handoff["dependencies"].as_array().unwrap().len(), 0);
+        let mut replacement = value.clone();
+        replacement["nodes"][0]["data"]["mdGarmentCache"] = serde_json::json!({
+            "targetMeshPaths": ["/Scene/Coat", "/Scene/Hem"], "materialPath": "/Scene/Silk", "startFrame": 30
+        });
+        let replacement = Project::from_value(replacement).unwrap();
+        let graph = evaluation_graph(&replacement, "md", false).unwrap();
+        assert_eq!(
+            graph["nodes"][0]["mdGarmentCache"]["targetMeshPaths"][1],
+            "/Scene/Hem"
+        );
+        assert_eq!(
+            graph["nodes"][0]["mdGarmentCache"]["materialPath"],
+            "/Scene/Silk"
+        );
+        let mut invalid = value;
+        invalid["dependencies"][1]["path"] = serde_json::json!("I:/garment.obj");
+        assert!(Project::from_value(invalid).is_err());
     }
 
     #[test]

@@ -39,6 +39,12 @@ export function TransformInspector({
   selectedPrim,
   onTransformChange,
   onTargetsChange,
+  onSnapCentre,
+  onPickSurface,
+  pickingSurface,
+  placementBusy,
+  placementDisabled,
+  surfacePickDisabled,
 }: {
   value?: Transform;
   drivenParameters?: ReadonlySet<string>;
@@ -46,12 +52,18 @@ export function TransformInspector({
   selectedPrim?: string;
   onTransformChange: (next: Transform) => void;
   onTargetsChange: (next: TransformTargetRule[]) => void;
+  onSnapCentre: () => void;
+  onPickSurface: () => void;
+  pickingSurface: boolean;
+  placementBusy: boolean;
+  placementDisabled?: string;
+  surfacePickDisabled?: string;
 }) {
   const [draftPattern, setDraftPattern] = useState("");
   const current = value || identityTransform;
   const rows = targets || [];
 
-  function setAxis(field: keyof Transform, index: number, axisValue: number) {
+  function setAxis(field: "translation" | "rotation" | "scale", index: number, axisValue: number) {
     const vector: [number, number, number] = [...current[field]];
     vector[index] = Number.isFinite(axisValue) ? axisValue : field === "scale" ? 1 : 0;
     onTransformChange({ ...current, [field]: vector });
@@ -123,6 +135,16 @@ export function TransformInspector({
       <button onClick={() => onTransformChange(structuredClone(identityTransform))}>
         Reset transform
       </button>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 6 }}>
+        <button type="button" disabled={placementBusy || Boolean(placementDisabled)}
+          title={placementDisabled ?? "Set the pivot to the centre of the filtered input bounds"} onClick={onSnapCentre}>
+          {placementBusy ? "Updating…" : "Snap origin to centre"}
+        </button>
+        <button type="button" disabled={placementBusy || Boolean(placementDisabled || surfacePickDisabled)} aria-pressed={pickingSurface}
+          title={placementDisabled ?? surfacePickDisabled ?? "Move the transformed geometry so its pivot lands on a viewport surface"} onClick={onPickSurface}>
+          {pickingSurface ? "Cancel surface pick" : "Pick surface position"}
+        </button>
+      </div>
 
       <div style={{ display: "grid", gap: 6, marginTop: 8 }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>

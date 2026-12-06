@@ -60,6 +60,50 @@ class GraphTests(unittest.TestCase):
         source.GetRootLayer().Save()
         return path,source
 
+    def test_transform_placement_preserves_pose_and_moves_only_filtered_geometry(self):
+        from pxr import Gf
+        from viewport_bounds import transform_gizmo_offset
+
+        with tempfile.TemporaryDirectory() as folder:
+            path, source = self.fixture(folder)
+            cube = UsdGeom.Xformable(source.GetPrimAtPath('/Asset/Cube'))
+            cube.AddTranslateOp().Set(Gf.Vec3d(4, 2, 0))
+            cube.AddScaleOp().Set(Gf.Vec3f(2, 1, 1))
+            other = UsdGeom.Cube.Define(source, '/Asset/Other')
+            other.AddTranslateOp().Set(Gf.Vec3d(20, 0, 0))
+            source.GetRootLayer().Save()
+            original = path.read_bytes()
+            spec = graph(path)
+            spec['targetNodeId'] = 'left'
+            node = spec['nodes'][2]
+            node['transform'] = {'translation': [-3, 0, 0], 'rotation': [0, 0, 90], 'scale': [2, 1, 1]}
+            node['transformTargets'] = [{'pattern': '/Scene/Asset/Cube', 'enabled': True},
+                                        {'pattern': '/Scene/Asset/Other', 'enabled': False}]
+
+            def pose(stage, name):
+                prim = stage.GetPrimAtPath('/Scene/Asset/' + name)
+                return UsdGeom.XformCache().GetLocalToWorldTransform(prim)
+
+            before, keepalive, _ = compile_graph(spec)
+            placement = dispatch({'operation': 'place_transform', 'graph': spec})
+            self.assertEqual(placement['pivot'], [4, 2, 0])
+            node['transform'].update(placement)
+            centred, centred_layers, _ = compile_graph(spec)
+            self.assertTrue(Gf.IsClose(pose(before, 'Cube'), pose(centred, 'Cube'), 1e-9))
+
+            placement = dispatch({'operation': 'place_transform', 'graph': spec, 'point': [8, -1, 3]})
+            node['transform'].update(placement)
+            live = {}
+            moved, moved_layers, _ = compile_graph(spec, live_transforms=live)
+            self.assertTrue(Gf.IsClose(pose(moved, 'Cube').ExtractTranslation(), Gf.Vec3d(8, -1, 3), 1e-9))
+            self.assertEqual(pose(moved, 'Other'), pose(before, 'Other'))
+            self.assertEqual(transform_gizmo_offset(moved, spec, 'left', live, None, [1, 1, 1]), [7, -2, 2])
+            self.assertEqual(path.read_bytes(), original)
+
+            node['transformTargets'][0]['enabled'] = False
+            with self.assertRaisesRegex(ValueError, 'matches no geometry'):
+                dispatch({'operation': 'place_transform', 'graph': spec})
+
     def test_multiple_branches_share_geometry_and_original_remains_unchanged(self):
         with tempfile.TemporaryDirectory() as folder:
             path,source=self.fixture(folder)

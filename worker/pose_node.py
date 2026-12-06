@@ -192,6 +192,27 @@ def apply_pose(stage, node, files, keepalive, reload=False, live_poses=None):
         if row['skeletonPath'] in seen:
             raise ValueError('Pose contains multiple active mappings for the same skeleton')
         seen.add(row['skeletonPath'])
+        if entry.get('bvh') is not None:
+            from bvh_pose import author_retarget
+            settings = row.get('retarget')
+            if not settings:
+                continue
+            animation = UsdSkel.Animation.Get(stage, entry['animationPath'])
+            if not animation:
+                raise ValueError('BVH animation is missing. Scan the connected Source inputs again.')
+            name = hashlib.sha256((node['id'] + ':' + row['id']).encode()).hexdigest()[:20]
+            path = str(target.GetPath()) + '/_OrchFlowPose_' + name
+            if stage.GetPrimAtPath(path):
+                raise ValueError('Pose generated namespace collides with an existing prim')
+            output = UsdSkel.Animation.Define(stage, path)
+            solver = None
+            dna_path = _find_body_dna_source(target)
+            if dna_path:
+                from metahuman_riglogic import get_body_riglogic_solver
+                solver = get_body_riglogic_solver(dna_path)
+            author_retarget(stage, output, target, animation, entry, settings, solver)
+            UsdSkel.BindingAPI.Apply(target).CreateAnimationSourceRel().SetTargets([output.GetPath()])
+            continue
         authored = entry.get('joints')
         if authored:
             target_names = list(UsdSkel.Skeleton(target).GetJointsAttr().Get() or [])

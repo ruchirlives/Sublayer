@@ -28,13 +28,13 @@ class PoseTests(unittest.TestCase):
         clear_graph_caches()
         self.tmp.cleanup()
 
-    def query(self):
+    def query(self, skeleton_path='/Scene/Rig/Skeleton'):
         stage, alive, _ = compile_graph(self.graph)
         cache = UsdSkel.Cache()
         for prim in stage.Traverse():
             if prim.IsA(UsdSkel.Root):
                 cache.Populate(UsdSkel.Root(prim), Usd.PrimDefaultPredicate)
-        return stage, alive, cache.GetSkelQuery(UsdSkel.Skeleton(stage.GetPrimAtPath('/Scene/Rig/Skeleton')))
+        return stage, alive, cache.GetSkelQuery(UsdSkel.Skeleton(stage.GetPrimAtPath(skeleton_path)))
 
     def test_pose_clip_switch_and_upstream_restore_preserve_geometry(self):
         stage, alive, query = self.query()
@@ -61,6 +61,101 @@ class PoseTests(unittest.TestCase):
         source.GetRootLayer().Save()
         with self.assertRaisesRegex(ValueError, 'retargeting'):
             self.query()
+
+    def test_bvh_retargets_custom_paths_scale_and_frame_timing(self):
+        from pxr import Gf
+        from usd_graph import inspect_stage_skeletons
+
+        stage = Usd.Stage.Open(str(self.path))
+        UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+        skeleton = UsdSkel.Skeleton(stage.GetPrimAtPath('/Rig/Skeleton'))
+        names = ['body', 'body/hips', 'body/hips/upper', 'body/hips/upper/knee', 'body/hips/upper/knee/ankle']
+        rest = [Gf.Matrix4d(1).SetTranslate(Gf.Vec3d(0, y, 0)) for y in (0, 1, 0, -0.3, -0.3)]
+        skeleton.GetJointsAttr().Set(names)
+        skeleton.GetRestTransformsAttr().Set(rest)
+        skeleton.GetBindTransformsAttr().Set(UsdSkel.ConcatJointTransforms(UsdSkel.Topology(names), rest))
+        stage.GetRootLayer().Save()
+
+        bvh = pathlib.Path(self.tmp.name) / 'walk.bvh'
+        bvh.write_text(
+            """HIERARCHY
+ROOT mocap:Hips {
+  OFFSET 0 100 0
+  CHANNELS 6 Xposition Yposition Zposition Zrotation Xrotation Yrotation
+  JOINT Thigh {
+    OFFSET 0 0 0
+    CHANNELS 3 Yrotation Zrotation Xrotation
+    JOINT Shin {
+      OFFSET 0 -50 0
+      CHANNELS 3 Xrotation Zrotation Yrotation
+      JOINT Foot {
+        OFFSET 0 -50 0
+        CHANNELS 3 Xrotation Yrotation Zrotation
+        End Site { OFFSET 0 0 10 }
+      }
+    }
+  }
+}
+MOTION
+Frames: 2
+Frame Time: 0.125
+50 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+150 10 0 0 0 0 30 0 40 0 0 0 0 0 0
+""", encoding='utf-8')
+        before = bvh.read_bytes(), pathlib.Path(self.path).read_bytes()
+        self.graph['dependencies'].append({'id': 'walk', 'path': str(bvh)})
+        self.graph['nodes'].append({'id': 'motion', 'operation': 'source', 'inputDependencyId': 'walk'})
+        self.graph['edges'].append({'id': 'motion-edge', 'source': 'motion', 'target': 'pose'})
+        calc = self.graph['nodes'][1].pop('pose')
+        scanned = inspect_stage_skeletons({'graph': self.graph})
+        motion = next(item for item in scanned['animations'] if 'bvh' in item)
+        metadata = motion['bvh']
+        target = next(item for item in scanned['skeletons'] if not item['bvhSource'])
+        skeleton_path = target['path']
+        self.assertEqual(metadata['frameCount'], 2)
+        self.assertAlmostEqual(metadata['frameTime'], 0.125)
+        self.graph['nodes'][1]['pose'] = calc
+        calc['mappings'][0]['skeletonPath'] = skeleton_path
+        entry = calc['entries'][0]
+        entry.pop('dependencyId')
+        entry.update(mode='clip', poseTime=0, animationPath=motion['path'],
+                     bvh={'metersPerUnit': 0.01, 'upAxis': 'Y', 'forwardAxis': 'Z'})
+        mapping = {'rootMotion': 'scaleToCharacter', 'horizontalScale': 2, 'verticalScale': 0.5,
+                   'joints': [{'role': role, 'source': src, 'target': dst}
+                              for role, src, dst in zip(
+                                  ('pelvis', 'leftUpperLeg', 'leftLowerLeg', 'leftFoot'),
+                                  metadata['joints'], names[1:])]}
+        calc['mappings'][0]['retarget'] = mapping
+        compiled, alive, query = self.query(skeleton_path)
+        start = compiled.GetStartTimeCode()
+        end = start + compiled.GetTimeCodesPerSecond() * 0.125
+        anim = query.GetAnimQuery().GetPrim()
+        self.assertEqual(anim.GetAttribute('rotations').GetTimeSamples(), [start, end])
+        initial = query.ComputeJointLocalTransforms(start)
+        actual = query.ComputeJointLocalTransforms(end)
+        self.assertTrue(Gf.IsClose(initial[1].ExtractTranslation(), Gf.Vec3d(0, 1, 0), 1e-6))
+        self.assertTrue(Gf.IsClose(actual[1].ExtractTranslation(), Gf.Vec3d(1.2, 1.03, 0), 1e-6))
+        self.assertTrue(Gf.IsClose(actual[3].ExtractTranslation(), Gf.Vec3d(0, -0.3, 0), 1e-6))
+        expected = (Gf.Matrix3d(Gf.Rotation(Gf.Vec3d(1, 0, 0), 40))
+                    * Gf.Matrix3d(Gf.Rotation(Gf.Vec3d(0, 1, 0), 30)))
+        self.assertTrue(Gf.IsClose(actual[2].ExtractRotationMatrix(), expected, 1e-6))
+
+        mapping['rootMotion'] = 'inPlace'
+        entry.update(mode='pose', poseTime=1)
+        entry['bvh']['referenceFrame'] = 1
+        compiled, alive, query = self.query(skeleton_path)
+        actual = query.ComputeJointLocalTransforms(0)
+        self.assertTrue(Gf.IsClose(actual[1].ExtractTranslation(), Gf.Vec3d(0, 1, 0), 1e-6))
+        self.assertTrue(Gf.IsClose(actual[2].ExtractRotationMatrix(), Gf.Matrix3d(1), 1e-6))
+        self.assertEqual(before, (bvh.read_bytes(), pathlib.Path(self.path).read_bytes()))
+
+    def test_bvh_rejects_truncated_motion_data(self):
+        from bvh_pose import read_bvh
+        bvh = pathlib.Path(self.tmp.name) / 'invalid.bvh'
+        bvh.write_text('HIERARCHY ROOT Hips { OFFSET 0 0 0 CHANNELS 1 Xrotation } '
+                       'MOTION Frames: 2 Frame Time: 0.03 0', encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'Invalid BVH number'):
+            read_bvh(bvh)
 
     def test_upstream_animation_reference(self):
         entry = self.graph['nodes'][1]['pose']['entries'][0]

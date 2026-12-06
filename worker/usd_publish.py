@@ -1033,7 +1033,7 @@ def create_live_adjustment(request):
             'report':result['report'],'policy':request['policy'],'conversion':request['conversion'],
             'baselineDependencyId':request['baselineDependencyId'],'handoffDependencyId':request['handoffDependencyId']}
 
-def compose_live_adjustment(graph,adjustment):
+def compose_live_adjustment(graph,adjustment,precompiled_stage=None):
     from pxr import Sdf,Usd,UsdGeom,Gf
     preflight=globals().get('coordinate_preflight')
     if preflight is None:
@@ -1041,7 +1041,9 @@ def compose_live_adjustment(graph,adjustment):
     validate_revisions(adjustment.get('fileRevisions',[]))
     conversion=adjustment.get('conversion')
     if isinstance(conversion,dict):
-        _,current,alive=preflight({'graph':graph,'app':conversion['app'],'upAxis':conversion['upAxis'],'metersPerUnit':conversion['metersPerUnit'],'scale':conversion['scale'],'measure':False,'reload':False},include_stage=True)
+        _,current,alive=preflight({'graph':graph,'app':conversion['app'],'upAxis':conversion['upAxis'],'metersPerUnit':conversion['metersPerUnit'],'scale':conversion['scale'],'measure':False,'reload':False},include_stage=True,precompiled_stage=precompiled_stage)
+    elif precompiled_stage is not None:
+        current,alive=precompiled_stage[0],list(precompiled_stage[1])
     else:
         from usd_graph import compile_graph
         current,alive,_=compile_graph(graph,reload=False)

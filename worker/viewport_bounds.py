@@ -64,6 +64,32 @@ def transform_gizmo_offset(stage, graph, anchor_target, live_transforms, live_gr
     )
     if not node:
         return None
+    from pxr import Gf, Usd, UsdGeom
+    from usd_graph import composed_transform_prim_paths
+
+    attrs = (live_transforms or {}).get(anchor_target) or []
+    transform = node.get('transform') or {}
+    if 'pivot' in transform:
+        pivot = Gf.Vec3d(*transform['pivot']) + Gf.Vec3d(*transform.get('translation', [0, 0, 0]))
+        if graph.get('targetNodeId') != anchor_target:
+            cache = UsdGeom.XformCache(Usd.TimeCode(float(frame)))
+            for attr in attrs:
+                prim = attr.GetPrim()
+                local_to_world = cache.GetLocalToWorldTransform(prim)
+                if abs(local_to_world.GetDeterminant()) <= 1e-12:
+                    continue
+                for path in composed_transform_prim_paths(graph, anchor_target, prim.GetPath()):
+                    composed = stage.GetPrimAtPath(path)
+                    if composed:
+                        pivot = (local_to_world.GetInverse() * cache.GetLocalToWorldTransform(composed)).Transform(pivot)
+                        break
+                else:
+                    continue
+                break
+        if view_conversion is not None:
+            pivot = view_conversion.Transform(pivot)
+        return list(pivot - Gf.Vec3d(*anchor_center))
+
     targets = node.get("transformTargets") or []
     has_enabled_filter = any(
         isinstance(r, dict) and r.get("enabled", True) and str(r.get("pattern") or "").strip()
@@ -71,10 +97,6 @@ def transform_gizmo_offset(stage, graph, anchor_target, live_transforms, live_gr
     )
     if not has_enabled_filter:
         return None
-    from pxr import Gf, Usd
-    from usd_graph import composed_transform_prim_paths
-
-    attrs = (live_transforms or {}).get(anchor_target) or []
     cpaths = []
     for attr in attrs:
         prim = attr.GetPrim() if (attr and attr.IsValid()) else None

@@ -221,8 +221,14 @@ def _solidify_mesh(mesh, output, thickness, offset, edge_mode, segments):
     if corners.min() < 0 or corners.max() >= point_count:
         raise ValueError(f"Invalid point indices for garment solidify: {mesh.GetPath()}.")
     topology = _shell_topology(counts, corners, point_count, thickness, offset, edge_mode, segments)
-    output.GetFaceVertexCountsAttr().Set(Vt.IntArray.FromNumpy(topology.counts.astype(np.int32)))
-    output.GetFaceVertexIndicesAttr().Set(Vt.IntArray.FromNumpy(topology.indices.astype(np.int32)))
+    out_counts = Vt.IntArray.FromNumpy(topology.counts.astype(np.int32))
+    out_indices = Vt.IntArray.FromNumpy(topology.indices.astype(np.int32))
+    output.GetFaceVertexCountsAttr().Set(out_counts)
+    for t in mesh.GetFaceVertexCountsAttr().GetTimeSamples():
+        output.GetFaceVertexCountsAttr().Set(out_counts, t)
+    output.GetFaceVertexIndicesAttr().Set(out_indices)
+    for t in mesh.GetFaceVertexIndicesAttr().GetTimeSamples():
+        output.GetFaceVertexIndicesAttr().Set(out_indices, t)
     output.GetSubdivisionSchemeAttr().Set(UsdGeom.Tokens.none)
     output.SetNormalsInterpolation(UsdGeom.Tokens.faceVarying)
     _remap_primvars_and_subsets(mesh, output, topology, (point_count, len(counts), len(corners)))
@@ -284,7 +290,7 @@ def _solidify_mesh(mesh, output, thickness, offset, edge_mode, segments):
         output.GetNormalsAttr().Set(Vt.Vec3fArray.FromNumpy(np.concatenate(normals).astype(np.float32)), time)
 
 
-def solidify_garment(garment, settings):
+def solidify_garment(garment, settings, *, root_path=None):
     from usd_graph import inherit_stage_metrics
 
     if not isinstance(settings, dict):
@@ -305,7 +311,9 @@ def solidify_garment(garment, settings):
     inherit_stage_metrics(result, garment)
     if garment.GetDefaultPrim():
         result.SetDefaultPrim(result.GetPrimAtPath(garment.GetDefaultPrim().GetPath()))
-    for prim in garment.Traverse(Usd.TraverseInstanceProxies()):
+    prims = (garment.Traverse(Usd.TraverseInstanceProxies()) if root_path is None
+             else Usd.PrimRange(garment.GetPrimAtPath(root_path), Usd.TraverseInstanceProxies()))
+    for prim in prims:
         if prim.IsA(UsdGeom.Mesh):
             if prim.IsInstanceProxy() or prim.IsInstance():
                 raise ValueError(f"Garment solidify requires editable mesh prims: {prim.GetPath()}.")

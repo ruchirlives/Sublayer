@@ -670,6 +670,151 @@ class WorkerTests(unittest.TestCase):
             self.assertTrue(res['image'].startswith('data:image/png;base64,'))
             self.assertGreater(len(res['image']), 100)
 
+    def test_md_alembic_replaces_meshes_and_matches_material_names(self):
+        import tempfile
+        from pxr import Sdf, Usd, UsdGeom, UsdShade
+        from md_garment_cache import replace_garment
+
+        if not Sdf.FileFormat.FindByExtension('abc'):
+            self.skipTest('OpenUSD Alembic runtime unavailable')
+        with tempfile.TemporaryDirectory() as folder:
+            path = pathlib.Path(folder) / 'garment.abc'
+            rest = Usd.Stage.CreateInMemory()
+            scene = UsdGeom.Xform.Define(rest, '/Scene')
+            rest.SetDefaultPrim(scene.GetPrim())
+            UsdGeom.SetStageMetersPerUnit(rest, 1.0)
+            archive = Usd.Stage.CreateInMemory()
+            archive.SetTimeCodesPerSecond(30)
+            archive.SetDefaultPrim(UsdGeom.Xform.Define(archive, '/Garment').GetPrim())
+
+            def mesh(stage, path, triangles):
+                prim = UsdGeom.Mesh.Define(stage, path)
+                prim.CreateSubdivisionSchemeAttr('none')
+                prim.CreateFaceVertexCountsAttr([3] * triangles)
+                prim.CreateFaceVertexIndicesAttr([0, 1, 2, 0, 2, 3][:3 * triangles])
+                return prim
+
+            top = mesh(rest, '/Scene/Top', 1)
+            skirt = mesh(rest, '/Scene/Skirt', 1)
+            unrelated = mesh(rest, '/Scene/Unrelated', 1)
+            for prim, name in ((top, 'Silk'), (skirt, 'Linen'), (unrelated, 'Cotton')):
+                material = UsdShade.Material.Define(rest, '/Scene/' + name)
+                UsdShade.MaterialBindingAPI.Apply(prim.GetPrim()).Bind(material)
+            skirt_bindings = UsdShade.MaterialBindingAPI(skirt.GetPrim())
+            hem = skirt_bindings.CreateMaterialBindSubset('Hem', [0])
+            trim = UsdShade.Material.Define(rest, '/Scene/Trim')
+            UsdShade.MaterialBindingAPI.Apply(hem.GetPrim()).Bind(trim)
+
+            for name in ('Top', 'Skirt'):
+                prim = mesh(archive, '/Garment/' + name, 2)
+                for frame, height in [(0, 0), (5, 30)]:
+                    prim.GetPointsAttr().Set([(0, height, 0), (10, height, 0), (10, height+10, 0), (0, height+10, 0)], frame)
+                    prim.GetExtentAttr().Set([(0, height, 0), (10, height+10, 0)], frame)
+                if name == 'Skirt':
+                    UsdShade.MaterialBindingAPI(prim.GetPrim()).CreateMaterialBindSubset('Hem', [1])
+            self.assertTrue(archive.GetRootLayer().Export(str(path)))
+            before = path.read_bytes()
+            settings = {'targetMeshPaths': ['/Scene/Top', '/Scene/Skirt'], 'startFrame': 20}
+            result, keepalive, mount = replace_garment(rest, str(path), settings, 0.001, 'md')
+            self.assertFalse(result.GetPrimAtPath('/Scene/Top').IsActive())
+            self.assertFalse(result.GetPrimAtPath('/Scene/Skirt').IsActive())
+            self.assertTrue(result.GetPrimAtPath('/Scene/Unrelated').IsActive())
+            self.assertTrue(rest.GetPrimAtPath('/Scene/Top').IsActive())
+            self.assertEqual(path.read_bytes(), before)
+            def bound(suffix):
+                return UsdShade.MaterialBindingAPI(result.GetPrimAtPath(str(mount) + suffix)).ComputeBoundMaterial()[0].GetPath()
+            self.assertEqual(str(bound('/Garment/Top')), '/Scene/Silk')
+            self.assertEqual(str(bound('/Garment/Skirt')), '/Scene/Linen')
+            self.assertEqual(str(bound('/Garment/Skirt/Hem')), '/Scene/Trim')
+            points = UsdGeom.Mesh.Get(result, str(mount) + '/Garment/Top').GetPointsAttr()
+            times = points.GetTimeSamples()
+            self.assertAlmostEqual(times[0], 20)
+            self.assertAlmostEqual(times[-1], 24)
+            self.assertNotEqual(points.Get(times[0]), points.Get(times[-1]))
+            with self.assertRaisesRegex(ValueError, 'Material matching found no unique target'):
+                replace_garment(rest, str(path), {**settings, 'targetMeshPaths': ['/Scene/Top', '/Scene/Unrelated']}, 0.001, 'md')
+            override, override_keepalive, root = replace_garment(
+                rest, str(path), {**settings, 'materialPath': '/Scene/Silk'}, 0.001, 'md',
+            )
+            self.assertEqual(
+                str(UsdShade.MaterialBindingAPI(override.GetPrimAtPath(str(root) + '/Garment/Skirt')).ComputeBoundMaterial()[0].GetPath()),
+                '/Scene/Silk',
+            )
+
+    def test_md_alembic_drives_existing_garment_at_start_frame(self):
+        import tempfile
+        from pxr import Gf, Sdf, Usd, UsdGeom, UsdShade
+        from usd_graph import compile_graph
+
+        if not Sdf.FileFormat.FindByExtension('abc'):
+            self.skipTest('OpenUSD Alembic runtime unavailable')
+
+        with tempfile.TemporaryDirectory() as folder:
+            rest_path = pathlib.Path(folder) / 'rest.usda'
+            cache_path = pathlib.Path(folder) / 'garment.abc'
+            rest = Usd.Stage.CreateNew(str(rest_path))
+            UsdGeom.SetStageMetersPerUnit(rest, 1)
+            root = UsdGeom.Xform.Define(rest, '/Rest')
+            rest.SetDefaultPrim(root.GetPrim())
+            root.AddTranslateOp().Set(Gf.Vec3d(0.5, 0, 0))
+            mesh = UsdGeom.Mesh.Define(rest, '/Rest/Coat')
+            mesh.CreateFaceVertexCountsAttr([3])
+            mesh.CreateFaceVertexIndicesAttr([0, 1, 2])
+            mesh.CreatePointsAttr([(0, 0, 0), (0.5, 0, 0), (0, 0.5, 0)])
+            uv = UsdGeom.PrimvarsAPI(mesh).CreatePrimvar('st', Sdf.ValueTypeNames.TexCoord2fArray, 'vertex')
+            uv.Set([(0, 0), (1, 0), (0, 1)])
+            material = UsdShade.Material.Define(rest, '/Rest/Material')
+            UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim()).Bind(material)
+            rest.GetRootLayer().Save()
+
+            archive = Usd.Stage.CreateInMemory()
+            archive.SetEndTimeCode(2)
+            cache = UsdGeom.Mesh.Define(archive, '/Cache')
+            cache.CreateFaceVertexCountsAttr([3])
+            cache.CreateFaceVertexIndicesAttr([0, 1, 2])
+            cache.CreateSubdivisionSchemeAttr('none')
+            for frame, height in [(0, 100), (2, 300)]:
+                cache.GetPointsAttr().Set([(500, height, 0), (1000, height, 0), (500, height+500, 0)], frame)
+                cache.GetExtentAttr().Set([(500, height, 0), (1000, height+500, 0)], frame)
+            self.assertTrue(archive.GetRootLayer().Export(str(cache_path)))
+
+            md = {'id': 'md', 'operation': 'marvelous_designer', 'mdGarmentCacheDependencyId': 'abc',
+                  'mdGarmentCache': {'targetMeshPath': '/Scene/Rest/Coat', 'startFrame': 20}}
+            graph = {
+                'nodes': [{'id': 'source', 'operation': 'source', 'inputDependencyId': 'rest', 'instanced': True}, md],
+                'edges': [{'id': 'input', 'source': 'source', 'target': 'md'}],
+                'dependencies': [{'id': 'rest', 'path': str(rest_path)}, {'id': 'abc', 'path': str(cache_path)}],
+                'targetNodeId': 'md',
+            }
+            before = rest_path.read_bytes(), cache_path.read_bytes()
+            self.assertEqual(dispatch({'operation': 'validate_md_garment_cache', 'graph': graph}), {'valid': True})
+            result, keepalive, _ = compile_graph(graph)
+            cached = UsdGeom.Mesh.Get(result, '/Scene/Rest/Coat')
+            self.assertEqual(cached.GetPointsAttr().Get(19)[0], Gf.Vec3f(0, 0, 0))
+            for frame, height in [(20, 0.1), (21, 0.2), (22, 0.3)]:
+                point = cached.GetPointsAttr().Get(frame)[0]
+                self.assertAlmostEqual(point[0], 0)
+                self.assertAlmostEqual(point[1], height)
+            self.assertEqual(UsdGeom.PrimvarsAPI(cached).GetPrimvar('st').Get(), uv.Get())
+            self.assertEqual(str(UsdShade.MaterialBindingAPI(cached.GetPrim()).ComputeBoundMaterial()[0].GetPath()), '/Scene/Rest/Material')
+            self.assertEqual([p.GetPath() for p in result.Traverse() if p.IsA(UsdGeom.Mesh)], [cached.GetPath()])
+            self.assertEqual(before, (rest_path.read_bytes(), cache_path.read_bytes()))
+
+    def test_preview_keeps_scene_camera_overrides(self):
+        from usd_worker import _viewport_evaluation_graph
+
+        camera = {'id': 'camera', 'operation': 'camera'}
+        graph = {
+            'targetNodeId': 'camera',
+            'nodes': [{'id': 'source', 'operation': 'source'}, camera],
+            'edges': [{'id': 'a', 'source': 'source', 'target': 'camera'}],
+        }
+        for bounds in (False, True):
+            self.assertEqual(_viewport_evaluation_graph(graph, bounds)[0]['targetNodeId'], 'source')
+            camera['cameraOverrides'] = {'/Scene/Shot/Camera': {'focalLength': 65}}
+            self.assertEqual(_viewport_evaluation_graph(graph, bounds)[0]['targetNodeId'], 'camera')
+            del camera['cameraOverrides']
+
     def test_storm_bounds_reuse_and_shaded_camera_switch(self):
         import copy
         import tempfile

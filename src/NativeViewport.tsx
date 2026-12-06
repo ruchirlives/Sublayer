@@ -190,6 +190,7 @@ export function NativeViewport({
   canvasModeHeld = false,
   onSelectPrim,
   onCanvasReferencePick,
+  onSurfacePick,
   referencePickId,
   onAddToMaterialX,
   onViewportSettingsChange,
@@ -221,7 +222,7 @@ export function NativeViewport({
   previewControls?: ReactNode;
   graphModeRequest?: number;
   cameraModeRequest?: number;
-  reloadRequest?: number;
+  reloadRequest?: number | { seq: number; nodeId?: string };
   selectedPrim?:string;
   isolatedPrim?: string | null;
   onIsolatedPrimChange?: (next: string | null) => void;
@@ -244,6 +245,7 @@ export function NativeViewport({
   onMode: (scene: boolean) => void;
   canvasModeHeld?: boolean;
   onCanvasReferencePick?: (hit: PickResult) => void;
+  onSurfacePick?: (point: NonNullable<PickResult["point"]> | null) => void;
   referencePickId?: string;
   onSelectPrim?: (path: string) => void;
   onAddToMaterialX?: (primPath: string) => void;
@@ -328,6 +330,7 @@ export function NativeViewport({
     context: string;
     coords: [number, number];
     meshOnly?: boolean;
+    surface?: boolean;
     targetPrim?: string;
     path?: string;
     renderer?: string;
@@ -386,6 +389,7 @@ export function NativeViewport({
   const [revision, setRevision] = useState(0);
   const [reloadTrigger, setReloadTrigger] = useState(0);
   const previousReload = useRef(0);
+  const reloadNodeIdRef = useRef<string | undefined>(undefined);
   const [retry, setRetry] = useState(0);
   const [time, setTime] = useState(0);
   const [playing, setPlaying] = useState(false);
@@ -687,7 +691,9 @@ export function NativeViewport({
     if (cameraModeRequest) setSceneMode(true);
   }, [cameraModeRequest]);
   useEffect(() => {
-    if (!reloadRequest) return;
+    const seq = typeof reloadRequest === "number" ? reloadRequest : (reloadRequest?.seq ?? 0);
+    if (!seq) return;
+    reloadNodeIdRef.current = typeof reloadRequest === "object" ? reloadRequest?.nodeId : undefined;
     setReloadTrigger((r) => r + 1);
     setRevision((r) => r + 1);
   }, [reloadRequest]);
@@ -860,11 +866,13 @@ export function NativeViewport({
             ...cameraRequest,
             pick: pick?.coords,
             ...(pick?.meshOnly ? { pickMeshOnly: true } : {}),
+            ...(pick?.surface ? { pickSurface: true } : {}),
             ...(pick?.targetPrim ? { pickTargetPrim: pick.targetPrim } : {}),
             cameraAnchor: retainedAnchor,
             ...(handle ? { graphKey: handle } : {}),
             ...(register ? { graph } : {}),
             reload: isExplicitReload,
+            ...(isExplicitReload && reloadNodeIdRef.current ? { reloadNodeId: reloadNodeIdRef.current } : {}),
             confirmPreviewFlatten: confirmPreviewFlattenRef.current,
           };
           let buf: ArrayBuffer;
@@ -898,7 +906,10 @@ export function NativeViewport({
               request: { ...viewportRequest, previewFlattenApproved: true },
             });
           }
-          if (typeof request.reloadTrigger === "number") previousReload.current = request.reloadTrigger;
+          if (typeof request.reloadTrigger === "number") {
+            previousReload.current = request.reloadTrigger;
+            if (isExplicitReload) reloadNodeIdRef.current = undefined;
+          }
           const view = new DataView(buf);
           const metaLen = view.getUint32(0, true);
           const meta = JSON.parse(textDecoder.decode(new Uint8Array(buf, 4, metaLen))) as Frame;
@@ -1938,10 +1949,12 @@ export function NativeViewport({
     };
   }, [contextMenu]);
   useEffect(()=>{
-    if(renderer !== "OmniverseRTX"||interacting||busy||error||cancelledContext===currentContextKey||!frame||frame.renderer!==renderer||frame.converged)return;
+    if (!path || presentedContext !== currentContextKey || renderer !== "OmniverseRTX" ||
+        interacting || busy || error || cancelledContext === currentContextKey ||
+        !frame || frame.renderer !== renderer || frame.converged) return;
     const timer=setTimeout(()=>queue.current?.enqueue(context,request),40);
     return ()=>clearTimeout(timer);
-  },[renderer,interacting,busy,error,cancelledContext,currentContextKey,frame,context,request]);
+  },[path,presentedContext,renderer,interacting,busy,error,cancelledContext,currentContextKey,frame,context,request]);
 
   const cancelCompilation = useCallback(async () => {
     setCancelledContext(currentContextKey);
@@ -1964,7 +1977,7 @@ export function NativeViewport({
       clientY: number,
       select = true,
       pickCamera?: ViewportCamera,
-      options?: { meshOnly?: boolean; targetPrim?: string },
+      options?: { meshOnly?: boolean; targetPrim?: string; surface?: boolean },
     ): Promise<PickResult | null> => {
       if (!host.current || !queue.current || !capabilities?.viewport || !path || !renderer) return null;
       const rect = host.current.getBoundingClientRect();
@@ -1979,6 +1992,7 @@ export function NativeViewport({
           context: currentContextKey,
           coords: [u, v],
           meshOnly: options?.meshOnly,
+          surface: options?.surface,
           targetPrim: options?.targetPrim,
           path,
           renderer,
@@ -2014,8 +2028,8 @@ export function NativeViewport({
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [dofPickActive, baseSceneMode, switchToSceneMode, onCancelDofPick]);
-  const graphPickRef = useRef({ sceneMode, canvasModeHeld, pickPrimAtClientPoint, onCanvasReferencePick });
-  graphPickRef.current = { sceneMode, canvasModeHeld, pickPrimAtClientPoint, onCanvasReferencePick };
+  const graphPickRef = useRef({ sceneMode, canvasModeHeld, pickPrimAtClientPoint, onCanvasReferencePick, onSurfacePick });
+  graphPickRef.current = { sceneMode, canvasModeHeld, pickPrimAtClientPoint, onCanvasReferencePick, onSurfacePick };
   const [hoveredPick, setHoveredPick] = useState<{
     path: string; x: number; y: number; alignRight: boolean; above: boolean;
   } | null>(null);
@@ -2067,12 +2081,13 @@ export function NativeViewport({
     };
   }, [referencePickId, currentContextKey, sceneMode]);
   useEffect(() => {
-    let pending: { x: number; y: number; pointerId: number; complete?: (hit: PickResult) => void } | null = null;
+    let pending: { x: number; y: number; pointerId: number; complete?: (hit: PickResult) => void; surface?: typeof onSurfacePick } | null = null;
     const onDown = (event: globalThis.PointerEvent) => {
-      const complete = graphPickRef.current.onCanvasReferencePick;
-      if (!complete && (graphPickRef.current.sceneMode || graphPickRef.current.canvasModeHeld)) return;
-      if (event.button !== 0 || (!complete && !(event.ctrlKey || event.metaKey))) return;
-      if (complete && event.target instanceof Element && event.target.closest(".react-flow__node, .react-flow__edge, .react-flow__controls, .react-flow__minimap, .viewport-controls, aside")) return;
+      const { onCanvasReferencePick: complete, onSurfacePick: surface } = graphPickRef.current;
+      const picking = Boolean(complete || surface);
+      if (!picking && (graphPickRef.current.sceneMode || graphPickRef.current.canvasModeHeld)) return;
+      if (event.button !== 0 || (!picking && !(event.ctrlKey || event.metaKey))) return;
+      if (picking && event.target instanceof Element && event.target.closest(".react-flow__node, .react-flow__edge, .react-flow__controls, .react-flow__minimap, .viewport-controls, aside")) return;
       if (!host.current) return;
       if (
         event.target instanceof Element &&
@@ -2089,8 +2104,8 @@ export function NativeViewport({
       ) {
         return;
       }
-      pending = { x: event.clientX, y: event.clientY, pointerId: event.pointerId, complete };
-      if (complete) {
+      pending = { x: event.clientX, y: event.clientY, pointerId: event.pointerId, complete, surface };
+      if (picking) {
         event.preventDefault();
         event.stopPropagation();
       }
@@ -2099,12 +2114,15 @@ export function NativeViewport({
       const start = pending;
       if (!start || start.pointerId !== event.pointerId) return;
       pending = null;
-      if (start.complete) {
+      if (start.complete || start.surface) {
         event.preventDefault();
         event.stopPropagation();
         if (Math.hypot(event.clientX - start.x, event.clientY - start.y) < 6) {
-          void graphPickRef.current.pickPrimAtClientPoint(event.clientX, event.clientY, false).then(hit => {
-            if (hit) start.complete?.(hit);
+          if (start.surface && !graphPickRef.current.onSurfacePick) return;
+          void graphPickRef.current.pickPrimAtClientPoint(event.clientX, event.clientY, false, undefined,
+            { surface: Boolean(start.surface) }).then(hit => {
+            if (start.surface) start.surface(hit?.point ?? null);
+            else if (hit) start.complete?.(hit);
           });
         }
         return;
@@ -2763,7 +2781,7 @@ export function NativeViewport({
         )}
         <div
           className={"scene-input " + (sceneMode ? "enabled" : "")}
-          style={dofPickActive || onCanvasReferencePick ? { cursor: "crosshair" } : undefined}
+          style={dofPickActive || onCanvasReferencePick || onSurfacePick ? { cursor: "crosshair" } : undefined}
           onContextMenu={(e) => e.preventDefault()}
           onMouseDown={(e) => {
             if (e.detail > 1) e.preventDefault();
@@ -3077,7 +3095,7 @@ export function NativeViewport({
             onInteractingChange={onGizmoInteractingChange}
           />
         )}
-        {transformGizmo && gizmoNodeId && frame?.cameraAnchor?.transformTarget === gizmoNodeId && (
+        {!onSurfacePick && transformGizmo && gizmoNodeId && frame?.cameraAnchor?.transformTarget === gizmoNodeId && (
           <TransformGizmo
             transform={transformGizmo.transform}
             camera={frame.presentedCamera ?? camera}
@@ -3355,6 +3373,7 @@ export function NativeViewport({
             disabled={!path || !capabilities?.viewport}
             title="Re-read the USD stage and re-render the viewport"
             onClick={() => {
+              reloadNodeIdRef.current = undefined;
               setReloadTrigger((r) => r + 1);
               setRevision((r) => r + 1);
             }}
@@ -3378,6 +3397,7 @@ export function NativeViewport({
                 // ignore
               }
               setFrame(null);
+              reloadNodeIdRef.current = undefined;
               setReloadTrigger((r) => r + 1);
               setRevision((r) => r + 1);
             }}

@@ -384,6 +384,7 @@ header nav button,.header-nodes button{padding:7px 10px}
 .compact-native .app-advanced>button{width:100%;margin-top:8px}
 .compact-native .app-advanced label{margin:12px 0 6px}
 .app-notice{font-size:11px;line-height:1.6;color:#baceca;background:#1c3033;border-left:2px solid #7ba894;padding:9px 10px;border-radius:0 5px 5px 0;margin:0;overflow-wrap:anywhere}
+.md-cache-error{display:grid;gap:5px;margin-top:8px;color:#ffd3c8;background:#392728;border-color:#f49c87}
 .compact-native .app-export>button{width:100%;margin-top:10px}
 .inspector-materials .material-inspector{border-top:0;margin-top:0;padding-top:8px}
 .inspector-materials>summary{font-size:12px}
@@ -632,7 +633,7 @@ input[type="number"]{-moz-appearance:textfield;padding-right:18px !important}
 .canvas-reference-field>input,.canvas-reference-field>select{flex:1;min-width:0}
 .canvas-reference-button{flex-shrink:0;white-space:nowrap;font-size:11px}
 .canvas-reference-button[aria-pressed="true"]{border-color:var(--accent-border,#66a587);background:var(--accent-soft,#213a34)}
-.canvas:is([data-reference-pick="prim"],[data-reference-pick="material"]) :is(.react-flow__pane,.scene-input.enabled),
+.canvas:is([data-reference-pick="prim"],[data-reference-pick="material"],[data-reference-pick="surface"]) :is(.react-flow__pane,.scene-input.enabled),
 .canvas[data-reference-pick="node"] .react-flow__node :not(.react-flow__handle),
 .canvas[data-reference-pick="node"] .react-flow__node{cursor:crosshair}
 .reference-pick-banner,.reference-pick-label{

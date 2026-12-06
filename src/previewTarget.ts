@@ -66,6 +66,12 @@ export function sceneHierarchyKey(graph?: string): string {
         else delete parsed.globalValues;
       }
     }
+    if (Array.isArray(parsed.dependencies)) {
+      const refBlob = JSON.stringify({ nodes: parsed.nodes, proceduralGraph: parsed.proceduralGraph });
+      parsed.dependencies = parsed.dependencies.filter(
+        (dep: Record<string, unknown>) => typeof dep?.id === "string" && refBlob.includes(dep.id),
+      );
+    }
     return JSON.stringify(parsed);
   } catch {
     return graph;
@@ -87,7 +93,7 @@ export function previewTarget(project: StoredProject, id: string, mode: "handoff
     return dependency ? {path:dependency.path,graph:undefined,title:"",message:"",label:`${node.data.label} · Handoff USD`} : {
       path:"",graph:undefined,title:"No handoff USD yet",message:"Choose Create handoff USD in the inspector to prepare a file for the application, or preview the incoming scene before conversion.",label:`${node.data.label} · Handoff USD`};
   }
-  if(app && !input && !node.data.liveAdjustment && !node.data.mdBridgeDependencyId) return {
+  if(app && !input && !node.data.liveAdjustment && !node.data.mdBridgeDependencyId && !node.data.mdGarmentCacheDependencyId) return {
     path:"",graph:undefined,title:"No saved live adjustment",
     message:"This node has no live adjustment in the project JSON. Review edited USD, Apply reviewed edits, then save the project. Old published.usda links are not used.",label:`${node.data.label} · Published output`};
   const hasInputs = project.edges.some(e=>e.target===id) || !!node.data.inputDependencyId || !!node.data.metahumanBodyDependencyId;

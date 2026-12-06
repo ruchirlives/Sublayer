@@ -1684,6 +1684,14 @@ NVIDIA viewport exposes Real-Time Path Tracing and Path Tracing. The mode is par
 - [x] Verified with `worker/test_pose_node.py` (7/7 passed, including `test_pose_accepts_multiple_inputs` covering `inspect_stage_skeletons` discovery and independent pose mapping across two connected rigs).
 - [ ] **Remaining manual/desktop verification**: Rebuild/restart the desktop app (`.\scripts\build.ps1`), connect multiple upstream nodes directly into a `Pose` node, click **Scan input**, and verify skeletons from each branch can be mapped and posed.
 
+## BVH Source and Pose retargeting — 2026-12-05
+
+- [x] Source imports the linked BVH read-only into an anonymous OpenUSD skeleton and animation. Pose lists upstream motion and target skeletons through **Scan inputs**. Existing projects with direct USD Pose entries still resolve those links.
+- [x] Pose stores resolved source/target joint paths in the project JSON. Built-in common BVH and MetaHuman body profiles, manual joint mapping, and custom JSON profile import/export use the same role-based mapping.
+- [x] Implemented source units, up and forward axes, optional reference-frame calibration, clip or fixed pose sampling, and per-target pelvis motion settings. Source and target joint offsets stay separate. MetaHuman body correctives use the existing RigLogic solver when available.
+- [x] Headless OpenUSD graph coverage verifies separate BVH and character connections, channel rotation order, timing, fixed-frame calibration, proportion-based motion scales, preserved target offsets and read-only inputs.
+- [ ] Desktop verification with a real BVH clip and paired MetaHuman body/head rig remains pending. Foot locking and interpolation across differently sized joint chains remain future work.
+
 ## MetaHuman Paired Head + Body DNA & Unified Skeleton — 2026-11-23
 
 - [x] Extended the `MetaHuman` node across `src-tauri/src/project.rs` (`metahuman_body_dependency_id` with `.dna` asset validation), `src-tauri/src/application.rs`, `src-tauri/src/lib.rs` (`find_metahuman_companion_dna` read-only sibling discovery), `src/fileRegistry.ts`, `src/previewTarget.ts`, `src/App.tsx`, `src/MetahumanInspector.tsx`, `worker/metahuman.py` (`compose_dna_pair` / `_compose_unified_dna_pair`), and `worker/usd_graph.py`:
@@ -2158,3 +2166,75 @@ Runtime note: rebuilt `I:/AI/Sublayer/build/debug/Sublayer.exe` without launchin
 - [x] Production frontend build, Rust formatting, separate debug executable build, 60 Rust library tests, 29 registry tests and 19 targeted Python tests passed. Four opt-in Rust tests were ignored and four Blender-named tests were excluded. The active desktop and MCP sessions stayed open.
 - [ ] Desktop verification of the packaged installer and visible HDRI blur remains with the user.
 - [x] NSIS release bundle passed archive testing and payload inspection. It includes the installer runtime scripts, pinned RTX requirements, garment worker and Aurora plugin hierarchy. SHA-256: cad879706b44cd84f1a14ccc9db7d0edf40e1ccff4a39686390ab790942d563a.
+## Explicit hair surface target validation — 2026-12-05
+
+- [x] Reject a non-mesh surface binding target with an actionable error instead of silently selecting another head mesh. Explain the scalp/body target in the inspector.
+- [ ] Verify attachment against the user's intended deforming mesh in the desktop viewport.
+
+## Hair surface binding rows — 2026-12-05
+
+- [x] Store groom/mesh binding rows in the project JSON, with per-cell viewport pickers and row removal. Adding a row inherits the previous target. Existing single-target bindings appear as a row until edited.
+- [x] Apply rows after same-node procedural groom generation. Validate mesh targets and reject overlapping groom selections before binding; incomplete editor rows are ignored.
+- [ ] Verify multiple generated grooms following their selected meshes in the desktop viewport.
+
+
+## Surface-bound hair following pose edits — 2026-12-05
+
+- [x] Implement saved barycentric bind frames in anonymous graph layers, inherited skeleton lookup, and binding of meshes without time samples. Downstream Pose evaluation and the Storm/RTX incremental pose paths now update attached hair points from the original bind frame.
+- [x] Python syntax validation passed for all three changed worker modules; Rust formatting check and the updated Sublayer-groom.exe build passed. No runtime tests run, as requested.
+- [ ] User verification: existing groom row targeting the MetaHuman head follows head rotation in the active RTX viewport, without cumulative drift.
+
+- [x] Corrected surface binding query guards to use USD query truthiness; SkinningQuery does not expose IsValid() in the runtime. Syntax validation and executable rebuild passed; runtime verification remains with the user.
+
+## Marvelous Designer avatar selection
+
+- [x] Reuse the handoff object picker in Send to MD. Browse the node's composed input and save the selected prim paths on the node. Whole scene remains the default. Both export buttons require at least one pick in Selected objects mode.
+- [x] Verified headless OBJ and Alembic exports with a skinned mesh and an unrigged prop. Whole scene exported both, the filtered export included just the rigged mesh, and an empty selection preserved the previous export. The Alembic mesh retained its pose ramp. Frontend build, Rust formatting and both focused Rust tests passed.
+- [ ] Verify the picker in the desktop inspector and import the selected avatar into Marvelous Designer.
+
+## Linked USD camera overrides
+
+- [x] Inspect cameras in a Camera node's composed input. Right-click a lens, projection, focus or clipping setting to enable or remove its branch-local override. Store only authored settings in the project JSON.
+- [x] Verified linked-project camera discovery, targeted edits and restore with OpenUSD. Untouched animated attributes and sibling cameras retain their incoming values. For an instance proxy, the camera override opens its containing instance chain only on that branch. The frontend build, Rust formatting, three focused Rust tests and preview graph regression passed.
+- [ ] Verify the inspector interaction in the desktop app. The existing Storm bounds test's material-diagnostics call-count assertion also failed with the previous viewport folding logic.
+
+## Marvelous Designer garment animation cache
+
+- [x] Detect or browse an Alembic separately from the rest garment. Choose an existing mesh and the Sublayer frame for the first cache sample. Validate the target and fixed vertex correspondence before linking. Author the animation and extents only on the selected mesh, with existing UVs and material bindings. Apply garment solidification after the thin-mesh cache when the target is the pulled rest garment.
+- [x] Add a dedicated garment-only Alembic send script and detection manifest. Keep the OBJ send workflow available and package the scripts with the app.
+- [x] Verified a real OpenUSD Alembic round trip, fixed-topology validation, start-frame mapping and interpolation, pre-start rest shape, world-to-local conversion, material/UV preservation, and cache playback through solidification. Storm rendered distinct samples and reproduced the original image when returning to its frame. Focused frontend, Rust and worker tests passed. A mocked MD API export verified the options, manifest and cancellation behavior.
+- [ ] Run the script in Marvelous Designer against a recorded simulation and verify the refreshed cache workflow in the desktop app.
+- [x] Normalize extended Windows drive and UNC paths when copying bridge script paths. Verified the reported Alembic script path and ordinary UNC spelling.
+- [x] Guard optional Alembic settings in the Marvelous Designer script for older Python bindings. Verified with strict legacy and current API mocks and refreshed the debug script copy.
+- [x] Detect both documented Alembic export entry points and show the destination and manual export settings when neither is exposed. Verified both API paths and the manual fallback with mocks, and refreshed the debug script.
+- [x] Browse connected meshes when the node has no pulled rest garment yet. Keep the composed garment paths when a rest file is linked. Frontend build and four focused tests passed.
+- [x] Gate RTX refinement on the current scene and default an unprepared Marvelous Designer node to its incoming scene. The Chinese Hanfu raw OBJ and Alembic have different vertex counts (236,322 and 242,225).
+- [x] Show cache validation errors next to Apply Alembic Cache, including vertex counts and export settings to compare for topology mismatches. Frontend build and focused tests passed.
+- [ ] Verify the inline error and RTX scene transition in the Windows desktop viewport.
+
+## Transform pivot and surface placement
+
+- [x] Snap the saved Transform pivot to the centre of its filtered input bounds at the current frame. Compensate translation to preserve the current geometry placement. Surface placement uses a renderer intersection in the Transform node's preview to move the gizmo and affected geometry together. Save the pivot and translation as one undoable project edit.
+- [x] Verify filtered bounds, preserved pose, an unchanged excluded prim and project JSON round-trip. Headless Storm and Omniverse RTX tests verified distinct hit positions on one face, a background miss, the final gizmo position and the moved geometry's surface depth. Frontend build, 30 registry tests, Rust formatting and 29 Rust project tests passed.
+- [ ] Verify the inspector buttons, Escape cancellation and undo/redo in the Windows desktop viewport.
+
+## Cross-project material, Blender, and imported-project caching — 2026-12-06
+
+- [x] Added a shared app-wide persistent cache root (`%LOCALAPPDATA%/Sublayer/cache`, overridable via `ORCHFLOW_SHARED_CACHE_DIR`) for compiled MaterialX networks (`materials/`), Blender raw & MaterialX-converted layers (`blender/`), and imported `.sublayer` projects (`projects/`), with legacy `%TEMP%/sublayer_blender_cache` read fallback and automatic LRU/age pruning.
+- [x] Canonicalized MaterialX material identities in `author_materialx` by hashing resolved texture paths instead of per-project dependency IDs, persisted authored MaterialX USD specs in the shared `materials/` cache, and remapped internal shader connection paths across different stage roots (`/Scene`, `/root`).
+- [x] Persisted Blender MaterialX-converted layers (`_mtlx_<mode>_p<0|1>.usdc`) alongside raw Blender extracts so other projects and imported `.sublayer` projects reuse converted Blender materials without reconversion; enabled shared disk caching for frame-pinned (`sourceFrame`) imported `.sublayer` projects.
+- [x] Improved progress feedback in `usd_graph.py` and `ovrtx_worker.py` to report the specific node being recalculated or loaded from cache (`Recalculating <Op> '<Label>' (i/N)...`, `Loading cached ...`, `Rebuilding imported project ...`, and target-labeled RTX compile/flatten/snapshot/populate phases).
+- [x] Verified with real OpenUSD unit tests (`worker/test_shared_material_and_blender_cache.py`, `worker/test_ovrtx_prepared_preview.py`), Python syntax checks, `npm run build`, `cargo fmt --check`, and Rust library tests (no Blender subprocess tests run).
+- [ ] User verification: open two projects sharing materials / an imported Blender `.sublayer` project in the rebuilt desktop app and confirm faster warm loads and clearer progress status messages.
+- [x] Added shared OBJ disk caching (`cache/obj/`), allowed deterministic nodes downstream of MetaHuman/Blender (such as Hair) to use the shared `cache/nodes/` disk cache without duplicating MetaHuman/Blender layers, and reused the already-evaluated upstream stage in `compose_live_adjustment` / `coordinate_preflight` to eliminate recursive graph re-evaluation.
+- [x] Re-benchmarked `ChinesePrincess.sublayer` after `clear_graph_caches()`: dropped from **25.89s** to **0.67s** (**38.6× faster** — Hair 4 & 5 loaded from cache in 0.02s total, Marvelous Designer dropped from 8.97s to 0.51s via `cache/obj/`, and chained Substance Painter nodes stopped re-running upstream Marvelous Designer).
+- [x] Switched Pull Garment / Apply Alembic Cache / Substance Painter live apply / Blender node reload to targeted node reload (`reloadNodeId`) so upstream nodes (such as Hair) stay cached instead of recalculating.
+- [x] Normalized `usdAbc` `leftHanded` Alembic meshes to standard `rightHanded` USD winding (reversing `faceVertexIndices` and `faceVarying` primvars/normals per face and bumping the Alembic cache key to `v2-rh`) so Substance 3D Painter and other DCC handoffs show outward normals. Verified on `PosedGarment.abc` (465,106 faces normalized in 0.97s; `ori=rightHanded`, `windingOutward` flipped from 34.73% to 65.27%, UVs preserved).
+
+## Marvelous Designer Retopo Alembic wrap transfer — 2026-12-06
+
+- [x] Replaced the standalone UV-grid quadrangulator with `wrap_garment` in `worker/md_garment_cache.py`: binds MD-retopologized/quadrangulated target mesh(es) onto an animated triangle Alembic cache using UV+3D hybrid barycentric lookup (disambiguating overlapping UV islands by 3D rest position, with 3D closest-triangle fallback and local-frame rest offsets).
+- [x] Preserves the target mesh's exact MD quad topology, UVs, and material bindings while transferring all animated Alembic time samples, with optional OpenSubdiv `catmullClark` smoothing (`interpolateBoundary = edgeAndCorner`) and downstream `garment_solidify` compatibility.
+- [x] Added `transferMode` (`"replace"` | `"wrap"`) and `subdivide` to `GarmentCacheSettings` across `src-tauri/src/project.rs`, `src-tauri/src/application.rs`, `src/fileRegistry.ts`, `worker/usd_graph.py`, and the **Apply mode** selector in `src/MarvelousDesignerInspector.tsx`.
+- [x] Verified with 4 Python OpenUSD unit tests (`worker/test_md_garment_wrap.py`), `worker/test_garment_solidify.py`, `tests/fileRegistry.test.mjs`, `npm run build`, `cargo fmt --check`, and Rust unit tests.
+- [ ] User verification: pull an MD-retopologized quad rest garment, select **Transfer animation to target (MD Retopo wrap)** with an animated triangle Alembic cache in the desktop viewport, and verify smooth playback across frames.
