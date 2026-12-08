@@ -3,8 +3,25 @@
 from __future__ import annotations
 
 import os
+import sys
 import tempfile
 import numpy as np
+
+
+def _get_spatial_grid_cls():
+    try:
+        from spatial_grid import SpatialPointGrid
+        return SpatialPointGrid
+    except ImportError:
+        try:
+            from .spatial_grid import SpatialPointGrid
+            return SpatialPointGrid
+        except ImportError:
+            _wdir = os.path.dirname(os.path.abspath(__file__))
+            if _wdir not in sys.path:
+                sys.path.insert(0, _wdir)
+            from spatial_grid import SpatialPointGrid
+            return SpatialPointGrid
 
 
 # In-memory live painted UV masks keyed by (node_id, assignment_id):
@@ -694,37 +711,15 @@ def _generate_procedural_fur_curves(
                 len_jit_mult = len_jit_mult * masks["length"]
             wid_mask = masks["width"] if "width" in masks else None
 
-            kd_tree = None
-            try:
-                from scipy.spatial import cKDTree
-                kd_tree = cKDTree(g_roots)
-            except Exception:
-                kd_tree = None
+            SpatialPointGrid = _get_spatial_grid_cls()
+            kd_tree = SpatialPointGrid(g_roots)
 
             chunk = 16384
             for s0 in range(0, n_strands, chunk):
                 s1 = min(n_strands, s0 + chunk)
                 r_c = roots[s0:s1]
                 n_c = nrms[s0:s1]
-                if kd_tree is not None:
-                    d_c, gi_c = kd_tree.query(r_c, k=k_nn)
-                    if k_nn == 1:
-                        d_c = d_c[:, None]
-                        gi_c = gi_c[:, None]
-                    d_c = d_c.astype(np.float32)
-                    gi_c = gi_c.astype(np.int32)
-                else:
-                    d2 = np.sum((r_c[:, None, :] - g_roots[None, :, :]) ** 2, axis=2)
-                    if k_nn < n_g:
-                        idx_k = np.argpartition(d2, k_nn - 1, axis=1)[:, :k_nn]
-                        d_k = np.sqrt(np.maximum(np.take_along_axis(d2, idx_k, axis=1), 0.0))
-                        order = np.argsort(d_k, axis=1)
-                        gi_c = np.take_along_axis(idx_k, order, axis=1).astype(np.int32)
-                        d_c = np.take_along_axis(d_k, order, axis=1).astype(np.float32)
-                    else:
-                        order = np.argsort(d2, axis=1)
-                        gi_c = order.astype(np.int32)
-                        d_c = np.sqrt(np.maximum(np.take_along_axis(d2, order, axis=1), 0.0)).astype(np.float32)
+                d_c, gi_c = kd_tree.query(r_c, k=k_nn, sort_results=True)
 
                 d_ref = np.maximum(d_c[:, 0:1], 1e-4)
                 w_d = 1.0 / ((d_c / d_ref) ** 2 + 0.08)
@@ -794,19 +789,10 @@ def _generate_procedural_fur_curves(
         k_clumps = min(clump_count, max(1, n_strands // 2))
         guide_indices = rng.choice(n_strands, size=k_clumps, replace=False)
         guide_roots = roots[guide_indices]
-        try:
-            from scipy.spatial import cKDTree
-            dists, nearest = cKDTree(guide_roots).query(roots, k=1)
-            dists = dists.astype(np.float32)
-        except Exception:
-            nearest = np.empty(n_strands, dtype=np.int32)
-            dists = np.empty(n_strands, dtype=np.float32)
-            for s0 in range(0, n_strands, 1024):
-                s1 = min(n_strands, s0 + 1024)
-                d2 = np.sum((roots[s0:s1, None, :] - guide_roots[None, :, :]) ** 2, axis=2)
-                idx_m = np.argmin(d2, axis=1)
-                nearest[s0:s1] = idx_m
-                dists[s0:s1] = np.sqrt(d2[np.arange(s1 - s0), idx_m]).astype(np.float32)
+        SpatialPointGrid = _get_spatial_grid_cls()
+        dists_2d, nearest_2d = SpatialPointGrid(guide_roots).query(roots, k=1, sort_results=False)
+        dists = dists_2d[:, 0]
+        nearest = nearest_2d[:, 0]
         matched_guides = guide_indices[nearest]
         guide_pts = pts[matched_guides]
         # Gate clump pull by max radius (~0.85 * strand length) and matching surface normal
@@ -829,7 +815,15 @@ def _generate_procedural_fur_curves(
         UsdGeom.Xform.Define(stage, "/Scene")
     prim = UsdGeom.BasisCurves.Define(stage, out_path).GetPrim()
     prim.SetActive(True)
-    UsdGeom.Xformable(prim).SetResetXformStack(True)
+    parent = prim.GetParent()
+    parent_world = (
+        UsdGeom.XformCache().GetLocalToWorldTransform(parent)
+        if parent and parent.IsValid() and parent.GetPath() != Sdf.Path.absoluteRootPath
+        else Gf.Matrix4d(1.0)
+    )
+    if parent_world != Gf.Matrix4d(1.0):
+        import usd_graph as _ug
+        _ug.prepend_root_transform(prim, parent_world.GetInverse(), 'local')
     curves = UsdGeom.BasisCurves(prim)
     curves.CreateTypeAttr().Set(UsdGeom.Tokens.cubic)
     curves.CreateBasisAttr().Set(UsdGeom.Tokens.bspline)
@@ -900,10 +894,14 @@ def _bind_curves_prim_to_mesh(
     pts_rest_local = pts_rest_local[:total_verts]
 
     xform_cache = UsdGeom.XformCache(bind_tc)
-    if identity_xform:
+    usd_graph._clear_curve_reset_xform_stack(curves_prim, xform_cache)
+    curves_world = xform_cache.GetLocalToWorldTransform(curves_prim)
+    from pxr import Gf
+    use_identity = identity_xform and curves_world == Gf.Matrix4d(1.0)
+    if use_identity:
         pts_world_rest = pts_rest_local
     else:
-        rest_mat = np.asarray(xform_cache.GetLocalToWorldTransform(curves_prim), dtype=np.float32)
+        rest_mat = np.asarray(curves_world, dtype=np.float32)
         pts_world_rest = pts_rest_local @ rest_mat[:3, :3] + rest_mat[3, :3]
 
     if prebound is not None and len(prebound[0]) == len(counts_np):
@@ -935,6 +933,7 @@ def _bind_curves_prim_to_mesh(
         c_b = np.sum(rel_rest * b_r[strand_of_vert], axis=-1, keepdims=True)
         c_n = np.sum(rel_rest * n_r[strand_of_vert], axis=-1, keepdims=True)
 
+    usd_graph.persist_surface_binding(curves_prim, mesh_prim, tris_sel, bary, c_t, c_b, c_n)
     pts_attr = curves.CreatePointsAttr()
     # Keep interactive preview baking memory-bounded and fast on huge caches/densities
     eval_tcs = _fur_bake_times(timecodes, total_verts)
@@ -959,7 +958,7 @@ def _bind_curves_prim_to_mesh(
                 + c_b * b_d[strand_of_vert]
                 + c_n * n_d[strand_of_vert]
             )
-        if identity_xform:
+        if use_identity:
             pts_local_def = pts_world_def
         else:
             xform_cache.SetTime(tc)
@@ -1037,7 +1036,18 @@ def apply_fur_bounds(stage, fur_cfg):
 
     for path, extent in pending.items():
         proxy = UsdGeom.BasisCurves.Define(stage, path)
-        proxy.SetResetXformStack(True)
+        parent = proxy.GetPrim().GetParent()
+        parent_world = (
+            UsdGeom.XformCache().GetLocalToWorldTransform(parent)
+            if parent and parent.IsValid() and parent.GetPath() != Sdf.Path.absoluteRootPath
+            else Gf.Matrix4d(1.0)
+        )
+        if parent_world != Gf.Matrix4d(1.0):
+            rng = Gf.BBox3d(
+                Gf.Range3d(Gf.Vec3d(*extent[0]), Gf.Vec3d(*extent[1])),
+                parent_world.GetInverse(),
+            ).ComputeAlignedRange()
+            extent = Vt.Vec3fArray([Gf.Vec3f(*rng.GetMin()), Gf.Vec3f(*rng.GetMax())])
         proxy.CreateExtentAttr().Set(extent)
     return True
 

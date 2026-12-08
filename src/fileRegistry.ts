@@ -954,6 +954,7 @@ export type CharacterJointAttachment = {
   offsetTranslation: [number, number, number];
   offsetRotation: [number, number, number];
   offsetScale: [number, number, number];
+  offsetPivot?: [number, number, number];
 };
 
 export type CharacterSkeletonBinding = {

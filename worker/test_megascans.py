@@ -309,6 +309,64 @@ class TestMegascansAndFabImporters(unittest.TestCase):
         sha_after = _sha256(plant_json)
         self.assertEqual(sha_before, sha_after)
 
+    def test_fbx_skeleton_preserves_parent_armature_rotation(self):
+        from pxr import Gf, UsdSkel
+
+        fbx_text = '''
+; FBX 7.4.0 project file
+FBXHeaderExtension:  {
+    FBXHeaderVersion: 1003
+    FBXVersion: 7400
+}
+GlobalSettings:  {
+    Version: 1000
+    Properties70:  {
+        P: "UpAxis", "int", "Integer", "",1
+        P: "UpAxisSign", "int", "Integer", "",1
+        P: "UnitScaleFactor", "double", "Number", "",1
+    }
+}
+Objects:  {
+    Model: 10, "Model::Armature", "Null" {
+        Version: 232
+        Properties70:  {
+            P: "Lcl Rotation", "Lcl Rotation", "", "A", -90,0,0
+        }
+    }
+    Model: 20, "Model::Hips", "LimbNode" {
+        Version: 232
+        Properties70:  {
+            P: "Lcl Translation", "Lcl Translation", "", "A", 0,0,100
+        }
+    }
+    Model: 30, "Model::Head", "LimbNode" {
+        Version: 232
+        Properties70:  {
+            P: "Lcl Translation", "Lcl Translation", "", "A", 0,0,60
+        }
+    }
+}
+Connections:  {
+    C: "OO",10,0
+    C: "OO",20,10
+    C: "OO",30,20
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            fbx_path = os.path.join(tmp, 'armature_rot.fbx')
+            with open(fbx_path, 'w', encoding='utf-8') as f:
+                f.write(fbx_text)
+            stage = megascans.open_fbx_source_stage(fbx_path)
+            skel = UsdSkel.Skeleton.Get(stage, '/FBX/SkelRoot/Skeleton')
+            self.assertTrue(skel.GetPrim().IsValid())
+            query = UsdSkel.Cache().GetSkelQuery(skel)
+            skel_xforms = query.ComputeJointSkelTransforms(0.0)
+            # Armature rotated -90 deg X maps Z-up (0, 0, 160) -> Y-up (0, 160, 0)
+            head_pos = skel_xforms[1].ExtractTranslation()
+            self.assertAlmostEqual(head_pos[0], 0.0, places=3)
+            self.assertAlmostEqual(head_pos[1], 160.0, places=3)
+            self.assertAlmostEqual(head_pos[2], 0.0, places=3)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -143,6 +143,10 @@ fn ensure_worker_script_dir() -> Result<std::path::PathBuf, String> {
             include_str!("../../worker/procedural_mtlx.py"),
         ),
         (
+            "spatial_grid.py",
+            include_str!("../../worker/spatial_grid.py"),
+        ),
+        (
             "hair_colliders.py",
             include_str!("../../worker/hair_colliders.py"),
         ),

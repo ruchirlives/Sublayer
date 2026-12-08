@@ -193,28 +193,12 @@ def export_session_groom_deltas(stage, hair_cfg, query_matcher, *, local_updates
 
 def apply_hair_simulation(stage, hair_cfg, query_matcher):
     """Simulate matching `UsdGeom.BasisCurves` prims on the GPU using NVIDIA Warp."""
+    import numpy as np
     from pxr import Usd, UsdGeom, Vt
 
     cfg = hair_cfg if isinstance(hair_cfg, dict) else {}
     if not bool(cfg.get("simEnabled", False)):
         return
-
-    wp, np, device = _ensure_warp()
-    kernels = _build_kernels(wp)
-    (
-        predict_kernel,
-        zero_accum_kernel,
-        stretch_constraint_kernel,
-        bend_constraint_kernel,
-        apply_accum_kernel,
-        collide_mesh_kernel,
-        update_vel_kernel,
-    ) = kernels[:7]
-    collide_segments_kernel = kernels[19]
-    shape_bend_constraint_kernel = kernels[21]
-    vol_grid_accum_kernel = kernels[22]
-    vol_grid_repel_kernel = kernels[23]
-    enforce_strand_length_kernel = kernels[27]
 
     raw_query = str(cfg.get("targetQuery") or "").strip()
     sim_mode = str(cfg.get("simMode") or "static").strip().lower()
@@ -281,7 +265,6 @@ def apply_hair_simulation(stage, hair_cfg, query_matcher):
         if _decode_topology_override(d_val, np) is not None:
             from pxr import Gf, Sdf, UsdShade
             new_prim = UsdGeom.BasisCurves.Define(stage, d_path).GetPrim()
-            UsdGeom.Xformable(new_prim).SetResetXformStack(True)
             bc_new = UsdGeom.BasisCurves(new_prim)
             bc_new.CreateTypeAttr().Set(UsdGeom.Tokens.cubic)
             bc_new.CreateBasisAttr().Set(UsdGeom.Tokens.bspline)
@@ -301,6 +284,23 @@ def apply_hair_simulation(stage, hair_cfg, query_matcher):
     if not curve_prims:
         return
 
+    wp, np, device = _ensure_warp()
+    kernels = _build_kernels(wp)
+    (
+        predict_kernel,
+        zero_accum_kernel,
+        stretch_constraint_kernel,
+        bend_constraint_kernel,
+        apply_accum_kernel,
+        collide_mesh_kernel,
+        update_vel_kernel,
+    ) = kernels[:7]
+    collide_segments_kernel = kernels[19]
+    shape_bend_constraint_kernel = kernels[21]
+    vol_grid_accum_kernel = kernels[22]
+    vol_grid_repel_kernel = kernels[23]
+    enforce_strand_length_kernel = kernels[27]
+
     if sim_mode == "animated":
         if not stage.HasAuthoredTimeCodeRange() or stage.GetStartTimeCode() > start_frame:
             stage.SetStartTimeCode(float(start_frame))
@@ -309,6 +309,7 @@ def apply_hair_simulation(stage, hair_cfg, query_matcher):
 
     collider_paths = [str(p.GetPath()) for p in collider_prims]
     rest_tc = Usd.TimeCode.Default() if sim_mode == "static" else Usd.TimeCode(start_frame)
+    skel_ctx = _build_skel_context(stage) if collider_prims else {}
 
     for curve_prim in curve_prims:
         curves = UsdGeom.BasisCurves(curve_prim)
@@ -502,7 +503,6 @@ def apply_hair_simulation(stage, hair_cfg, query_matcher):
         hair_min = rest_world_np.min(axis=0) - hair_pad
         hair_max = rest_world_np.max(axis=0) + hair_pad
 
-        skel_ctx = _build_skel_context(stage)
         wp_collider = None
         collider_animated = False
         if collider_prims:

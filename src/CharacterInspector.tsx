@@ -13,6 +13,7 @@ import {
   type Dependency,
 } from "./fileRegistry";
 import { NumberInput } from "./NumberInput";
+import { resetJointAttachmentPivot } from "./TransformGizmo";
 
 type SkeletonInfo = {
   path: string;
@@ -38,6 +39,54 @@ type StagePrimInfo = {
   isMesh: boolean;
   isCurves?: boolean;
 };
+
+type CharacterScanCacheEntry = {
+  skeletons: SkeletonInfo[];
+  animations: AnimationInfo[];
+  prims: StagePrimInfo[];
+};
+
+const MAX_CHARACTER_SCAN_CACHE = 32;
+const characterScanCache = new Map<string, CharacterScanCacheEntry>();
+
+function characterScanCacheKey(graph: string | null): string | null {
+  if (!graph) return null;
+  try {
+    const parsed = JSON.parse(graph) as {
+      targetNodeId?: string;
+      nodes?: Array<Record<string, unknown>>;
+      edges?: unknown;
+      dependencies?: unknown;
+    };
+    const targetId = parsed.targetNodeId;
+    const normalizedNodes = Array.isArray(parsed.nodes)
+      ? parsed.nodes.map((n) => {
+          if (n && n.id === targetId) {
+            const { character: _character, ...rest } = n;
+            return rest;
+          }
+          return n;
+        })
+      : parsed.nodes;
+    return JSON.stringify({
+      targetNodeId: targetId,
+      nodes: normalizedNodes,
+      edges: parsed.edges,
+      dependencies: parsed.dependencies,
+    });
+  } catch {
+    return graph;
+  }
+}
+
+function storeCharacterScanCache(key: string, entry: CharacterScanCacheEntry) {
+  if (characterScanCache.has(key)) characterScanCache.delete(key);
+  characterScanCache.set(key, entry);
+  if (characterScanCache.size > MAX_CHARACTER_SCAN_CACHE) {
+    const oldest = characterScanCache.keys().next().value;
+    if (oldest !== undefined) characterScanCache.delete(oldest);
+  }
+}
 
 function makeRuleId(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
@@ -118,6 +167,9 @@ export function CharacterInspector({
   onStatus,
   activeGroomGizmoId,
   onToggleGroomGizmo,
+  activeJointGizmoId,
+  onToggleJointGizmo,
+  onSnapJointPivotToOrbit,
 }: {
   value: CharacterSettings | null | undefined;
   graph: string | null;
@@ -126,6 +178,9 @@ export function CharacterInspector({
   onStatus?: (msg: string) => void;
   activeGroomGizmoId?: string | null;
   onToggleGroomGizmo?: (groomId: string) => void;
+  activeJointGizmoId?: string | null;
+  onToggleJointGizmo?: (ruleId: string) => void;
+  onSnapJointPivotToOrbit?: (ruleId: string) => void;
 }) {
   const cfg: CharacterSettings = {
     ...defaultCharacterSettings,
@@ -148,6 +203,7 @@ export function CharacterInspector({
 
   useEffect(() => {
     return () => {
+      scanSeqRef.current += 1;
       if (debounceRef.current !== null) {
         window.clearTimeout(debounceRef.current);
       }
@@ -174,15 +230,21 @@ export function CharacterInspector({
     }, 250);
   };
 
-  const [skeletons, setSkeletons] = useState<SkeletonInfo[] | null>(null);
-  const [animations, setAnimations] = useState<AnimationInfo[] | null>(null);
-  const [stagePrims, setStagePrims] = useState<StagePrimInfo[] | null>(null);
+  const scanKey = characterScanCacheKey(graph);
+  const cachedScan = scanKey ? characterScanCache.get(scanKey) ?? null : null;
+  const [skeletons, setSkeletons] = useState<SkeletonInfo[] | null>(() => cachedScan?.skeletons ?? null);
+  const [animations, setAnimations] = useState<AnimationInfo[] | null>(() => cachedScan?.animations ?? null);
+  const [stagePrims, setStagePrims] = useState<StagePrimInfo[] | null>(() => cachedScan?.prims ?? null);
   const [scanning, setScanning] = useState(false);
   const [exportingBody, setExportingBody] = useState(false);
   const [scanError, setScanError] = useState("");
+  const scanSeqRef = useRef(0);
+  const graphRef = useRef(graph);
+  graphRef.current = graph;
 
-  async function scanSkeletons() {
-    if (!graph || !isTauri()) return;
+  async function scanSkeletons(targetGraph = graphRef.current, targetKey = scanKey) {
+    if (!targetGraph || !targetKey || !isTauri()) return;
+    const seq = ++scanSeqRef.current;
     setScanning(true);
     setScanError("");
     try {
@@ -191,17 +253,50 @@ export function CharacterInspector({
         animations?: AnimationInfo[];
         prims?: StagePrimInfo[];
       }>("usd_request", {
-        request: { operation: "inspect_stage_skeletons", graph: JSON.parse(graph) },
+        request: { operation: "inspect_stage_skeletons", graph: JSON.parse(targetGraph) },
       });
-      setSkeletons(res?.skeletons || []);
-      setAnimations(res?.animations || []);
-      setStagePrims(res?.prims || []);
+      const entry: CharacterScanCacheEntry = {
+        skeletons: res?.skeletons || [],
+        animations: res?.animations || [],
+        prims: res?.prims || [],
+      };
+      storeCharacterScanCache(targetKey, entry);
+      if (scanSeqRef.current !== seq) return;
+      setSkeletons(entry.skeletons);
+      setAnimations(entry.animations);
+      setStagePrims(entry.prims);
     } catch (e) {
+      if (scanSeqRef.current !== seq) return;
       setScanError(String(e));
     } finally {
-      setScanning(false);
+      if (scanSeqRef.current === seq) setScanning(false);
     }
   }
+
+  useEffect(() => {
+    if (!scanKey || !graphRef.current) {
+      scanSeqRef.current += 1;
+      setSkeletons(null);
+      setAnimations(null);
+      setStagePrims(null);
+      setScanError("");
+      setScanning(false);
+      return;
+    }
+    const hit = characterScanCache.get(scanKey);
+    if (hit) {
+      scanSeqRef.current += 1;
+      setSkeletons(hit.skeletons);
+      setAnimations(hit.animations);
+      setStagePrims(hit.prims);
+      setScanError("");
+      setScanning(false);
+      return;
+    }
+    if (isTauri()) {
+      void scanSkeletons(graphRef.current, scanKey);
+    }
+  }, [scanKey]);
 
   const resolveJointsForSkeleton = (skelPath: string): string[] => {
     if (!skeletons || skeletons.length === 0) return [];
@@ -447,7 +542,7 @@ export function CharacterInspector({
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "6px" }}>
         <span className="field-label">Character Rig &amp; Assembly</span>
         <div style={{ display: "flex", gap: "4px" }}>
-          <button type="button" onClick={scanSkeletons} disabled={!graph || scanning} style={{ padding: "3px 8px", fontSize: "11px" }}>
+          <button type="button" onClick={() => void scanSkeletons()} disabled={!graph || scanning} style={{ padding: "3px 8px", fontSize: "11px" }}>
             {scanning ? "Scanning..." : "Scan Skeletons & Anims"}
           </button>
           <button type="button" onClick={exportAnimatedBody} disabled={!graph || exportingBody} style={{ padding: "3px 8px", fontSize: "11px" }} title="Bake deformed/animated body meshes to USD for Marvelous Designer">
@@ -726,13 +821,35 @@ export function CharacterInspector({
                   />
                   Enabled
                 </label>
-                <button
-                  type="button"
-                  onClick={() => removeJointAttachment(rule.id)}
-                  style={{ padding: "1px 6px", fontSize: "11px" }}
-                >
-                  Remove
-                </button>
+                <div style={{ display: "flex", gap: "4px", alignItems: "center" }}>
+                  {onToggleJointGizmo && (
+                    <button
+                      type="button"
+                      disabled={!rule.enabled || !rule.targetQuery.trim() || !rule.jointName.trim()}
+                      onClick={() => onToggleJointGizmo(rule.id)}
+                      title="Toggle 3D viewport gizmo (Q/W/E/R, X for World/Local) to adjust attachment offset"
+                      style={{
+                        padding: "1px 6px",
+                        fontSize: "11px",
+                        ...(activeJointGizmoId === rule.id
+                          ? {
+                              background: "rgba(99, 102, 241, 0.45)",
+                              borderColor: "rgba(129, 140, 248, 0.9)",
+                            }
+                          : {}),
+                      }}
+                    >
+                      {activeJointGizmoId === rule.id ? "Gizmo On" : "Gizmo"}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => removeJointAttachment(rule.id)}
+                    style={{ padding: "1px 6px", fontSize: "11px" }}
+                  >
+                    Remove
+                  </button>
+                </div>
               </div>
               <label>
                 <span className="field-label">Prim / Xform Wildcard</span>
@@ -837,6 +954,83 @@ export function CharacterInspector({
                       }}
                     />
                   ))}
+                </div>
+                <div style={{ display: "flex", gap: "4px", flexWrap: "wrap", marginTop: "3px" }}>
+                  {onSnapJointPivotToOrbit && (
+                    <button
+                      type="button"
+                      disabled={!rule.enabled || !rule.targetQuery.trim() || !rule.jointName.trim()}
+                      onClick={() => onSnapJointPivotToOrbit(rule.id)}
+                      title="Snap the gizmo rotation/scale pivot to the current viewport orbit pivot without moving the attachment"
+                      style={{ padding: "2px 6px", fontSize: "11px" }}
+                    >
+                      Pivot → Orbit
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={!rule.enabled || !rule.targetQuery.trim() || !rule.jointName.trim()}
+                    onClick={() => {
+                      const p = rule.offsetPivot ?? [0, 0, 0];
+                      const r5 = (n: number) => Math.round(n * 100000) / 100000;
+                      updateJointAttachment(
+                        rule.id,
+                        {
+                          offsetTranslation: [r5(-p[0]), r5(-p[1]), r5(-p[2])],
+                          offsetRotation: [0, 0, 0],
+                        },
+                        true,
+                      );
+                    }}
+                    title="Move the attachment so the gizmo snaps to the target joint's exact location and rotation"
+                    style={{ padding: "2px 6px", fontSize: "11px" }}
+                  >
+                    Snap → Joint
+                  </button>
+                  {rule.offsetPivot && rule.offsetPivot.some((v) => Math.abs(v) > 1e-6) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        updateJointAttachment(
+                          rule.id,
+                          {
+                            offsetPivot: undefined,
+                            offsetTranslation: resetJointAttachmentPivot(rule),
+                          },
+                          true,
+                        );
+                      }}
+                      title="Reset gizmo pivot back to the prim's origin without moving the attachment"
+                      style={{ padding: "2px 6px", fontSize: "11px" }}
+                    >
+                      Reset Pivot
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={
+                      rule.offsetTranslation.every((v) => Math.abs(v) < 1e-6) &&
+                      rule.offsetRotation.every((v) => Math.abs(v) < 1e-6) &&
+                      rule.offsetScale.every((v) => Math.abs(v - 1) < 1e-6) &&
+                      !(rule.offsetPivot && rule.offsetPivot.some((v) => Math.abs(v) > 1e-6))
+                    }
+                    onClick={() => {
+                      updateJointAttachment(
+                        rule.id,
+                        {
+                          offsetTranslation: [0, 0, 0],
+                          offsetRotation: [0, 0, 0],
+                          offsetScale: [1, 1, 1],
+                          offsetPivot: undefined,
+                        },
+                        true,
+                      );
+                    }}
+                    title="Reset translation, rotation, scale, and pivot offsets to default"
+                    style={{ padding: "2px 6px", fontSize: "11px" }}
+                  >
+                    Reset Offsets
+                  </button>
                 </div>
               </div>
             </div>
@@ -1158,7 +1352,7 @@ export function CharacterInspector({
                         <span>Scan to preview matched prims</span>
                         <button
                           type="button"
-                          onClick={scanSkeletons}
+                          onClick={() => void scanSkeletons()}
                           disabled={!graph || scanning}
                           style={{ padding: "1px 6px", fontSize: "10px" }}
                         >

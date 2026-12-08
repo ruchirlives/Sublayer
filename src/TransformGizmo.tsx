@@ -80,6 +80,184 @@ function mat3Col(m: Mat3, col: AxisIdx): Vec3 {
   return [m[0][col], m[1][col], m[2][col]];
 }
 
+function mulMat3Vec(m: Mat3, v: Vec3): Vec3 {
+  return [
+    m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+    m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+    m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+  ];
+}
+
+function transposeMat3(m: Mat3): Mat3 {
+  return [
+    [m[0][0], m[1][0], m[2][0]],
+    [m[0][1], m[1][1], m[2][1]],
+    [m[0][2], m[1][2], m[2][2]],
+  ];
+}
+
+function invertMat3(m: Mat3): Mat3 | null {
+  const c00 = m[1][1] * m[2][2] - m[1][2] * m[2][1];
+  const c01 = m[1][2] * m[2][0] - m[1][0] * m[2][2];
+  const c02 = m[1][0] * m[2][1] - m[1][1] * m[2][0];
+  const det = m[0][0] * c00 + m[0][1] * c01 + m[0][2] * c02;
+  if (!Number.isFinite(det) || Math.abs(det) < 1e-12) return null;
+  const inv = 1 / det;
+  return [
+    [
+      c00 * inv,
+      (m[0][2] * m[2][1] - m[0][1] * m[2][2]) * inv,
+      (m[0][1] * m[1][2] - m[0][2] * m[1][1]) * inv,
+    ],
+    [
+      c01 * inv,
+      (m[0][0] * m[2][2] - m[0][2] * m[2][0]) * inv,
+      (m[0][2] * m[1][0] - m[0][0] * m[1][2]) * inv,
+    ],
+    [
+      c02 * inv,
+      (m[0][1] * m[2][0] - m[0][0] * m[2][1]) * inv,
+      (m[0][0] * m[1][1] - m[0][1] * m[1][0]) * inv,
+    ],
+  ];
+}
+
+function orthonormalizeMat3(m: Mat3): Mat3 {
+  const c0 = normalize(mat3Col(m, 0));
+  const raw1 = mat3Col(m, 1);
+  const d01 = dot(c0, raw1);
+  const c1 = normalize([raw1[0] - c0[0] * d01, raw1[1] - c0[1] * d01, raw1[2] - c0[2] * d01]);
+  const c2 = normalize(cross(c0, c1));
+  return [
+    [c0[0], c1[0], c2[0]],
+    [c0[1], c1[1], c2[1]],
+    [c0[2], c1[2], c2[2]],
+  ];
+}
+
+function round5(n: number): number {
+  return Math.round(n * 100000) / 100000;
+}
+
+/**
+ * Compute new (offsetPivot, offsetTranslation) for a Joint Attachment rule so its
+ * gizmo pivot snaps to the current viewport orbit pivot (cameraAnchor.center)
+ * without moving the attached prim in world space.
+ *
+ * `gizmoOffset` is `T_joint - W_orbit` and `parentBasis` is the 3x3 column-vector
+ * linear basis `P_col` of `joint_world`.
+ */
+export function snapJointAttachmentPivotToOrbit(
+  rule: {
+    offsetTranslation: Vec3;
+    offsetRotation: Vec3;
+    offsetScale: Vec3;
+    offsetPivot?: Vec3;
+  },
+  gizmoOffset: Vec3,
+  parentBasis: Mat3,
+): { offsetPivot: Vec3; offsetTranslation: Vec3 } | null {
+  const invBasis = invertMat3(parentBasis);
+  if (!invBasis) return null;
+  const [sx, sy, sz] = rule.offsetScale;
+  if (
+    !Number.isFinite(sx) || !Number.isFinite(sy) || !Number.isFinite(sz) ||
+    Math.abs(sx) < 1e-8 || Math.abs(sy) < 1e-8 || Math.abs(sz) < 1e-8
+  ) {
+    return null;
+  }
+  const pOrbitJoint = mulMat3Vec(invBasis, [-gizmoOffset[0], -gizmoOffset[1], -gizmoOffset[2]]);
+  const rCol = mat3FromEulerXYZ(rule.offsetRotation);
+  const pOld: Vec3 = rule.offsetPivot ?? [0, 0, 0];
+  const tOld = rule.offsetTranslation;
+  const lpOld = mulMat3Vec(rCol, [sx * pOld[0], sy * pOld[1], sz * pOld[2]]);
+  const tEff: Vec3 = [
+    pOld[0] + tOld[0] - lpOld[0],
+    pOld[1] + tOld[1] - lpOld[1],
+    pOld[2] + tOld[2] - lpOld[2],
+  ];
+  const rtDiff = mulMat3Vec(transposeMat3(rCol), [
+    pOrbitJoint[0] - tEff[0],
+    pOrbitJoint[1] - tEff[1],
+    pOrbitJoint[2] - tEff[2],
+  ]);
+  const pNew: Vec3 = [round5(rtDiff[0] / sx), round5(rtDiff[1] / sy), round5(rtDiff[2] / sz)];
+  const tNew: Vec3 = [
+    round5(pOrbitJoint[0] - pNew[0]),
+    round5(pOrbitJoint[1] - pNew[1]),
+    round5(pOrbitJoint[2] - pNew[2]),
+  ];
+  if (!pNew.every(Number.isFinite) || !tNew.every(Number.isFinite)) return null;
+  return { offsetPivot: pNew, offsetTranslation: tNew };
+}
+
+/**
+ * Reset offsetPivot back to [0, 0, 0] while keeping the attached prim stationary.
+ */
+export function resetJointAttachmentPivot(rule: {
+  offsetTranslation: Vec3;
+  offsetRotation: Vec3;
+  offsetScale: Vec3;
+  offsetPivot?: Vec3;
+}): Vec3 {
+  const p = rule.offsetPivot ?? [0, 0, 0];
+  const [sx, sy, sz] = rule.offsetScale;
+  const rCol = mat3FromEulerXYZ(rule.offsetRotation);
+  const lp = mulMat3Vec(rCol, [sx * p[0], sy * p[1], sz * p[2]]);
+  return [
+    round5(p[0] + rule.offsetTranslation[0] - lp[0]),
+    round5(p[1] + rule.offsetTranslation[1] - lp[1]),
+    round5(p[2] + rule.offsetTranslation[2] - lp[2]),
+  ];
+}
+
+/**
+ * Align a gizmo's Transform so its gizmo center moves to `targetWorldCenter` and
+ * its world orientation matches `targetWorldBasis` (column-vector [X, Y, Z], with
+ * Y aligned to the user's Ctrl+drag stroke direction). Works for Transform nodes,
+ * Head Grooms, and Joint Attachments (with optional `parentBasis`).
+ */
+export function alignTransformToWorldPose(
+  transform: Transform,
+  targetWorldCenter: Vec3,
+  targetWorldBasis: Mat3,
+  anchorCenter: Vec3,
+  anchorTranslation?: Vec3,
+  originOffset?: Vec3,
+  parentBasis?: Mat3,
+): Transform | null {
+  const baseT: Vec3 = anchorTranslation ?? [0, 0, 0];
+  const origOff: Vec3 = originOffset ?? [0, 0, 0];
+  const worldDelta: Vec3 = [
+    targetWorldCenter[0] - anchorCenter[0] - origOff[0],
+    targetWorldCenter[1] - anchorCenter[1] - origOff[1],
+    targetWorldCenter[2] - anchorCenter[2] - origOff[2],
+  ];
+  let localDelta: Vec3 = worldDelta;
+  let localRotMat: Mat3 = targetWorldBasis;
+  if (parentBasis) {
+    const invBasis = invertMat3(parentBasis);
+    if (!invBasis) return null;
+    localDelta = mulMat3Vec(invBasis, worldDelta);
+    const parentRot = orthonormalizeMat3(parentBasis);
+    localRotMat = mulMat3(transposeMat3(parentRot), targetWorldBasis);
+  }
+  const nextTranslation: Vec3 = [
+    round5(baseT[0] + localDelta[0]),
+    round5(baseT[1] + localDelta[1]),
+    round5(baseT[2] + localDelta[2]),
+  ];
+  const nextRotation = extractEulerXYZ(localRotMat);
+  if (!nextTranslation.every(Number.isFinite) || !nextRotation.every(Number.isFinite)) {
+    return null;
+  }
+  return {
+    translation: nextTranslation,
+    rotation: nextRotation,
+    scale: [transform.scale[0], transform.scale[1], transform.scale[2]],
+  };
+}
+
 function extractEulerXYZ(m: Mat3): Vec3 {
   const sy = Math.max(-1, Math.min(1, -m[2][0]));
   const ry = Math.asin(sy);
@@ -104,6 +282,7 @@ export function TransformGizmo({
   radius,
   anchorTranslation,
   originOffset,
+  parentBasis,
   interactive,
   onChange,
   onCommit,
@@ -120,6 +299,7 @@ export function TransformGizmo({
   radius: number;
   anchorTranslation?: [number, number, number];
   originOffset?: [number, number, number];
+  parentBasis?: Mat3;
   interactive: boolean;
   onChange: (next: Transform) => void;
   onCommit?: () => void;
@@ -144,6 +324,9 @@ export function TransformGizmo({
     startY: number;
     startTransform: Transform;
     startRotMat: Mat3;
+    parentBasisInv: Mat3 | null;
+    parentRot: Mat3 | null;
+    parentRotT: Mat3 | null;
     dir2d: [number, number];
     pixelsPerUnit: number;
     worldUnitsPerPx: number;
@@ -190,6 +373,13 @@ export function TransformGizmo({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [interactive, onCancel, onInteractingChange, worldOnly]);
 
+  const parentFrames = useMemo(() => {
+    if (!parentBasis) return { inv: null as Mat3 | null, rot: null as Mat3 | null, rotT: null as Mat3 | null };
+    const inv = invertMat3(parentBasis);
+    const rot = orthonormalizeMat3(parentBasis);
+    return { inv, rot, rotT: transposeMat3(rot) };
+  }, [parentBasis]);
+
   const basis = useMemo(() => {
     const w = Math.max(1, width);
     const h = Math.max(1, height);
@@ -235,15 +425,16 @@ export function TransformGizmo({
       transform.translation[1] - baseT[1],
       transform.translation[2] - baseT[2],
     ];
+    const worldDeltaT: Vec3 = parentBasis ? mulMat3Vec(parentBasis, deltaT) : deltaT;
 
     const panOffsetX = -(camera.panX || 0) * safeRadius;
     const panOffsetY = -(camera.panY || 0) * safeRadius;
 
     const projectOffset = (offset: Vec3): [number, number] => {
       const worldOffset: Vec3 = [
-        offset[0] + deltaT[0] + (originOffset?.[0] ?? 0),
-        offset[1] + deltaT[1] + (originOffset?.[1] ?? 0),
-        offset[2] + deltaT[2] + (originOffset?.[2] ?? 0),
+        offset[0] + worldDeltaT[0] + (originOffset?.[0] ?? 0),
+        offset[1] + worldDeltaT[1] + (originOffset?.[1] ?? 0),
+        offset[2] + worldDeltaT[2] + (originOffset?.[2] ?? 0),
       ];
       const vx = dot(worldOffset, right) + panOffsetX;
       const vy = dot(worldOffset, cameraUp) + panOffsetY;
@@ -270,21 +461,20 @@ export function TransformGizmo({
       worldUnitsPerPx,
       projectOffset,
     };
-  }, [camera, upAxis, width, height, radius, transform.translation, anchorTranslation, originOffset]);
+  }, [camera, upAxis, width, height, radius, transform.translation, anchorTranslation, originOffset, parentBasis]);
 
   const rotMat = useMemo(
     () => mat3FromEulerXYZ(transform.rotation as Vec3),
     [transform.rotation],
   );
 
-  const spaceAxes = useMemo(
-    () =>
-      AXES.map((a) => ({
-        ...a,
-        dir: space === "local" ? normalize(mat3Col(rotMat, a.idx)) : a.dir,
-      })),
-    [space, rotMat],
-  );
+  const spaceAxes = useMemo(() => {
+    const worldRotMat = parentFrames.rot ? mulMat3(parentFrames.rot, rotMat) : rotMat;
+    return AXES.map((a) => ({
+      ...a,
+      dir: space === "local" ? normalize(mat3Col(worldRotMat, a.idx)) : a.dir,
+    }));
+  }, [space, rotMat, parentFrames.rot]);
 
   const axisTips = useMemo(
     () =>
@@ -363,6 +553,9 @@ export function TransformGizmo({
       startY: e.clientY,
       startTransform: structuredClone(transform),
       startRotMat: rotMat,
+      parentBasisInv: parentFrames.inv,
+      parentRot: parentFrames.rot,
+      parentRotT: parentFrames.rotT,
       dir2d: tipInfo ? tipInfo.dir2d : [1, 0],
       pixelsPerUnit: tipInfo ? Math.max(8, tipInfo.pixelsPerUnit) : 1 / Math.max(1e-6, basis.worldUnitsPerPx),
       worldUnitsPerPx: basis.worldUnitsPerPx,
@@ -386,18 +579,26 @@ export function TransformGizmo({
       if (d.axis === "all") {
         const wx = dx * d.worldUnitsPerPx;
         const wy = -dy * d.worldUnitsPerPx;
+        const wDelta: Vec3 = [
+          d.right[0] * wx + d.cameraUp[0] * wy,
+          d.right[1] * wx + d.cameraUp[1] * wy,
+          d.right[2] * wx + d.cameraUp[2] * wy,
+        ];
+        const lDelta = d.parentBasisInv ? mulMat3Vec(d.parentBasisInv, wDelta) : wDelta;
         for (let i = 0; i < 3; i++) {
-          next.translation[i] = round4(
-            d.startTransform.translation[i] + d.right[i] * wx + d.cameraUp[i] * wy,
-          );
+          next.translation[i] = round4(d.startTransform.translation[i] + lDelta[i]);
         }
       } else {
         const projPx = dx * d.dir2d[0] + dy * d.dir2d[1];
         const delta = projPx / d.pixelsPerUnit;
+        const wDelta: Vec3 = [
+          d.axisDir[0] * delta,
+          d.axisDir[1] * delta,
+          d.axisDir[2] * delta,
+        ];
+        const lDelta = d.parentBasisInv ? mulMat3Vec(d.parentBasisInv, wDelta) : wDelta;
         for (let i = 0; i < 3; i++) {
-          next.translation[i] = round4(
-            d.startTransform.translation[i] + d.axisDir[i] * delta,
-          );
+          next.translation[i] = round4(d.startTransform.translation[i] + lDelta[i]);
         }
       }
     } else if (d.mode === "rotate" && d.axis !== "all") {
@@ -413,7 +614,9 @@ export function TransformGizmo({
       const nextMat =
         d.space === "local"
           ? mulMat3(d.startRotMat, deltaMat)
-          : mulMat3(deltaMat, d.startRotMat);
+          : d.parentRot && d.parentRotT
+            ? mulMat3(mulMat3(mulMat3(d.parentRotT, deltaMat), d.parentRot), d.startRotMat)
+            : mulMat3(deltaMat, d.startRotMat);
       next.rotation = extractEulerXYZ(nextMat);
     } else if (d.mode === "scale") {
       if (d.axis === "all") {

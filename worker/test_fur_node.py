@@ -355,6 +355,21 @@ class FurNodeTests(unittest.TestCase):
         pts5 = np.asarray(bc.GetPointsAttr().Get(Usd.TimeCode(5.0)), dtype=np.float32).reshape(400, 4, 3)
         self.assertTrue(np.allclose(pts5[:, 0, :] - roots, [1.0, 0.4, 0.0], atol=1e-3))
 
+        # Persists sublayer:surfaceBinding:* metadata so downstream Pose/Character nodes keep following
+        self.assertTrue(prim.HasRelationship("sublayer:surfaceBinding:mesh"))
+        self.assertTrue(prim.HasAttribute("sublayer:surfaceBinding:triangles"))
+        self.assertTrue(prim.HasAttribute("sublayer:surfaceBinding:barycentric"))
+        self.assertTrue(prim.HasAttribute("sublayer:surfaceBinding:coordinates"))
+        cloth_mesh = UsdGeom.Mesh(stage.GetPrimAtPath("/Scene/Cloth"))
+        cloth_mesh.GetPointsAttr().Set(
+            [Gf.Vec3f(v[0] + 2.5, v[1] - 0.3, v[2]) for v in cloth_mesh.GetPointsAttr().Get(Usd.TimeCode(1.0))],
+            Usd.TimeCode(9.0),
+        )
+        import usd_graph
+        usd_graph.update_surface_bound_hair(stage, 9.0, all_timecodes=True)
+        pts9 = np.asarray(bc.GetPointsAttr().Get(Usd.TimeCode(9.0)), dtype=np.float32).reshape(400, 4, 3)
+        self.assertTrue(np.allclose(pts9[:, 0, :] - roots, [2.5, -0.3, 0.0], atol=1e-3))
+
 
 if __name__ == "__main__":
     unittest.main()

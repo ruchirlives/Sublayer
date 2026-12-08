@@ -1593,6 +1593,71 @@ class OvrtxViewport:
         self.stage.advance_write_floor(self.ordinal).wait()
         self._viewport_camera_dirty = False
 
+    def _eval_gizmo_stroke(self, request):
+        gizmo_stroke = request.get("gizmoStroke")
+        if (
+            not isinstance(gizmo_stroke, (list, tuple))
+            or len(gizmo_stroke) != 4
+            or not self.current_usd_stage
+            or not hasattr(self, "last_camera_basis")
+        ):
+            return None
+        try:
+            from viewport_bounds import raycast_stroke_polygons
+            u0, v0, u1, v1 = [float(x) for x in gizmo_stroke]
+            cb = self.last_camera_basis
+            fwd = cb["forward"]
+            rgt = cb["right"]
+            upv = cb["up"]
+            aspect = float(cb["aspect"])
+            n_samples = 17
+            ray_origins = []
+            ray_dirs = []
+            for k in range(n_samples):
+                t_s = k / max(1, n_samples - 1)
+                u_p = u0 + (u1 - u0) * t_s
+                v_p = v0 + (v1 - v0) * t_s
+                if cb.get("orthographic"):
+                    ortho_hh = float(cb.get("ortho_half_height", 1.0))
+                    ox = (u_p * 2.0 - 1.0) * ortho_hh * aspect
+                    oy = (1.0 - v_p * 2.0) * ortho_hh
+                    orig = cb["origin"]
+                    rorig = (
+                        orig[0] + rgt[0] * ox + upv[0] * oy,
+                        orig[1] + rgt[1] * ox + upv[1] * oy,
+                        orig[2] + rgt[2] * ox + upv[2] * oy,
+                    )
+                    rdir = fwd
+                else:
+                    sx = (u_p * 2.0 - 1.0) * float(cb["tan_half_fov"]) * aspect
+                    sy = (1.0 - v_p * 2.0) * float(cb["tan_half_fov"])
+                    rorig = cb["origin"]
+                    rdir = (
+                        fwd[0] + rgt[0] * sx + upv[0] * sy,
+                        fwd[1] + rgt[1] * sx + upv[1] * sy,
+                        fwd[2] + rgt[2] * sx + upv[2] * sy,
+                    )
+                ray_origins.append(rorig)
+                ray_dirs.append(rdir)
+            sd_x = (u1 - u0) * aspect
+            sd_y = -(v1 - v0)
+            screen_dir_world = (
+                rgt[0] * sd_x + upv[0] * sd_y,
+                rgt[1] * sd_x + upv[1] * sd_y,
+                rgt[2] * sd_x + upv[2] * sd_y,
+            )
+            return raycast_stroke_polygons(
+                self.current_usd_stage,
+                ray_origins,
+                ray_dirs,
+                float(request.get("frame", 0)),
+                screen_dir_world=screen_dir_world,
+                camera_forward=fwd,
+                view_conversion=None,
+            )
+        except Exception:
+            return None
+
     def _read_pick_hit(self, frame, surface=False):
         render_vars = frame.render_vars
         point = None
@@ -2682,7 +2747,8 @@ class OvrtxViewport:
                     if tc == Usd.TimeCode.Default():
                         mat_attr.default = mat
                     else:
-                        delta.SetTimeSample(mat_attr.path, float(tc.GetValue()), mat)
+                        tc_val = float(tc.GetValue()) if hasattr(tc, "GetValue") else float(tc)
+                        delta.SetTimeSample(mat_attr.path, tc_val, mat)
         delta_path = self._apply_material_delta(delta)
         if getattr(self, "_initial_pose_points", None):
             self._swap_pose_overlay(self._initial_pose_points, apply_changes=True)
@@ -5395,6 +5461,7 @@ class OvrtxViewport:
             "pickedMaterial": picked_material,
             "pickedPoint": picked_point,
             "pickedDistance": picked_distance,
+            "gizmoStrokeResult": self._eval_gizmo_stroke(request),
             "cameraAnchor": {
                 "session": self.camera_fit_key[0], "fit": self.camera_fit_key[1],
                 "center": list(self.camera_anchor[0]), "radius": self.camera_anchor[1],
@@ -5407,6 +5474,12 @@ class OvrtxViewport:
                     getattr(self, "live_transforms", None),
                     getattr(self, "live_grooms", None),
                     self.camera_anchor[0],
+                    view_conversion=None,
+                    frame=float(request.get("frame", 0)),
+                ),
+                "gizmoParentBasis": __import__("viewport_bounds").transform_gizmo_parent_basis(
+                    self.camera_anchor_target,
+                    getattr(self, "live_grooms", None),
                     view_conversion=None,
                     frame=float(request.get("frame", 0)),
                 ),

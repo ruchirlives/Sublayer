@@ -686,6 +686,8 @@ def open_fbx_source_stage(path, *, auto_companion_pbr=True):
     up_axis_int = 1
     up_sign = 1
     unit_scale_cm = 1.0
+    time_mode = 6
+    custom_fps = -1.0
     for nname, _, nchildren in tree:
         if nname == 'GlobalSettings':
             gs = _fbx_props70_dict(nchildren)
@@ -697,6 +699,12 @@ def open_fbx_source_stage(path, *, auto_companion_pbr=True):
                 v = float(gs['UnitScaleFactor'])
                 if math.isfinite(v) and v > 0:
                     unit_scale_cm = v
+            if 'TimeMode' in gs and not isinstance(gs['TimeMode'], (list, tuple)):
+                time_mode = int(gs['TimeMode'])
+            if 'CustomFrameRate' in gs and not isinstance(gs['CustomFrameRate'], (list, tuple)):
+                custom_fps = float(gs['CustomFrameRate'])
+    _fbx_fps_map = {1: 120.0, 2: 100.0, 3: 60.0, 4: 50.0, 5: 48.0, 6: 30.0, 7: 30.0, 8: 29.97, 9: 29.97, 10: 25.0, 11: 24.0, 12: 1000.0, 13: 23.976}
+    fbx_fps = custom_fps if (time_mode == 14 and math.isfinite(custom_fps) and custom_fps > 0) else _fbx_fps_map.get(time_mode, 30.0)
 
     # FBX UnitScaleFactor is centimeters per FBX unit (1.0 -> 0.01 m/unit, 100.0 -> 1.0 m/unit)
     meters_per_unit = 0.01 * unit_scale_cm
@@ -707,6 +715,8 @@ def open_fbx_source_stage(path, *, auto_companion_pbr=True):
     materials = {}
     textures = {}
     videos = {}
+    anim_curve_nodes = {}
+    anim_curves = {}
     legacy_id = -1
 
     def _obj_id_and_name(props, default_label):
@@ -757,9 +767,23 @@ def open_fbx_source_stage(path, *, auto_companion_pbr=True):
                         elif cn == 'FileName' and cp:
                             abs_fn = str(cp[0])
                     videos[oid] = (clean, rel_fn, abs_fn)
+                elif oname == 'AnimationCurveNode':
+                    oid, _ = _obj_id_and_name(oprops, 'AnimCurveNode')
+                    anim_curve_nodes[oid] = _fbx_props70_dict(ochildren)
+                elif oname == 'AnimationCurve':
+                    oid, _ = _obj_id_and_name(oprops, 'AnimCurve')
+                    kt, kv = None, None
+                    for cn, cp, _ in ochildren:
+                        if cn == 'KeyTime' and cp:
+                            kt = np.asarray(cp[0], dtype=np.int64)
+                        elif cn == 'KeyValueFloat' and cp:
+                            kv = np.asarray(cp[0], dtype=np.float64)
+                    if kt is not None and kv is not None and len(kt) == len(kv) and len(kt) > 0:
+                        anim_curves[oid] = (kt, kv)
 
-    if not geometries:
-        raise ValueError(f'FBX contains no polygon meshes: {path}')
+    skel_models = {mid for mid, (_, kind, _) in models.items() if kind in ('LimbNode', 'Limb', 'Root')}
+    if not geometries and not skel_models:
+        raise ValueError(f'FBX contains no polygon meshes or skeleton joints: {path}')
 
     model_parent = {}
     model_children = {}
@@ -767,6 +791,8 @@ def open_fbx_source_stage(path, *, auto_companion_pbr=True):
     model_mats = {}
     mat_tex_props = {}
     tex_video = {}
+    curve_node_curves = {}
+    model_anim_nodes = {}
 
     for nname, _, nchildren in tree:
         if nname == 'Connections':
@@ -794,6 +820,10 @@ def open_fbx_source_stage(path, *, auto_companion_pbr=True):
                     mat_tex_props.setdefault(dst, {})[prop_name or 'DiffuseColor'] = src
                 elif src in videos and dst in textures:
                     tex_video[dst] = src
+                elif src in anim_curves and dst in anim_curve_nodes:
+                    curve_node_curves.setdefault(dst, {})[prop_name] = src
+                elif src in anim_curve_nodes and dst in models:
+                    model_anim_nodes.setdefault(dst, {})[prop_name] = src
 
     stage = Usd.Stage.CreateInMemory('source-fbx.usda')
     if up_axis_int == 2:
@@ -1087,6 +1117,155 @@ def open_fbx_source_stage(path, *, auto_companion_pbr=True):
             UsdGeom.Scope.Define(stage, '/FBX/_Materials')
             auto_mat = _author_discovered_pbr(stage, '/FBX/_Materials/AutoPBR', companion_maps)
             bind_material_both_purposes(root.GetPrim(), auto_mat, stronger=True)
+
+    # Author UsdSkel.Skeleton + UsdSkel.Animation for FBX skeleton/pose files
+    if skel_models:
+        from pxr import UsdSkel
+        stage.SetTimeCodesPerSecond(fbx_fps)
+        stage.SetFramesPerSecond(fbx_fps)
+        skel_root = UsdSkel.Root.Define(stage, root.GetPath().AppendChild('SkelRoot'))
+        skel = UsdSkel.Skeleton.Define(stage, skel_root.GetPath().AppendChild('Skeleton'))
+        anim = UsdSkel.Animation.Define(stage, skel_root.GetPath().AppendChild('Animation'))
+
+        joint_ids = []
+        joint_tokens = []
+        visited_j = set()
+
+        def _walk_joints(mid, prefix):
+            if mid in visited_j or mid not in skel_models:
+                return
+            visited_j.add(mid)
+            jname = Tf.MakeValidIdentifier(models[mid][0] or 'Joint')
+            jpath = f'{prefix}/{jname}' if prefix else jname
+            joint_ids.append(mid)
+            joint_tokens.append(jpath)
+            for cid in model_children.get(mid, []):
+                if cid in skel_models:
+                    _walk_joints(cid, jpath)
+
+        for mid in skel_models:
+            if model_parent.get(mid, 0) not in skel_models:
+                _walk_joints(mid, '')
+        for mid in skel_models:
+            if mid not in visited_j:
+                _walk_joints(mid, '')
+
+        top_level_joints = {mid for mid in joint_ids if model_parent.get(mid, 0) not in skel_models}
+
+        def _sample_vec3(mid, prop_name, default_xyz, tick_val):
+            base = models[mid][2].get(prop_name, default_xyz)
+            if not isinstance(base, (list, tuple)) or len(base) < 3:
+                base = default_xyz
+            out = [float(base[0]), float(base[1]), float(base[2])]
+            cn_id = model_anim_nodes.get(mid, {}).get(prop_name)
+            if cn_id is not None:
+                c_map = curve_node_curves.get(cn_id, {})
+                for ax_i, ax_k in enumerate(('d|X', 'd|Y', 'd|Z')):
+                    c_id = c_map.get(ax_k)
+                    if c_id is not None:
+                        kt, kv = anim_curves[c_id]
+                        out[ax_i] = float(np.interp(tick_val, kt, kv))
+            return tuple(out)
+
+        def _non_skel_ancestor_matrix(mid, tick_val=None):
+            acc = Gf.Matrix4d(1.0)
+            cur = model_parent.get(mid, 0)
+            seen_anc = set()
+            while cur in models and cur not in skel_models and cur not in seen_anc:
+                seen_anc.add(cur)
+                p70 = models[cur][2]
+                if tick_val is not None and cur in model_anim_nodes:
+                    fp70 = dict(p70)
+                    if 'Lcl Translation' in model_anim_nodes[cur]:
+                        fp70['Lcl Translation'] = _sample_vec3(cur, 'Lcl Translation', (0.0, 0.0, 0.0), tick_val)
+                    if 'Lcl Rotation' in model_anim_nodes[cur]:
+                        fp70['Lcl Rotation'] = _sample_vec3(cur, 'Lcl Rotation', (0.0, 0.0, 0.0), tick_val)
+                    if 'Lcl Scaling' in model_anim_nodes[cur]:
+                        fp70['Lcl Scaling'] = _sample_vec3(cur, 'Lcl Scaling', (1.0, 1.0, 1.0), tick_val)
+                    pm = _fbx_model_matrices(fp70)[0]
+                else:
+                    pm = _fbx_model_matrices(p70)[0]
+                acc = acc * pm
+                cur = model_parent.get(cur, 0)
+            return acc
+
+        rest_xforms = Vt.Matrix4dArray([
+            _fbx_model_matrices(models[mid][2])[0] * (_non_skel_ancestor_matrix(mid) if mid in top_level_joints else Gf.Matrix4d(1.0))
+            for mid in joint_ids
+        ])
+        topo = UsdSkel.Topology(joint_tokens)
+        bind_xforms = UsdSkel.ConcatJointTransforms(topo, rest_xforms)
+        skel.CreateJointsAttr().Set(joint_tokens)
+        skel.CreateRestTransformsAttr().Set(rest_xforms)
+        skel.CreateBindTransformsAttr().Set(bind_xforms)
+        anim.CreateJointsAttr().Set(joint_tokens)
+
+        ticks_per_frame = 46186158000.0 / fbx_fps
+        all_ticks = set()
+        anc_ids = set()
+        for mid in top_level_joints:
+            cur = model_parent.get(mid, 0)
+            while cur in models and cur not in skel_models and cur not in anc_ids:
+                anc_ids.add(cur)
+                cur = model_parent.get(cur, 0)
+        for mid in list(joint_ids) + list(anc_ids):
+            for cn_id in model_anim_nodes.get(mid, {}).values():
+                for c_id in curve_node_curves.get(cn_id, {}).values():
+                    kt, _ = anim_curves[c_id]
+                    all_ticks.update(int(t) for t in kt)
+
+        t_attr = anim.CreateTranslationsAttr()
+        r_attr = anim.CreateRotationsAttr()
+        s_attr = anim.CreateScalesAttr()
+
+        if all_ticks:
+            sorted_ticks = sorted(all_ticks)
+            frame_ticks = {}
+            for tk in sorted_ticks:
+                fr = int(round(tk / ticks_per_frame))
+                if fr not in frame_ticks:
+                    frame_ticks[fr] = tk
+            sorted_frames = sorted(frame_ticks.keys())
+            stage.SetStartTimeCode(float(sorted_frames[0]))
+            stage.SetEndTimeCode(float(sorted_frames[-1]))
+            for fr in sorted_frames:
+                tk = frame_ticks[fr]
+                ts_arr, rs_arr, ss_arr = [], [], []
+                for mid in joint_ids:
+                    p70 = models[mid][2]
+                    if mid in model_anim_nodes:
+                        fp70 = dict(p70)
+                        if 'Lcl Translation' in model_anim_nodes[mid]:
+                            fp70['Lcl Translation'] = _sample_vec3(mid, 'Lcl Translation', (0.0, 0.0, 0.0), tk)
+                        if 'Lcl Rotation' in model_anim_nodes[mid]:
+                            fp70['Lcl Rotation'] = _sample_vec3(mid, 'Lcl Rotation', (0.0, 0.0, 0.0), tk)
+                        if 'Lcl Scaling' in model_anim_nodes[mid]:
+                            fp70['Lcl Scaling'] = _sample_vec3(mid, 'Lcl Scaling', (1.0, 1.0, 1.0), tk)
+                        mat = _fbx_model_matrices(fp70)[0]
+                    else:
+                        mat = _fbx_model_matrices(p70)[0]
+                    if mid in top_level_joints:
+                        mat = mat * _non_skel_ancestor_matrix(mid, tk)
+                    t_v, q_v, s_v = UsdSkel.DecomposeTransform(mat)
+                    ts_arr.append(Gf.Vec3f(t_v))
+                    rs_arr.append(Gf.Quatf(q_v))
+                    ss_arr.append(Gf.Vec3h(s_v))
+                tc = Usd.TimeCode(float(fr))
+                t_attr.Set(Vt.Vec3fArray(ts_arr), tc)
+                r_attr.Set(Vt.QuatfArray(rs_arr), tc)
+                s_attr.Set(Vt.Vec3hArray(ss_arr), tc)
+        else:
+            ts_arr, rs_arr, ss_arr = [], [], []
+            for mat in rest_xforms:
+                t_v, q_v, s_v = UsdSkel.DecomposeTransform(mat)
+                ts_arr.append(Gf.Vec3f(t_v))
+                rs_arr.append(Gf.Quatf(q_v))
+                ss_arr.append(Gf.Vec3h(s_v))
+            t_attr.Set(Vt.Vec3fArray(ts_arr))
+            r_attr.Set(Vt.QuatfArray(rs_arr))
+            s_attr.Set(Vt.Vec3hArray(ss_arr))
+
+        UsdSkel.BindingAPI.Apply(skel.GetPrim()).CreateAnimationSourceRel().SetTargets([anim.GetPath()])
 
     return stage
 

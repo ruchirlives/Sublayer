@@ -10,14 +10,20 @@ import { paintViewportBitmap } from "./viewportImage";
 import { viewportGraphContext } from "./viewportGraph";
 import { NumberInput } from "./NumberInput";
 import type { CacheEditDelta, CacheEditMask, HairGroomDelta, Transform, ViewportCamera, ViewportSettings } from "./fileRegistry";
-import { TransformGizmo } from "./TransformGizmo";
+import { alignTransformToWorldPose, TransformGizmo } from "./TransformGizmo";
 import { LightViewportOverlay, type LightOverlayConfig } from "./LightViewportOverlay";
 import { EyebrowViewportOverlay, type EyebrowOverlayConfig } from "./EyebrowViewportOverlay";
 
 type Delegate = { id: string; name: string; support: string };
 type OvrtxMode = "realtime" | "pathTracing";
-type CameraAnchor = { session: string; fit: number; center: [number, number, number]; radius: number; unitScale?: number; translation?: [number, number, number]; transformTarget?: string | null; gizmoOffset?: [number, number, number] | null };
+type CameraAnchor = { session: string; fit: number; center: [number, number, number]; radius: number; unitScale?: number; translation?: [number, number, number]; transformTarget?: string | null; gizmoOffset?: [number, number, number] | null; gizmoParentBasis?: [[number, number, number], [number, number, number], [number, number, number]] | null };
 type PickResult = { sourcePrim?: string; origin?: [number, number, number]; error?: string; prim: string; material?: string | null; point: Frame["pickedPoint"]; distance?: number | null };
+type GizmoStrokeResult = {
+  center: [number, number, number];
+  basis: [[number, number, number], [number, number, number], [number, number, number]];
+  polygonCount: number;
+  hitCount: number;
+};
 type Capabilities = {
   version: string;
   viewport: boolean;
@@ -93,6 +99,8 @@ type Frame = {
   cameraTransform?: { translate: [number, number, number]; rotate: [number, number, number] } | null;
   sentCamera?: { panX: number; panY: number; zoom: number; frameFit: number; orbitPivotSeq?: number };
   presentedCamera?: ViewportCamera;
+  gizmoStrokeResult?: GizmoStrokeResult | null;
+  gizmoStrokeId?: number;
   pickId?: number;
   nativePopupOpen?: boolean;
 };
@@ -336,6 +344,13 @@ export function NativeViewport({
     renderer?: string;
     resolve: (result: PickResult | null) => void;
   } | null>(null);
+  const pendingGizmoStroke = useRef<{
+    id: number;
+    coords: [number, number, number, number];
+    resolve: (res: GizmoStrokeResult | null) => void;
+  } | null>(null);
+  const nextGizmoStrokeId = useRef(0);
+  const [gizmoStrokeLine, setGizmoStrokeLine] = useState<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
   const [isolatedPrimState, setIsolatedPrimState] = useState<string | null>(null);
   const [hiddenPrimsState, setHiddenPrimsState] = useState<string[]>([]);
   const furDragRef = useRef(false);
@@ -800,6 +815,11 @@ export function NativeViewport({
             : null,
         );
       }
+      const stroke = pendingGizmoStroke.current;
+      if (stroke && stroke.id === result.gizmoStrokeId) {
+        pendingGizmoStroke.current = null;
+        stroke.resolve(result.gizmoStrokeResult ?? null);
+      }
     };
     const scheduler = new LatestRenderQueue<Record<string, unknown>, Frame>({
       render: async (request) => {
@@ -856,6 +876,7 @@ export function NativeViewport({
             (curPick.meshOnly && curPick.path === request.path && curPick.renderer === request.renderer))
             ? curPick
             : null;
+        const curStroke = !hb && !pick ? pendingGizmoStroke.current : null;
         if (request.renderer === "OmniverseRTX") {
           cameraRequest.viewportImageId = `${cameraSession}:${++nextImageId}`;
           cameraRequest.presentedViewportImageId = presentedImage?.id;
@@ -865,6 +886,7 @@ export function NativeViewport({
           const viewportRequest = {
             ...cameraRequest,
             pick: pick?.coords,
+            ...(curStroke ? { gizmoStroke: curStroke.coords } : {}),
             ...(pick?.meshOnly ? { pickMeshOnly: true } : {}),
             ...(pick?.surface ? { pickSurface: true } : {}),
             ...(pick?.targetPrim ? { pickTargetPrim: pick.targetPrim } : {}),
@@ -1049,6 +1071,7 @@ export function NativeViewport({
           cameraAnchor: result.cameraAnchor ?? request.cameraAnchor ?? undefined,
         });
         result.pickId = pick?.id;
+        result.gizmoStrokeId = curStroke?.id;
         return result;
       },
       present: (result) => {
@@ -1249,6 +1272,17 @@ export function NativeViewport({
             node.id === charNodeId &&
             node.operation === "character" &&
             (node.character?.headGrooms || []).some((hg) => hg.id === groomId && hg.enabled !== false),
+        )
+          ? transformGizmo.nodeId
+          : undefined;
+      }
+      if (transformGizmo.nodeId.startsWith("joint:")) {
+        const [, charNodeId, ruleId] = transformGizmo.nodeId.split(":");
+        return spec.nodes?.some(
+          (node: { id: string; operation: string; character?: { jointAttachments?: Array<{ id: string; enabled?: boolean }> } }) =>
+            node.id === charNodeId &&
+            node.operation === "character" &&
+            (node.character?.jointAttachments || []).some((ja) => ja.id === ruleId && ja.enabled !== false),
         )
           ? transformGizmo.nodeId
           : undefined;
@@ -2181,7 +2215,14 @@ export function NativeViewport({
       return;
     }
     if (isCtrl && !isDolly) {
-      // Don't start orbit/pan drag when Ctrl-clicking for selection
+      // Don't start orbit/pan drag when Ctrl-clicking for selection or Ctrl-dragging gizmo alignment
+      if (event.button === 0 && transformGizmo && gizmoNodeId && !onSurfacePick && !dofPickActive) {
+        try {
+          event.currentTarget.setPointerCapture(event.pointerId);
+        } catch {
+          // ignore if capture is unavailable
+        }
+      }
       return;
     }
     if (furPaint && event.button === 0 && !event.altKey && !isDolly) {
@@ -2526,13 +2567,72 @@ export function NativeViewport({
       }
       return;
     }
+    setGizmoStrokeLine(null);
     if (cs && cs.ctrl) {
       if (dist < 6) {
         await pickPrimAtClientPoint(event.clientX, event.clientY);
+      } else if (
+        transformGizmo &&
+        gizmoNodeId &&
+        !onSurfacePick &&
+        !dofPickActive &&
+        host.current &&
+        queue.current &&
+        capabilities?.viewport &&
+        path &&
+        renderer
+      ) {
+        const rect = host.current.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          const u0 = Math.max(0, Math.min(1, (cs.x - rect.left) / rect.width));
+          const v0 = Math.max(0, Math.min(1, (cs.y - rect.top) / rect.height));
+          const u1 = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
+          const v1 = Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height));
+          const scheduler = queue.current;
+          const res = await new Promise<GizmoStrokeResult | null>((resolve) => {
+            pendingGizmoStroke.current?.resolve(null);
+            pendingGizmoStroke.current = {
+              id: ++nextGizmoStrokeId.current,
+              coords: [u0, v0, u1, v1],
+              resolve,
+            };
+            scheduler.enqueue(context, { ...request, interactive: false });
+          });
+          const anchor = frame?.cameraAnchor ?? cameraAnchor.current;
+          if (res && anchor?.center) {
+            const aligned = alignTransformToWorldPose(
+              transformGizmo.transform,
+              res.center,
+              res.basis,
+              anchor.center,
+              anchor.translation,
+              anchor.gizmoOffset ?? undefined,
+              anchor.gizmoParentBasis ?? undefined,
+            );
+            if (aligned) {
+              transformGizmo.onChange(aligned);
+              transformGizmo.onCommit?.();
+            }
+          }
+        }
       }
     }
   }
   function pointerMove(event: PointerEvent<HTMLDivElement>) {
+    if (clickStart.current?.ctrl && transformGizmo && gizmoNodeId && !onSurfacePick && !dofPickActive) {
+      const cs = clickStart.current;
+      const dist = Math.hypot(event.clientX - cs.x, event.clientY - cs.y);
+      const rect = host.current?.getBoundingClientRect();
+      if (rect && rect.width > 0 && rect.height > 0 && dist >= 6) {
+        setGizmoStrokeLine({
+          x0: cs.x - rect.left,
+          y0: cs.y - rect.top,
+          x1: event.clientX - rect.left,
+          y1: event.clientY - rect.top,
+        });
+      }
+      return;
+    }
     if ((combMode && hasSimulatedHair) || (cacheSculptMode && hasCacheEdit) || Boolean(furPaint)) {
       const rect = host.current?.getBoundingClientRect();
       if (rect && rect.width > 0 && rect.height > 0) {
@@ -3105,11 +3205,70 @@ export function NativeViewport({
             radius={frame.cameraAnchor?.radius ?? cameraAnchor.current?.radius ?? 1}
             anchorTranslation={frame.cameraAnchor?.translation ?? cameraAnchor.current?.translation}
             originOffset={frame.cameraAnchor?.gizmoOffset ?? undefined}
+            parentBasis={frame.cameraAnchor?.gizmoParentBasis ?? undefined}
             interactive={sceneMode}
             onChange={transformGizmo.onChange}
             onCommit={transformGizmo.onCommit}
             onInteractingChange={onGizmoInteractingChange}
           />
+        )}
+        {gizmoStrokeLine && (
+          <svg
+            style={{
+              position: "absolute",
+              inset: 0,
+              width: "100%",
+              height: "100%",
+              pointerEvents: "none",
+              zIndex: 25,
+            }}
+          >
+            {(() => {
+              const { x0, y0, x1, y1 } = gizmoStrokeLine;
+              const dx = x1 - x0;
+              const dy = y1 - y0;
+              const len = Math.hypot(dx, dy) || 1;
+              const ux = dx / len;
+              const uy = dy / len;
+              const headLen = 11;
+              const headW = 5;
+              const ax1 = x1 - ux * headLen - uy * headW;
+              const ay1 = y1 - uy * headLen + ux * headW;
+              const ax2 = x1 - ux * headLen + uy * headW;
+              const ay2 = y1 - uy * headLen - ux * headW;
+              return (
+                <>
+                  <line
+                    x1={x0}
+                    y1={y0}
+                    x2={x1}
+                    y2={y1}
+                    stroke="#000"
+                    strokeOpacity={0.55}
+                    strokeWidth={4}
+                    strokeLinecap="round"
+                  />
+                  <line
+                    x1={x0}
+                    y1={y0}
+                    x2={x1}
+                    y2={y1}
+                    stroke="#22c55e"
+                    strokeWidth={2}
+                    strokeDasharray="6 4"
+                    strokeLinecap="round"
+                  />
+                  <circle cx={x0} cy={y0} r={3.5} fill="#22c55e" stroke="#000" strokeWidth={1} />
+                  <polygon
+                    points={`${x1},${y1} ${ax1},${ay1} ${ax2},${ay2}`}
+                    fill="#22c55e"
+                    stroke="#000"
+                    strokeWidth={0.9}
+                  />
+                </>
+              );
+            })()}
+          </svg>
         )}
         {eyebrowOverlay && frame?.viewProjection && (
           <EyebrowViewportOverlay

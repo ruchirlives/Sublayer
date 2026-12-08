@@ -1,7 +1,63 @@
 """Compose Marvelous Designer Alembic garments and existing material bindings."""
 import hashlib
 import math
+import re
 from pathlib import Path
+
+_BRANCH_SEGMENT_RE = re.compile(r'^Branch_[0-9a-f]{16}$')
+
+
+def _strip_branch_segments(path, *, strip_input=False):
+    parts = [part for part in str(path).split('/') if part]
+    return tuple(
+        part for part in parts
+        if not _BRANCH_SEGMENT_RE.match(part) and not (strip_input and part == 'Input')
+    )
+
+
+def _common_suffix_len(path_a, path_b):
+    parts_a = [part for part in str(path_a).split('/') if part]
+    parts_b = [part for part in str(path_b).split('/') if part]
+    matched = 0
+    for a, b in zip(reversed(parts_a), reversed(parts_b)):
+        if a != b:
+            break
+        matched += 1
+    return matched
+
+
+def _resolve_upstream_prim(upstream, target_path, predicate, kind_label):
+    from pxr import Usd
+
+    prim = upstream.GetPrimAtPath(target_path)
+    if prim and prim.IsValid() and predicate(prim):
+        return prim
+
+    for strip_input in (False, True):
+        stripped_target = _strip_branch_segments(target_path, strip_input=strip_input)
+        if not stripped_target:
+            return None
+        candidates = [
+            candidate for candidate in upstream.Traverse(Usd.TraverseInstanceProxies())
+            if predicate(candidate)
+            and _strip_branch_segments(candidate.GetPath(), strip_input=strip_input) == stripped_target
+        ]
+        if len(candidates) == 1:
+            return candidates[0]
+        if len(candidates) > 1:
+            scored = sorted(
+                ((_common_suffix_len(target_path, cand.GetPath()), str(cand.GetPath()), cand) for cand in candidates),
+                key=lambda item: item[0],
+                reverse=True,
+            )
+            if scored[0][0] > scored[1][0]:
+                return scored[0][2]
+            matched_paths = ', '.join(item[1] for item in scored[:3])
+            raise ValueError(
+                f'{kind_label} is ambiguous after upstream graph changes: {target_path} '
+                f'(matches {matched_paths})'
+            )
+    return None
 
 
 def _scene_prim_path(raw):
@@ -36,9 +92,16 @@ def _garment_material_plan(upstream, targets, meshes, material_path):
 
     if material_path is not None:
         path = _scene_prim_path(material_path)
-        if not UsdShade.Material.Get(upstream, path):
+        resolved = _resolve_upstream_prim(
+            upstream,
+            path,
+            lambda prim: prim.IsActive() and bool(UsdShade.Material(prim)),
+            'Material matching target',
+        )
+        if not resolved:
             raise ValueError(f'Material matching requires an existing USD material: {path}')
-        return {mesh.GetPath(): [(mesh.GetPath(), (path, path, path))] for mesh in meshes}
+        resolved_path = resolved.GetPath()
+        return {mesh.GetPath(): [(mesh.GetPath(), (resolved_path, resolved_path, resolved_path))] for mesh in meshes}
 
     bindings = {}
     regions = {}
@@ -112,10 +175,22 @@ def replace_garment(upstream, path, settings, meters_per_unit, node_id, *, reloa
         raise ValueError('Invalid Marvelous Designer cache units')
 
     target_prims = []
+    resolved_paths = []
+    seen_resolved = set()
     for target in paths:
-        prim = upstream.GetPrimAtPath(target)
-        if not prim or not prim.IsActive() or not prim.IsA(UsdGeom.Mesh):
+        prim = _resolve_upstream_prim(
+            upstream,
+            target,
+            lambda candidate: candidate.IsActive() and candidate.IsA(UsdGeom.Mesh),
+            'Garment replacement target',
+        )
+        if not prim:
             raise ValueError(f'Garment replacement target is not an active mesh: {target}')
+        resolved_path = prim.GetPath()
+        if resolved_path in seen_resolved:
+            raise ValueError('Garment replacement mesh paths must be unique')
+        seen_resolved.add(resolved_path)
+        resolved_paths.append(resolved_path)
         target_prims.append(prim)
 
     archive = _open_alembic_source_stage(path, reload=reload)
@@ -188,7 +263,7 @@ def replace_garment(upstream, path, settings, meters_per_unit, node_id, *, reloa
                 new_mesh = editable_instance_path(stage, new_mesh.GetPath())
             _apply_mesh_shading(UsdGeom.Mesh(new_mesh), subdivide=subdivide, smooth_normals=smooth_normals)
 
-    for target in paths:
+    for target in resolved_paths:
         prim = editable_instance_path(stage, target)
         if target == parent or any(not child.IsA(UsdGeom.Subset) for child in prim.GetChildren()):
             # Retain child materials or other independent prims under a removed mesh.
@@ -256,9 +331,15 @@ def animate_garment(upstream, path, settings, meters_per_unit, *, reload=False):
     target_path = Sdf.Path(target_path)
     if not target_path.IsAbsolutePath() or not target_path.IsPrimPath() or target_path.ContainsPrimVariantSelection():
         raise ValueError('Garment cache target must be an absolute mesh prim path')
-    target = upstream.GetPrimAtPath(target_path)
-    if not target or not target.IsActive() or not target.IsA(UsdGeom.Mesh):
+    target = _resolve_upstream_prim(
+        upstream,
+        target_path,
+        lambda candidate: candidate.IsActive() and candidate.IsA(UsdGeom.Mesh),
+        'Garment cache target',
+    )
+    if not target:
         raise ValueError(f'Garment cache target is not an active mesh: {target_path}')
+    target_path = target.GetPath()
     binding = UsdSkel.BindingAPI(target)
     if binding.GetInheritedSkeleton() or binding.GetBlendShapesAttr().HasAuthoredValueOpinion():
         raise ValueError('Choose a baked garment mesh without a skeleton or blend shapes for the Alembic cache')
@@ -667,20 +748,30 @@ def wrap_garment(upstream, path, settings, meters_per_unit, *, reload=False, app
     smooth_normals = bool(settings.get('smoothNormals', False))
 
     target_entries = []
+    seen_resolved = set()
     for target_path in paths:
-        prim = upstream.GetPrimAtPath(target_path)
-        if not prim or not prim.IsActive() or not prim.IsA(UsdGeom.Mesh):
+        prim = _resolve_upstream_prim(
+            upstream,
+            target_path,
+            lambda candidate: candidate.IsActive() and candidate.IsA(UsdGeom.Mesh),
+            'Garment wrap target',
+        )
+        if not prim:
             raise ValueError(f'Garment wrap target is not an active mesh: {target_path}')
+        resolved_path = prim.GetPath()
+        if resolved_path in seen_resolved:
+            raise ValueError('Garment target mesh paths must be unique')
+        seen_resolved.add(resolved_path)
         binding = UsdSkel.BindingAPI(prim)
         if binding.GetInheritedSkeleton() or binding.GetBlendShapesAttr().HasAuthoredValueOpinion():
             raise ValueError('Choose a baked garment mesh without a skeleton or blend shapes for Alembic wrap transfer')
         mesh = UsdGeom.Mesh(prim)
         topo = _topology(mesh, start)
         if not topo:
-            raise ValueError(f'Garment wrap target has invalid polygon topology: {target_path}')
+            raise ValueError(f'Garment wrap target has invalid polygon topology: {resolved_path}')
         if any(attr.ValueMightBeTimeVarying() for attr in (mesh.GetFaceVertexCountsAttr(), mesh.GetFaceVertexIndicesAttr())):
             raise ValueError('Garment wrap target must have fixed polygon topology')
-        target_entries.append((target_path, prim, mesh, topo))
+        target_entries.append((resolved_path, prim, mesh, topo))
 
     archive = _open_alembic_source_stage(path, reload=reload)
     src_meshes = []
@@ -861,11 +952,12 @@ def wrap_garment(upstream, path, settings, meters_per_unit, *, reload=False, app
             points_attr.Set(Vt.Vec3fArray.FromNumpy(local_out), target_time)
             extent_attr.Set(Vt.Vec3fArray.FromNumpy(np.stack([local_out.min(axis=0), local_out.max(axis=0)])), target_time)
 
+    resolved_paths = [entry[0] for entry in target_entries]
     if apply_shading and smooth_normals and not subdivide:
-        for target_path in paths:
+        for target_path in resolved_paths:
             _apply_mesh_shading(UsdGeom.Mesh.Get(stage, target_path), subdivide=False, smooth_normals=True)
 
-    return stage, [upstream, archive, layer, stage], paths
+    return stage, [upstream, archive, layer, stage], resolved_paths
 
 
 def apply_garment_shading(stage, settings, *, root_paths=None):

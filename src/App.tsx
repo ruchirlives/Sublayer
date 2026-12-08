@@ -68,6 +68,7 @@ const MegascansPanel = lazy(() => import("./MegascansPanel").then((m) => ({ defa
 import { detachNodeFromEdges, groupOutputs, insertExistingNodeOnEdge, insertToolbarNode, isMediaNode, toolbarOperations, type DropTarget } from "./graphInsertion";
 import { comfyCanvasOutput, previewTarget, sceneHierarchyKey } from "./previewTarget";
 import { NativeViewport } from "./NativeViewport";
+import { snapJointAttachmentPivotToOrbit } from "./TransformGizmo";
 import { AnimationInspector, MotionPluginSettings } from "./AnimationInspector";
 import { ApplicationCatalogProvider, ApplicationSettings, useApplicationCatalog } from "./applicationProfiles";
 import { defaultEditScope } from "./profilePolicy";
@@ -896,6 +897,39 @@ function Workspace() {
   const [isolatedPrim, setIsolatedPrim] = useState<string | null>(null);
   const [hiddenPrims, setHiddenPrims] = useState<string[]>([]);
   const [activeGroomGizmo, setActiveGroomGizmo] = useState<{ nodeId: string; groomId: string } | null>(null);
+  const [activeJointGizmo, setActiveJointGizmo] = useState<{ nodeId: string; ruleId: string } | null>(null);
+  const pendingJointPivotSnapRef = useRef<{ nodeId: string; ruleId: string } | null>(null);
+  const applyJointPivotSnapToOrbit = useCallback((nodeId: string, ruleId: string, anchor: unknown): boolean => {
+    const a = anchor as {
+      transformTarget?: string | null;
+      gizmoOffset?: [number, number, number] | null;
+      gizmoParentBasis?: [[number, number, number], [number, number, number], [number, number, number]] | null;
+    } | null | undefined;
+    if (
+      !a ||
+      a.transformTarget !== `joint:${nodeId}:${ruleId}` ||
+      !Array.isArray(a.gizmoOffset) || a.gizmoOffset.length !== 3 ||
+      !Array.isArray(a.gizmoParentBasis) || a.gizmoParentBasis.length !== 3
+    ) {
+      return false;
+    }
+    const curChar = projectRef.current.nodes.find((n) => n.id === nodeId && n.data.operation === "character")?.data.character;
+    const curRule = curChar?.jointAttachments?.find((ja) => ja.id === ruleId && ja.enabled);
+    if (!curChar || !curRule) return false;
+    const snapped = snapJointAttachmentPivotToOrbit(curRule, a.gizmoOffset, a.gizmoParentBasis);
+    if (!snapped) return false;
+    const nextJointAttachments = (curChar.jointAttachments || []).map((ja) =>
+      ja.id === ruleId ? { ...ja, ...snapped } : ja,
+    );
+    applyProject(
+      editNodeData(projectRef.current, nodeId, {
+        character: { ...curChar, jointAttachments: nextJointAttachments },
+      }),
+      "Snap joint pivot to orbit",
+    );
+    reportStatus("Snapped joint gizmo pivot to orbit pivot");
+    return true;
+  }, [applyProject, reportStatus]);
   const referencePicker = useCanvasReferencePicker(JSON.stringify([currentProjectSession, activeTab, node?.id, hierarchyKey, target.path]));
   const activeReference = referencePicker.active;
   const surfaceScope = useMemo(() => ({}), [currentProjectSession, activeTab, node?.id, sceneKey, viewportPrefs.renderer]);
@@ -2271,6 +2305,13 @@ function Workspace() {
               }}
               onRenderCameraChange={(c) => {
                 renderCameraRef.current = c;
+                const pending = pendingJointPivotSnapRef.current;
+                if (pending) {
+                  const anchor = (c as { cameraAnchor?: unknown } | null)?.cameraAnchor;
+                  if (applyJointPivotSnapToOrbit(pending.nodeId, pending.ruleId, anchor)) {
+                    pendingJointPivotSnapRef.current = null;
+                  }
+                }
               }}
               captureFrameRef={captureFrameRef}
               framingOverlay={
@@ -2568,6 +2609,68 @@ function Workspace() {
                           }),
                           "Move head groom",
                           `groom-gizmo:${charNode.id}:${groomRule.id}`,
+                        );
+                      },
+                      onCommit: () => history.current.endGroup(),
+                    };
+                  }
+                }
+                if (activeJointGizmo) {
+                  const charNode = projectModel.nodes.find(
+                    (n) => n.id === activeJointGizmo.nodeId && n.data.operation === "character",
+                  );
+                  const jointRule = charNode?.data.character?.jointAttachments?.find(
+                    (ja) =>
+                      ja.id === activeJointGizmo.ruleId &&
+                      ja.enabled &&
+                      ja.targetQuery.trim() &&
+                      ja.jointName.trim(),
+                  );
+                  if (charNode && jointRule) {
+                    const pivot = jointRule.offsetPivot ?? [0, 0, 0];
+                    return {
+                      nodeId: `joint:${charNode.id}:${jointRule.id}`,
+                      transform: {
+                        translation: [
+                          jointRule.offsetTranslation[0] + pivot[0],
+                          jointRule.offsetTranslation[1] + pivot[1],
+                          jointRule.offsetTranslation[2] + pivot[2],
+                        ] as [number, number, number],
+                        rotation: jointRule.offsetRotation,
+                        scale: jointRule.offsetScale,
+                      },
+                      onChange: (nextTransform) => {
+                        const curChar = projectRef.current.nodes.find((n) => n.id === charNode.id)?.data.character;
+                        if (!curChar) return;
+                        const curRule = (curChar.jointAttachments || []).find((ja) => ja.id === jointRule.id);
+                        const curPivot = curRule?.offsetPivot ?? [0, 0, 0];
+                        const r5 = (n: number) => Math.round(n * 100000) / 100000;
+                        const nextOffsetTranslation: [number, number, number] = [
+                          r5(nextTransform.translation[0] - curPivot[0]),
+                          r5(nextTransform.translation[1] - curPivot[1]),
+                          r5(nextTransform.translation[2] - curPivot[2]),
+                        ];
+                        const safeScale: [number, number, number] = [
+                          Math.max(0.0001, nextTransform.scale[0]),
+                          Math.max(0.0001, nextTransform.scale[1]),
+                          Math.max(0.0001, nextTransform.scale[2]),
+                        ];
+                        const nextJointAttachments = (curChar.jointAttachments || []).map((ja) =>
+                          ja.id === jointRule.id
+                            ? {
+                                ...ja,
+                                offsetTranslation: nextOffsetTranslation,
+                                offsetRotation: nextTransform.rotation,
+                                offsetScale: safeScale,
+                              }
+                            : ja,
+                        );
+                        applyProject(
+                          editNodeData(projectRef.current, charNode.id, {
+                            character: { ...curChar, jointAttachments: nextJointAttachments },
+                          }),
+                          "Move joint attachment",
+                          `joint-gizmo:${charNode.id}:${jointRule.id}`,
                         );
                       },
                       onCommit: () => history.current.endGroup(),
@@ -3918,9 +4021,34 @@ function Workspace() {
                       onToggleGroomGizmo={(groomId) => {
                         setActiveGroomGizmo((cur) => {
                           const turningOn = !(cur?.nodeId === node.id && cur.groomId === groomId);
-                          if (turningOn) setSceneMode(true);
+                          if (turningOn) {
+                            setActiveJointGizmo(null);
+                            setSceneMode(true);
+                          }
                           return turningOn ? { nodeId: node.id, groomId } : null;
                         });
+                      }}
+                      activeJointGizmoId={
+                        activeJointGizmo?.nodeId === node.id ? activeJointGizmo.ruleId : null
+                      }
+                      onToggleJointGizmo={(ruleId) => {
+                        setActiveJointGizmo((cur) => {
+                          const turningOn = !(cur?.nodeId === node.id && cur.ruleId === ruleId);
+                          if (turningOn) {
+                            setActiveGroomGizmo(null);
+                            setSceneMode(true);
+                          }
+                          return turningOn ? { nodeId: node.id, ruleId } : null;
+                        });
+                      }}
+                      onSnapJointPivotToOrbit={(ruleId) => {
+                        const liveAnchor = (renderCameraRef.current as { cameraAnchor?: unknown } | null)?.cameraAnchor;
+                        if (!applyJointPivotSnapToOrbit(node.id, ruleId, liveAnchor)) {
+                          setActiveGroomGizmo(null);
+                          setActiveJointGizmo({ nodeId: node.id, ruleId });
+                          setSceneMode(true);
+                          pendingJointPivotSnapRef.current = { nodeId: node.id, ruleId };
+                        }
                       }}
                     />
                   </Suspense>

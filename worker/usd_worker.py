@@ -1667,6 +1667,49 @@ class Viewport:
         encoded = bytes(data)
         picked_prim = None
         picked_material = None
+        gizmo_stroke_result = None
+        gizmo_stroke = request.get('gizmoStroke')
+        if isinstance(gizmo_stroke, (list, tuple)) and len(gizmo_stroke) == 4:
+            try:
+                u0, v0, u1, v1 = [float(x) for x in gizmo_stroke]
+                vc_inv = view_conversion.GetInverse()
+                n_samples = 17
+                ray_origins = []
+                ray_dirs = []
+                tan_half = math.tan(math.radians(fov * 0.5))
+                for k in range(n_samples):
+                    t_s = k / max(1, n_samples - 1)
+                    u_p = u0 + (u1 - u0) * t_s
+                    v_p = v0 + (v1 - v0) * t_s
+                    if is_ortho:
+                        ox = (u_p * 2.0 - 1.0) * ortho_half_width
+                        oy = (1.0 - v_p * 2.0) * ortho_half_height
+                        ro_v = eye + right * ox + camera_up * oy
+                        rdir_v = (-forward).GetNormalized()
+                        ro_s = vc_inv.Transform(ro_v)
+                    else:
+                        sx = (u_p * 2.0 - 1.0) * tan_half * aspect
+                        sy = (1.0 - v_p * 2.0) * tan_half
+                        rdir_v = (-forward + right * sx + camera_up * sy).GetNormalized()
+                        ro_s = vc_inv.Transform(eye)
+                    rd_s = vc_inv.TransformDir(rdir_v)
+                    ray_origins.append((ro_s[0], ro_s[1], ro_s[2]))
+                    ray_dirs.append((rd_s[0], rd_s[1], rd_s[2]))
+                sd_v = right * ((u1 - u0) * aspect) + camera_up * (-(v1 - v0))
+                sd_s = vc_inv.TransformDir(sd_v)
+                cf_s = vc_inv.TransformDir(-forward)
+                from viewport_bounds import raycast_stroke_polygons
+                gizmo_stroke_result = raycast_stroke_polygons(
+                    stage,
+                    ray_origins,
+                    ray_dirs,
+                    Usd.TimeCode(frame),
+                    screen_dir_world=(sd_s[0], sd_s[1], sd_s[2]),
+                    camera_forward=(cf_s[0], cf_s[1], cf_s[2]),
+                    view_conversion=view_conversion,
+                )
+            except Exception:
+                gizmo_stroke_result = None
         picked_point = None
         picked_distance = None
         pick = request.get('pick')
@@ -1812,10 +1855,17 @@ class Viewport:
                         view_conversion=view_conversion,
                         frame=frame,
                     ),
+                    'gizmoParentBasis': __import__('viewport_bounds').transform_gizmo_parent_basis(
+                        self.camera_anchor_target,
+                        getattr(self, 'live_grooms', None),
+                        view_conversion=view_conversion,
+                        frame=frame,
+                    ),
                 },
                 'renderMs': round(render_ms, 2), 'captureMs': round(capture_ms, 2),
                 'totalMs': round((time.perf_counter() - started) * 1000, 2),
                 'pngBytes': len(encoded) if encoding == 'png' else 0,
+                'gizmoStrokeResult': gizmo_stroke_result,
                 'upAxis': req_up}
         if binary_frame:
             response['_binary_bytes'] = encoded

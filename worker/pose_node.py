@@ -256,21 +256,42 @@ def apply_pose(stage, node, files, keepalive, reload=False, live_poses=None):
         path = str(target.GetPath()) + '/_OrchFlowPose_' + name
         if stage.GetPrimAtPath(path):
             raise ValueError('Pose generated namespace collides with an existing prim')
-        output = UsdSkel.Animation.Define(stage, path)
         if mode == 'clip':
             scale = stage.GetTimeCodesPerSecond() / source.GetTimeCodesPerSecond()
-            if source == stage:
-                # Internal references avoid a root-layer self-reference cycle.
-                output.GetPrim().GetReferences().AddInternalReference(anim.GetPath())
+            import usd_graph
+            aligned_prim, created_new = usd_graph.align_animation_to_skeleton(
+                stage,
+                anim.GetPrim(),
+                target,
+                path,
+                mode='clip',
+                source_stage=source,
+                time_scale=scale if source != stage else 1.0,
+                only_if_transform_needed=True,
+            )
+            if not created_new:
+                output = UsdSkel.Animation.Define(stage, path)
+                if source == stage:
+                    # Internal references avoid a root-layer self-reference cycle.
+                    output.GetPrim().GetReferences().AddInternalReference(anim.GetPath())
+                else:
+                    output.GetPrim().GetReferences().AddReference(source.GetRootLayer().identifier, anim.GetPath(), Sdf.LayerOffset(0, scale))
+                target_path = output.GetPath()
             else:
-                output.GetPrim().GetReferences().AddReference(source.GetRootLayer().identifier, anim.GetPath(), Sdf.LayerOffset(0, scale))
+                target_path = aligned_prim.GetPath()
+            if source != stage:
                 stage.SetStartTimeCode(min(stage.GetStartTimeCode(), source.GetStartTimeCode() * scale))
                 stage.SetEndTimeCode(max(stage.GetEndTimeCode(), source.GetEndTimeCode() * scale))
         else:
-            output.CreateJointsAttr(joints)
-            for attr_name in ('translations', 'rotations', 'scales', 'blendShapes', 'blendShapeWeights'):
-                attr = anim.GetPrim().GetAttribute(attr_name)
-                value = attr.Get(Usd.TimeCode(frame)) if attr else None
-                if value is not None:
-                    output.GetPrim().CreateAttribute(attr_name, attr.GetTypeName(), custom=False).Set(value)
-        UsdSkel.BindingAPI.Apply(target).CreateAnimationSourceRel().SetTargets([output.GetPath()])
+            import usd_graph
+            aligned_prim, _ = usd_graph.align_animation_to_skeleton(
+                stage,
+                anim.GetPrim(),
+                target,
+                path,
+                mode='pose',
+                pose_time=frame,
+                source_stage=source,
+            )
+            target_path = aligned_prim.GetPath()
+        UsdSkel.BindingAPI.Apply(target).CreateAnimationSourceRel().SetTargets([target_path])

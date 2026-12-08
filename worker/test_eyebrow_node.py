@@ -254,6 +254,53 @@ class EyebrowAndEyelashTests(unittest.TestCase):
         self.assertGreaterEqual(float(np.min(dc_var)), 0.0)
         self.assertLessEqual(float(np.max(dc_var)), 1.0)
 
+    def test_cfg_hash_tag_matches_between_int_and_integral_float_json(self):
+        from pxr import Usd
+        from eyebrow_node import apply_eyebrow, apply_eyelash, apply_hair_locks
+
+        pts_int = [
+            {"worldPos": [-0.04, 0.05, 0.09], "widthScale": 1},
+            {"worldPos": [-0.02, 0.055, 0.092], "widthScale": 1},
+            {"worldPos": [0.0, 0.05, 0.09], "widthScale": 1},
+        ]
+        pts_flt = [
+            {"worldPos": [-0.04, 0.05, 0.09], "widthScale": 1.0},
+            {"worldPos": [-0.02, 0.055, 0.092], "widthScale": 1.0},
+            {"worldPos": [0.0, 0.05, 0.09], "widthScale": 1.0},
+        ]
+
+        # Hair locks: JS sends curlFrequency=2, braidTwists=6, widthScale=1; Rust saves 2.0, 6.0, 1.0
+        st_lock_int = Usd.Stage.CreateInMemory()
+        st_lock_flt = Usd.Stage.CreateInMemory()
+        lock_base = {"id": "lk1", "name": "Lock 1", "enabled": True, "strandCount": 24, "seed": 5}
+        r_lock_int = apply_hair_locks(
+            st_lock_int,
+            [{**lock_base, "points": pts_int, "curlFrequency": 2, "braidTwists": 6, "widthScale": 1}],
+        )
+        r_lock_flt = apply_hair_locks(
+            st_lock_flt,
+            [{**lock_base, "points": pts_flt, "curlFrequency": 2.0, "braidTwists": 6.0, "widthScale": 1.0}],
+        )
+        self.assertEqual(r_lock_int["curvesPath"], r_lock_flt["curvesPath"])
+
+        # Eyebrow & eyelash
+        st_b1 = _build_curved_brow_stage()
+        st_b2 = _build_curved_brow_stage()
+        mesh_path = "/Scene/Head"
+        brow_base = {"targetPrim": mesh_path, "density": 30, "mirrorEnabled": False, "seed": 3}
+        self.assertEqual(
+            apply_eyebrow(st_b1, {**brow_base, "points": pts_int, "headWidth": 1, "widthScale": 1})["curvesPath"],
+            apply_eyebrow(st_b2, {**brow_base, "points": pts_flt, "headWidth": 1.0, "widthScale": 1.0})["curvesPath"],
+        )
+
+        st_l1 = _build_curved_brow_stage()
+        st_l2 = _build_curved_brow_stage()
+        lash_base = {"targetPrim": mesh_path, "upperCount": 16, "childrenCount": 2, "mirrorEnabled": False, "seed": 7}
+        self.assertEqual(
+            apply_eyelash(st_l1, {**lash_base, "upperPoints": pts_int, "widthScale": 1})["curvesPath"],
+            apply_eyelash(st_l2, {**lash_base, "upperPoints": pts_flt, "widthScale": 1.0})["curvesPath"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

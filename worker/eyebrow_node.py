@@ -5,9 +5,50 @@ and mesh collision push-out.
 
 from __future__ import annotations
 
+import hashlib
+import json as _json
 import math
+import os
 import re
+import sys
 import numpy as np
+
+
+def _normalize_cfg_for_hash(obj):
+    """Normalize integral floats (e.g. 1.0 -> 1) so Rust-saved JSON hashes identically to JS JSON."""
+    if isinstance(obj, bool):
+        return obj
+    if isinstance(obj, float) and math.isfinite(obj) and obj.is_integer():
+        return int(obj)
+    if isinstance(obj, dict):
+        return {k: _normalize_cfg_for_hash(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_normalize_cfg_for_hash(v) for v in obj]
+    if isinstance(obj, tuple):
+        return [_normalize_cfg_for_hash(v) for v in obj]
+    return obj
+
+
+def _cfg_hash_tag(obj) -> str:
+    return hashlib.md5(
+        _json.dumps(_normalize_cfg_for_hash(obj), sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()[:8]
+
+
+def _get_spatial_grid_cls():
+    try:
+        from spatial_grid import SpatialPointGrid
+        return SpatialPointGrid
+    except ImportError:
+        try:
+            from .spatial_grid import SpatialPointGrid
+            return SpatialPointGrid
+        except ImportError:
+            _wdir = os.path.dirname(os.path.abspath(__file__))
+            if _wdir not in sys.path:
+                sys.path.insert(0, _wdir)
+            from spatial_grid import SpatialPointGrid
+            return SpatialPointGrid
 
 
 def _sanitize_name(text: str) -> str:
@@ -200,24 +241,12 @@ def project_points_to_mesh(mesh_data: dict, query_pts: np.ndarray, k_candidates:
     k = min(k_candidates, n_tris)
 
     # Candidate triangle lookup by centroid distance
-    try:
-        from scipy.spatial import cKDTree
-
-        tree = mesh_data.get("_projection_tree")
-        if tree is None:
-            tree = cKDTree(centroids)
-            mesh_data["_projection_tree"] = tree
-        _, cand_idx = tree.query(query_pts, k=k)
-        if k == 1:
-            cand_idx = cand_idx[:, None]
-    except Exception:
-        # Pure-NumPy fallback
-        diff = query_pts[:, None, :] - centroids[None, :, :]
-        d2 = np.sum(diff * diff, axis=2)
-        if k < n_tris:
-            cand_idx = np.argpartition(d2, k - 1, axis=1)[:, :k]
-        else:
-            cand_idx = np.broadcast_to(np.arange(n_tris)[None, :], (n_pts, n_tris))
+    tree = mesh_data.get("_projection_tree")
+    if tree is None:
+        SpatialPointGrid = _get_spatial_grid_cls()
+        tree = SpatialPointGrid(centroids)
+        mesh_data["_projection_tree"] = tree
+    _, cand_idx = tree.query(query_pts, k=k, sort_results=False)
 
     # Evaluate closest point across all k candidate triangles
     flat_cands = cand_idx.reshape(-1)
@@ -772,17 +801,20 @@ def apply_eyebrow(stage, eyebrow_cfg: dict | None, node_id: str = "", time_code=
     scope_path = f"/Scene/{scope_name}"
     UsdGeom.Scope.Define(stage, scope_path)
 
-    import hashlib, json as _json
-    cfg_tag = hashlib.md5(_json.dumps(eyebrow_cfg, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:8]
+    cfg_tag = _cfg_hash_tag(eyebrow_cfg)
     curves_path = f"{scope_path}/Curves_{cfg_tag}"
     curves = UsdGeom.BasisCurves.Define(stage, curves_path)
     curves.GetPrim().SetActive(True)
-    UsdGeom.Xformable(curves.GetPrim()).SetResetXformStack(True)
+    flat_pts = cvs_cat.reshape(-1, 3)
+    parent = curves.GetPrim().GetParent()
+    parent_world = UsdGeom.XformCache().GetLocalToWorldTransform(parent) if parent and parent.IsValid() else Gf.Matrix4d(1.0)
+    if parent_world != Gf.Matrix4d(1.0):
+        import usd_graph as _ug
+        _ug.prepend_root_transform(curves.GetPrim(), parent_world.GetInverse(), 'local')
     curves.CreateTypeAttr().Set(UsdGeom.Tokens.cubic)
     curves.CreateBasisAttr().Set(UsdGeom.Tokens.bspline)
     curves.CreateWrapAttr().Set(UsdGeom.Tokens.pinned)
     curves.CreateCurveVertexCountsAttr().Set(Vt.IntArray([int(n_cvs)] * int(n_strands)))
-    flat_pts = cvs_cat.reshape(-1, 3)
     curves.CreatePointsAttr().Set(Vt.Vec3fArray.FromNumpy(flat_pts))
     curves.CreateWidthsAttr().Set(Vt.FloatArray.FromNumpy(widths_cat.reshape(-1)))
     curves.SetWidthsInterpolation(UsdGeom.Tokens.vertex)
@@ -1121,17 +1153,20 @@ def apply_eyelash(stage, eyelash_cfg: dict | None, node_id: str = "", time_code=
     scope_path = f"/Scene/{scope_name}"
     UsdGeom.Scope.Define(stage, scope_path)
 
-    import hashlib, json as _json
-    cfg_tag = hashlib.md5(_json.dumps(eyelash_cfg, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:8]
+    cfg_tag = _cfg_hash_tag(eyelash_cfg)
     curves_path = f"{scope_path}/Curves_{cfg_tag}"
     curves = UsdGeom.BasisCurves.Define(stage, curves_path)
     curves.GetPrim().SetActive(True)
-    UsdGeom.Xformable(curves.GetPrim()).SetResetXformStack(True)
+    flat_pts = cvs_cat.reshape(-1, 3)
+    parent = curves.GetPrim().GetParent()
+    parent_world = UsdGeom.XformCache().GetLocalToWorldTransform(parent) if parent and parent.IsValid() else Gf.Matrix4d(1.0)
+    if parent_world != Gf.Matrix4d(1.0):
+        import usd_graph as _ug
+        _ug.prepend_root_transform(curves.GetPrim(), parent_world.GetInverse(), 'local')
     curves.CreateTypeAttr().Set(UsdGeom.Tokens.cubic)
     curves.CreateBasisAttr().Set(UsdGeom.Tokens.bspline)
     curves.CreateWrapAttr().Set(UsdGeom.Tokens.pinned)
     curves.CreateCurveVertexCountsAttr().Set(Vt.IntArray([int(n_cvs)] * int(n_strands)))
-    flat_pts = cvs_cat.reshape(-1, 3)
     curves.CreatePointsAttr().Set(Vt.Vec3fArray.FromNumpy(flat_pts))
     curves.CreateWidthsAttr().Set(Vt.FloatArray.FromNumpy(widths_cat.reshape(-1)))
     curves.SetWidthsInterpolation(UsdGeom.Tokens.vertex)
@@ -1409,7 +1444,7 @@ def apply_hair_locks(stage, hair_locks: list | None, node_id: str = "", mesh_sta
         seed = int(lock.get("seed", idx + 1))
         mirror_enabled = bool(lock.get("mirrorEnabled", False))
         lock_key_str = _json.dumps(
-            ["v1", lock, seed, round(float(unit_scale), 6), mesh_sig],
+            ["v1", _normalize_cfg_for_hash(lock), seed, round(float(unit_scale), 6), mesh_sig],
             sort_keys=True,
             default=str,
         )
@@ -1502,16 +1537,20 @@ def apply_hair_locks(stage, hair_locks: list | None, node_id: str = "", mesh_sta
         lk for lk in hair_locks
         if isinstance(lk, dict) and lk.get("enabled", True) and len(lk.get("points") or []) >= 2
     ]
-    cfg_tag = hashlib.md5(_json.dumps(active_locks, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:8]
+    cfg_tag = _cfg_hash_tag(active_locks)
     curves_path = f"{scope_path}/Curves_{cfg_tag}"
     curves = UsdGeom.BasisCurves.Define(stage, curves_path)
     curves.GetPrim().SetActive(True)
-    UsdGeom.Xformable(curves.GetPrim()).SetResetXformStack(True)
+    flat_pts = cvs_cat.reshape(-1, 3)
+    parent = curves.GetPrim().GetParent()
+    parent_world = UsdGeom.XformCache().GetLocalToWorldTransform(parent) if parent and parent.IsValid() else Gf.Matrix4d(1.0)
+    if parent_world != Gf.Matrix4d(1.0):
+        import usd_graph as _ug
+        _ug.prepend_root_transform(curves.GetPrim(), parent_world.GetInverse(), 'local')
     curves.CreateTypeAttr().Set(UsdGeom.Tokens.cubic)
     curves.CreateBasisAttr().Set(UsdGeom.Tokens.bspline)
     curves.CreateWrapAttr().Set(UsdGeom.Tokens.pinned)
     curves.CreateCurveVertexCountsAttr().Set(Vt.IntArray([int(n_cvs)] * int(n_strands)))
-    flat_pts = cvs_cat.reshape(-1, 3)
     curves.CreatePointsAttr().Set(Vt.Vec3fArray.FromNumpy(flat_pts))
     curves.CreateWidthsAttr().Set(Vt.FloatArray.FromNumpy(widths_cat.reshape(-1)))
     curves.SetWidthsInterpolation(UsdGeom.Tokens.vertex)

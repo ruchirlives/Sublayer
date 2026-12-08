@@ -1230,7 +1230,15 @@ def _apply_draw_lock_brush(stage, p_str, sess, draw_curve, scaled_radius, streng
         prim = stage.GetPrimAtPath(p_str)
         if prim and prim.IsValid():
             from pxr import Gf, Sdf, UsdShade
-            UsdGeom.Xformable(prim).SetResetXformStack(True)
+            parent = prim.GetParent()
+            parent_world = (
+                UsdGeom.XformCache().GetLocalToWorldTransform(parent)
+                if parent and parent.IsValid() and parent.GetPath() != Sdf.Path.absoluteRootPath
+                else Gf.Matrix4d(1.0)
+            )
+            if parent_world != Gf.Matrix4d(1.0):
+                import usd_graph as _ug
+                _ug.prepend_root_transform(prim, parent_world.GetInverse(), 'local')
             curves = UsdGeom.BasisCurves(prim)
             curves.CreateTypeAttr().Set(UsdGeom.Tokens.cubic)
             curves.CreateBasisAttr().Set(UsdGeom.Tokens.bspline)

@@ -985,6 +985,8 @@ pub struct CharacterJointAttachment {
     pub offset_rotation: [f64; 3],
     #[serde(default = "default_unit_scale")]
     pub offset_scale: [f64; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset_pivot: Option<[f64; 3]>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -3676,6 +3678,9 @@ impl Project {
                                 || r.offset_translation.iter().any(|v| !v.is_finite())
                                 || r.offset_rotation.iter().any(|v| !v.is_finite())
                                 || r.offset_scale.iter().any(|v| !v.is_finite() || *v == 0.0)
+                                || r.offset_pivot
+                                    .map(|p| p.iter().any(|v| !v.is_finite()))
+                                    .unwrap_or(false)
                         })
                     {
                         return Err("Invalid character joint attachment rules".into());

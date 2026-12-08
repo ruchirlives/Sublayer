@@ -349,6 +349,90 @@ class MdGarmentWrapTests(unittest.TestCase):
         self.assertEqual(subdiv_mesh.GetSubdivisionSchemeAttr().Get(), UsdGeom.Tokens.catmullClark)
         self.assertIsNone(subdiv_mesh.GetNormalsAttr().Get(1))
 
+    def test_replace_and_wrap_resolve_targets_after_upstream_branch_removed(self):
+        _, cache = self._build_retopo_target_and_triangle_cache()
+        upstream = Usd.Stage.CreateInMemory()
+        root = UsdGeom.Xform.Define(upstream, "/Scene")
+        upstream.SetDefaultPrim(root.GetPrim())
+        UsdGeom.SetStageMetersPerUnit(upstream, 1.0)
+        upstream.SetStartTimeCode(0)
+        upstream.SetEndTimeCode(10)
+
+        live_mesh_path = "/Scene/Branch_5e9692db8c2028dd/Scene/MD_Alembic/cloth_parent"
+        live_mat_path = "/Scene/Branch_5e9692db8c2028dd/Scene/Looks/DressMat"
+        target = UsdGeom.Mesh.Define(upstream, live_mesh_path)
+        t_pts = [(ix * 0.05, iy * 0.05, 0.0) for iy in range(3) for ix in range(3)]
+        t_uvs = [(ix * 0.5, iy * 0.5) for iy in range(3) for ix in range(3)]
+        target.CreateFaceVertexCountsAttr([4, 4, 4, 4])
+        target.CreateFaceVertexIndicesAttr([0, 1, 4, 3, 1, 2, 5, 4, 3, 4, 7, 6, 4, 5, 8, 7])
+        target.GetPointsAttr().Set(t_pts)
+        UsdGeom.PrimvarsAPI(target).CreatePrimvar(
+            "st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.vertex,
+        ).Set(t_uvs)
+        mat = UsdShade.Material.Define(upstream, live_mat_path)
+        UsdShade.MaterialBindingAPI.Apply(target.GetPrim()).Bind(mat)
+
+        stale_mesh_path = "/Scene/Branch_7ab3e7307b21d8ea/Branch_5e9692db8c2028dd/Scene/MD_Alembic/cloth_parent"
+        stale_mat_path = "/Scene/Branch_7ab3e7307b21d8ea/Branch_5e9692db8c2028dd/Scene/Looks/DressMat"
+
+        with mock.patch("usd_graph._open_alembic_source_stage", return_value=cache):
+            stage, _, mount = replace_garment(
+                upstream,
+                "garment_sim.abc",
+                {"targetMeshPaths": [stale_mesh_path], "materialPath": stale_mat_path, "startFrame": 1},
+                0.001,
+                "md-node",
+            )
+            self.assertFalse(stage.GetPrimAtPath(live_mesh_path).IsActive())
+            replaced_mesh = stage.GetPrimAtPath(mount.AppendChild("GarmentSim"))
+            self.assertTrue(replaced_mesh.IsA(UsdGeom.Mesh))
+            bound, _ = UsdShade.MaterialBindingAPI(replaced_mesh).ComputeBoundMaterial()
+            self.assertEqual(str(bound.GetPath()), live_mat_path)
+
+            wrap_stage, _, wrapped = wrap_garment(
+                upstream,
+                "garment_sim.abc",
+                {"targetMeshPaths": [stale_mesh_path], "startFrame": 1, "transferMode": "wrap"},
+                0.001,
+            )
+            self.assertEqual([str(p) for p in wrapped], [live_mesh_path])
+            self.assertTrue(wrap_stage.GetPrimAtPath(live_mesh_path).IsActive())
+
+    def test_replace_garment_disambiguates_inner_branch_and_fails_closed_on_tie(self):
+        _, cache = self._build_retopo_target_and_triangle_cache()
+        upstream = Usd.Stage.CreateInMemory()
+        root = UsdGeom.Xform.Define(upstream, "/Scene")
+        upstream.SetDefaultPrim(root.GetPrim())
+        UsdGeom.SetStageMetersPerUnit(upstream, 1.0)
+
+        for branch in ("Branch_5e9692db8c2028dd", "Branch_1111111111111111"):
+            m = UsdGeom.Mesh.Define(upstream, f"/Scene/{branch}/Scene/cloth_parent")
+            m.CreateFaceVertexCountsAttr([3])
+            m.CreateFaceVertexIndicesAttr([0, 1, 2])
+            m.GetPointsAttr().Set([(0, 0, 0), (1, 0, 0), (0, 1, 0)])
+
+        with mock.patch("usd_graph._open_alembic_source_stage", return_value=cache):
+            # Inner branch suffix uniquely identifies Branch_5e9692db8c2028dd.
+            stage, _, _ = replace_garment(
+                upstream,
+                "garment_sim.abc",
+                {"targetMeshPaths": ["/Scene/Branch_7ab3e7307b21d8ea/Branch_5e9692db8c2028dd/Scene/cloth_parent"], "startFrame": 1},
+                0.001,
+                "md-node",
+            )
+            self.assertFalse(stage.GetPrimAtPath("/Scene/Branch_5e9692db8c2028dd/Scene/cloth_parent").IsActive())
+            self.assertTrue(stage.GetPrimAtPath("/Scene/Branch_1111111111111111/Scene/cloth_parent").IsActive())
+
+            # Unbranched target matches both branches equally -> must fail closed.
+            with self.assertRaisesRegex(ValueError, "ambiguous"):
+                replace_garment(
+                    upstream,
+                    "garment_sim.abc",
+                    {"targetMeshPaths": ["/Scene/Scene/cloth_parent"], "startFrame": 1},
+                    0.001,
+                    "md-node",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

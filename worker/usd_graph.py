@@ -580,12 +580,76 @@ def transform_only_node(prev_graph, next_graph, live_transforms):
 
 
 
+def _clear_curve_reset_xform_stack(prim, xform_cache=None):
+    """Clear !resetXformStack! on `prim` while preserving its exact world transform and widths."""
+    from pxr import Gf, Sdf, UsdGeom
+
+    xf = UsdGeom.Xformable(prim)
+    if not xf.GetResetXformStack():
+        return False
+    cache = xform_cache if xform_cache is not None else UsdGeom.XformCache()
+    parent = prim.GetParent()
+    parent_world = (
+        cache.GetLocalToWorldTransform(parent)
+        if parent and parent.IsValid() and parent.GetPath() != Sdf.Path.absoluteRootPath
+        else Gf.Matrix4d(1.0)
+    )
+    xf.SetResetXformStack(False)
+    if parent_world != Gf.Matrix4d(1.0):
+        prepend_root_transform(prim, parent_world.GetInverse(), 'unreset')
+    if xform_cache is not None:
+        xform_cache.Clear()
+    return True
+
+
+def _unreset_descendant_curves(target_prim):
+    """Clear !resetXformStack! on descendant BasisCurves while preserving their current world pose.
+
+    Generated hair/fur/eyebrow curves previously authored !resetXformStack! so world-space
+    points would not double-transform, which caused downstream Transform/Group nodes to be
+    ignored. Canceling the existing parent transform via an outer op before applying a new
+    ancestor transform preserves points, widths, and extents while letting downstream
+    Transform/Group nodes move the curves rigidly at zero runtime cost.
+    """
+    from pxr import Usd, UsdGeom
+
+    if not target_prim or not target_prim.IsValid():
+        return
+    stage = target_prim.GetStage()
+    reset_paths = []
+    for p in Usd.PrimRange(target_prim, Usd.TraverseInstanceProxies()):
+        if p.IsA(UsdGeom.BasisCurves) and UsdGeom.Xformable(p).GetResetXformStack():
+            reset_paths.append(p.GetPath())
+    if not reset_paths:
+        return
+
+    # De-instance only the specific ancestors needed to edit legacy !resetXformStack! curves.
+    for path in reset_paths:
+        p = stage.GetPrimAtPath(path)
+        while p and p.IsValid() and p.IsInstanceProxy():
+            anc = p.GetParent()
+            while anc and anc.IsValid() and not anc.IsInstance():
+                anc = anc.GetParent()
+            if not anc or not anc.IsValid():
+                break
+            anc.SetInstanceable(False)
+            p = stage.GetPrimAtPath(path)
+
+    xform_cache = UsdGeom.XformCache()
+    for path in reset_paths:
+        p = stage.GetPrimAtPath(path)
+        if not p or not p.IsValid() or p.IsInstanceProxy() or not p.IsA(UsdGeom.BasisCurves):
+            continue
+        _clear_curve_reset_xform_stack(p, xform_cache)
+
+
 def apply_transform(stage, node, default_target=None, live_ops=None, downstream_prefixes=None):
     from pxr import Sdf, Usd, UsdGeom
     matrix = _build_transform_matrix(node.get('transform'))
     label = 'node_' + hashlib.sha256(str(node.get('id', '')).encode()).hexdigest()[:16]
     targets = node.get('transformTargets')
     def author(prim):
+        _unreset_descendant_curves(prim)
         eff = compute_prim_transform_matrix(prim, matrix)
         attr = prepend_root_transform(prim, eff, label, keep_identity=live_ops is not None)
         if live_ops is not None and attr is not None:
@@ -3591,11 +3655,16 @@ os._exit(0)
 def _generated_stage_cache_versions(nodes):
     versions = {}
     for node in nodes:
+        op = node.get('operation')
         if node.get('mdSolidify'):
             versions['garmentSolidifyVersion'] = 2
         hdri = node.get('hdri')
         if isinstance(hdri, dict) and hdri.get('blur'):
             versions['hdriBlurVersion'] = 2
+        if op in ('character', 'pose'):
+            versions['animAlignSurfaceHairVersion'] = 2
+        if op in ('hair', 'fur'):
+            versions['surfaceBindingPersistVersion'] = 4
     return versions
 
 
@@ -3641,7 +3710,9 @@ def _compiled_graph_cache_paths(graph, needed, lookup, files, target):
     if procedural:
         payload['procedural'] = procedural
     if any(entry[1].lower().endswith(('.sublayer', '.orchflow')) for entry in dep_stamps):
-        payload['nestedProjectVersion'] = 3
+        payload['nestedProjectVersion'] = 6
+    if any(entry[1].lower().endswith('.fbx') for entry in dep_stamps):
+        payload['fbxImportVersion'] = 2
     if any(entry[1].lower().endswith('.obj') for entry in dep_stamps):
         payload['objMaterialVersion'] = 2
     payload.update(_generated_stage_cache_versions(lookup[nid] for nid in needed))
@@ -4294,6 +4365,10 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
         extra = _material_cache_signature(graph, n)
         cache_node = {k: v for k, v in n.items() if k != 'postFx'} if n.get('operation') == 'postfx' else n
         cache_versions = _generated_stage_cache_versions((n,))
+        if any(len(entry) > 1 and str(entry[1]).lower().endswith('.fbx') for entry in dep_stamps):
+            cache_versions['fbxImportVersion'] = 2
+        if any(len(entry) > 1 and str(entry[1]).lower().endswith(('.sublayer', '.orchflow')) for entry in dep_stamps):
+            cache_versions['nestedProjectVersion'] = 6
         return hashlib.sha256(_json.dumps({'n': cache_node, 'in': in_sigs, 'deps': dep_stamps, 'pg': extra, 'furBounds': nid in fur_bounds_nodes, **cache_versions}, sort_keys=True).encode('utf-8')).hexdigest()
 
     def author_node_materials(stage, node, inputs):
@@ -4661,7 +4736,7 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
             keepalive.extend([upstream, overlay, stage])
             from pose_node import apply_pose
             apply_pose(stage, node, files, keepalive, reload, live_poses=live_poses)
-            update_surface_bound_hair(stage, frame)
+            update_surface_bound_hair(stage, frame, all_timecodes=True)
             results[id] = stage
             return
         if operation == 'character':
@@ -4909,6 +4984,8 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
         if operation == 'transform':
             ds_pfxs = all_downstream_transform_prefixes(graph, id) if node.get('transformTargets') else None
             apply_transform(stage,node,root,live_transforms[id] if id in live_node_ids else None,downstream_prefixes=ds_pfxs)
+            if node.get('transformTargets'):
+                update_surface_bound_hair(stage, frame, all_timecodes=True)
         if operation == 'delete':apply_delete(stage,node.get('deletePaths',[]))
         if operation == 'materialx':
             author_node_materials(stage, node, inputs)
@@ -4941,7 +5018,7 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
         if operation == 'pose':
             from pose_node import apply_pose
             apply_pose(stage, node, files, keepalive, reload, live_poses=live_poses)
-            update_surface_bound_hair(stage, frame)
+            update_surface_bound_hair(stage, frame, all_timecodes=True)
         results[id] = stage
 
     _DISK_UNSAFE_OPS = (
@@ -8476,7 +8553,7 @@ def inspect_stage_skeletons(request):
     return {'skeletons': skeletons, 'animations': animations, 'prims': prims}
 
 
-def _build_offset_matrix(translation, rotation_deg, scale):
+def _build_offset_matrix(translation, rotation_deg, scale, pivot=None):
     from pxr import Gf
 
     tx, ty, tz = [float(v) for v in (translation or [0.0, 0.0, 0.0])]
@@ -8492,6 +8569,12 @@ def _build_offset_matrix(translation, rotation_deg, scale):
     rot_mat = Gf.Matrix4d(1.0)
     rot_mat.SetRotate(rot)
     mat = mat * rot_mat
+    if pivot is not None:
+        px, py, pz = [float(v) for v in pivot]
+        if abs(px) > 1e-12 or abs(py) > 1e-12 or abs(pz) > 1e-12:
+            p = Gf.Vec3d(px, py, pz)
+            mat.SetTranslateOnly(Gf.Vec3d(tx, ty, tz) + p - mat.TransformDir(p))
+            return mat
     mat.SetTranslateOnly(Gf.Vec3d(tx, ty, tz))
     return mat
 
@@ -8881,7 +8964,23 @@ def _closest_point_on_triangles_batch(points, v0, v1, v2):
     return dist2, w0, w1, w2
 
 
-def _bind_roots_to_triangles(roots_np, verts_rest, tris):
+def _get_spatial_grid_cls():
+    try:
+        from spatial_grid import SpatialPointGrid
+        return SpatialPointGrid
+    except ImportError:
+        try:
+            from .spatial_grid import SpatialPointGrid
+            return SpatialPointGrid
+        except ImportError:
+            _wdir = os.path.dirname(os.path.abspath(__file__))
+            if _wdir not in sys.path:
+                sys.path.insert(0, _wdir)
+            from spatial_grid import SpatialPointGrid
+            return SpatialPointGrid
+
+
+def _bind_roots_to_triangles(roots_np, verts_rest, tris, spatial_grid=None):
     import numpy as np
 
     num_strands = roots_np.shape[0]
@@ -8889,29 +8988,12 @@ def _bind_roots_to_triangles(roots_np, verts_rest, tris):
     if num_strands == 0 or num_tris == 0:
         return np.zeros((num_strands,), dtype=np.int32), np.zeros((num_strands, 3), dtype=np.float64)
 
-    centroids = (verts_rest[tris[:, 0]] + verts_rest[tris[:, 1]] + verts_rest[tris[:, 2]]) / 3.0
     k = min(24, num_tris)
-
-    try:
-        from scipy.spatial import cKDTree
-
-        tree = cKDTree(centroids)
-        _, cand_idx = tree.query(roots_np, k=k)
-        if k == 1:
-            cand_idx = cand_idx[:, None]
-    except Exception:
-        # Pure-NumPy chunked nearest-centroid fallback
-        cand_idx = np.empty((num_strands, k), dtype=np.int32)
-        chunk = 1024
-        for start in range(0, num_strands, chunk):
-            end = min(start + chunk, num_strands)
-            diff = roots_np[start:end, None, :] - centroids[None, :, :]
-            d2 = np.sum(diff * diff, axis=-1)
-            if k < num_tris:
-                part = np.argpartition(d2, k - 1, axis=1)[:, :k]
-            else:
-                part = np.broadcast_to(np.arange(num_tris, dtype=np.int32), (end - start, num_tris))
-            cand_idx[start:end] = part
+    if spatial_grid is None:
+        centroids = (verts_rest[tris[:, 0]] + verts_rest[tris[:, 1]] + verts_rest[tris[:, 2]]) / 3.0
+        SpatialPointGrid = _get_spatial_grid_cls()
+        spatial_grid = SpatialPointGrid(centroids)
+    _, cand_idx = spatial_grid.query(roots_np, k=k, sort_results=False)
 
     best_tri = np.zeros((num_strands,), dtype=np.int32)
     best_bary = np.zeros((num_strands, 3), dtype=np.float64)
@@ -8953,7 +9035,246 @@ def _triangle_frames(verts, tris_sel):
     return v0, v1, v2, t_vec, b_vec, n_vec
 
 
-def _apply_surface_bound_groom(curves_prim, offset_mat, head_mesh_prim, timecodes, xform_cache, skin_entry):
+def _triangle_frames_f32(verts_f32, tris_sel):
+    import numpy as np
+
+    eps = np.float32(1e-8)
+    one = np.float32(1.0)
+    v0 = verts_f32[tris_sel[:, 0]]
+    v1 = verts_f32[tris_sel[:, 1]]
+    v2 = verts_f32[tris_sel[:, 2]]
+    e1 = v1 - v0
+    e2 = v2 - v0
+    t_len = np.linalg.norm(e1, axis=-1, keepdims=True)
+    t_vec = np.where(t_len > eps, e1 / np.where(t_len > eps, t_len, one), np.array([1.0, 0.0, 0.0], dtype=np.float32))
+    n_raw = np.cross(e1, e2)
+    n_len = np.linalg.norm(n_raw, axis=-1, keepdims=True)
+    n_vec = np.where(n_len > eps, n_raw / np.where(n_len > eps, n_len, one), np.array([0.0, 1.0, 0.0], dtype=np.float32))
+    b_vec = np.cross(n_vec, t_vec)
+    b_len = np.linalg.norm(b_vec, axis=-1, keepdims=True)
+    b_vec = np.where(b_len > eps, b_vec / np.where(b_len > eps, b_len, one), np.array([0.0, 0.0, 1.0], dtype=np.float32))
+    return v0, v1, v2, t_vec, b_vec, n_vec
+
+
+def _prim_xform_might_be_time_varying(prim):
+    from pxr import Sdf, UsdGeom
+
+    curr = prim
+    while curr and curr.GetPath() != Sdf.Path.absoluteRootPath:
+        xf = UsdGeom.Xformable(curr)
+        if xf and xf.TransformMightBeTimeVarying():
+            return True
+        curr = curr.GetParent()
+    return False
+
+
+def _deform_bound_strands_to_local(
+    verts_f32,
+    tris_sel,
+    bary_f32,
+    coords_f32,
+    inv_world_mat4,
+    uniform_segs=0,
+    strand_of_vert=None,
+):
+    import numpy as np
+
+    v0, v1, v2, t_d, b_d, n_d = _triangle_frames_f32(verts_f32, tris_sel)
+    attach = bary_f32[:, 0:1] * v0 + bary_f32[:, 1:2] * v1 + bary_f32[:, 2:3] * v2
+
+    inv_m = np.asarray(inv_world_mat4, dtype=np.float32)
+    rot3 = inv_m[:3, :3]
+    trans3 = inv_m[3, :3]
+    attach_l = attach @ rot3 + trans3
+    t_l = t_d @ rot3
+    b_l = b_d @ rot3
+    n_l = n_d @ rot3
+
+    if uniform_segs > 0:
+        n_strands = len(tris_sel)
+        coords_3d = coords_f32.reshape(n_strands, uniform_segs, 3)
+        local_pts = (
+            attach_l[:, None, :]
+            + coords_3d[:, :, 0:1] * t_l[:, None, :]
+            + coords_3d[:, :, 1:2] * b_l[:, None, :]
+            + coords_3d[:, :, 2:3] * n_l[:, None, :]
+        ).reshape(-1, 3)
+    else:
+        local_pts = (
+            attach_l[strand_of_vert]
+            + coords_f32[:, 0:1] * t_l[strand_of_vert]
+            + coords_f32[:, 1:2] * b_l[strand_of_vert]
+            + coords_f32[:, 2:3] * n_l[strand_of_vert]
+        )
+    return np.ascontiguousarray(local_pts, dtype=np.float32)
+
+
+def persist_surface_binding(curves_prim, mesh_prim, tris_sel, bary, c_t, c_b, c_n):
+    """Persist barycentric surface-binding metadata on BasisCurves for downstream Pose/Character nodes."""
+    import numpy as np
+    from pxr import Sdf, Vt
+
+    curves_prim.CreateRelationship('sublayer:surfaceBinding:mesh', custom=True).SetTargets([mesh_prim.GetPath()])
+    ct_flat = np.asarray(c_t, dtype=np.float32).reshape(-1, 1)
+    cb_flat = np.asarray(c_b, dtype=np.float32).reshape(-1, 1)
+    cn_flat = np.asarray(c_n, dtype=np.float32).reshape(-1, 1)
+    for name, value_type, value in (
+        ('triangles', Sdf.ValueTypeNames.IntArray, Vt.IntArray.FromNumpy(np.asarray(tris_sel, dtype=np.int32).reshape(-1))),
+        ('barycentric', Sdf.ValueTypeNames.Float3Array, Vt.Vec3fArray.FromNumpy(np.asarray(bary, dtype=np.float32).reshape(-1, 3))),
+        ('coordinates', Sdf.ValueTypeNames.Float3Array, Vt.Vec3fArray.FromNumpy(np.concatenate((ct_flat, cb_flat, cn_flat), axis=1))),
+    ):
+        curves_prim.CreateAttribute('sublayer:surfaceBinding:' + name, value_type, custom=True).Set(value)
+
+
+def _decompose_rot_scale(mat4):
+    """Extract proper 3D rotation matrix and uniform scale from a row-vector Gf.Matrix4d."""
+    import numpy as np
+    from pxr import Gf
+
+    m3 = np.asarray(mat4, dtype=np.float64)[:3, :3]
+    det = float(np.linalg.det(m3))
+    scale = abs(det) ** (1.0 / 3.0) if abs(det) > 1e-24 else 1.0
+    u, _, vt = np.linalg.svd(m3)
+    rot = u @ vt
+    if np.linalg.det(rot) < 0:
+        u[:, -1] *= -1.0
+        rot = u @ vt
+    out = Gf.Matrix4d(
+        float(rot[0, 0]), float(rot[0, 1]), float(rot[0, 2]), 0.0,
+        float(rot[1, 0]), float(rot[1, 1]), float(rot[1, 2]), 0.0,
+        float(rot[2, 0]), float(rot[2, 1]), float(rot[2, 2]), 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    )
+    return out, float(scale)
+
+
+def align_animation_to_skeleton(
+    stage,
+    anim_prim,
+    target_skel,
+    dest_path,
+    *,
+    mode='clip',
+    pose_time=0.0,
+    source_stage=None,
+    time_scale=1.0,
+    only_if_transform_needed=False,
+):
+    """Align a UsdSkel.Animation's up-axis orientation and unit scale to target_skel.
+
+    Returns (bound_anim_prim, created_new).
+    """
+    from pxr import Gf, Usd, UsdGeom, UsdSkel
+
+    src_stage = source_stage if source_stage is not None else stage
+    src_xc = UsdGeom.XformCache(Usd.TimeCode.Default())
+    anim_world = src_xc.GetLocalToWorldTransform(anim_prim)
+    if src_stage != stage:
+        src_up = str(UsdGeom.GetStageUpAxis(src_stage) or 'Y').upper()
+        src_mpu = float(UsdGeom.GetStageMetersPerUnit(src_stage) or 1.0)
+        conv = Gf.Matrix4d().SetScale(src_mpu)
+        if src_up == 'Z':
+            conv = conv * Gf.Matrix4d().SetRotate(Gf.Rotation(Gf.Vec3d(1, 0, 0), -90.0))
+        anim_world = anim_world * conv
+
+    dst_xc = UsdGeom.XformCache(Usd.TimeCode.Default())
+    skel_world = dst_xc.GetLocalToWorldTransform(target_skel)
+
+    r_anim, s_anim = _decompose_rot_scale(anim_world)
+    r_skel, s_skel = _decompose_rot_scale(skel_world)
+    rot_delta = r_anim * r_skel.GetInverse()
+    scale_ratio = (s_anim / s_skel) if (s_anim > 1e-8 and s_skel > 1e-8) else 1.0
+    needs_rot = any(
+        abs(rot_delta[r][c] - (1.0 if r == c else 0.0)) > 1e-4
+        for r in range(3)
+        for c in range(3)
+    )
+    needs_scale = abs(scale_ratio - 1.0) > 1e-4
+
+    if (
+        mode == 'clip'
+        and not needs_rot
+        and not needs_scale
+        and (only_if_transform_needed or ((source_stage is None or source_stage == stage) and abs(float(time_scale) - 1.0) < 1e-6))
+    ):
+        return anim_prim, False
+
+    src_anim = UsdSkel.Animation(anim_prim)
+    dest_anim = UsdSkel.Animation.Define(stage, dest_path)
+    src_joints = list(src_anim.GetJointsAttr().Get() or [])
+    if src_joints:
+        dest_anim.CreateJointsAttr().Set(src_joints)
+        topo = UsdSkel.Topology(src_joints)
+        root_indices = {i for i in range(len(src_joints)) if topo.GetParent(i) < 0}
+    else:
+        root_indices = set()
+
+    def _xform_joint_array(xforms):
+        if not xforms or (not needs_rot and not needs_scale):
+            return xforms
+        out = []
+        for i, mat in enumerate(xforms):
+            m = Gf.Matrix4d(mat)
+            if needs_scale:
+                tr = m.ExtractTranslation()
+                m.SetTranslateOnly(Gf.Vec3d(tr[0] * scale_ratio, tr[1] * scale_ratio, tr[2] * scale_ratio))
+            if needs_rot and i in root_indices:
+                m = m * rot_delta
+            out.append(m)
+        return out
+
+    pose_cache = UsdSkel.Cache()
+    anim_query = pose_cache.GetAnimQuery(src_anim)
+    bs_attr = src_anim.GetBlendShapesAttr()
+    bw_attr = src_anim.GetBlendShapeWeightsAttr()
+    bs = bs_attr.Get() if bs_attr else None
+    if bs:
+        dest_anim.CreateBlendShapesAttr().Set(bs)
+
+    if mode == 'pose':
+        if anim_query:
+            local_xforms = anim_query.ComputeJointLocalTransforms(float(pose_time))
+            if not local_xforms:
+                local_xforms = anim_query.ComputeJointLocalTransforms(Usd.TimeCode.Default())
+            if local_xforms:
+                dest_anim.SetTransforms(_xform_joint_array(local_xforms), Usd.TimeCode.Default())
+        if bw_attr and bw_attr.HasAuthoredValue():
+            bw = bw_attr.Get(float(pose_time))
+            if bw is None:
+                bw = bw_attr.Get()
+            if bw is not None:
+                dest_anim.CreateBlendShapeWeightsAttr().Set(bw)
+    else:
+        samples = list(anim_query.GetJointTransformTimeSamples()) if anim_query else []
+        if samples:
+            for tc_val in samples:
+                local_xforms = anim_query.ComputeJointLocalTransforms(float(tc_val))
+                if local_xforms:
+                    dest_anim.SetTransforms(
+                        _xform_joint_array(local_xforms),
+                        Usd.TimeCode(float(tc_val) * float(time_scale)),
+                    )
+        elif anim_query:
+            local_xforms = anim_query.ComputeJointLocalTransforms(Usd.TimeCode.Default())
+            if local_xforms:
+                dest_anim.SetTransforms(_xform_joint_array(local_xforms), Usd.TimeCode.Default())
+        if bw_attr and bw_attr.HasAuthoredValue():
+            dst_bw = dest_anim.CreateBlendShapeWeightsAttr()
+            bw_samples = list(bw_attr.GetTimeSamples() or [])
+            if bw_samples:
+                for btc in bw_samples:
+                    val = bw_attr.Get(btc)
+                    if val is not None:
+                        dst_bw.Set(val, Usd.TimeCode(float(btc) * float(time_scale)))
+            else:
+                val = bw_attr.Get()
+                if val is not None:
+                    dst_bw.Set(val)
+
+    return dest_anim.GetPrim(), True
+
+
+def _apply_surface_bound_groom(curves_prim, offset_mat, head_mesh_prim, timecodes, xform_cache, skin_entry, surface_cache=None):
     import numpy as np
     from pxr import Usd, UsdGeom, Vt
 
@@ -8972,11 +9293,26 @@ def _apply_surface_bound_groom(curves_prim, offset_mat, head_mesh_prim, timecode
         return
     pts_rest_local = pts_rest_local[:total_verts]
 
-    tris = _triangulate_mesh_indices(head_mesh_prim)
-    if tris.shape[0] == 0:
-        return
-    verts_rest = _evaluate_mesh_world_points(head_mesh_prim, Usd.TimeCode.Default(), xform_cache, skin_entry, rest_only=True)
-    if verts_rest.shape[0] == 0:
+    if surface_cache is not None and 'tris' in surface_cache:
+        tris = surface_cache['tris']
+        verts_rest = surface_cache['verts_rest']
+        spatial_grid = surface_cache['spatial_grid']
+    else:
+        tris = _triangulate_mesh_indices(head_mesh_prim)
+        if tris.shape[0] == 0:
+            return
+        verts_rest = _evaluate_mesh_world_points(head_mesh_prim, Usd.TimeCode.Default(), xform_cache, skin_entry, rest_only=True)
+        if verts_rest.shape[0] == 0:
+            return
+        centroids = (verts_rest[tris[:, 0]] + verts_rest[tris[:, 1]] + verts_rest[tris[:, 2]]) / 3.0
+        SpatialPointGrid = _get_spatial_grid_cls()
+        spatial_grid = SpatialPointGrid(centroids)
+        if surface_cache is not None:
+            surface_cache['tris'] = tris
+            surface_cache['verts_rest'] = verts_rest
+            surface_cache['spatial_grid'] = spatial_grid
+            surface_cache.setdefault('verts_def', {})
+    if tris.shape[0] == 0 or verts_rest.shape[0] == 0:
         return
 
     xform_cache.SetTime(Usd.TimeCode.Default())
@@ -8989,7 +9325,7 @@ def _apply_surface_bound_groom(curves_prim, offset_mat, head_mesh_prim, timecode
         root_offsets[1:] = np.cumsum(counts_np[:-1])
     roots_rest = pts_world_rest[root_offsets]
 
-    tri_idx, bary = _bind_roots_to_triangles(roots_rest, verts_rest, tris)
+    tri_idx, bary = _bind_roots_to_triangles(roots_rest, verts_rest, tris, spatial_grid=spatial_grid)
     tris_sel = tris[tri_idx]
 
     v0_r, v1_r, v2_r, t_r, b_r, n_r = _triangle_frames(verts_rest, tris_sel)
@@ -9001,27 +9337,48 @@ def _apply_surface_bound_groom(curves_prim, offset_mat, head_mesh_prim, timecode
     c_b = np.sum(rel_rest * b_r[strand_of_vert], axis=-1, keepdims=True)
     c_n = np.sum(rel_rest * n_r[strand_of_vert], axis=-1, keepdims=True)
 
+    persist_surface_binding(curves_prim, head_mesh_prim, tris_sel, bary, c_t, c_b, c_n)
+
+    _clear_curve_reset_xform_stack(curves_prim, xform_cache)
+
+    bary_f32 = np.ascontiguousarray(bary, dtype=np.float32)
+    coords_f32 = np.concatenate(
+        (
+            np.asarray(c_t, dtype=np.float32).reshape(-1, 1),
+            np.asarray(c_b, dtype=np.float32).reshape(-1, 1),
+            np.asarray(c_n, dtype=np.float32).reshape(-1, 1),
+        ),
+        axis=1,
+    )
+    uniform_segs = int(counts_np[0]) if len(counts_np) > 0 and bool(np.all(counts_np == counts_np[0])) else 0
+    static_inv_xf = None if _prim_xform_might_be_time_varying(curves_prim) else xform_cache.GetLocalToWorldTransform(curves_prim).GetInverse()
+
     pts_attr = curves.GetPointsAttr()
+    verts_def_cache = surface_cache['verts_def'] if surface_cache is not None else {}
     for tc in timecodes:
-        verts_def = _evaluate_mesh_world_points(head_mesh_prim, tc, xform_cache, skin_entry, rest_only=False)
-        if verts_def.shape[0] != verts_rest.shape[0]:
+        tc_key = ('default' if tc.IsDefault() else float(tc.GetValue())) if hasattr(tc, 'IsDefault') else float(tc)
+        if tc_key in verts_def_cache:
+            verts_def_f32 = verts_def_cache[tc_key]
+        else:
+            verts_def = _evaluate_mesh_world_points(head_mesh_prim, tc, xform_cache, skin_entry, rest_only=False)
+            verts_def_f32 = np.asarray(verts_def, dtype=np.float32)
+            verts_def_cache[tc_key] = verts_def_f32
+        if verts_def_f32.shape[0] != verts_rest.shape[0]:
             continue
-        v0_d, v1_d, v2_d, t_d, b_d, n_d = _triangle_frames(verts_def, tris_sel)
-        attach_def = bary[:, 0:1] * v0_d + bary[:, 1:2] * v1_d + bary[:, 2:3] * v2_d
-        pts_world_def = (
-            attach_def[strand_of_vert]
-            + c_t * t_d[strand_of_vert]
-            + c_b * b_d[strand_of_vert]
-            + c_n * n_d[strand_of_vert]
+        if static_inv_xf is not None:
+            inv_xf = static_inv_xf
+        else:
+            xform_cache.SetTime(tc)
+            inv_xf = xform_cache.GetLocalToWorldTransform(curves_prim).GetInverse()
+        pts_local_def = _deform_bound_strands_to_local(
+            verts_def_f32, tris_sel, bary_f32, coords_f32, inv_xf,
+            uniform_segs=uniform_segs, strand_of_vert=strand_of_vert,
         )
-        xform_cache.SetTime(tc)
-        inv_curves_world = np.asarray(xform_cache.GetLocalToWorldTransform(curves_prim).GetInverse(), dtype=np.float64)
-        pts_local_def = pts_world_def @ inv_curves_world[:3, :3] + inv_curves_world[3, :3]
-        pts_attr.Set(Vt.Vec3fArray.FromNumpy(pts_local_def.astype(np.float32)), tc)
+        pts_attr.Set(Vt.Vec3fArray.FromNumpy(pts_local_def), tc)
 
 
 def groom_xform_only_changes(prev_graph, next_graph, live_grooms):
-    """Return list of (node_id, groom_id, next_groom) if graphs differ ONLY in rigid head-groom transforms."""
+    """Return list of changed rigid head-groom or joint-attachment rules if graphs differ ONLY in their offsets."""
     if not isinstance(prev_graph, dict) or not isinstance(next_graph, dict) or not live_grooms:
         return None
     target_id = next_graph.get('targetNodeId')
@@ -9054,13 +9411,18 @@ def groom_xform_only_changes(prev_graph, next_graph, live_grooms):
             return None
         pc = pn.get('character') or {}
         nc = nn.get('character') or {}
-        if any(pc.get(k) != nc.get(k) for k in set(pc.keys()) | set(nc.keys()) if k != 'headGrooms'):
+        if any(
+            pc.get(k) != nc.get(k)
+            for k in set(pc.keys()) | set(nc.keys())
+            if k not in ('headGrooms', 'jointAttachments')
+        ):
             return None
+        node_id = nn.get('id')
+
         pgs = pc.get('headGrooms') or []
         ngs = nc.get('headGrooms') or []
         if len(pgs) != len(ngs):
             return None
-        node_id = nn.get('id')
         for pg, ng in zip(pgs, ngs):
             if pg == ng:
                 continue
@@ -9083,15 +9445,54 @@ def groom_xform_only_changes(prev_graph, next_graph, live_grooms):
                 return None
             changed_grooms.append((node_id, ng.get('id'), ng))
 
+        pjs = pc.get('jointAttachments') or []
+        njs = nc.get('jointAttachments') or []
+        if len(pjs) != len(njs):
+            return None
+        for pj, nj in zip(pjs, njs):
+            if pj == nj:
+                continue
+            if not isinstance(pj, dict) or not isinstance(nj, dict):
+                return None
+            if pj.get('id') != nj.get('id') or not nj.get('enabled', True):
+                return None
+            allowed = {'offsetTranslation', 'offsetRotation', 'offsetScale', 'offsetPivot'}
+            for k in set(pj.keys()) | set(nj.keys()):
+                if k not in allowed and pj.get(k) != nj.get(k):
+                    return None
+            if ('joint', node_id, nj.get('id')) not in live_grooms:
+                return None
+            changed_grooms.append(('joint', node_id, nj.get('id'), nj))
+
     return changed_grooms if changed_grooms else None
 
 
 def apply_live_groom_xforms(changed_grooms, live_grooms):
-    """Apply updated head-groom transforms in-place and return [(prim_path, [(tc, mat), ...])]."""
-    from pxr import Gf
-
+    """Apply updated head-groom or joint-attachment transforms in-place and return [(prim_path, [(tc, mat), ...])]."""
     prim_updates = []
-    for node_id, groom_id, ng in changed_grooms:
+    for item in changed_grooms:
+        if len(item) == 4 and item[0] == 'joint':
+            _, node_id, rule_id, nj = item
+            entry = live_grooms.get(('joint', node_id, rule_id))
+            if not entry:
+                continue
+            offset_mat = _build_offset_matrix(
+                nj.get('offsetTranslation'),
+                nj.get('offsetRotation'),
+                nj.get('offsetScale'),
+                nj.get('offsetPivot'),
+            )
+            for pe in entry.get('prim_entries') or []:
+                mat_op = pe['mat_op']
+                tc_mats = []
+                for tc, post_mat in pe['samples']:
+                    local_mat = offset_mat * post_mat
+                    mat_op.Set(local_mat, tc)
+                    tc_mats.append((tc, local_mat))
+                prim_updates.append((pe['prim_path'], tc_mats))
+            continue
+
+        node_id, groom_id, ng = item
         entry = live_grooms.get((node_id, groom_id))
         if not entry:
             continue
@@ -9237,6 +9638,7 @@ def compose_character_node(inputs, node, files=None, reload=False, wrap_fn=None,
     cfg = node.get('character') or {}
     base_skel_path = str(cfg.get('baseSkeletonPath') or '').strip()
     referenced_prims = []
+    deformed_surfaces = False
 
     def _resolve_skeleton(path_str):
         cand = str(path_str or '').strip() or base_skel_path
@@ -9258,7 +9660,6 @@ def compose_character_node(inputs, node, files=None, reload=False, wrap_fn=None,
         if r.get('enabled', True) and str(r.get('animationPath') or '').strip()
     ]
     if anim_overrides:
-        pose_cache = UsdSkel.Cache()
         for idx, rule in enumerate(anim_overrides):
             target_skel = _resolve_skeleton(rule.get('skeletonPath'))
             if not target_skel:
@@ -9277,23 +9678,18 @@ def compose_character_node(inputs, node, files=None, reload=False, wrap_fn=None,
                 anim_prim.SetActive(True)
             mode = str(rule.get('mode') or 'pose')
             skel_binding = UsdSkel.BindingAPI.Apply(target_skel)
-            if mode == 'clip':
-                skel_binding.CreateAnimationSourceRel().SetTargets([anim_prim.GetPath()])
+            bound_anim_prim, created_new = align_animation_to_skeleton(
+                stage,
+                anim_prim,
+                target_skel,
+                f'/Scene/_OrchFlowCharAnim_{idx}',
+                mode=mode,
+                pose_time=float(rule.get('poseTime', 0.0)),
+            )
+            skel_binding.CreateAnimationSourceRel().SetTargets([bound_anim_prim.GetPath()])
+            deformed_surfaces = True
+            if not created_new:
                 referenced_prims.append(anim_prim)
-            else:
-                pose_time = float(rule.get('poseTime', 0.0))
-                src_anim = UsdSkel.Animation(anim_prim)
-                pose_anim_path = f'/Scene/_OrchFlowPoseAnim_{idx}'
-                pose_anim = UsdSkel.Animation.Define(stage, pose_anim_path)
-                src_joints = src_anim.GetJointsAttr().Get()
-                if src_joints:
-                    pose_anim.CreateJointsAttr().Set(src_joints)
-                anim_query = pose_cache.GetAnimQuery(src_anim)
-                if anim_query:
-                    local_xforms = anim_query.ComputeJointLocalTransforms(pose_time)
-                    if local_xforms:
-                        pose_anim.SetTransforms(local_xforms, Usd.TimeCode.Default())
-                skel_binding.CreateAnimationSourceRel().SetTargets([pose_anim.GetPath()])
 
     # 1. Skeleton bindings (assign wildcard entries to skeletons)
     for rule in cfg.get('skeletonBindings') or []:
@@ -9330,6 +9726,7 @@ def compose_character_node(inputs, node, files=None, reload=False, wrap_fn=None,
                 ):
                     binding = UsdSkel.BindingAPI.Apply(sub)
                     binding.CreateSkeletonRel().SetTargets([target_skel.GetPath()])
+                    deformed_surfaces = True
 
     for row in cfg.get('skinnedClothing') or []:
         path = row.get('primPath')
@@ -9341,6 +9738,7 @@ def compose_character_node(inputs, node, files=None, reload=False, wrap_fn=None,
                 raise ValueError(f"Skinned clothing transfer requires a mesh prim: {path}")
             continue
         referenced_prims.append(clothing)
+        deformed_surfaces = True
         if row.get('transferWeights'):
             referenced_prims.extend(_transfer_character_clothing_weights(
                 stage, root, cfg.get('clothingBodyPath') or '', clothing,
@@ -9400,7 +9798,11 @@ def compose_character_node(inputs, node, files=None, reload=False, wrap_fn=None,
                 rule.get('offsetTranslation'),
                 rule.get('offsetRotation'),
                 rule.get('offsetScale'),
+                rule.get('offsetPivot'),
             )
+
+            live_prim_entries = []
+            joint_world_samples = []
 
             for prim in outermost:
                 if prim.HasAPI(UsdSkel.BindingAPI):
@@ -9410,6 +9812,7 @@ def compose_character_node(inputs, node, files=None, reload=False, wrap_fn=None,
                 xf = UsdGeom.Xformable(prim)
                 xf.ClearXformOpOrder()
                 mat_op = xf.AddTransformOp()
+                sample_records = []
                 for tc in timecodes:
                     xform_cache.SetTime(tc)
                     joint_skel_xforms = skel_query.ComputeJointSkelTransforms(tc)
@@ -9417,14 +9820,30 @@ def compose_character_node(inputs, node, files=None, reload=False, wrap_fn=None,
                         continue
                     skel_world = xform_cache.GetLocalToWorldTransform(target_skel)
                     joint_world = joint_skel_xforms[joint_idx] * skel_world
+                    if not live_prim_entries:
+                        joint_world_samples.append((tc, Gf.Matrix4d(joint_world)))
                     parent = prim.GetParent()
                     parent_world = (
                         xform_cache.GetLocalToWorldTransform(parent)
                         if parent and parent.GetPath() != Sdf.Path.absoluteRootPath
                         else Gf.Matrix4d(1.0)
                     )
-                    local_mat = offset_mat * joint_world * parent_world.GetInverse()
+                    post_mat = joint_world * parent_world.GetInverse()
+                    local_mat = offset_mat * post_mat
                     mat_op.Set(local_mat, tc)
+                    sample_records.append((tc, post_mat))
+                if live_grooms is not None:
+                    live_prim_entries.append({
+                        'prim_path': str(prim.GetPath()),
+                        'mat_op': mat_op,
+                        'samples': sample_records,
+                    })
+            if live_grooms is not None and live_prim_entries:
+                live_grooms[('joint', node.get('id'), rule.get('id'))] = {
+                    'kind': 'joint',
+                    'prim_entries': live_prim_entries,
+                    'joint_world_samples': joint_world_samples,
+                }
 
     # 3. Animated Cloth Caches (attached to character root with scale/up/front overrides)
     cloth_caches = [
@@ -9482,6 +9901,7 @@ def compose_character_node(inputs, node, files=None, reload=False, wrap_fn=None,
                     target_prim_path,
                 )
             mark_reference_instanceable(cache_prim, wrapped, enable=False)
+            deformed_surfaces = True
 
             c_start = float(wrapped.GetStartTimeCode()) + time_offset
             c_end = float(wrapped.GetEndTimeCode()) + time_offset
@@ -9502,6 +9922,8 @@ def compose_character_node(inputs, node, files=None, reload=False, wrap_fn=None,
             or (str(r.get('sourceMode') or 'file') == 'upstream' and str(r.get('targetQuery') or '').strip())
         )
     ]
+    bound_in_this_node = set()
+    head_surface_caches = {}
     if head_grooms:
         skel_cache = UsdSkel.Cache()
         skel_cache.Populate(UsdSkel.Root(root), Usd.TraverseInstanceProxies())
@@ -9629,8 +10051,11 @@ def compose_character_node(inputs, node, files=None, reload=False, wrap_fn=None,
                     for sub in Usd.PrimRange(gp):
                         if sub.IsActive() and sub.IsA(UsdGeom.BasisCurves):
                             curve_prims.append(sub)
+                mesh_cache_key = str(head_mesh.GetPath())
+                surface_cache = head_surface_caches.setdefault(mesh_cache_key, {'verts_def': {}})
                 for cp in curve_prims:
-                    _apply_surface_bound_groom(cp, combined_offset, head_mesh, timecodes, xform_cache, skin_entry)
+                    _apply_surface_bound_groom(cp, combined_offset, head_mesh, timecodes, xform_cache, skin_entry, surface_cache=surface_cache)
+                    bound_in_this_node.add(str(cp.GetPath()))
             else:
                 target_skel = _resolve_skeleton(hg.get('skeletonPath'))
                 if not target_skel:
@@ -9740,6 +10165,8 @@ def compose_character_node(inputs, node, files=None, reload=False, wrap_fn=None,
                     break
         _prune_unreferenced_character_branches(stage, base_branch_path, referenced_prims)
 
+    if deformed_surfaces:
+        update_surface_bound_hair(stage, frame=0.0, all_timecodes=True, skip_paths=bound_in_this_node)
     return stage, keepalive
 
 
@@ -10347,61 +10774,145 @@ def apply_cache_edit(stage, cache_cfg):
     _apply_cache_edit(stage, cache_cfg)
 
 
-def update_surface_bound_hair(stage, frame=0.0):
+def update_surface_bound_hair(stage, frame=0.0, all_timecodes=False, skip_paths=None):
     """Evaluate saved barycentric bindings after downstream or live skeleton edits."""
     import numpy as np
     from pxr import Usd, UsdGeom, UsdSkel, Vt
 
-    curves = [p for p in stage.Traverse() if not p.IsInstanceProxy()
-              and p.IsA(UsdGeom.BasisCurves)
-              and p.HasRelationship('sublayer:surfaceBinding:mesh')]
+    curves = [
+        p for p in stage.Traverse()
+        if not p.IsInstanceProxy()
+        and p.IsA(UsdGeom.BasisCurves)
+        and p.HasRelationship('sublayer:surfaceBinding:mesh')
+        and (not skip_paths or str(p.GetPath()) not in skip_paths)
+    ]
     if not curves:
         return []
     cache = UsdSkel.Cache()
     for prim in stage.Traverse():
         if prim.IsA(UsdSkel.Root):
             cache.Populate(UsdSkel.Root(prim), Usd.TraverseInstanceProxies())
-    tc = Usd.TimeCode(float(frame))
-    xforms = UsdGeom.XformCache(tc)
+
+    start_tc = stage.GetStartTimeCode() if stage.HasAuthoredTimeCodeRange() else 0.0
+    end_tc = stage.GetEndTimeCode() if stage.HasAuthoredTimeCodeRange() else 0.0
+    xforms = UsdGeom.XformCache(Usd.TimeCode(float(frame)))
+    mesh_info = {}
     mesh_points = {}
     updates = []
+
     for prim in curves:
         targets = prim.GetRelationship('sublayer:surfaceBinding:mesh').GetTargets()
         if not targets:
             continue
         path = targets[0]
-        if path not in mesh_points:
+        if path not in mesh_info:
             mesh = stage.GetPrimAtPath(path)
             if not mesh or not mesh.IsA(UsdGeom.Mesh):
-                continue
-            binding = UsdSkel.BindingAPI(mesh)
-            skeleton = binding.GetInheritedSkeleton()
-            skin = cache.GetSkinningQuery(mesh)
-            skel = cache.GetSkelQuery(skeleton) if skeleton else None
-            entry = None
-            if skin and skel:
-                bs = UsdSkel.BlendShapeQuery(binding) if binding.GetBlendShapeTargetsRel().GetTargets() else None
-                entry = (skin, skel, bs)
-            mesh_points[path] = _evaluate_mesh_world_points(mesh, tc, xforms, entry)
-        verts = mesh_points[path]
+                mesh_info[path] = None
+            else:
+                binding = UsdSkel.BindingAPI(mesh)
+                skeleton = binding.GetInheritedSkeleton()
+                skin = cache.GetSkinningQuery(mesh)
+                skel = cache.GetSkelQuery(skeleton) if skeleton else None
+                entry = None
+                if skin and skel:
+                    bs = UsdSkel.BlendShapeQuery(binding) if binding.GetBlendShapeTargetsRel().GetTargets() else None
+                    entry = (skin, skel, bs)
+                mesh_info[path] = (mesh, skel, entry)
+        info = mesh_info[path]
+        if info is None:
+            continue
+        mesh, skel, entry = info
+
         triangles = np.asarray(prim.GetAttribute('sublayer:surfaceBinding:triangles').Get(), dtype=np.int32).reshape(-1, 3)
-        bary = np.asarray(prim.GetAttribute('sublayer:surfaceBinding:barycentric').Get(), dtype=np.float64)
-        coords = np.asarray(prim.GetAttribute('sublayer:surfaceBinding:coordinates').Get(), dtype=np.float64)
-        counts = np.asarray(UsdGeom.BasisCurves(prim).GetCurveVertexCountsAttr().Get(tc), dtype=np.int32)
-        if (len(counts) != len(triangles) or int(counts.sum()) != len(coords)
-                or triangles.size == 0 or triangles.min() < 0 or triangles.max() >= len(verts)):
+        bary = np.ascontiguousarray(prim.GetAttribute('sublayer:surfaceBinding:barycentric').Get(), dtype=np.float32)
+        coords = np.ascontiguousarray(prim.GetAttribute('sublayer:surfaceBinding:coordinates').Get(), dtype=np.float32)
+        if triangles.size == 0 or int(triangles.min()) < 0:
             raise ValueError(f'Surface binding topology changed for {prim.GetPath()}; rebind the groom')
-        v0, v1, v2, tangent, bitangent, normal = _triangle_frames(verts, triangles)
-        attachment = bary[:, :1] * v0 + bary[:, 1:2] * v1 + bary[:, 2:3] * v2
-        strand = np.repeat(np.arange(len(counts)), counts)
-        world = (attachment[strand] + coords[:, :1] * tangent[strand]
-                 + coords[:, 1:2] * bitangent[strand] + coords[:, 2:3] * normal[strand])
-        inverse = np.asarray(xforms.GetLocalToWorldTransform(prim).GetInverse(), dtype=np.float64)
-        points = np.ascontiguousarray(world @ inverse[:3, :3] + inverse[3, :3], dtype=np.float32)
-        UsdGeom.BasisCurves(prim).GetPointsAttr().Set(Vt.Vec3fArray.FromNumpy(points), tc)
-        UsdGeom.BasisCurves(prim).CreateExtentAttr().Set(
-            Vt.Vec3fArray.FromNumpy(np.asarray([points.min(axis=0), points.max(axis=0)], dtype=np.float32)), tc)
-        updates.append((str(prim.GetPath()), points))
+        max_tri_idx = int(triangles.max())
+        n_strands = len(triangles)
+        n_verts = len(coords)
+
+        curves_geom = UsdGeom.BasisCurves(prim)
+        _clear_curve_reset_xform_stack(prim, xforms)
+        pts_attr = curves_geom.GetPointsAttr()
+        counts_attr = curves_geom.GetCurveVertexCountsAttr()
+        counts_varying = bool(counts_attr.ValueMightBeTimeVarying())
+        static_counts = None
+        uniform_segs = 0
+        strand_of_vert = None
+        if not counts_varying:
+            counts_vt = counts_attr.Get(Usd.TimeCode.Default())
+            if not counts_vt:
+                counts_vt = counts_attr.Get(Usd.TimeCode(float(frame)))
+            static_counts = np.asarray(counts_vt, dtype=np.int32) if counts_vt else np.empty(0, dtype=np.int32)
+            if len(static_counts) != n_strands or int(static_counts.sum()) != n_verts:
+                raise ValueError(f'Surface binding topology changed for {prim.GetPath()}; rebind the groom')
+            if len(static_counts) > 0 and bool(np.all(static_counts == static_counts[0])):
+                uniform_segs = int(static_counts[0])
+            else:
+                strand_of_vert = np.repeat(np.arange(len(static_counts), dtype=np.int32), static_counts)
+
+        static_inv_xf = None if _prim_xform_might_be_time_varying(prim) else xforms.GetLocalToWorldTransform(prim).GetInverse()
+
+        if all_timecodes:
+            anim_q = skel.GetAnimQuery() if skel is not None else None
+            anim_samples = list(anim_q.GetJointTransformTimeSamples()) if anim_q is not None else []
+            mesh_samples = list(UsdGeom.Mesh(mesh).GetPointsAttr().GetTimeSamples() or [])
+            curve_samples = list(pts_attr.GetTimeSamples() or [])
+            raw_samples = set(float(t) for t in anim_samples) | set(float(t) for t in mesh_samples) | set(float(t) for t in curve_samples)
+            is_varying = bool(anim_q and anim_q.JointTransformsMightBeTimeVarying())
+            if is_varying and end_tc > start_tc and (end_tc - start_tc) <= 1000:
+                raw_samples.update(float(f) for f in range(int(round(start_tc)), int(round(end_tc)) + 1))
+            numeric_tcs = sorted(raw_samples)
+            is_animated = (len(anim_samples) > 1) or is_varying or (len(mesh_samples) > 1)
+            if numeric_tcs:
+                eval_tcs = [Usd.TimeCode(t) for t in numeric_tcs]
+                if not is_animated:
+                    eval_tcs.append(Usd.TimeCode.Default())
+            else:
+                eval_tcs = [Usd.TimeCode.Default()]
+        else:
+            eval_tcs = [Usd.TimeCode(float(frame))]
+
+        last_points = None
+        extent_attr = curves_geom.CreateExtentAttr()
+        for tc in eval_tcs:
+            tc_key = 'default' if tc.IsDefault() else float(tc.GetValue())
+            cache_key = (path, tc_key)
+            if cache_key not in mesh_points:
+                xforms.SetTime(tc)
+                mesh_points[cache_key] = np.ascontiguousarray(
+                    _evaluate_mesh_world_points(mesh, tc, xforms, entry), dtype=np.float32
+                )
+            verts = mesh_points[cache_key]
+            if max_tri_idx >= len(verts):
+                raise ValueError(f'Surface binding topology changed for {prim.GetPath()}; rebind the groom')
+            if counts_varying:
+                counts_vt = counts_attr.Get(tc) or counts_attr.Get(Usd.TimeCode.Default())
+                counts = np.asarray(counts_vt, dtype=np.int32)
+                if len(counts) != n_strands or int(counts.sum()) != n_verts:
+                    raise ValueError(f'Surface binding topology changed for {prim.GetPath()}; rebind the groom')
+                t_uniform = int(counts[0]) if len(counts) > 0 and bool(np.all(counts == counts[0])) else 0
+                t_strand = None if t_uniform > 0 else np.repeat(np.arange(len(counts), dtype=np.int32), counts)
+            else:
+                t_uniform = uniform_segs
+                t_strand = strand_of_vert
+            if static_inv_xf is not None:
+                inverse = static_inv_xf
+            else:
+                xforms.SetTime(tc)
+                inverse = xforms.GetLocalToWorldTransform(prim).GetInverse()
+            points = _deform_bound_strands_to_local(
+                verts, triangles, bary, coords, inverse,
+                uniform_segs=t_uniform, strand_of_vert=t_strand,
+            )
+            pts_attr.Set(Vt.Vec3fArray.FromNumpy(points), tc)
+            extent_attr.Set(
+                Vt.Vec3fArray.FromNumpy(np.asarray([points.min(axis=0), points.max(axis=0)], dtype=np.float32)), tc)
+            last_points = points
+        if last_points is not None:
+            updates.append((str(prim.GetPath()), last_points))
     return updates
 
 
@@ -10544,6 +11055,10 @@ def _apply_hair_surface_binding_row(stage, cfg, explicit_query=False):
     if not curve_prims:
         return False
 
+    centroids = (verts_rest[tris[:, 0]] + verts_rest[tris[:, 1]] + verts_rest[tris[:, 2]]) / 3.0
+    SpatialPointGrid = _get_spatial_grid_cls()
+    spatial_grid = SpatialPointGrid(centroids)
+    verts_def_cache = {}
     bound_any = False
     for curves_prim in curve_prims:
         curves = UsdGeom.BasisCurves(curves_prim)
@@ -10570,7 +11085,7 @@ def _apply_hair_surface_binding_row(stage, cfg, explicit_query=False):
             root_offsets[1:] = np.cumsum(counts_np[:-1])
         roots_rest = pts_world_rest[root_offsets]
 
-        tri_idx, bary = _bind_roots_to_triangles(roots_rest, verts_rest, tris)
+        tri_idx, bary = _bind_roots_to_triangles(roots_rest, verts_rest, tris, spatial_grid=spatial_grid)
         tris_sel = tris[tri_idx]
 
         v0_r, v1_r, v2_r, t_r, b_r, n_r = _triangle_frames(verts_rest, tris_sel)
@@ -10584,30 +11099,41 @@ def _apply_hair_surface_binding_row(stage, cfg, explicit_query=False):
 
         # Persist the bind frame in the anonymous graph layer so downstream Pose
         # nodes can deform curves without rebinding them to their previous pose.
-        curves_prim.CreateRelationship('sublayer:surfaceBinding:mesh', custom=True).SetTargets([mesh_prim.GetPath()])
-        for name, value_type, value in (
-            ('triangles', Sdf.ValueTypeNames.IntArray, Vt.IntArray.FromNumpy(tris_sel.reshape(-1).astype(np.int32))),
-            ('barycentric', Sdf.ValueTypeNames.Float3Array, Vt.Vec3fArray.FromNumpy(bary.astype(np.float32))),
-            ('coordinates', Sdf.ValueTypeNames.Float3Array, Vt.Vec3fArray.FromNumpy(np.concatenate((c_t, c_b, c_n), axis=1).astype(np.float32))),
-        ):
-            curves_prim.CreateAttribute('sublayer:surfaceBinding:' + name, value_type, custom=True).Set(value)
+        persist_surface_binding(curves_prim, mesh_prim, tris_sel, bary, c_t, c_b, c_n)
+
+        bary_f32 = np.ascontiguousarray(bary, dtype=np.float32)
+        coords_f32 = np.concatenate(
+            (
+                np.asarray(c_t, dtype=np.float32).reshape(-1, 1),
+                np.asarray(c_b, dtype=np.float32).reshape(-1, 1),
+                np.asarray(c_n, dtype=np.float32).reshape(-1, 1),
+            ),
+            axis=1,
+        )
+        uniform_segs = int(counts_np[0]) if len(counts_np) > 0 and bool(np.all(counts_np == counts_np[0])) else 0
+        static_inv_xf = None if _prim_xform_might_be_time_varying(curves_prim) else curves_world_rest.GetInverse()
+
         pts_attr = curves.CreatePointsAttr()
         for tc in timecodes:
-            verts_def = _evaluate_mesh_world_points(mesh_prim, tc, xform_cache, skin_entry, rest_only=False)
-            if verts_def.shape[0] != verts_rest.shape[0]:
+            tc_key = 'default' if tc.IsDefault() else float(tc.GetValue())
+            if tc_key in verts_def_cache:
+                verts_def_f32 = verts_def_cache[tc_key]
+            else:
+                verts_def = _evaluate_mesh_world_points(mesh_prim, tc, xform_cache, skin_entry, rest_only=False)
+                verts_def_f32 = np.asarray(verts_def, dtype=np.float32)
+                verts_def_cache[tc_key] = verts_def_f32
+            if verts_def_f32.shape[0] != verts_rest.shape[0]:
                 continue
-            v0_d, v1_d, v2_d, t_d, b_d, n_d = _triangle_frames(verts_def, tris_sel)
-            attach_def = bary[:, 0:1] * v0_d + bary[:, 1:2] * v1_d + bary[:, 2:3] * v2_d
-            pts_world_def = (
-                attach_def[strand_of_vert]
-                + c_t * t_d[strand_of_vert]
-                + c_b * b_d[strand_of_vert]
-                + c_n * n_d[strand_of_vert]
+            if static_inv_xf is not None:
+                inv_xf = static_inv_xf
+            else:
+                xform_cache.SetTime(tc)
+                inv_xf = xform_cache.GetLocalToWorldTransform(curves_prim).GetInverse()
+            pts_local_def = _deform_bound_strands_to_local(
+                verts_def_f32, tris_sel, bary_f32, coords_f32, inv_xf,
+                uniform_segs=uniform_segs, strand_of_vert=strand_of_vert,
             )
-            xform_cache.SetTime(tc)
-            inv_curves_world = np.asarray(xform_cache.GetLocalToWorldTransform(curves_prim).GetInverse(), dtype=np.float64)
-            pts_local_def = pts_world_def @ inv_curves_world[:3, :3] + inv_curves_world[3, :3]
-            pts_attr.Set(Vt.Vec3fArray.FromNumpy(pts_local_def.astype(np.float32)), tc)
+            pts_attr.Set(Vt.Vec3fArray.FromNumpy(pts_local_def), tc)
         bound_any = True
 
     if bound_any and tc_set:
@@ -11947,7 +12473,7 @@ def _open_sublayer_source_stage(path, reload=False, source_variable_overrides=No
         sub_graph = None
         variant = ''
     frame_tag = f':f={float(source_frame):.6f}' if source_frame is not None else ''
-    path_hash = hashlib.sha256(f'v6:{norm_path}:{variant}{frame_tag}'.encode('utf-8')).hexdigest()[:12]
+    path_hash = hashlib.sha256(f'v10:{norm_path}:{variant}{frame_tag}'.encode('utf-8')).hexdigest()[:12]
     stamp = _sublayer_project_stamp(norm_path)
     cache_dir = _shared_cache_dir('projects')
     os.makedirs(cache_dir, exist_ok=True)
