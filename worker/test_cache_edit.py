@@ -857,6 +857,125 @@ class TestCacheEdit(unittest.TestCase):
             usd_graph._INTERACTIVE_MANUAL_SIM = prev_manual
             ce.clear_cloth_sim_cache()
 
+    def test_newton_vbd_and_xpbd_solver_backends(self):
+        from pxr import Sdf, Usd, UsdGeom, Vt
+        import cloth_newton as cn
+
+        newton, wp, dev = cn.get_newton()
+        self.assertIsNotNone(newton, "NVIDIA Newton should be installed in shared packages")
+
+        cloth_pts, cloth_cnt, cloth_idx = _make_grid_mesh(13, 13, size=0.8, z_height=0.5)
+        mask = np.zeros((len(cloth_pts),), dtype=np.float32)
+        mask[:13] = 1.0  # pin top edge
+
+        results = {}
+        for solver_name in ("newton", "xpbd"):
+            ce.clear_cloth_sim_cache()
+            ce.reset_cache_sessions()
+            src_stage = Usd.Stage.CreateInMemory()
+            UsdGeom.SetStageUpAxis(src_stage, UsdGeom.Tokens.y)
+            UsdGeom.SetStageMetersPerUnit(src_stage, 1.0)
+            mesh = UsdGeom.Mesh.Define(src_stage, "/Scene/Cloth")
+            mesh.CreatePointsAttr(Vt.Vec3fArray.FromNumpy(cloth_pts))
+            mesh.CreateFaceVertexCountsAttr(Vt.IntArray.FromNumpy(cloth_cnt))
+            mesh.CreateFaceVertexIndicesAttr(Vt.IntArray.FromNumpy(cloth_idx))
+            wrap = Sdf.Layer.CreateAnonymous(f"wrap_{solver_name}.usda")
+            wrap.subLayerPaths = [src_stage.GetRootLayer().identifier]
+            stage = Usd.Stage.Open(wrap)
+
+            cfg = {
+                "targetQuery": "/Scene/Cloth",
+                "colliderQuery": "__none__",
+                "clothSolver": solver_name,
+                "simEnabled": True,
+                "simMode": "static",
+                "simStartFrame": 0,
+                "simEndFrame": 0,
+                "simFps": 24,
+                "simSettleSteps": 10,
+                "clothSubsteps": 4,
+                "clothIterations": 8,
+                "clothStretchStiffness": 0.95,
+                "clothBendStiffness": 0.3,
+                "clothDamping": 0.08,
+                "clothGravity": 9.81,
+                "simSelfCollision": True,
+                "simSelfThickness": 0.004,
+                "maskWeights": {"/Scene/Cloth": ce.encode_mesh_mask(mask)},
+                "layers": [],
+            }
+            ce.apply_cache_edit(stage, cfg)
+            draped = np.asarray(UsdGeom.Mesh(stage.GetPrimAtPath("/Scene/Cloth")).GetPointsAttr().Get(0.0), dtype=np.float32)
+            # Pinned top edge stays anchored; free bottom edge drapes under gravity
+            np.testing.assert_allclose(draped[:13], cloth_pts[:13], atol=1e-4)
+            self.assertLess(float(draped[-1, 1]), float(cloth_pts[-1, 1]) - 0.015)
+            results[solver_name] = draped
+
+        # Newton VBD and Legacy XPBD should both produce valid, finite drapes
+        self.assertTrue(np.all(np.isfinite(results["newton"])))
+        self.assertTrue(np.all(np.isfinite(results["xpbd"])))
+
+    def test_proxy_reconstruction_rotates_fine_offsets_without_jagginess(self):
+        import math
+        import cloth_proxy as cp
+
+        n = 100
+        xs, ys = np.meshgrid(np.linspace(-0.5, 0.5, n), np.linspace(-0.5, 0.5, n))
+        zs = 0.02 * np.sin(xs * 12.0) * np.cos(ys * 12.0)
+        verts = np.stack([xs, ys, zs], axis=-1).reshape(-1, 3).astype(np.float32)
+        tris = []
+        for j in range(n - 1):
+            for i in range(n - 1):
+                a = j * n + i
+                tris.append([a, a + 1, a + n + 1])
+                tris.append([a, a + n + 1, a + n])
+        tris = np.asarray(tris, dtype=np.int32).reshape(-1)
+
+        proxy = cp.build_cloth_proxy(verts, tris, target_nodes=400)
+        ang = math.radians(75.0)
+        rot = np.array(
+            [[1, 0, 0], [0, math.cos(ang), -math.sin(ang)], [0, math.sin(ang), math.cos(ang)]],
+            dtype=np.float32,
+        )
+        t = np.array([0.2, 0.5, -0.3], dtype=np.float32)
+        expected_fine = verts @ rot.T + t
+        proxy_cur = proxy["proxy_pos"] @ rot.T + t
+        mask = np.zeros(len(verts), dtype=np.float32)
+
+        cpu_out = cp.reconstruct_fine_from_proxy_cpu(verts, mask, proxy["proxy_pos"], proxy_cur, proxy)
+        cpu_err = float(np.max(np.linalg.norm(cpu_out - expected_fine, axis=1)))
+        self.assertLess(cpu_err, 1e-3, f"CPU rotation error too high: {cpu_err}")
+
+        import cloth_kernels as ck
+
+        wp, dev = ck.get_warp()
+        if wp is not None:
+            wp_f0 = wp.array(verts, dtype=wp.vec3, device=dev)
+            wp_fout = wp.zeros(len(verts), dtype=wp.vec3, device=dev)
+            wp_mask = wp.array(mask, dtype=float, device=dev)
+            wp_p0 = wp.array(proxy["proxy_pos"], dtype=wp.vec3, device=dev)
+            wp_p1 = wp.array(proxy_cur, dtype=wp.vec3, device=dev)
+            wp_off = wp.array(proxy["adj_offsets"], dtype=int, device=dev)
+            wp_nbr = wp.array(proxy["adj_neighbors"], dtype=int, device=dev)
+            wp_rot = wp.zeros(proxy["n_proxy"], dtype=wp.mat33, device=dev)
+            wp_bi = wp.array(proxy["bind_idx"], dtype=int, device=dev)
+            wp_bw = wp.array(proxy["bind_w"], dtype=float, device=dev)
+
+            wp.launch(
+                ck.cloth_compute_proxy_rotations_kernel,
+                dim=proxy["n_proxy"],
+                inputs=[wp_p0, wp_p1, wp_off, wp_nbr, wp_rot],
+                device=dev,
+            )
+            wp.launch(
+                ck.cloth_reconstruct_fine_kernel,
+                dim=len(verts),
+                inputs=[wp_f0, wp_fout, wp_mask, wp_p0, wp_p1, wp_rot, wp_bi, wp_bw],
+                device=dev,
+            )
+            gpu_err = float(np.max(np.linalg.norm(wp_fout.numpy() - expected_fine, axis=1)))
+            self.assertLess(gpu_err, 1e-3, f"GPU rotation error too high: {gpu_err}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -67,6 +67,7 @@ cloth_bend_jacobi_kernel = None
 cloth_apply_jacobi_kernel = None
 cloth_collider_kernel = None
 cloth_update_vel_kernel = None
+cloth_compute_proxy_rotations_kernel = None
 cloth_reconstruct_fine_kernel = None
 world_to_local_kernel = None
 cloth_sim_predict_kernel = None
@@ -86,7 +87,7 @@ def _build_kernels(wp):
     global cloth_prepare_patch_kernel, cloth_predict_kernel
     global cloth_stretch_jacobi_kernel, cloth_bend_jacobi_kernel
     global cloth_apply_jacobi_kernel, cloth_collider_kernel
-    global cloth_update_vel_kernel, cloth_reconstruct_fine_kernel, world_to_local_kernel
+    global cloth_update_vel_kernel, cloth_compute_proxy_rotations_kernel, cloth_reconstruct_fine_kernel, world_to_local_kernel
     global cloth_sim_predict_kernel, cloth_sim_update_vel_kernel, cloth_lra_tether_kernel, cloth_self_collision_kernel
     global cloth_bind_collider_pins_kernel, cloth_eval_collider_pins_kernel
     global cloth_lerp_collider_pts_kernel
@@ -523,12 +524,65 @@ def _build_kernels(wp):
         vel[i] = v * wp.clamp(1.0 - damping, 0.0, 1.0)
 
     @wp.kernel
+    def _cloth_compute_proxy_rotations(
+        proxy_start_pos: wp.array(dtype=wp.vec3),
+        proxy_cur_pos: wp.array(dtype=wp.vec3),
+        adj_offsets: wp.array(dtype=int),
+        adj_neighbors: wp.array(dtype=int),
+        proxy_rot: wp.array(dtype=wp.mat33),
+    ):
+        i = wp.tid()
+        p0 = proxy_start_pos[i]
+        p1 = proxy_cur_pos[i]
+        start = adj_offsets[i]
+        end = adj_offsets[i + 1]
+        # Regularized covariance A = sum (d_cur outer d_rest) + eps * I
+        eps = 1.0e-6
+        a00 = eps
+        a01 = float(0.0)
+        a02 = float(0.0)
+        a10 = float(0.0)
+        a11 = eps
+        a12 = float(0.0)
+        a20 = float(0.0)
+        a21 = float(0.0)
+        a22 = eps
+        for k in range(start, end):
+            nb = adj_neighbors[k]
+            d0 = proxy_start_pos[nb] - p0
+            d1 = proxy_cur_pos[nb] - p1
+            a00 = a00 + d1[0] * d0[0]
+            a01 = a01 + d1[0] * d0[1]
+            a02 = a02 + d1[0] * d0[2]
+            a10 = a10 + d1[1] * d0[0]
+            a11 = a11 + d1[1] * d0[1]
+            a12 = a12 + d1[1] * d0[2]
+            a20 = a20 + d1[2] * d0[0]
+            a21 = a21 + d1[2] * d0[1]
+            a22 = a22 + d1[2] * d0[2]
+        A = wp.mat33(a00, a01, a02, a10, a11, a12, a20, a21, a22)
+        U = wp.mat33()
+        sigma = wp.vec3()
+        V = wp.mat33()
+        wp.svd3(A, U, sigma, V)
+        R = U * wp.transpose(V)
+        if wp.determinant(R) < 0.0:
+            U_fix = wp.mat33(
+                U[0, 0], U[0, 1], -U[0, 2],
+                U[1, 0], U[1, 1], -U[1, 2],
+                U[2, 0], U[2, 1], -U[2, 2],
+            )
+            R = U_fix * wp.transpose(V)
+        proxy_rot[i] = R
+
+    @wp.kernel
     def _cloth_reconstruct_fine(
         fine_start_pos: wp.array(dtype=wp.vec3),
         fine_out_pos: wp.array(dtype=wp.vec3),
         fine_mask: wp.array(dtype=float),
         proxy_start_pos: wp.array(dtype=wp.vec3),
         proxy_cur_pos: wp.array(dtype=wp.vec3),
+        proxy_rot: wp.array(dtype=wp.mat33),
         bind_idx: wp.array(dtype=int),
         bind_w: wp.array(dtype=float),
     ):
@@ -538,13 +592,16 @@ def _build_kernels(wp):
             fine_out_pos[i] = fine_start_pos[i]
             return
         base = i * 4
-        disp = wp.vec3(0.0, 0.0, 0.0)
+        p_rest = fine_start_pos[i]
+        p_out = wp.vec3(0.0, 0.0, 0.0)
         for k in range(4):
             w = bind_w[base + k]
             if w > 0.0:
                 ci = bind_idx[base + k]
-                disp = disp + (proxy_cur_pos[ci] - proxy_start_pos[ci]) * w
-        fine_out_pos[i] = fine_start_pos[i] + disp * m
+                local_off = p_rest - proxy_start_pos[ci]
+                p_k = proxy_cur_pos[ci] + proxy_rot[ci] * local_off
+                p_out = p_out + p_k * w
+        fine_out_pos[i] = p_rest + (p_out - p_rest) * m
 
     @wp.kernel
     def _world_to_local(
@@ -781,6 +838,7 @@ def _build_kernels(wp):
     cloth_apply_jacobi_kernel = _cloth_apply_jacobi
     cloth_collider_kernel = _cloth_collider
     cloth_update_vel_kernel = _cloth_update_vel
+    cloth_compute_proxy_rotations_kernel = _cloth_compute_proxy_rotations
     cloth_reconstruct_fine_kernel = _cloth_reconstruct_fine
     world_to_local_kernel = _world_to_local
     cloth_sim_predict_kernel = _cloth_sim_predict

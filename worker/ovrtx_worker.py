@@ -1950,6 +1950,47 @@ class OvrtxViewport:
                     paths.destroy_path_list(pl)
         self.stage.advance_write_floor(self.ordinal).wait()
 
+    def _write_mesh_points_and_normals_to_ovstage(self, updates):
+        """Fast in-memory write of skinned mesh points (and vertex normals) directly to ovstage."""
+        if not updates or self.stage is None:
+            return
+        self.ordinal += 1
+        dl_vec3 = ovstage.DLDataType(ovstage.DLDataTypeCode.kDLFloat, 32, 3)
+        with ovstage.PathDictionary(self.stage) as paths:
+            for item in updates:
+                prim_path, pts_buf = item[0], item[1]
+                nrm_buf = item[2] if len(item) > 2 else None
+                pts_np = np.ascontiguousarray(pts_buf, dtype=np.float32) if not isinstance(pts_buf, np.ndarray) else pts_buf
+                pl = paths.create_path_list_from_strings([prim_path])
+                try:
+                    q = self.stage.query_from_path_list(pl)
+                    dt_p = ovstage.make_dltensor(pts_np, dtype=dl_vec3, shape=[len(pts_np)])
+                    self.stage.write_attribute(
+                        q,
+                        "points",
+                        self.ordinal,
+                        [dt_p],
+                        is_array=True,
+                        semantic=ovstage.AttributeSemantic.POINT,
+                    ).wait()
+                    if nrm_buf is not None and len(nrm_buf) == len(pts_np):
+                        nrm_np = np.ascontiguousarray(nrm_buf, dtype=np.float32) if not isinstance(nrm_buf, np.ndarray) else nrm_buf
+                        dt_n = ovstage.make_dltensor(nrm_np, dtype=dl_vec3, shape=[len(nrm_np)])
+                        try:
+                            self.stage.write_attribute(
+                                q,
+                                "normals",
+                                self.ordinal,
+                                [dt_n],
+                                is_array=True,
+                                semantic=ovstage.AttributeSemantic.NORMAL,
+                            ).wait()
+                        except Exception:
+                            pass
+                finally:
+                    paths.destroy_path_list(pl)
+        self.stage.advance_write_floor(self.ordinal).wait()
+
     def _write_hair_display_colors_to_ovstage(self, color_updates):
         if not color_updates:
             return
@@ -2531,7 +2572,10 @@ class OvrtxViewport:
                     nrm = self._compute_smooth_vertex_normals(pts, topo)
                     updates.append((mpath_str, pts, nrm))
         if updates:
-            self._swap_pose_overlay(updates, apply_changes=True)
+            if getattr(self, "_pose_overlay_handle", None) is not None:
+                self._write_mesh_points_and_normals_to_ovstage(updates)
+            else:
+                self._swap_pose_overlay(updates, apply_changes=True)
         # The pose fast path bypasses graph evaluation; update attached curves
         # from their saved bind frames alongside the skinned meshes.
         hair_updates = usd_graph.update_surface_bound_hair(self.current_usd_stage, sample_frame)
@@ -3531,17 +3575,25 @@ class OvrtxViewport:
             and self.temp_usd_path
             and getattr(self, "last_static_scene_key", None) == static_scene_key
         ):
-            # Fast frame-only playback / scrubbing path: same graph & settings, only `frame` changed.
-            # Avoids recompiling, flattening, and exporting a new .usdc on every timeline frame.
+            # Fast frame-only playback / scrubbing / cloth-sim path: same graph & settings, only `frame` changed.
+            # Avoids recompiling, flattening, exporting a new .usdc, or tearing down/reloading RTX on every frame.
             from pxr import UsdSkel
             req_frame = float(request.get("frame", 0))
             tc = Usd.TimeCode(req_frame)
-            has_xform_or_skel_anim = False
-            point_updates = []
-            for p in self.current_usd_stage.Traverse():
-                if p.IsInstanceProxy():
-                    continue
-                if not has_xform_or_skel_anim:
+            anim_cache_key = (id(self.current_usd_stage), static_scene_key)
+            anim_info = getattr(self, "_frame_anim_inventory", None)
+            if anim_info is None or anim_info.get("key") != anim_cache_key:
+                has_point_instancer_anim = False
+                has_skel_anim = False
+                anim_xform_paths = []
+                anim_point_paths = []
+                skel_mesh_paths = set()
+                for _sp, (_sq, _smeshes) in (getattr(self, "_ovrtx_skel_bindings", None) or {}).items():
+                    for _mpath_str, *_ in _smeshes:
+                        skel_mesh_paths.add(_mpath_str)
+                for p in self.current_usd_stage.Traverse():
+                    if p.IsInstanceProxy():
+                        continue
                     if p.IsA(UsdSkel.Animation):
                         anim = UsdSkel.Animation(p)
                         if (
@@ -3549,36 +3601,94 @@ class OvrtxViewport:
                             or (anim.GetRotationsAttr() and anim.GetRotationsAttr().GetNumTimeSamples() > 1)
                             or (anim.GetScalesAttr() and anim.GetScalesAttr().GetNumTimeSamples() > 1)
                         ):
-                            has_xform_or_skel_anim = True
-                    if not has_xform_or_skel_anim:
-                        xf = UsdGeom.Xformable(p)
-                        if xf and xf.TransformMightBeTimeVarying():
-                            has_xform_or_skel_anim = True
-                if p.IsA(UsdGeom.PointInstancer):
-                    instancer = UsdGeom.PointInstancer(p)
-                    if instancer.GetPositionsAttr().ValueMightBeTimeVarying() or instancer.GetOrientationsAttr().ValueMightBeTimeVarying():
-                        has_xform_or_skel_anim = True
-                if p.IsA(UsdGeom.Mesh) or p.IsA(UsdGeom.BasisCurves):
+                            has_skel_anim = True
+                    xf = UsdGeom.Xformable(p)
+                    if xf and xf.TransformMightBeTimeVarying():
+                        anim_xform_paths.append(str(p.GetPath()))
+                    if p.IsA(UsdGeom.PointInstancer):
+                        instancer = UsdGeom.PointInstancer(p)
+                        if instancer.GetPositionsAttr().ValueMightBeTimeVarying() or instancer.GetOrientationsAttr().ValueMightBeTimeVarying():
+                            has_point_instancer_anim = True
+                    if p.IsA(UsdGeom.Mesh) or p.IsA(UsdGeom.BasisCurves):
+                        p_str = str(p.GetPath())
+                        if p_str not in skel_mesh_paths:
+                            pa = UsdGeom.PointBased(p).GetPointsAttr()
+                            if pa and pa.GetNumTimeSamples() >= 1:
+                                anim_point_paths.append(p_str)
+                anim_info = {
+                    "key": anim_cache_key,
+                    "has_point_instancer_anim": has_point_instancer_anim,
+                    "has_skel_anim": has_skel_anim,
+                    "anim_xform_paths": anim_xform_paths,
+                    "anim_point_paths": anim_point_paths,
+                }
+                self._frame_anim_inventory = anim_info
+
+            # Skip reading/uploading cloth meshes that are about to be stepped by clothSimStep below;
+            # conversely, during Play, include any cloth meshes that gained time samples via Sim.
+            skip_cloth_paths = set()
+            extra_cloth_paths = []
+            req_cloth_step = request.get("clothSimStep")
+            try:
+                import cache_edit as _ce_skip
+                if isinstance(req_cloth_step, dict) and req_cloth_step.get("active"):
+                    skip_cloth_paths.update(_ce_skip._CLOTH_LIVE_RUNNERS.keys())
+                else:
+                    known_pt_set = set(anim_info["anim_point_paths"])
+                    for _cp_path in _ce_skip._CLOTH_LIVE_CACHE.keys():
+                        if _cp_path not in known_pt_set:
+                            extra_cloth_paths.append(_cp_path)
+            except Exception:
+                pass
+
+            point_updates = []
+            for p_str in (*anim_info["anim_point_paths"], *extra_cloth_paths):
+                if p_str in skip_cloth_paths:
+                    continue
+                p = self.current_usd_stage.GetPrimAtPath(p_str)
+                if p and p.IsValid():
                     pa = UsdGeom.PointBased(p).GetPointsAttr()
-                    if pa and pa.GetNumTimeSamples() >= 1:
+                    if pa:
                         pts_val = pa.Get(tc)
                         if pts_val is not None and len(pts_val) > 0:
-                            point_updates.append((str(p.GetPath()), np.ascontiguousarray(pts_val, dtype=np.float32)))
-            if not has_xform_or_skel_anim and point_updates:
-                self._write_hair_points_to_ovstage(point_updates)
+                            point_updates.append((p_str, np.ascontiguousarray(pts_val, dtype=np.float32)))
+
+            if not anim_info["has_point_instancer_anim"]:
+                # Fast in-memory frame update: update animated xforms, skeletons, hair, and mesh points
+                # directly in ovstage without tearing down or reloading the RTX scene.
+                if anim_info["anim_xform_paths"]:
+                    xform_map = {}
+                    for xp_str in anim_info["anim_xform_paths"]:
+                        xp = self.current_usd_stage.GetPrimAtPath(xp_str)
+                        if xp and xp.IsValid():
+                            xf = UsdGeom.Xformable(xp)
+                            if xf:
+                                mat, resets = xf.GetLocalTransformation(tc)
+                                xform_map[xp_str] = (mat, resets)
+                    if xform_map:
+                        self._write_ovstage_xforms(xform_map)
+                if point_updates:
+                    self._write_hair_points_to_ovstage(point_updates)
+                if anim_info["has_skel_anim"]:
+                    skel_bindings = getattr(self, "_ovrtx_skel_bindings", None)
+                    if not skel_bindings and self.current_usd_stage is not None:
+                        skel_bindings = self._cache_stage_skel_bindings(self.current_usd_stage, req_frame)
+                    if skel_bindings:
+                        self._apply_live_pose_to_ovstage(list(skel_bindings.keys()), req_frame)
+                if getattr(self, "_live_ovstage_xforms", None):
+                    self._write_ovstage_xforms(self._live_ovstage_xforms)
                 self.last_graph_hash = graph_hash
                 self.last_suffix = scene_suffix
-                self.last_update_kind = "frame-points"
+                self.last_update_kind = (
+                    "frame-live-anim"
+                    if (anim_info["has_skel_anim"] or anim_info["anim_xform_paths"] or point_updates)
+                    else "frame-static"
+                )
                 scene_changed = switched_scene = False
-                camera_changed = True
-            elif not has_xform_or_skel_anim:
-                # Static scene with no animated points/xforms/skeletons
-                self.last_graph_hash = graph_hash
-                self.last_suffix = scene_suffix
-                self.last_update_kind = "frame-static"
-                scene_changed = switched_scene = False
+                if anim_info["has_skel_anim"] or anim_info["anim_xform_paths"] or point_updates:
+                    camera_changed = True
             else:
-                # Truly animated transforms or skeleton: reset and re-open at the new frame
+                # Truly animated PointInstancer: reset and re-open at the new frame
                 # (calling open_usd on an already-loaded path without reset is a no-op in ovstage).
                 ovstage.population.reset_usd(self.stage)
                 self.ordinal += 1
@@ -5322,9 +5432,24 @@ class OvrtxViewport:
                 ry = int(prect.get("y", 0))
                 rw = max(64, int(prect.get("width", width)))
                 rh = max(64, int(prect.get("height", height)))
+                popup_mode = str(request.get("popupMode") or "hair")
+                if popup_mode not in ("hair", "cloth"):
+                    popup_mode = "hair"
+                if self.native_popup is not None and getattr(self.native_popup, "mode", "hair") != popup_mode:
+                    try:
+                        self.native_popup.close()
+                    except Exception:
+                        pass
+                    self.native_popup = None
+                    self._native_popup_active = False
                 if self.native_popup is None:
+                    popup_title = (
+                        "Sublayer Cloth Simulation"
+                        if popup_mode == "cloth"
+                        else "Sublayer Hair Grooming & Live Physics"
+                    )
                     self.native_popup = NativeCudaViewport(
-                        "Sublayer Hair Grooming & Live Physics", on_input=_emit_popup_input
+                        popup_title, on_input=_emit_popup_input, mode=popup_mode
                     )
                 if not self.native_popup.is_open():
                     if not self._native_popup_active:
@@ -5338,6 +5463,9 @@ class OvrtxViewport:
                     popup_status = request.get("popupStatus")
                     if isinstance(popup_status, str) and popup_status:
                         self.native_popup.set_status(popup_status)
+                    popup_toggles = request.get("popupToggles")
+                    if isinstance(popup_toggles, dict):
+                        self.native_popup.set_toggles(popup_toggles)
                     cuda_res = render_var_to_cuda_u8(render_var, ovrtx, self._cuda_readback_cache)
                     if cuda_res is not None:
                         dev_u8, actual_height, actual_width, stream_ptr = cuda_res

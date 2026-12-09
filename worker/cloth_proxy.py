@@ -180,7 +180,7 @@ def build_cloth_proxy(
     bind_d2 = d2[rows, top4]
     valid_4 = bind_d2 < np.float32(1.0e29)
 
-    eps2 = np.float32((cell * 0.25) ** 2 + 1.0e-10)
+    eps2 = np.float32((cell * 0.5) ** 2 + 1.0e-10)
     raw_w = np.where(valid_4, np.float32(1.0) / (bind_d2 + eps2), np.float32(0.0))
     w_sum = np.sum(raw_w, axis=1, keepdims=True)
     # Safety: if somehow all 0, fall back to weight 1.0 on own cluster
@@ -230,3 +230,54 @@ def recompute_proxy_positions(
     np.add.at(pp, vert_to_cluster, fine_pos)
     pp /= np.maximum(1, cluster_counts)[:, None].astype(np.float32)
     return pp
+
+
+def compute_proxy_rotations_cpu(
+    proxy_start: np.ndarray,
+    proxy_cur: np.ndarray,
+    adj_offsets: np.ndarray,
+    adj_neighbors: np.ndarray,
+) -> np.ndarray:
+    """Compute per-proxy 3x3 best-fit rotations R[i] from 1-ring proxy neighbors via polar SVD."""
+    p0 = np.asarray(proxy_start, dtype=np.float32)
+    p1 = np.asarray(proxy_cur, dtype=np.float32)
+    n_proxy = int(p0.shape[0])
+    cov = np.broadcast_to(np.eye(3, dtype=np.float32) * 1.0e-6, (n_proxy, 3, 3)).copy()
+    deg = np.diff(adj_offsets)
+    if adj_neighbors.size > 0:
+        src = np.repeat(np.arange(n_proxy, dtype=np.int32), deg)
+        dst = adj_neighbors
+        d0 = p0[dst] - p0[src]
+        d1 = p1[dst] - p1[src]
+        outer = d1[:, :, None] * d0[:, None, :]
+        np.add.at(cov, src, outer)
+    u, _s, vt = np.linalg.svd(cov)
+    r = u @ vt
+    det = np.linalg.det(r)
+    neg = det < 0.0
+    if np.any(neg):
+        u[neg, :, 2] *= -1.0
+        r[neg] = u[neg] @ vt[neg]
+    return r.astype(np.float32)
+
+
+def reconstruct_fine_from_proxy_cpu(
+    fine_start: np.ndarray,
+    fine_mask: np.ndarray,
+    proxy_start: np.ndarray,
+    proxy_cur: np.ndarray,
+    proxy: dict,
+) -> np.ndarray:
+    """Rotation-aware 4-neighbor fine mesh reconstruction from deformed proxy nodes."""
+    n_verts = int(fine_start.shape[0])
+    b_idx = proxy["bind_idx"].reshape(n_verts, 4)
+    b_w = proxy["bind_w"].reshape(n_verts, 4)
+    rots = compute_proxy_rotations_cpu(
+        proxy_start, proxy_cur, proxy["adj_offsets"], proxy["adj_neighbors"]
+    )
+    local_off = fine_start[:, None, :] - proxy_start[b_idx]  # (N, 4, 3)
+    rotated = np.einsum("nkij,nkj->nki", rots[b_idx], local_off)
+    cand = proxy_cur[b_idx] + rotated
+    blended = np.sum(cand * b_w[:, :, None], axis=1)
+    m = np.clip(1.0 - fine_mask, 0.0, 1.0)[:, None].astype(np.float32)
+    return (fine_start + (blended - fine_start) * m).astype(np.float32)

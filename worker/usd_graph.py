@@ -2649,9 +2649,10 @@ def _filter_blender_stage_in_memory(stage, sel_set):
         if prim.IsA(UsdGeom.Subset):
             continue
         if prim.IsInstance():
-            kept_instance_paths.add(prim.GetPath())
-            _collect_referenced_proto_paths(prim, referenced_proto_paths)
-            if not _is_prim_selected(prim):
+            if _is_prim_selected(prim):
+                kept_instance_paths.add(prim.GetPath())
+                _collect_referenced_proto_paths(prim, referenced_proto_paths)
+            else:
                 to_hide.append(prim.GetPath())
             continue
         if prim.IsA(UsdGeom.Gprim) or prim.IsA(UsdVol.Volume):
@@ -2689,7 +2690,16 @@ def _filter_blender_stage_in_memory(stage, sel_set):
 
     for path in to_hide:
         p = stage.GetPrimAtPath(path)
-        if p and p.IsValid() and p.IsA(UsdGeom.Imageable):
+        if not p or not p.IsValid():
+            continue
+        has_non_subset_child = (not p.IsInstance()) and any(
+            not child.IsA(UsdGeom.Subset) for child in p.GetChildren()
+        )
+        if not has_non_subset_child:
+            # Deactivate unselected leaf geometry/instances so they are excluded from
+            # flattening, RTX snapshots, and ovstage population.
+            p.SetActive(False)
+        elif p.IsA(UsdGeom.Imageable):
             UsdGeom.Imageable(p).MakeInvisible()
 
     has_sublayer_overlay = bool(stage.GetRootLayer().subLayerPaths)
@@ -2829,6 +2839,7 @@ def get_or_process_blender_geometry_node_stage(
     convert_procedurals=False,
     export_skeletons=False,
     scene_name=None,
+    input_sig=None,
 ):
     import hashlib, json, math, tempfile
     from pxr import Sdf, Usd, UsdGeom, UsdShade, UsdUtils
@@ -2850,20 +2861,30 @@ def get_or_process_blender_geometry_node_stage(
     temp_input_usd = None
     input_hash = "none"
     try:
-        if input_stage is not None:
+        def _export_temp_input_usd():
+            nonlocal temp_input_usd
+            if temp_input_usd is not None or input_stage is None:
+                return temp_input_usd
             with tempfile.NamedTemporaryFile(suffix='.usdc', delete=False) as tmp_in:
                 temp_input_usd = tmp_in.name
             flat_in = input_stage.Flatten()
             if not flat_in or not flat_in.Export(temp_input_usd):
                 raise RuntimeError("Failed to serialize upstream stage for Blender Geometry Nodes input")
-            h = hashlib.sha256()
-            with open(temp_input_usd, 'rb') as f:
-                while True:
-                    chunk = f.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    h.update(chunk)
-            input_hash = h.hexdigest()[:32]
+            return temp_input_usd
+
+        if input_stage is not None:
+            if input_sig:
+                input_hash = f"sig_{str(input_sig)[:28]}"
+            else:
+                _export_temp_input_usd()
+                h = hashlib.sha256()
+                with open(temp_input_usd, 'rb') as f:
+                    while True:
+                        chunk = f.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        h.update(chunk)
+                input_hash = h.hexdigest()[:32]
 
         mem_cache_key = (
             norm_path,
@@ -2896,6 +2917,7 @@ def get_or_process_blender_geometry_node_stage(
 
         if reload:
             _evict_blender_caches(norm_path)
+            _remove_blender_mtlx_disk_caches(disk_usdc)
             for p in (disk_usdc, disk_json):
                 if os.path.isfile(p):
                     try:
@@ -2908,13 +2930,41 @@ def get_or_process_blender_geometry_node_stage(
 
         def _wrap_gn_layer(raw_layer, mat_bundles):
             if material_mode != 'off' and mat_bundles.get(material_mode):
-                active_layer = Sdf.Layer.CreateAnonymous('blender_gn_mtlx.usdc')
-                active_layer.TransferContent(raw_layer)
-                _apply_blender_materialx_to_layer(
-                    active_layer,
-                    mat_bundles.get(material_mode) or {},
-                    convert_procedurals=convert_procedurals,
-                )
+                mtlx_disk_path = _blender_mtlx_disk_cache_path(disk_usdc, material_mode, convert_procedurals)
+                active_layer = None
+                if not reload and os.path.isfile(mtlx_disk_path):
+                    try:
+                        cached_mtlx = Sdf.Layer.FindOrOpen(mtlx_disk_path)
+                        if cached_mtlx:
+                            _touch_cache_file(mtlx_disk_path)
+                            active_layer = cached_mtlx
+                    except Exception:
+                        try:
+                            os.remove(mtlx_disk_path)
+                        except OSError:
+                            pass
+                if active_layer is None:
+                    active_layer = Sdf.Layer.CreateAnonymous('blender_gn_mtlx.usdc')
+                    active_layer.TransferContent(raw_layer)
+                    _apply_blender_materialx_to_layer(
+                        active_layer,
+                        mat_bundles.get(material_mode) or {},
+                        convert_procedurals=convert_procedurals,
+                    )
+                    tmp_m = f"{mtlx_disk_path[:-5]}.tmp.{os.getpid()}.usdc"
+                    try:
+                        os.makedirs(cache_dir, exist_ok=True)
+                        if active_layer.Export(tmp_m):
+                            os.replace(tmp_m, mtlx_disk_path)
+                            _prune_disk_caches(keep_paths=(disk_usdc, disk_json, mtlx_disk_path))
+                    except Exception:
+                        pass
+                    finally:
+                        if os.path.exists(tmp_m):
+                            try:
+                                os.remove(tmp_m)
+                            except OSError:
+                                pass
             else:
                 active_layer = raw_layer
             mem_layer = Sdf.Layer.CreateAnonymous('blender_gn_stage.usdc')
@@ -2941,17 +2991,17 @@ def get_or_process_blender_geometry_node_stage(
                     if disk_layer:
                         _touch_cache_file(disk_usdc)
                         _touch_cache_file(disk_json)
-                        raw_layer = Sdf.Layer.CreateAnonymous('blender_gn_disk.usdc')
-                        raw_layer.TransferContent(disk_layer)
-                        del disk_layer
                         report_status(f"Blender: Loading cached Geometry Nodes result for {gn_object}...")
-                        stage = _wrap_gn_layer(raw_layer, cached.get("matBundles") or {})
+                        stage = _wrap_gn_layer(disk_layer, cached.get("matBundles") or {})
                         while len(_BLENDER_GN_STAGE_CACHE) >= _MAX_BLENDER_GN_STAGE_CACHE:
                             _BLENDER_GN_STAGE_CACHE.pop(next(iter(_BLENDER_GN_STAGE_CACHE)))
                         _BLENDER_GN_STAGE_CACHE[mem_cache_key] = stage
                         return stage
             except Exception:
                 pass
+
+        if input_stage is not None:
+            _export_temp_input_usd()
 
         blender_exe = find_blender_executable()
         if not blender_exe:
@@ -4650,17 +4700,28 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
                 scene_name = node.get('blenderScene') or None
                 node_scale = node.get('scale', 1.0)
                 est_secs = node.get('lastExtractionSeconds')
+                gn_input_sig = (
+                    hashlib.sha256(
+                        json.dumps(
+                            [(e['id'], node_hashes.get(e['source'], e['source'])) for e in incoming[id]],
+                            sort_keys=True,
+                        ).encode('utf-8')
+                    ).hexdigest()[:32]
+                    if upstream_input is not None
+                    else None
+                )
                 gn_stage = get_or_process_blender_geometry_node_stage(
                     blend_path,
                     gn_object,
                     gn_params=node.get('blenderGeometryNodeParams'),
                     input_stage=upstream_input,
-                    reload=reload,
+                    reload=effective_reload,
                     material_mode=material_mode,
                     est_seconds=est_secs,
                     convert_procedurals=convert_procedurals,
                     export_skeletons=export_skeletons,
                     scene_name=scene_name,
+                    input_sig=gn_input_sig,
                 )
                 keepalive.append(gn_stage)
                 wrapped = wrap_source_stage(gn_stage, instanced=instanced, node_scale=node_scale)
@@ -4685,13 +4746,13 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
                     wrapped = assets[asset_key_tuple]
                 else:
                     est_secs = node.get('lastExtractionSeconds')
-                    b_stage = get_or_extract_blender_memory_stage(blend_path, selections, reload=reload, material_mode=material_mode, est_seconds=est_secs, convert_procedurals=convert_procedurals, export_skeletons=export_skeletons, scene_name=scene_name)
+                    b_stage = get_or_extract_blender_memory_stage(blend_path, selections, reload=effective_reload, material_mode=material_mode, est_seconds=est_secs, convert_procedurals=convert_procedurals, export_skeletons=export_skeletons, scene_name=scene_name)
                     keepalive.append(b_stage)
                     wrapped = wrap_source_stage(b_stage, instanced=instanced, node_scale=node_scale)
                     assets[asset_key_tuple] = wrapped
                 inputs.insert(0, ('own-source', wrapped))
             elif usd_dep and usd_dep in files:
-                inputs.insert(0, ('own-source', source_stage(usd_dep, instanced=instanced, node_scale=node.get('scale', 1.0))))
+                inputs.insert(0, ('own-source', source_stage(usd_dep, instanced=instanced, node_scale=node.get('scale', 1.0), reload_override=effective_reload)))
             elif not inputs:
                 raise ValueError(f'Blender node "{node.get("label", id)}" needs a linked .blend file.')
         elif operation not in ('source', 'blender', 'substance_painter', 'marvelous_designer', 'transform', 'group', 'restructure', 'output', 'assetOverride', 'materialx', 'material_bind', 'light', 'hdri', 'fog', 'postfx', 'hair', 'fur', 'cache_edit', 'camera', 'delete', 'scatter', 'instancer', 'character', 'pose', 'animation'):
@@ -6529,6 +6590,7 @@ def author_materialx(stage,settings,files,procedural_subgraph=None):
     if cached is not None:
         cached_path, cached_layer = cached
         stage.DefinePrim(path.GetParentPath())
+        Sdf.CreatePrimInLayer(layer, spec_path.GetParentPath())
         Sdf.CopySpec(cached_layer, cached_path, layer, spec_path)
         _remap_material_spec_paths(layer, cached_path, spec_path)
         material = UsdShade.Material.Get(stage, path)

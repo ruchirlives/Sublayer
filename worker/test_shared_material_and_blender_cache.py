@@ -310,6 +310,99 @@ class SharedMaterialAndBlenderCacheTests(unittest.TestCase):
         # Each corner still maps to the exact same UV index as its vertex
         self.assertEqual(list(out_uv.GetIndices()), [3, 2, 1, 0, 4, 2, 3])
 
+    def test_blender_filter_deactivates_unselected_leaf_meshes_and_keeps_selected_children(self):
+        base_layer = Sdf.Layer.CreateAnonymous("blender_raw.usdc")
+        base_stage = Usd.Stage.Open(base_layer)
+        root = UsdGeom.Xform.Define(base_stage, "/root")
+        base_stage.SetDefaultPrim(root.GetPrim())
+        UsdGeom.Mesh.Define(base_stage, "/root/SelectedMesh")
+        UsdGeom.Mesh.Define(base_stage, "/root/UnselectedMesh")
+        UsdGeom.Mesh.Define(base_stage, "/root/UnselectedParent")
+        UsdGeom.Mesh.Define(base_stage, "/root/UnselectedParent/SelectedChild")
+
+        overlay = Sdf.Layer.CreateAnonymous("blender_filter.usdc")
+        overlay.subLayerPaths = [base_layer.identifier]
+        overlay.defaultPrim = "root"
+        stage = Usd.Stage.Open(overlay)
+
+        usd_graph._filter_blender_stage_in_memory(stage, {"SelectedMesh", "SelectedChild"})
+
+        self.assertTrue(stage.GetPrimAtPath("/root/SelectedMesh").IsActive())
+        # Unselected leaf mesh is deactivated and excluded from flattened output
+        self.assertFalse(stage.GetPrimAtPath("/root/UnselectedMesh").IsActive())
+        # Unselected parent with a selected child stays active (invisible) so child survives
+        parent_prim = stage.GetPrimAtPath("/root/UnselectedParent")
+        self.assertTrue(parent_prim.IsActive())
+        self.assertEqual(UsdGeom.Imageable(parent_prim).GetVisibilityAttr().Get(), UsdGeom.Tokens.invisible)
+        self.assertTrue(stage.GetPrimAtPath("/root/UnselectedParent/SelectedChild").IsActive())
+
+        flat = Usd.Stage.Open(stage.Flatten())
+        flat_meshes = [str(p.GetPath()) for p in flat.Traverse() if p.IsA(UsdGeom.Mesh)]
+        self.assertIn("/root/SelectedMesh", flat_meshes)
+        self.assertIn("/root/UnselectedParent/SelectedChild", flat_meshes)
+        self.assertNotIn("/root/UnselectedMesh", flat_meshes)
+
+    def test_blender_gn_cache_hit_skips_input_flatten_and_persists_mtlx(self):
+        blend_path = os.path.join(self.root, "gn_asset.blend")
+        with open(blend_path, "wb") as f:
+            f.write(b"BLENDER-gn-dummy")
+        mtime = os.path.getmtime(blend_path)
+        size = os.path.getsize(blend_path)
+        norm_path = os.path.normcase(os.path.abspath(blend_path))
+        input_sig = "upstream_sig_1234"
+        input_hash = f"sig_{input_sig}"
+        params_json = json.dumps({}, sort_keys=True)
+
+        cache_dir, disk_usdc, disk_json = usd_graph._blender_gn_disk_cache_paths(
+            norm_path, mtime, size, "GN_Obj", params_json, input_hash,
+            export_skeletons=False, scene_name=None, material_mode="auto",
+        )
+        os.makedirs(cache_dir, exist_ok=True)
+        raw_stage = Usd.Stage.CreateInMemory()
+        root = UsdGeom.Xform.Define(raw_stage, "/root")
+        raw_stage.SetDefaultPrim(root.GetPrim())
+        mesh = UsdGeom.Mesh.Define(raw_stage, "/root/GNMesh")
+        old_mat = UsdShade.Material.Define(raw_stage, "/root/_materials/GNMat")
+        UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim()).Bind(old_mat)
+        raw_stage.GetRootLayer().Export(disk_usdc)
+        with open(disk_json, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "scene": "Scene",
+                    "hasMaterials": True,
+                    "matBundles": {"auto": {"GNMat": {"baseColor": [0.1, 0.7, 0.3], "roughness": 0.4}}},
+                },
+                f,
+            )
+
+        class _NoFlattenStage:
+            def Flatten(self):
+                raise AssertionError("GN cache hit must not flatten upstream stage")
+
+        # Run 1: hits GN disk cache without flattening input_stage, persists GN MaterialX layer
+        st1 = usd_graph.get_or_process_blender_geometry_node_stage(
+            blend_path, "GN_Obj", gn_params={}, input_stage=_NoFlattenStage(),
+            material_mode="auto", input_sig=input_sig,
+        )
+        self.assertIsNotNone(st1)
+        mtlx_cache = usd_graph._blender_mtlx_disk_cache_path(disk_usdc, "auto", False)
+        self.assertTrue(os.path.isfile(mtlx_cache))
+
+        # Run 2 (cold restart): loads persisted GN MaterialX layer without reconverting
+        usd_graph.clear_graph_caches()
+        with mock.patch.object(
+            usd_graph,
+            "_apply_blender_materialx_to_layer",
+            side_effect=AssertionError("Should load cached GN MaterialX layer from disk"),
+        ):
+            st2 = usd_graph.get_or_process_blender_geometry_node_stage(
+                blend_path, "GN_Obj", gn_params={}, input_stage=_NoFlattenStage(),
+                material_mode="auto", input_sig=input_sig,
+            )
+        bound, _ = UsdShade.MaterialBindingAPI(st2.GetPrimAtPath("/root/GNMesh")).ComputeBoundMaterial()
+        self.assertTrue(bound)
+        self.assertIn("_OrchFlowMaterials", str(bound.GetPath()))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -102,6 +102,15 @@ TOOLBAR_ITEMS = [
     ("action:done", "Done", False, 44),
 ]
 
+CLOTH_TOOLBAR_ITEMS = [
+    ("toggle:simRunning", "Sim", True, 52),
+    ("action:stepFrame", "Step +1", False, 60),
+    ("action:resetSim", "Reset", False, 52),
+    ("toggle:realtime", "RT/PT", True, 48),
+    ("action:frame", "Frame", False, 52),
+    ("action:done", "Done", False, 48),
+]
+
 
 class GUID(ctypes.Structure):
     _fields_ = [
@@ -321,15 +330,22 @@ def _check_cu(res, label):
 class NativeCudaViewport:
     """Standalone Win32 D3D11/DXGI pop-up window with native hair toolbar & zero-copy CUDA presentation."""
 
-    def __init__(self, title="Sublayer Hair Grooming & Live Physics", on_input=None):
+    def __init__(self, title="Sublayer Hair Grooming & Live Physics", on_input=None, mode="hair"):
         self.title = title
         self.on_input = on_input
+        self.mode = mode if mode in ("hair", "cloth") else "hair"
+        self._toolbar_items = CLOTH_TOOLBAR_ITEMS if self.mode == "cloth" else TOOLBAR_ITEMS
         self._hwnd = None
         self._canvas_hwnd = None
         self._status_hwnd = None
         self._btn_hwnds = {}
         self._active_tool = "comb"
-        self._toggles = {"livePhysics": False, "showPins": False, "realtime": True}
+        self._toggles = (
+            {"simRunning": True, "realtime": True}
+            if self.mode == "cloth"
+            else {"livePhysics": False, "showPins": False, "realtime": True}
+        )
+        self._pending_toggles = None
         self._canvas_size = (1180, 760)
         self._last_move_emit = 0.0
         self._last_hover_norm = (0.5, 0.5)
@@ -369,6 +385,10 @@ class NativeCudaViewport:
 
     def set_status(self, text):
         self._pending_status = str(text)
+
+    def set_toggles(self, toggles):
+        if isinstance(toggles, dict):
+            self._pending_toggles = {str(k): bool(v) for k, v in toggles.items()}
 
     def set_rect(self, x, y, width, height):
         pass
@@ -412,7 +432,7 @@ class NativeCudaViewport:
             self._ready.set()
 
     def _sync_button_states(self):
-        for idx, (cmd_id, _, is_toggle, _) in enumerate(TOOLBAR_ITEMS, start=100):
+        for idx, (cmd_id, _, is_toggle, _) in enumerate(self._toolbar_items, start=100):
             bh = self._btn_hwnds.get(idx)
             if not bh or not is_toggle:
                 continue
@@ -459,8 +479,9 @@ class NativeCudaViewport:
                 if self._canvas_hwnd:
                     user32.SetWindowPos(self._canvas_hwnd, None, 0, TOOLBAR_H, nw, ch, SWP_NOZORDER | SWP_NOACTIVATE)
                 if self._status_hwnd:
-                    sx = max(6, nw - 250)
-                    user32.SetWindowPos(self._status_hwnd, None, sx, 9, 244, TOOLBAR_H - 16, SWP_NOZORDER | SWP_NOACTIVATE)
+                    sw = 420 if self.mode == "cloth" else 244
+                    sx = max(6, nw - sw - 6)
+                    user32.SetWindowPos(self._status_hwnd, None, sx, 9, sw, TOOLBAR_H - 16, SWP_NOZORDER | SWP_NOACTIVATE)
                 if self.on_input is not None:
                     self.on_input({"type": "resize", "width": nw, "height": ch})
                 return 0
@@ -509,8 +530,8 @@ class NativeCudaViewport:
                         })
                     return 0
                 idx = ctrl_id - 100
-                if 0 <= idx < len(TOOLBAR_ITEMS):
-                    cmd_id = TOOLBAR_ITEMS[idx][0]
+                if 0 <= idx < len(self._toolbar_items):
+                    cmd_id = self._toolbar_items[idx][0]
                     if cmd_id == "action:done":
                         user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
                         return 0
@@ -608,7 +629,7 @@ class NativeCudaViewport:
         # Create toolbar buttons along the top strip
         gui_font = gdi32.GetStockObject(DEFAULT_GUI_FONT)
         bx = 6
-        for idx, (_cmd, label, is_toggle, bw) in enumerate(TOOLBAR_ITEMS, start=100):
+        for idx, (_cmd, label, is_toggle, bw) in enumerate(self._toolbar_items, start=100):
             bstyle = WS_CHILD | WS_VISIBLE | (BS_CHECKBOX | BS_PUSHLIKE if is_toggle else BS_PUSHBUTTON)
             bh = user32.CreateWindowExW(
                 0, "BUTTON", label, bstyle,
@@ -620,54 +641,61 @@ class NativeCudaViewport:
                 self._btn_hwnds[idx] = bh
             bx += bw + 3
         self._sync_button_states()
-        self._vertex_pct = 100
-        self._vpct_hwnd = user32.CreateWindowExW(
-            0, "COMBOBOX", "", WS_CHILD | WS_VISIBLE | 0x0003,
-            bx + 2, 6, 56, 120,
-            hwnd, ctypes.c_void_p(200), hinst, None,
+        if self.mode != "cloth":
+            self._vertex_pct = 100
+            self._vpct_hwnd = user32.CreateWindowExW(
+                0, "COMBOBOX", "", WS_CHILD | WS_VISIBLE | 0x0003,
+                bx + 2, 6, 56, 120,
+                hwnd, ctypes.c_void_p(200), hinst, None,
+            )
+            if self._vpct_hwnd:
+                user32.SendMessageW(self._vpct_hwnd, WM_SETFONT, gui_font, 1)
+                for opt in ("100%", "50%", "25%"):
+                    buf = ctypes.create_unicode_buffer(opt)
+                    user32.SendMessageW(self._vpct_hwnd, 0x0143, 0, ctypes.addressof(buf))
+                user32.SendMessageW(self._vpct_hwnd, 0x014E, 0, 0)
+                bx += 60
+            self._draw_tip_pct = 25
+            self._tip_hwnd = user32.CreateWindowExW(
+                0, "COMBOBOX", "", WS_CHILD | WS_VISIBLE | 0x0003,
+                bx + 2, 6, 70, 140,
+                hwnd, ctypes.c_void_p(201), hinst, None,
+            )
+            if self._tip_hwnd:
+                user32.SendMessageW(self._tip_hwnd, WM_SETFONT, gui_font, 1)
+                for opt in ("Tip 10%", "Tip 25%", "Tip 50%", "Tip 75%", "Tip 100%"):
+                    buf = ctypes.create_unicode_buffer(opt)
+                    user32.SendMessageW(self._tip_hwnd, 0x0143, 0, ctypes.addressof(buf))
+                user32.SendMessageW(self._tip_hwnd, 0x014E, 1, 0)
+                bx += 74
+            self._draw_density = 120
+            self._den_lbl_hwnd = user32.CreateWindowExW(
+                0, "STATIC", "Den", WS_CHILD | WS_VISIBLE,
+                bx + 2, 9, 24, TOOLBAR_H - 16,
+                hwnd, None, hinst, None,
+            )
+            if self._den_lbl_hwnd:
+                user32.SendMessageW(self._den_lbl_hwnd, WM_SETFONT, gui_font, 1)
+                bx += 26
+            self._den_hwnd = user32.CreateWindowExW(
+                0, "msctls_trackbar32", "", WS_CHILD | WS_VISIBLE | 0x0010,
+                bx, 6, 86, TOOLBAR_H - 12,
+                hwnd, ctypes.c_void_p(202), hinst, None,
+            )
+            if self._den_hwnd:
+                user32.SendMessageW(self._den_hwnd, TBM_SETRANGE, 1, (300 << 16) | 16)
+                user32.SendMessageW(self._den_hwnd, TBM_SETPOS, 1, 120)
+                bx += 90
+        default_status = (
+            "Cloth Simulation | LMB Orbit · RMB Pan · Wheel Zoom · Space Sim/Pause"
+            if self.mode == "cloth"
+            else "Rad: 0.060 | Str: 1.00 | comb"
         )
-        if self._vpct_hwnd:
-            user32.SendMessageW(self._vpct_hwnd, WM_SETFONT, gui_font, 1)
-            for opt in ("100%", "50%", "25%"):
-                buf = ctypes.create_unicode_buffer(opt)
-                user32.SendMessageW(self._vpct_hwnd, 0x0143, 0, ctypes.addressof(buf))
-            user32.SendMessageW(self._vpct_hwnd, 0x014E, 0, 0)
-            bx += 60
-        self._draw_tip_pct = 25
-        self._tip_hwnd = user32.CreateWindowExW(
-            0, "COMBOBOX", "", WS_CHILD | WS_VISIBLE | 0x0003,
-            bx + 2, 6, 70, 140,
-            hwnd, ctypes.c_void_p(201), hinst, None,
-        )
-        if self._tip_hwnd:
-            user32.SendMessageW(self._tip_hwnd, WM_SETFONT, gui_font, 1)
-            for opt in ("Tip 10%", "Tip 25%", "Tip 50%", "Tip 75%", "Tip 100%"):
-                buf = ctypes.create_unicode_buffer(opt)
-                user32.SendMessageW(self._tip_hwnd, 0x0143, 0, ctypes.addressof(buf))
-            user32.SendMessageW(self._tip_hwnd, 0x014E, 1, 0)
-            bx += 74
-        self._draw_density = 120
-        self._den_lbl_hwnd = user32.CreateWindowExW(
-            0, "STATIC", "Den", WS_CHILD | WS_VISIBLE,
-            bx + 2, 9, 24, TOOLBAR_H - 16,
-            hwnd, None, hinst, None,
-        )
-        if self._den_lbl_hwnd:
-            user32.SendMessageW(self._den_lbl_hwnd, WM_SETFONT, gui_font, 1)
-            bx += 26
-        self._den_hwnd = user32.CreateWindowExW(
-            0, "msctls_trackbar32", "", WS_CHILD | WS_VISIBLE | 0x0010,
-            bx, 6, 86, TOOLBAR_H - 12,
-            hwnd, ctypes.c_void_p(202), hinst, None,
-        )
-        if self._den_hwnd:
-            user32.SendMessageW(self._den_hwnd, TBM_SETRANGE, 1, (300 << 16) | 16)
-            user32.SendMessageW(self._den_hwnd, TBM_SETPOS, 1, 120)
-            bx += 90
+        status_w = 420 if self.mode == "cloth" else 240
         self._status_hwnd = user32.CreateWindowExW(
-            0, "STATIC", "Rad: 0.060 | Str: 1.00 | comb",
+            0, "STATIC", default_status,
             WS_CHILD | WS_VISIBLE,
-            bx + 4, 9, 240, TOOLBAR_H - 16,
+            bx + 4, 9, status_w, TOOLBAR_H - 16,
             hwnd, None, hinst, None,
         )
         if self._status_hwnd:
@@ -726,7 +754,15 @@ class NativeCudaViewport:
         alt_down = bool(user32.GetKeyState(VK_MENU) & 0x8000)
         if msg == WM_KEYDOWN:
             vk = int(wp)
-            key = "[" if vk == 0xDB else ("]" if vk == 0xDD else ("Escape" if vk == 0x1B else ""))
+            key = (
+                "[" if vk == 0xDB else (
+                    "]" if vk == 0xDD else (
+                        "Escape" if vk == 0x1B else (
+                            " " if vk == 0x20 else ""
+                        )
+                    )
+                )
+            )
             if key:
                 self.on_input({
                     "type": "keydown", "key": key,
@@ -850,6 +886,16 @@ class NativeCudaViewport:
             self._pending_status = None
             if self._status_hwnd:
                 user32.SetWindowTextW(self._status_hwnd, st)
+        tg = self._pending_toggles
+        if tg is not None:
+            self._pending_toggles = None
+            changed = False
+            for k, v in tg.items():
+                if self._toggles.get(k) != v:
+                    self._toggles[k] = v
+                    changed = True
+            if changed:
+                self._sync_button_states()
         self._pending_resize = None
         self._ensure_texture(width, height)
         if self._cu_event:

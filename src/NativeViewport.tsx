@@ -409,7 +409,8 @@ export function NativeViewport({
   const [time, setTime] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [simulating, setSimulating] = useState(false);
-  const [simSession, setSimSession] = useState<{ id: number; originFrame: number } | null>(null);
+  const [simSession, setSimSession] = useState<{ id: number; originFrame: number; reset?: boolean } | null>(null);
+  const [simSingleStepFrame, setSimSingleStepFrame] = useState<number | null>(null);
   const [playStart, setPlayStart] = useState(1);
   const [playEnd, setPlayEnd] = useState(48);
   useEffect(() => {
@@ -464,6 +465,7 @@ export function NativeViewport({
   const cacheSeqRef = useRef(0);
   const lastDispatchedCacheSeq = useRef(0);
   const [hairPopupOpen, setHairPopupOpen] = useState(false);
+  const [clothPopupOpen, setClothPopupOpen] = useState(false);
   const [popupCamera, setPopupCamera] = useState<ViewportCamera>(home);
   const [popupSize, setPopupSize] = useState<{ width: number; height: number }>({ width: 1480, height: 780 });
   const popupNavRef = useRef<{ mode: "orbit" | "pan" | "dolly"; x: number; y: number; cam: ViewportCamera } | null>(null);
@@ -773,7 +775,7 @@ export function NativeViewport({
 
   useEffect(() => {
     if (!simulating || busy || error || !path || !capabilities?.viewport) return;
-    const delayMs = renderer === "OmniverseRTX" ? 30 : 20;
+    const delayMs = clothPopupOpen ? 4 : (renderer === "OmniverseRTX" ? 30 : 20);
     const timer = window.setTimeout(() => {
       setTime((cur) => {
         if (cur >= playEnd) {
@@ -784,7 +786,20 @@ export function NativeViewport({
       });
     }, delayMs);
     return () => window.clearTimeout(timer);
-  }, [simulating, busy, error, path, capabilities?.viewport, renderer, playEnd, time]);
+  }, [simulating, busy, error, path, capabilities?.viewport, renderer, playEnd, time, clothPopupOpen]);
+
+  useEffect(() => {
+    if (simSingleStepFrame === null || busy) return;
+    if (time === simSingleStepFrame) {
+      setSimSingleStepFrame(null);
+    }
+  }, [simSingleStepFrame, busy, time]);
+
+  useEffect(() => {
+    if (clothPopupOpen && renderer !== "OmniverseRTX") {
+      setClothPopupOpen(false);
+    }
+  }, [clothPopupOpen, renderer]);
 
   useEffect(() => {
     const registeredGraphs=new Set<string>();
@@ -1023,6 +1038,9 @@ export function NativeViewport({
           result.imageBitmap = presentedImage?.bitmap;
           if (request.nativePopup && result.nativePopupOpen === false) {
             setNativePopup(false);
+            setHairPopupOpen(false);
+            setClothPopupOpen(false);
+            setSimulating(false);
           }
         } else if (result.reusedViewportImage && presentedImage && result.viewportImageId === presentedImage.id) {
           result.image = presentedImage.url;
@@ -1370,6 +1388,12 @@ export function NativeViewport({
     ovrtxMode,
     popupSize,
     livePhysics,
+    clothPopupOpen,
+    simulating,
+    simSession,
+    time,
+    playStart,
+    playEnd,
   });
   popupStateRef.current = {
     popupCamera,
@@ -1382,10 +1406,16 @@ export function NativeViewport({
     ovrtxMode,
     popupSize,
     livePhysics,
+    clothPopupOpen,
+    simulating,
+    simSession,
+    time,
+    playStart,
+    playEnd,
   };
 
   useEffect(() => {
-    if (!hairPopupOpen) return;
+    if (!hairPopupOpen && !clothPopupOpen) return;
     let unlisten: (() => void) | null = null;
     listen<{
       type: string;
@@ -1417,11 +1447,52 @@ export function NativeViewport({
       }
       if (e.type === "toolbar") {
         if (e.action === "closed") {
+          if (st.clothPopupOpen) {
+            setSimulating(false);
+            setSimSingleStepFrame(null);
+            setClothPopupOpen(false);
+            return;
+          }
           if (hairGroomDirtyRef.current) finishHairStroke(previousViewportRequest.current, true);
           setHairPopupOpen(false);
           return;
         }
         const cmd = e.command || "";
+        if (st.clothPopupOpen) {
+          if (cmd === "toggle:simRunning") {
+            if (st.simulating) {
+              setSimulating(false);
+            } else {
+              setPlaying(false);
+              setSimSingleStepFrame(null);
+              setSimSession((prev) => prev ? { id: prev.id, originFrame: prev.originFrame } : { id: 1, originFrame: st.time });
+              setSimulating(true);
+            }
+          } else if (cmd === "action:stepFrame") {
+            setPlaying(false);
+            setSimulating(false);
+            const nextF = Math.min(st.playEnd, st.time + 1);
+            setSimSession((prev) => prev ? { id: prev.id, originFrame: prev.originFrame } : { id: 1, originFrame: st.time });
+            setSimSingleStepFrame(nextF);
+            setTime(nextF);
+          } else if (cmd === "action:resetSim") {
+            setPlaying(false);
+            setSimulating(false);
+            const resetOrigin = st.simSession?.originFrame ?? st.playStart;
+            setSimSession((prev) => ({
+              id: (prev?.id ?? 0) + 1,
+              originFrame: resetOrigin,
+              reset: true,
+            }));
+            setSimSingleStepFrame(resetOrigin);
+            setTime(resetOrigin);
+          } else if (cmd === "toggle:realtime") {
+            onViewportSettingsChange?.({ ovrtxMode: st.ovrtxMode === "realtime" ? "pathTracing" : "realtime" });
+          } else if (cmd === "action:frame") {
+            setPopupCamera({ ...st.camera });
+          }
+          return;
+        }
         if (cmd.startsWith("tool:")) {
           setBrushTool(cmd.slice(5) as typeof brushTool);
         } else if (cmd === "set:drawTipPct" && typeof e.drawTipPct === "number") {
@@ -1472,6 +1543,23 @@ export function NativeViewport({
         return;
       }
       if (e.type === "keydown") {
+        if (st.clothPopupOpen) {
+          if (e.key === "Escape") {
+            setSimulating(false);
+            setSimSingleStepFrame(null);
+            setClothPopupOpen(false);
+          } else if (e.key === " ") {
+            if (st.simulating) {
+              setSimulating(false);
+            } else {
+              setPlaying(false);
+              setSimSingleStepFrame(null);
+              setSimSession((prev) => prev ? { id: prev.id, originFrame: prev.originFrame } : { id: 1, originFrame: st.time });
+              setSimulating(true);
+            }
+          }
+          return;
+        }
         if (e.key === "[" || e.key === "]") {
           setBrushRadius((prev) => {
             const next = Math.min(1000, Math.max(0.001, Number((prev * (e.key === "[" ? 0.85 : 1.18)).toFixed(3))));
@@ -1495,6 +1583,14 @@ export function NativeViewport({
       }
       if (e.type === "mousedown") {
         const btn = e.button ?? 0;
+        if (st.clothPopupOpen) {
+          const isDolly = Boolean(e.altKey && btn === 2);
+          const mode: "orbit" | "pan" | "dolly" = isDolly
+            ? "dolly"
+            : (btn === 2 || btn === 1 || e.shiftKey ? "pan" : "orbit");
+          popupNavRef.current = { mode, x: e.x ?? 0, y: e.y ?? 0, cam: st.popupCamera };
+          return;
+        }
         if (btn === 2 || btn === 1 || e.altKey || e.shiftKey) {
           const isDolly = Boolean(e.altKey && btn === 2);
           const mode: "orbit" | "pan" | "dolly" = isDolly ? "dolly" : (btn === 2 || e.shiftKey ? "pan" : "orbit");
@@ -1547,6 +1643,7 @@ export function NativeViewport({
           }
           return;
         }
+        if (st.clothPopupOpen) return;
         if (popupDrawCurveRef.current) {
           const pts = popupDrawCurveRef.current;
           const last = pts[pts.length - 1];
@@ -1621,7 +1718,7 @@ export function NativeViewport({
       }
     }).then((fn) => { unlisten = fn; });
     return () => { unlisten?.(); };
-  }, [hairPopupOpen]);
+  }, [hairPopupOpen, clothPopupOpen]);
 
   useEffect(() => {
     if (!livePhysics || !hasSimulatedHair || brushingActive || busy || error || !path || !capabilities?.viewport) return;
@@ -1692,12 +1789,12 @@ export function NativeViewport({
       graphKey,
       renderer,
       ovrtxMode: renderer === "OmniverseRTX" ? ovrtxMode : undefined,
-      ...(hairPopupOpen
+      ...((hairPopupOpen || clothPopupOpen)
         ? { width: popupSize.width, height: popupSize.height }
         : previewSize(size.width, size.height, renderer === "OmniverseRTX" ? false : interacting,
             (combMode || livePhysics) && Boolean(activeHairNodeId))),
-      ...(hairPopupOpen ? popupCamera : camera),
-      interactive: interacting || playing || simulating || livePhysics || hairPopupOpen || Boolean(cacheBrush),
+      ...((hairPopupOpen || clothPopupOpen) ? popupCamera : camera),
+      interactive: interacting || playing || simulating || livePhysics || hairPopupOpen || clothPopupOpen || Boolean(cacheBrush),
       transformGizmoNodeId: gizmoNodeId,
       frame: time,
       motionPluginRevision,
@@ -1706,12 +1803,18 @@ export function NativeViewport({
       prepareHairSession: (combMode || livePhysics) && Boolean(activeHairNodeId),
       activeCacheEditNodeId: activeCacheEditNodeId || undefined,
       hairEditing: (combMode || livePhysics || hairPopupOpen) && Boolean(activeHairNodeId),
-      nativePopup: renderer === "OmniverseRTX" && (nativePopup || hairPopupOpen),
-      closeNativePopup: renderer === "OmniverseRTX" && !nativePopup && !hairPopupOpen,
-      popupSkipImage: renderer === "OmniverseRTX" && (nativePopup || hairPopupOpen),
-      popupStatus: hairPopupOpen
-        ? `Rad: ${brushRadius.toFixed(3)} | Str: ${brushStrength.toFixed(2)} | Tip: ${drawTipPct}% | Den: ${drawDensity} | ${brushTool}`
+      nativePopup: renderer === "OmniverseRTX" && (nativePopup || hairPopupOpen || clothPopupOpen),
+      closeNativePopup: renderer === "OmniverseRTX" && !nativePopup && !hairPopupOpen && !clothPopupOpen,
+      popupSkipImage: renderer === "OmniverseRTX" && (nativePopup || hairPopupOpen || clothPopupOpen),
+      popupMode: clothPopupOpen ? "cloth" : "hair",
+      popupToggles: clothPopupOpen
+        ? { simRunning: simulating, realtime: ovrtxMode === "realtime" }
         : undefined,
+      popupStatus: clothPopupOpen
+        ? `Frame ${time} / ${playEnd} | ${simulating ? "Simulating" : "Paused"} | LMB Orbit · RMB Pan · Space Sim/Pause`
+        : hairPopupOpen
+          ? `Rad: ${brushRadius.toFixed(3)} | Str: ${brushStrength.toFixed(2)} | Tip: ${drawTipPct}% | Den: ${drawDensity} | ${brushTool}`
+          : undefined,
       popupBrushRadiusPx: hairPopupOpen
         ? (() => {
             const anchorRadius = Math.max(0.05, cameraAnchor.current?.radius ?? 0.5);
@@ -1741,8 +1844,13 @@ export function NativeViewport({
         ? { ...cacheBrush, nodeId: activeCacheEditNodeId || undefined }
         : undefined,
       clothSimStep:
-        simulating && simSession
-          ? { active: true, session: simSession.id, originFrame: simSession.originFrame }
+        (simulating || simSingleStepFrame === time) && simSession
+          ? {
+              active: true,
+              session: simSession.id,
+              originFrame: simSession.originFrame,
+              reset: Boolean(simSession.reset && time === simSession.originFrame),
+            }
           : undefined,
       showHairPins: (combMode || hairPopupOpen) && (showPins || brushTool === "pin" || brushTool === "unpin"),
       showCacheMask: effectiveShowCacheMask,
@@ -1770,9 +1878,12 @@ export function NativeViewport({
       playing,
       simulating,
       simSession,
+      simSingleStepFrame,
       combMode,
       effectiveShowCacheMask,
       hairPopupOpen,
+      clothPopupOpen,
+      playEnd,
       popupCamera,
       popupSize,
       popupHoverSeq,
@@ -1824,7 +1935,7 @@ export function NativeViewport({
     if (!captureFrameRef) return;
     captureFrameRef.current = () => {
       const canvas = rgbaCanvasRef.current;
-      if (!path || !canvas || !frame || paintedContextRef.current !== currentContextKey || nativePopup || hairPopupOpen) {
+      if (!path || !canvas || !frame || paintedContextRef.current !== currentContextKey || nativePopup || hairPopupOpen || clothPopupOpen) {
         return Promise.reject(new Error("Wait for the current camera view to render in Sublayer, then capture again."));
       }
       return new Promise<Blob>((resolve, reject) => {
@@ -1832,7 +1943,7 @@ export function NativeViewport({
       });
     };
     return () => { captureFrameRef.current = null; };
-  }, [captureFrameRef, currentContextKey, frame, hairPopupOpen, nativePopup, path]);
+  }, [captureFrameRef, currentContextKey, frame, hairPopupOpen, clothPopupOpen, nativePopup, path]);
   useEffect(() => {
     if (confirmPreviewFlatten || declinedFlattenContext.current === null) return;
     const declinedContext = declinedFlattenContext.current;
@@ -3710,6 +3821,8 @@ export function NativeViewport({
                   if (renderer === "OmniverseRTX") {
                     const next = !hairPopupOpen;
                     if (next) {
+                      setSimulating(false);
+                      setClothPopupOpen(false);
                       setPopupCamera({ ...camera });
                     } else if (hairGroomDirtyRef.current) {
                       finishHairStroke(previousViewportRequest.current, true);
@@ -4009,9 +4122,9 @@ export function NativeViewport({
               <button
                 type="button"
                 disabled={!path || !capabilities?.viewport}
-                className={simulating ? "chosen" : ""}
+                className={simulating || clothPopupOpen ? "chosen" : ""}
                 style={
-                  simulating
+                  simulating || clothPopupOpen
                     ? {
                         background: "rgba(16,185,129,0.28)",
                         borderColor: "rgba(52,211,153,0.7)",
@@ -4020,24 +4133,34 @@ export function NativeViewport({
                     : undefined
                 }
                 title={
-                  simulating
-                    ? "Stop cloth simulation"
-                    : "Simulate cloth forward from the current frame (caches each frame for Play)"
+                  simulating || clothPopupOpen
+                    ? "Stop cloth simulation and close RTX window"
+                    : renderer === "OmniverseRTX"
+                      ? "Open the direct RTX Cloth Simulation window and simulate forward from the current frame"
+                      : "Simulate cloth forward from the current frame (caches each frame for Play)"
                 }
                 onClick={() => {
-                  if (simulating) {
+                  if (simulating || clothPopupOpen) {
                     setSimulating(false);
+                    setSimSingleStepFrame(null);
+                    setClothPopupOpen(false);
                     return;
                   }
                   setPlaying(false);
+                  setSimSingleStepFrame(null);
                   setSimSession((prev) => ({
                     id: (prev?.id ?? 0) + 1,
                     originFrame: time,
                   }));
+                  if (renderer === "OmniverseRTX") {
+                    setHairPopupOpen(false);
+                    setPopupCamera({ ...camera });
+                    setClothPopupOpen(true);
+                  }
                   setSimulating(true);
                 }}
               >
-                {simulating ? "⏹ Sim" : "Sim"}
+                {simulating ? "⏹ Sim" : clothPopupOpen ? "Sim (Open)" : "Sim"}
               </button>
             )}
             <button

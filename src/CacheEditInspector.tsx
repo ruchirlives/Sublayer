@@ -2,6 +2,7 @@ import { CanvasReferenceInput, CanvasReferenceSelect } from "./CanvasReferencePi
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
+  type CacheEditClothSolver,
   type CacheEditFabricPreset,
   type CacheEditFalloff,
   type CacheEditLayer,
@@ -791,9 +792,20 @@ export function CacheEditInspector({
         }}
       >
         <summary style={{ cursor: "pointer", fontWeight: 600, fontSize: 12 }}>
-          Cloth Physics &amp; Collider (GPU XPBD)
+          Cloth Physics &amp; Collider ({(settings.clothSolver ?? "newton") === "newton" ? "NVIDIA Newton VBD" : "GPU XPBD"})
         </summary>
         <div className="inspector-section-body">
+          <label className="field">
+            <span>Physics Solver</span>
+            <select
+              value={settings.clothSolver ?? "newton"}
+              onChange={(e) => patch({ clothSolver: e.target.value as CacheEditClothSolver })}
+            >
+              <option value="newton">NVIDIA Newton (VBD)</option>
+              <option value="xpbd">Legacy Warp (XPBD)</option>
+            </select>
+          </label>
+
           <label className="field">
             <span>Body / Collider Mesh</span>
             <CanvasReferenceSelect

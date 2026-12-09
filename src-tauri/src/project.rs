@@ -2010,6 +2010,8 @@ pub struct CacheEditSettings {
     pub cloth_drag_pin_falloff: f64,
     #[serde(default = "default_cache_sim_scale")]
     pub cloth_sim_scale: f64,
+    #[serde(default = "default_cache_cloth_solver")]
+    pub cloth_solver: String,
     #[serde(default)]
     pub sim_enabled: bool,
     #[serde(default = "default_cache_sim_mode")]
@@ -2059,6 +2061,9 @@ fn default_cache_falloff() -> String {
 }
 fn default_cache_cloth_substeps() -> u32 {
     4
+}
+fn default_cache_cloth_solver() -> String {
+    "newton".into()
 }
 fn default_cache_cloth_iterations() -> u32 {
     8
@@ -3980,6 +3985,7 @@ impl Project {
                         || !ce.cloth_sim_scale.is_finite()
                         || ce.cloth_sim_scale <= 0.0
                         || ce.cloth_sim_scale > 10000.0
+                        || !["newton", "xpbd"].contains(&ce.cloth_solver.as_str())
                         || !["animated", "static"].contains(&ce.sim_mode.as_str())
                         || !ce.sim_start_frame.is_finite()
                         || !ce.sim_end_frame.is_finite()

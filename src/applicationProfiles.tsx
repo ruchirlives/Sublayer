@@ -23,63 +23,354 @@ export function ApplicationCatalogProvider({children}:{children:ReactNode}){
 }
 export function ApplicationSettings({focusProfileId,focusVisit}:{focusProfileId?:string;focusVisit?:number}){
  const state=useApplicationCatalog();
- const [text,setText]=useState(JSON.stringify(state.catalog,null,2)),[dirty,setDirty]=useState(false),[message,setMessage]=useState(""),[busy,setBusy]=useState(false),[selected,setSelected]=useState("");
+ const [text,setText]=useState(JSON.stringify(state.catalog,null,2)),[dirty,setDirty]=useState(false),[message,setMessage]=useState(""),[busy,setBusy]=useState(false),[selected,setSelected]=useState<string>("");
  useEffect(()=>{if(!dirty)setText(JSON.stringify(state.catalog,null,2));},[state.catalog,dirty]);
  let draft:ApplicationCatalog|null=null,parseError="";
  try{draft=parseApplicationCatalog(text);}catch(e){parseError=String(e);}
  function edit(mutator:(value:ApplicationCatalog)=>void){if(!draft)return;const next=structuredClone(draft);mutator(next);setText(JSON.stringify(next,null,2));setDirty(true);}
- function update(id:string,patch:Partial<ApplicationProfile>){if(!draft)return;setText(JSON.stringify(updateApplicationProfile(draft,state.catalog,id,patch),null,2));setDirty(true);}
- useEffect(()=>{if(focusProfileId==="megascans-library")document.getElementById("megascans-library")?.scrollIntoView({block:"start"});else if(focusProfileId)setSelected(focusProfileId);},[focusProfileId,focusVisit]);
- const profile=draft?.applications.find(p=>p.id===selected)||draft?.applications[0];
+ function update(id:string,patch:Partial<ApplicationProfile>){if(!draft)return;const next=updateApplicationProfile(draft,state.catalog,id,patch);setText(JSON.stringify(next,null,2));if(patch.id && patch.id!==id && selected===id)setSelected(patch.id);setDirty(true);}
+ useEffect(()=>{if(focusProfileId)setSelected(focusProfileId);},[focusProfileId,focusVisit]);
+ const activeSelection=selected || draft?.applications[0]?.id || "megascans-library";
+ const isMegascans=activeSelection==="megascans-library";
+ const isRawJson=activeSelection==="raw-json";
+ const profileIndex=!isMegascans && !isRawJson && draft ? draft.applications.findIndex(p=>p.id===activeSelection) : -1;
+ const profile=profileIndex>=0 && draft ? draft.applications[profileIndex] : (!isMegascans && !isRawJson ? draft?.applications[0] : undefined);
+ const resolvedProfileIndex=profile && draft ? draft.applications.indexOf(profile) : -1;
+
+ async function handleSave(successMsg="Saved shared application settings. Existing handoff/native snapshots are unchanged."){
+  setBusy(true);
+  try{
+   await state.save(JSON.parse(text));
+   setDirty(false);
+   setMessage(successMsg);
+  }catch(e){
+   setMessage(String(e));
+  }finally{
+   setBusy(false);
+  }
+ }
+
+ async function handleReload(){
+  setBusy(true);
+  try{
+   const value=await invoke<{catalog:ApplicationCatalog}>("load_application_profiles");
+   setDirty(false);
+   setText(JSON.stringify(value.catalog,null,2));
+   await state.reload();
+   setMessage("Reloaded application configuration; local edits discarded.");
+  }catch(e){
+   setMessage(String(e));
+  }finally{
+   setBusy(false);
+  }
+ }
+
+ function handleAddApplication(){
+  edit(value=>{
+   let id="new-application",i=1;
+   while(value.applications.some(p=>p.id===id))id=`new-application-${i++}`;
+   const p=structuredClone(defaults.applications[0]) as ApplicationProfile;
+   p.id=id;p.app="New application";p.revision=1;p.applicationVersion="Unverified";p.executable="";p.importBehavior="Not configured";p.exportBehavior="Not configured";
+   value.applications.push(p);
+   setSelected(id);
+  });
+ }
+
  return <section className="applications-tab">
-  <div className="dependency-tools"><div><h1>Applications</h1><p>Shared application-level JSON. Node edit scopes remain in each node; no project-level configuration.</p></div>
-   <button disabled={busy||!isTauri()} onClick={async()=>{setBusy(true);try{await state.save(JSON.parse(text));setDirty(false);setMessage("Saved shared application JSON. Existing handoff/native snapshots are unchanged.");}catch(e){setMessage(String(e));}finally{setBusy(false);}}}>Save application JSON{dirty?" *":""}</button>
-   <button disabled={busy} onClick={async()=>{setBusy(true);try{const value=await invoke<{catalog:ApplicationCatalog}>("load_application_profiles");setDirty(false);setText(JSON.stringify(value.catalog,null,2));await state.reload();setMessage("Reloaded application configuration; local edits discarded.");}catch(e){setMessage(String(e));}finally{setBusy(false);}}}>Reload / discard edits</button>
-   <button onClick={()=>edit(value=>{let id="new-application",i=1;while(value.applications.some(p=>p.id===id))id=`new-application-${i++}`;const p=structuredClone(defaults.applications[0]) as ApplicationProfile;p.id=id;p.app="New application";p.revision=1;p.applicationVersion="Unverified";p.executable="";p.importBehavior="Not configured";p.exportBehavior="Not configured";value.applications.push(p);setSelected(id);})}>Add application</button>
-   <button onClick={()=>{if(draft){setText(JSON.stringify(addMissingProfiles(draft,defaults as ApplicationCatalog),null,2));setDirty(true);setMessage("Added missing bundled profiles; existing profiles were preserved. Save to apply.");}}}>Add missing bundled profiles</button>
-   <button onClick={()=>{setText(JSON.stringify(defaults,null,2));setDirty(true);setMessage("Bundled template loaded locally. Increase revisions before saving over existing profiles.");}}>Load bundled template</button>
+  <header className="apps-header">
+   <div className="apps-header-title">
+    <h1>Applications</h1>
+    <span className="apps-path-pill" title={state.path || "Desktop application configuration directory / applications.json"}>
+     {state.path ? state.path.split(/[\\/]/).pop() : "applications.json"}
+    </span>
+    {dirty && <span className="apps-dirty-badge">Unsaved changes</span>}
+   </div>
+   <div className="apps-header-actions">
+    <button type="button" className="apps-btn-primary" disabled={busy||!isTauri()} onClick={()=>void handleSave()}>
+     {busy ? "Saving…" : dirty ? "Save changes *" : "Save"}
+    </button>
+    <button type="button" disabled={busy} onClick={()=>void handleReload()}>Reload</button>
+    <button type="button" disabled={!draft} onClick={handleAddApplication}>+ Add application</button>
+   </div>
+  </header>
+
+  {(state.error || parseError || message) && (
+   <div className="apps-banners">
+    {state.error && <p className="apps-banner apps-banner-error" role="alert">{state.error}</p>}
+    {parseError && <p className="apps-banner apps-banner-error" role="alert">{parseError}</p>}
+    {message && <p className="apps-banner apps-banner-info" role="status">{message}</p>}
+   </div>
+  )}
+
+  <div className="apps-layout">
+   <nav className="apps-sidebar" aria-label="Application settings navigation">
+    <div className="apps-sidebar-group">
+     <div className="apps-sidebar-label">Application profiles</div>
+     {draft?.applications.map(p=>{
+      const active=!isMegascans && !isRawJson && profile?.id===p.id;
+      const hasExe=Boolean(p.executable?.trim());
+      return <button
+       key={p.id}
+       type="button"
+       className={"apps-nav-item"+(active?" is-active":"")}
+       onClick={()=>setSelected(p.id)}
+      >
+       <span className="apps-nav-name">{p.app || p.id}</span>
+       <span className="apps-nav-meta">
+        <span className={"apps-status-dot "+(hasExe?"is-ready":"is-missing")} title={hasExe?"Executable configured":"No executable set"}/>
+        <span>{p.applicationVersion || "Unverified"} · r{p.revision}</span>
+       </span>
+      </button>;
+     })}
+    </div>
+
+    <div className="apps-sidebar-group">
+     <div className="apps-sidebar-label">Libraries &amp; bridges</div>
+     <button
+      type="button"
+      className={"apps-nav-item"+(isMegascans?" is-active":"")}
+      onClick={()=>setSelected("megascans-library")}
+     >
+      <span className="apps-nav-name">Megascans / Fab</span>
+      <span className="apps-nav-meta">
+       <span className={"apps-status-dot "+(draft?.megascansLibrary?.libraryRoot?"is-ready":"is-missing")}/>
+       <span>{draft?.megascansLibrary?.libraryRoot ? "Library set" : "Not configured"}</span>
+      </span>
+     </button>
+    </div>
+
+    <div className="apps-sidebar-group">
+     <div className="apps-sidebar-label">Advanced</div>
+     <button
+      type="button"
+      className={"apps-nav-item"+(isRawJson?" is-active":"")}
+      onClick={()=>setSelected("raw-json")}
+     >
+      <span className="apps-nav-name">JSON &amp; templates</span>
+      <span className="apps-nav-meta"><span>applications.json</span></span>
+     </button>
+    </div>
+   </nav>
+
+   <div className="apps-detail">
+    {isMegascans && draft && (
+     <section id="megascans-library" className="apps-card">
+      <div className="apps-card-head">
+       <div>
+        <h2>Megascans / Fab library</h2>
+        <p className="apps-card-sub">Use Fab&apos;s Download button and format picker in Fab Browser. Sublayer saves downloaded files directly into your central library. External browsers can also use watched Downloads folders.</p>
+       </div>
+      </div>
+
+      <div className="apps-form-grid">
+       <label className="apps-field apps-field-full">
+        <span>Central library folder</span>
+        <div className="apps-input-row">
+         <input value={draft.megascansLibrary?.libraryRoot || ""} placeholder="Choose central Megascans / Fab library folder…" onChange={e=>edit(v=>{v.megascansLibrary={...defaults.megascansLibrary,...v.megascansLibrary,libraryRoot:e.target.value};})}/>
+         <button type="button" disabled={!isTauri()} onClick={async()=>{try{const {open}=await import("@tauri-apps/plugin-dialog");const folder=await open({directory:true,multiple:false});if(folder)edit(v=>{v.megascansLibrary={...defaults.megascansLibrary,...v.megascansLibrary,libraryRoot:folder};});}catch(e){setMessage(String(e));}}}>Browse…</button>
+        </div>
+       </label>
+
+       <div className="apps-field apps-field-full">
+        <span>Watched Downloads folders</span>
+        <div className="apps-folder-list">
+         {(draft.megascansLibrary?.downloadsDirs || []).length===0 && (
+          <p className="apps-empty-note">No watched Downloads folders added.</p>
+         )}
+         {(draft.megascansLibrary?.downloadsDirs || []).map((folder,index)=><div key={index} className="apps-input-row">
+          <input aria-label={`Downloads folder ${index+1}`} value={folder} onChange={e=>edit(v=>{if(v.megascansLibrary)v.megascansLibrary.downloadsDirs[index]=e.target.value;})}/>
+          <button type="button" className="apps-btn-ghost" onClick={()=>edit(v=>{v.megascansLibrary?.downloadsDirs.splice(index,1);})}>Remove</button>
+         </div>)}
+         <div>
+          <button type="button" disabled={!isTauri()} onClick={async()=>{try{const {open}=await import("@tauri-apps/plugin-dialog");const folder=await open({directory:true,multiple:false});if(folder)edit(v=>{v.megascansLibrary={...defaults.megascansLibrary,...v.megascansLibrary,downloadsDirs:[...(v.megascansLibrary?.downloadsDirs || []),folder]};});}catch(e){setMessage(String(e));}}}>+ Add Downloads folder…</button>
+         </div>
+        </div>
+       </div>
+
+       <div className="apps-field">
+        <span>Bridge / Fab socket</span>
+        <label className="apps-checkbox-row">
+         <input type="checkbox" checked={draft.megascansLibrary?.socketEnabled ?? true} onChange={e=>edit(v=>{v.megascansLibrary={...defaults.megascansLibrary,...v.megascansLibrary,socketEnabled:e.target.checked};})}/>
+         <span>Enable local Bridge / Fab socket</span>
+        </label>
+       </div>
+
+       <label className="apps-field">
+        <span>Socket port</span>
+        <NumberInput min={1024} max={65535} step={1} value={draft.megascansLibrary?.socketPort ?? 24981} onChange={e=>edit(v=>{v.megascansLibrary={...defaults.megascansLibrary,...v.megascansLibrary,socketPort:Number(e.target.value)};})}/>
+       </label>
+      </div>
+
+      <div className="apps-card-footer">
+       <button type="button" className="apps-btn-primary" disabled={busy||!isTauri()} onClick={()=>void handleSave("Saved application settings and restarted the library socket.")}>
+        Save &amp; restart socket
+       </button>
+      </div>
+     </section>
+    )}
+
+    {isRawJson && (
+     <section className="apps-card">
+      <div className="apps-card-head">
+       <div>
+        <h2>Shared configuration JSON &amp; templates</h2>
+        <p className="apps-card-sub">File: <code>{state.path || "Desktop application configuration directory / applications.json"}</code>. Node edit scopes remain in each node; no project-level profile configuration.</p>
+       </div>
+      </div>
+      <div className="apps-template-actions">
+       <button type="button" disabled={!draft} onClick={()=>{if(draft){setText(JSON.stringify(addMissingProfiles(draft,defaults as ApplicationCatalog),null,2));setDirty(true);setMessage("Added missing bundled profiles; existing profiles were preserved. Save to apply.");}}}>Add missing bundled profiles</button>
+       <button type="button" onClick={()=>{setText(JSON.stringify(defaults,null,2));setDirty(true);setMessage("Bundled template loaded locally. Increase revisions before saving over existing profiles.");}}>Load bundled template</button>
+      </div>
+      <textarea className="catalog-json" spellCheck={false} aria-label="Application profile JSON" value={text} onChange={e=>{setText(e.target.value);setDirty(true);}}/>
+     </section>
+    )}
+
+    {!isMegascans && !isRawJson && profile && draft && (
+     <>
+      <section className="apps-card">
+       <div className="apps-card-head">
+        <div>
+         <div className="apps-profile-title-row">
+          <h2>{profile.app || "Untitled application"}</h2>
+          <span className="apps-badge">{profile.id}</span>
+          <span className="apps-badge">rev {profile.revision}</span>
+         </div>
+         <p className="apps-card-sub">Edits advance the profile revision once per saved revision. Profile IDs are stable node references.</p>
+        </div>
+        <button
+         type="button"
+         className="apps-btn-danger"
+         onClick={()=>{
+          if(resolvedProfileIndex<0)return;
+          const nextSel=draft.applications[resolvedProfileIndex+1]?.id || draft.applications[resolvedProfileIndex-1]?.id || "megascans-library";
+          edit(v=>{v.applications.splice(resolvedProfileIndex,1);});
+          setSelected(nextSel);
+         }}
+        >
+         Remove profile
+        </button>
+       </div>
+
+       <div className="apps-form-grid">
+        <label className="apps-field">
+         <span>Application name</span>
+         <input aria-label={`Application ${profile.id}`} value={profile.app} onChange={e=>update(profile.id,{app:e.target.value})}/>
+        </label>
+        <label className="apps-field" title="Stable node reference ID. Changing or removing an ID makes nodes using it unavailable.">
+         <span>Profile ID</span>
+         <input aria-label={`Profile ID ${resolvedProfileIndex+1}`} value={profile.id} onChange={e=>update(profile.id,{id:e.target.value})}/>
+        </label>
+        <label className="apps-field">
+         <span>Executable path</span>
+         <div className="apps-input-row">
+          <input aria-label={`Executable ${profile.id}`} placeholder="Select application executable (.exe)…" value={profile.executable} onChange={e=>update(profile.id,{executable:e.target.value})}/>
+          <button type="button" disabled={!isTauri()} onClick={async()=>{try{const {open}=await import("@tauri-apps/plugin-dialog");const path=await open({multiple:false,filters:[{name:"Executable",extensions:["exe"]}]});if(path)update(profile.id,{executable:path});}catch(e){setMessage(String(e));}}}>Browse…</button>
+         </div>
+        </label>
+        <div className="apps-field-trio">
+         <label className="apps-field">
+          <span>App version</span>
+          <input title="Exact version or wildcard, e.g. 5.2.x" aria-label={`App version ${profile.id}`} value={profile.applicationVersion} onChange={e=>update(profile.id,{applicationVersion:e.target.value})}/>
+         </label>
+         <label className="apps-field">
+          <span>Adapter version</span>
+          <NumberInput aria-label={`Adapter version ${profile.id}`} min="1" step={1} value={profile.adapterVersion} onChange={e=>update(profile.id,{adapterVersion:Number(e.target.value)})}/>
+         </label>
+         <label className="apps-field">
+          <span>Revision</span>
+          <NumberInput aria-label={`Revision ${profile.id}`} min="1" step={1} value={profile.revision} onChange={e=>update(profile.id,{revision:Number(e.target.value)})}/>
+         </label>
+        </div>
+       </div>
+      </section>
+
+      <section className="apps-card">
+       <div className="apps-card-head">
+        <div>
+         <h3>Coordinates &amp; units</h3>
+         <p className="apps-card-sub">Default target convention when preparing new handoffs for this application.</p>
+        </div>
+       </div>
+       <div className="apps-field-trio">
+        <label className="apps-field">
+         <span>Up axis</span>
+         <select aria-label={`Up axis ${profile.id}`} value={profile.upAxis} onChange={e=>update(profile.id,{upAxis:e.target.value as "Y"|"Z"})}>
+          <option value="Y">Y-up</option>
+          <option value="Z">Z-up</option>
+         </select>
+        </label>
+        <label className="apps-field">
+         <span>Meters per unit</span>
+         <NumberInput aria-label={`Meters per unit ${profile.id}`} min="0.000001" step="0.001" value={profile.metersPerUnit} onChange={e=>update(profile.id,{metersPerUnit:Number(e.target.value)})}/>
+        </label>
+        <label className="apps-field">
+         <span>Default scale</span>
+         <NumberInput aria-label={`Default scale ${profile.id}`} min="0.000001" step="0.1" value={profile.scale} onChange={e=>update(profile.id,{scale:Number(e.target.value)})}/>
+        </label>
+       </div>
+      </section>
+
+      <section className="apps-card">
+       <div className="apps-card-head">
+        <div>
+         <h3>USD edit capabilities</h3>
+         <p className="apps-card-sub">Declaring support authorizes implemented operations only; unverified capabilities fail closed.</p>
+        </div>
+       </div>
+       <div className="apps-cap-table-wrap">
+        <table className="apps-cap-table">
+         <thead>
+          <tr><th>Category</th><th>Status</th><th>Reason / verification evidence</th></tr>
+         </thead>
+         <tbody>
+          {editCategories.map(key=>{
+           const capStatus=profile.capabilities?.[key]?.status || "unverified";
+           return <tr key={key}>
+            <td className="apps-cap-name">{names[key]}</td>
+            <td className="apps-cap-status">
+             <select
+              className={"apps-cap-select is-"+capStatus}
+              aria-label={`${key} capability status`}
+              value={capStatus}
+              onChange={e=>update(profile.id,{capabilities:{...profile.capabilities,[key]:{status:e.target.value as Capability["status"],reason:profile.capabilities?.[key]?.reason || "Verification required"}}})}
+             >
+              <option value="supported">supported</option>
+              <option value="unsupported">unsupported</option>
+              <option value="unverified">unverified</option>
+             </select>
+            </td>
+            <td>
+             <input
+              aria-label={`${key} capability reason`}
+              value={profile.capabilities?.[key]?.reason || ""}
+              onChange={e=>update(profile.id,{capabilities:{...profile.capabilities,[key]:{status:capStatus,reason:e.target.value}}})}
+             />
+            </td>
+           </tr>;
+          })}
+         </tbody>
+        </table>
+       </div>
+      </section>
+
+      <details className="apps-card apps-notes-details">
+       <summary>Import &amp; export behavior notes</summary>
+       <p className="apps-card-sub" style={{marginTop:8}}>Behavior notes document the adapter contract; changing notes does not change executable import/export options.</p>
+       <div className="apps-notes-grid">
+        <label className="apps-field">
+         <span>Import behavior notes</span>
+         <textarea aria-label={`Import behavior ${profile.id}`} value={profile.importBehavior} onChange={e=>update(profile.id,{importBehavior:e.target.value})}/>
+        </label>
+        <label className="apps-field">
+         <span>Export behavior notes</span>
+         <textarea aria-label={`Export behavior ${profile.id}`} value={profile.exportBehavior} onChange={e=>update(profile.id,{exportBehavior:e.target.value})}/>
+        </label>
+       </div>
+      </details>
+     </>
+    )}
+   </div>
   </div>
-  <p className="file-location">File: {state.path || "Desktop application configuration directory / applications.json"}</p>
-  <p className="hint">Table edits advance the profile revision once per saved revision. IDs are stable node references: changing or removing an ID makes nodes using it unavailable. Declaring support does not implement a missing adapter or publishing operation. Behavior notes document the adapter contract; changing notes does not change its executable import/export options.</p>
-  {state.error && <p className="missing-file" role="alert">{state.error}</p>}
-  {parseError && <p role="alert">{parseError}</p>}
-  {draft && <>
-   <section id="megascans-library">
-    <h2>Megascans / Fab library</h2>
-    <p>Use Fab's Download button and format picker in Fab Browser. Sublayer saves the downloaded file directly into the library. Fab has no public download API. External browsers can use watched Downloads folders while a canvas drop is pending.</p>
-    <label>Central library folder<input value={draft.megascansLibrary?.libraryRoot || ""} onChange={e=>edit(v=>{v.megascansLibrary={...defaults.megascansLibrary,...v.megascansLibrary,libraryRoot:e.target.value};})}/></label>
-    <button disabled={!isTauri()} onClick={async()=>{try{const {open}=await import("@tauri-apps/plugin-dialog");const folder=await open({directory:true,multiple:false});if(folder)edit(v=>{v.megascansLibrary={...defaults.megascansLibrary,...v.megascansLibrary,libraryRoot:folder};});}catch(e){setMessage(String(e));}}}>Browse library folder…</button>
-    {(draft.megascansLibrary?.downloadsDirs || []).map((folder,index)=><div key={index}>
-      <input aria-label={`Downloads folder ${index+1}`} value={folder} onChange={e=>edit(v=>{if(v.megascansLibrary)v.megascansLibrary.downloadsDirs[index]=e.target.value;})}/>
-      <button onClick={()=>edit(v=>{v.megascansLibrary?.downloadsDirs.splice(index,1);})}>Remove</button>
-    </div>)}
-    <button disabled={!isTauri()} onClick={async()=>{try{const {open}=await import("@tauri-apps/plugin-dialog");const folder=await open({directory:true,multiple:false});if(folder)edit(v=>{v.megascansLibrary={...defaults.megascansLibrary,...v.megascansLibrary,downloadsDirs:[...(v.megascansLibrary?.downloadsDirs || []),folder]};});}catch(e){setMessage(String(e));}}}>Browse Downloads folder…</button>
-    <label><input type="checkbox" checked={draft.megascansLibrary?.socketEnabled ?? true} onChange={e=>edit(v=>{v.megascansLibrary={...defaults.megascansLibrary,...v.megascansLibrary,socketEnabled:e.target.checked};})}/>Enable Bridge / Fab socket</label>
-    <label>Socket port<NumberInput min={1024} max={65535} step={1} value={draft.megascansLibrary?.socketPort ?? 24981} onChange={e=>edit(v=>{v.megascansLibrary={...defaults.megascansLibrary,...v.megascansLibrary,socketPort:Number(e.target.value)};})}/></label>
-    <button disabled={busy||!isTauri()} onClick={async()=>{setBusy(true);try{await state.save(JSON.parse(text));setDirty(false);setMessage("Saved application settings and restarted the library socket.");}catch(e){setMessage(String(e));}finally{setBusy(false);}}}>Save library settings</button>
-   </section>
-   <div className="dependency-grid"><table><thead><tr>{["Profile ID","Application","App version","Revision","Adapter version","Up axis","Meters/unit","Default scale","Executable","Import behavior notes","Export behavior notes","Actions"].map(t=><th key={t}>{t}</th>)}</tr></thead><tbody>
-    {draft.applications.map((p,index)=><tr key={index} className={profile?.id===p.id?"profile-active":""}>
-     <td><input aria-label={`Profile ID ${index+1}`} value={p.id} onChange={e=>update(p.id,{id:e.target.value})}/></td>
-     <td><input aria-label={`Application ${p.id}`} value={p.app} onChange={e=>update(p.id,{app:e.target.value})}/></td>
-     <td><input title="Exact version or wildcard, e.g. 5.2.x" aria-label={`App version ${p.id}`} value={p.applicationVersion} onChange={e=>update(p.id,{applicationVersion:e.target.value})}/></td>
-     <td><NumberInput aria-label={`Revision ${p.id}`} min="1" step={1} value={p.revision} onChange={e=>update(p.id,{revision:Number(e.target.value)})}/></td>
-     <td><NumberInput aria-label={`Adapter version ${p.id}`} min="1" step={1} value={p.adapterVersion} onChange={e=>update(p.id,{adapterVersion:Number(e.target.value)})}/></td>
-     <td><select aria-label={`Up axis ${p.id}`} value={p.upAxis} onChange={e=>update(p.id,{upAxis:e.target.value as "Y"|"Z"})}><option>Y</option><option>Z</option></select></td>
-     <td><NumberInput aria-label={`Meters per unit ${p.id}`} min="0.000001" step="0.001" value={p.metersPerUnit} onChange={e=>update(p.id,{metersPerUnit:Number(e.target.value)})}/></td>
-     <td><NumberInput aria-label={`Default scale ${p.id}`} min="0.000001" step="0.1" value={p.scale} onChange={e=>update(p.id,{scale:Number(e.target.value)})}/></td>
-     <td><input aria-label={`Executable ${p.id}`} value={p.executable} onChange={e=>update(p.id,{executable:e.target.value})}/><button disabled={!isTauri()} onClick={async()=>{try{const {open}=await import("@tauri-apps/plugin-dialog");const path=await open({multiple:false,filters:[{name:"Executable",extensions:["exe"]}]});if(path)update(p.id,{executable:path});}catch(e){setMessage(String(e));}}}>Browse…</button></td>
-     <td><textarea aria-label={`Import behavior ${p.id}`} value={p.importBehavior} onChange={e=>update(p.id,{importBehavior:e.target.value})}/></td>
-     <td><textarea aria-label={`Export behavior ${p.id}`} value={p.exportBehavior} onChange={e=>update(p.id,{exportBehavior:e.target.value})}/></td>
-     <td><button onClick={()=>setSelected(p.id)}>Edit capabilities</button><button onClick={()=>edit(v=>{v.applications.splice(index,1);})}>Remove</button></td>
-    </tr>)}
-   </tbody></table></div>
-   {profile && <><h2>{profile.app} — USD edit capabilities</h2><div className="dependency-grid"><table><thead><tr><th>Category</th><th>Status</th><th>Reason / verification evidence</th></tr></thead><tbody>
-    {editCategories.map(key=><tr key={key}><td>{names[key]}</td><td><select aria-label={`${key} capability status`} value={profile.capabilities?.[key]?.status || "unverified"} onChange={e=>update(profile.id,{capabilities:{...profile.capabilities,[key]:{status:e.target.value as Capability["status"],reason:profile.capabilities?.[key]?.reason || "Verification required"}}})}><option>supported</option><option>unsupported</option><option>unverified</option></select></td><td><input aria-label={`${key} capability reason`} value={profile.capabilities?.[key]?.reason || ""} onChange={e=>update(profile.id,{capabilities:{...profile.capabilities,[key]:{status:profile.capabilities?.[key]?.status || "unverified",reason:e.target.value}}})}/></td></tr>)}
-   </tbody></table></div></>}
-  </>}
-  <details><summary>Full JSON editor</summary><textarea className="catalog-json" spellCheck={false} aria-label="Application profile JSON" value={text} onChange={e=>{setText(e.target.value);setDirty(true);}}/></details>
-  <p role="status">{message}</p>
  </section>;
 }
 const names:Record<string,string>={transforms:"Transforms",points:"Geometry points",topology:"Topology",uvs:"UVs",materials:"Materials and bindings",animation:"Animation",skeletons:"Skeletons and skinning",deletions:"Explicit deletions"};

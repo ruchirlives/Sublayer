@@ -853,6 +853,7 @@ export type CacheEditLayer = {
 
 export type CacheEditSimMode = "animated" | "static";
 export type CacheEditFabricPreset = "custom" | "silk" | "cotton" | "denim" | "wool" | "leather";
+export type CacheEditClothSolver = "newton" | "xpbd";
 
 export type CacheEditSettings = {
   targetQuery: string;
@@ -870,6 +871,7 @@ export type CacheEditSettings = {
   clothFriction: number;
   clothDragPinFalloff: number;
   clothSimScale?: number;
+  clothSolver?: CacheEditClothSolver;
   simEnabled?: boolean;
   simMode?: CacheEditSimMode;
   simStartFrame?: number;
@@ -917,6 +919,7 @@ export const defaultCacheEditSettings: CacheEditSettings = {
   clothFriction: 0.35,
   clothDragPinFalloff: 1.4,
   clothSimScale: 1.0,
+  clothSolver: "newton",
   simEnabled: false,
   simMode: "animated",
   simStartFrame: 0,

@@ -499,6 +499,7 @@ def _simulate_cloth_mesh(stage, prim, cfg: dict, status_label: str = ""):
     pin_to_collider = bool(cfg.get("simPinToCollider", True))
     collider_query = str(cfg.get("colliderQuery") or "__none__")
     cache_ver = int(cfg.get("simCacheVersion", 0) or 0)
+    cloth_solver = str(cfg.get("clothSolver") or "newton").strip().lower()
 
     up_axis = str(UsdGeom.GetStageUpAxis(stage) or "Y").upper()
     gravity_vec = (0.0, 0.0, -gravity_mag) if up_axis == "Z" else (0.0, -gravity_mag, 0.0)
@@ -560,6 +561,7 @@ def _simulate_cloth_mesh(stage, prim, cfg: dict, status_label: str = ""):
         collider_query,
         up_axis,
         cache_ver,
+        cloth_solver,
     )
     h.update(repr(params_sig).encode("utf-8"))
 
@@ -648,6 +650,7 @@ def _simulate_cloth_mesh(stage, prim, cfg: dict, status_label: str = ""):
         wp_fine_mask = wp.array(mask_np, dtype=float, device=dev) if use_proxy else None
         wp_bind_idx = wp.array(proxy["bind_idx"], dtype=int, device=dev) if use_proxy else None
         wp_bind_w = wp.array(proxy["bind_w"], dtype=float, device=dev) if use_proxy else None
+        wp_proxy_rot = wp.zeros(n_sim, dtype=wp.mat33, device=dev) if use_proxy else None
         wp_tris = wp.array(topo["tris"], dtype=int, device=dev)
         wp_e0 = wp.array(topo["edge_v0"], dtype=int, device=dev)
         wp_e1 = wp.array(topo["edge_v1"], dtype=int, device=dev)
@@ -681,7 +684,30 @@ def _simulate_cloth_mesh(stage, prim, cfg: dict, status_label: str = ""):
         sim_bend_iters = max(1, min(4, iterations // 3)) if bend_stiff > 0.0 else 0
 
         hash_grid = None
-        if self_col and self_thick > 1.0e-6:
+        newton_solver = None
+        if cloth_solver == "newton":
+            try:
+                import cloth_newton as cn
+
+                newton_solver = cn.NewtonClothSolver(
+                    sim_pos_start,
+                    topo["tris"],
+                    stretch_stiff=stretch_stiff,
+                    bend_stiff=bend_stiff,
+                    damping=damping,
+                    air_drag=air_drag,
+                    unit_scale=unit_scale,
+                    up_axis=up_axis,
+                    gravity_vec=gravity_vec,
+                    iterations=iterations,
+                    self_collision=self_col,
+                    self_thickness=self_thick,
+                )
+                newton_solver.sync_mask_from_inv_mass(wp_inv_mass)
+            except Exception:
+                newton_solver = None
+
+        if newton_solver is None and self_col and self_thick > 1.0e-6:
             hash_grid = wp.HashGrid(dim_x=64, dim_y=64, dim_z=64, device=dev)
 
         # Initialize start-frame collider mesh & collider-bound pins
@@ -719,7 +745,7 @@ def _simulate_cloth_mesh(stage, prim, cfg: dict, status_label: str = ""):
                 )
                 has_bound_pins = True
 
-        def _run_substep(col_mesh_ref, step_dt, step_inv_dt, step_damping=damping, step_max_speed=max_speed, rebuild_hash=True):
+        def _run_substep(col_mesh_ref, step_dt, step_inv_dt, step_damping=damping, step_max_speed=max_speed, rebuild_hash=True, is_settle=False):
             if col_mesh_ref is not None and has_bound_pins:
                 wp.launch(
                     ck.cloth_eval_collider_pins_kernel,
@@ -748,6 +774,25 @@ def _simulate_cloth_mesh(stage, prim, cfg: dict, status_label: str = ""):
                 inputs=[wp_normals],
                 device=dev,
             )
+            if newton_solver is not None:
+                newton_solver.step_sim(
+                    step_dt,
+                    wp_pin_w=wp_pin_w,
+                    wp_pin_target=wp_pin_target,
+                    wp_inv_mass=wp_inv_mass,
+                    wp_normals=wp_normals,
+                    wind_vec=wind_vec,
+                    air_drag=air_drag,
+                    damping=step_damping,
+                    max_speed=step_max_speed,
+                    collider_mesh_id=col_mesh_ref.id if col_mesh_ref is not None else None,
+                    margin=proxy_margin,
+                    friction=friction,
+                    max_query_dist=max_query_dist,
+                    is_settle=is_settle,
+                )
+                wp.copy(wp_pos, newton_solver.get_positions_wp())
+                return
             wp.launch(
                 ck.cloth_sim_predict_kernel,
                 dim=n_sim,
@@ -920,6 +965,12 @@ def _simulate_cloth_mesh(stage, prim, cfg: dict, status_label: str = ""):
             src_world = wp_pos
             if use_proxy:
                 wp.launch(
+                    ck.cloth_compute_proxy_rotations_kernel,
+                    dim=n_sim,
+                    inputs=[wp_rest_pos, wp_pos, wp_adj_off, wp_adj_nbr, wp_proxy_rot],
+                    device=dev,
+                )
+                wp.launch(
                     ck.cloth_reconstruct_fine_kernel,
                     dim=n_verts,
                     inputs=[
@@ -928,6 +979,7 @@ def _simulate_cloth_mesh(stage, prim, cfg: dict, status_label: str = ""):
                         wp_fine_mask,
                         wp_rest_pos,
                         wp_pos,
+                        wp_proxy_rot,
                         wp_bind_idx,
                         wp_bind_w,
                     ],
@@ -969,8 +1021,10 @@ def _simulate_cloth_mesh(stage, prim, cfg: dict, status_label: str = ""):
             _emit_cloth_status(f"{prefix}: settling ({preroll} steps)...")
             settle_damp = max(damping, 0.35)
             for p_i in range(preroll):
-                _run_substep(wp_col_mesh, dt_sub, inv_dt_sub, settle_damp, settle_max_speed, rebuild_hash=(p_i % 2 == 0))
+                _run_substep(wp_col_mesh, dt_sub, inv_dt_sub, settle_damp, settle_max_speed, rebuild_hash=(p_i % 2 == 0), is_settle=True)
             wp_vel.zero_()
+            if newton_solver is not None:
+                newton_solver.state_0.particle_qd.zero_()
 
         if sim_mode == "static":
             out_times.append(float(start_f))
@@ -1092,11 +1146,9 @@ def _simulate_cloth_mesh(stage, prim, cfg: dict, status_label: str = ""):
                     _cpu_substep()
             out_times.append(float(f))
             if use_proxy and proxy is not None:
-                b_idx = proxy["bind_idx"].reshape(n_verts, 4)
-                b_w = proxy["bind_w"].reshape(n_verts, 4)
-                p_disp = pos - sim_pos_start
-                fine_disp = np.sum(p_disp[b_idx] * b_w[:, :, None], axis=1)
-                fine_p = pos_world_start + fine_disp * np.clip(1.0 - mask_np, 0.0, 1.0)[:, None]
+                fine_p = cp.reconstruct_fine_from_proxy_cpu(
+                    pos_world_start, mask_np, sim_pos_start, pos, proxy
+                )
                 out_local_frames.append(_points_to_world_np(fine_p, inv_world_start, np))
             else:
                 out_local_frames.append(_points_to_world_np(pos, inv_world_start, np))
@@ -1131,6 +1183,7 @@ def _cloth_live_params_sig(cfg: dict, prim_path: str, n_verts: int, mask_np: np.
         str(cfg.get("colliderQuery") or "__none__").strip(),
         int(cfg.get("simCacheVersion", 0) or 0),
         up_axis,
+        str(cfg.get("clothSolver") or "newton").strip().lower(),
     )
 
 
@@ -1176,6 +1229,7 @@ def _build_cloth_step_runner(
     self_thick = max(0.0, float(cfg.get("simSelfThickness", 0.004))) * unit_scale
     pin_to_collider = bool(cfg.get("simPinToCollider", True))
     collider_query = str(cfg.get("colliderQuery") or "__none__").strip()
+    cloth_solver = str(cfg.get("clothSolver") or "newton").strip().lower()
     gravity_vec = (0.0, 0.0, -gravity_mag) if up_axis == "Z" else (0.0, -gravity_mag, 0.0)
 
     sample_times_in = list(pts_attr.GetTimeSamples())
@@ -1267,6 +1321,7 @@ def _build_cloth_step_runner(
         wp_fine_mask = wp.array(mask_np, dtype=float, device=dev) if use_proxy else None
         wp_bind_idx = wp.array(proxy["bind_idx"], dtype=int, device=dev) if use_proxy else None
         wp_bind_w = wp.array(proxy["bind_w"], dtype=float, device=dev) if use_proxy else None
+        wp_proxy_rot = wp.zeros(n_sim, dtype=wp.mat33, device=dev) if use_proxy else None
         wp_tris = wp.array(topo["tris"], dtype=int, device=dev)
         wp_e0 = wp.array(topo["edge_v0"], dtype=int, device=dev)
         wp_e1 = wp.array(topo["edge_v1"], dtype=int, device=dev)
@@ -1297,7 +1352,34 @@ def _build_cloth_step_runner(
         )
         sim_bend_iters = max(1, min(4, iterations // 3)) if bend_stiff > 0.0 else 0
 
-        hash_grid = wp.HashGrid(dim_x=64, dim_y=64, dim_z=64, device=dev) if (self_col and self_thick > 1.0e-6) else None
+        newton_solver = None
+        if cloth_solver == "newton":
+            try:
+                import cloth_newton as cn
+
+                newton_solver = cn.NewtonClothSolver(
+                    sim_pos_start,
+                    topo["tris"],
+                    stretch_stiff=stretch_stiff,
+                    bend_stiff=bend_stiff,
+                    damping=damping,
+                    air_drag=air_drag,
+                    unit_scale=unit_scale,
+                    up_axis=up_axis,
+                    gravity_vec=gravity_vec,
+                    iterations=iterations,
+                    self_collision=self_col,
+                    self_thickness=self_thick,
+                )
+                newton_solver.sync_mask_from_inv_mass(wp_inv_mass)
+            except Exception:
+                newton_solver = None
+
+        hash_grid = (
+            wp.HashGrid(dim_x=64, dim_y=64, dim_z=64, device=dev)
+            if (newton_solver is None and self_col and self_thick > 1.0e-6)
+            else None
+        )
 
         state = {
             "wp_col_pts": None,
@@ -1343,7 +1425,7 @@ def _build_cloth_step_runner(
             fine_inv_mass_np[mask_np >= 0.999] = 0.0
         wp_fine_inv_mass = wp.array(fine_inv_mass_np, dtype=float, device=dev) if fine_inv_mass_np is not None else None
 
-        def _run_substep(col_mesh_ref, step_dt, step_inv_dt, step_damping=damping, step_max_speed=max_speed, rebuild_hash=True):
+        def _run_substep(col_mesh_ref, step_dt, step_inv_dt, step_damping=damping, step_max_speed=max_speed, rebuild_hash=True, is_settle=False):
             if col_mesh_ref is not None and state["has_bound_pins"]:
                 wp.launch(
                     ck.cloth_eval_collider_pins_kernel,
@@ -1355,6 +1437,25 @@ def _build_cloth_step_runner(
             if n_tris > 0:
                 wp.launch(ck.accum_face_normals_kernel, dim=n_tris, inputs=[wp_pos, wp_tris, wp_normals], device=dev)
             wp.launch(ck.normalize_normals_kernel, dim=n_sim, inputs=[wp_normals], device=dev)
+            if newton_solver is not None:
+                newton_solver.step_sim(
+                    step_dt,
+                    wp_pin_w=wp_pin_w,
+                    wp_pin_target=state["wp_pin_target"],
+                    wp_inv_mass=wp_inv_mass,
+                    wp_normals=wp_normals,
+                    wind_vec=wind_vec,
+                    air_drag=air_drag,
+                    damping=step_damping,
+                    max_speed=step_max_speed,
+                    collider_mesh_id=col_mesh_ref.id if col_mesh_ref is not None else None,
+                    margin=proxy_margin,
+                    friction=friction,
+                    max_query_dist=max_query_dist,
+                    is_settle=is_settle,
+                )
+                wp.copy(wp_pos, newton_solver.get_positions_wp())
+                return
             wp.launch(
                 ck.cloth_sim_predict_kernel,
                 dim=n_sim,
@@ -1459,6 +1560,12 @@ def _build_cloth_step_runner(
             src_world = wp_pos
             if use_proxy and wp_fine_start is not None and wp_fine_out is not None:
                 wp.launch(
+                    ck.cloth_compute_proxy_rotations_kernel,
+                    dim=n_sim,
+                    inputs=[wp_rest_pos, wp_pos, wp_adj_off, wp_adj_nbr, wp_proxy_rot],
+                    device=dev,
+                )
+                wp.launch(
                     ck.cloth_reconstruct_fine_kernel,
                     dim=n_verts,
                     inputs=[
@@ -1467,6 +1574,7 @@ def _build_cloth_step_runner(
                         wp_fine_mask,
                         wp_rest_pos,
                         wp_pos,
+                        wp_proxy_rot,
                         wp_bind_idx,
                         wp_bind_w,
                     ],
@@ -1490,8 +1598,10 @@ def _build_cloth_step_runner(
         if do_preroll and settle_steps > 0:
             settle_damp = max(damping, 0.35)
             for p_i in range(settle_steps):
-                _run_substep(state["wp_col_mesh"], dt_sub, inv_dt_sub, settle_damp, settle_max_speed, rebuild_hash=(p_i % 2 == 0))
+                _run_substep(state["wp_col_mesh"], dt_sub, inv_dt_sub, settle_damp, settle_max_speed, rebuild_hash=(p_i % 2 == 0), is_settle=True)
             wp_vel.zero_()
+            if newton_solver is not None:
+                newton_solver.state_0.particle_qd.zero_()
 
         initial_out = _read_local_frame(inv_world_start)
 
@@ -1512,8 +1622,13 @@ def _build_cloth_step_runner(
                             )
                         state["wp_pin_target"] = wp.array(pin_w_f, dtype=wp.vec3, device=dev)
 
-            cur_colliders = _collect_collider_prims(cur_stage, collider_query, prim_path) if collider_query and collider_query != "__none__" else []
-            cur_skel = _build_skel_context(cur_stage) if cur_colliders else None
+            col_stage_id = id(cur_stage)
+            if state.get("col_stage_id") != col_stage_id:
+                state["col_stage_id"] = col_stage_id
+                state["col_prims"] = _collect_collider_prims(cur_stage, collider_query, prim_path) if collider_query and collider_query != "__none__" else []
+                state["col_skel"] = _build_skel_context(cur_stage) if state["col_prims"] else None
+            cur_colliders = state["col_prims"]
+            cur_skel = state["col_skel"]
             same_col_topo = False
             cur_col_pts, cur_col_tris = state["prev_col_pts"], state["prev_col_tris"]
             if col_animated and cur_colliders:
@@ -1528,12 +1643,20 @@ def _build_cloth_step_runner(
                     and cur_col_tris.size == state["prev_col_tris"].size
                 )
                 if same_col_topo:
-                    state["wp_col_pts_a"] = wp.array(state["prev_col_pts"], dtype=wp.vec3, device=dev)
-                    state["wp_col_pts_b"] = wp.array(cur_col_pts, dtype=wp.vec3, device=dev)
+                    n_c = int(cur_col_pts.shape[0])
+                    if state.get("wp_col_pts_a") is None or state["wp_col_pts_a"].shape[0] != n_c:
+                        state["wp_col_pts_a"] = wp.array(state["prev_col_pts"], dtype=wp.vec3, device=dev)
+                        state["wp_col_pts_b"] = wp.array(cur_col_pts, dtype=wp.vec3, device=dev)
+                    else:
+                        # Swap previous B into A on GPU (zero H2D copy for A!) and upload only B
+                        state["wp_col_pts_a"], state["wp_col_pts_b"] = state["wp_col_pts_b"], state["wp_col_pts_a"]
+                        wp.copy(state["wp_col_pts_b"], wp.array(cur_col_pts, dtype=wp.vec3, device="cpu"))
                 elif cur_col_pts is not None and cur_col_tris is not None:
                     state["wp_col_pts"] = wp.array(cur_col_pts, dtype=wp.vec3, device=dev)
                     state["wp_col_tris"] = wp.array(cur_col_tris, dtype=int, device=dev)
                     state["wp_col_mesh"] = wp.Mesh(points=state["wp_col_pts"], indices=state["wp_col_tris"])
+                    state["wp_col_pts_a"] = None
+                    state["wp_col_pts_b"] = None
                     state["has_bound_pins"] = False
 
             for s_i in range(substeps):
@@ -1560,6 +1683,7 @@ def _build_cloth_step_runner(
         return {
             "last_frame": int(start_f),
             "params_sig": params_sig,
+            "n_verts": int(n_verts),
             "step_to": _step_to,
             "initial_points": initial_out,
         }
@@ -1606,11 +1730,9 @@ def _build_cloth_step_runner(
 
     def _cpu_read_local(inv_mat_np):
         if use_proxy and proxy is not None:
-            b_idx = proxy["bind_idx"].reshape(n_verts, 4)
-            b_w = proxy["bind_w"].reshape(n_verts, 4)
-            p_disp = pos - sim_pos_start
-            fine_disp = np.sum(p_disp[b_idx] * b_w[:, :, None], axis=1)
-            fine_p = pos_world_start + fine_disp * np.clip(1.0 - mask_np, 0.0, 1.0)[:, None]
+            fine_p = cp.reconstruct_fine_from_proxy_cpu(
+                pos_world_start, mask_np, sim_pos_start, pos, proxy
+            )
             return _points_to_world_np(fine_p, inv_mat_np, np)
         return _points_to_world_np(pos, inv_mat_np, np)
 
@@ -1685,22 +1807,26 @@ def step_cloth_simulation(
             if not pts_attr:
                 continue
 
-            # Determine vertex count & current mask for parameter signature check
-            sample_times_in = list(pts_attr.GetTimeSamples())
-            raw_cur = pts_attr.Get(Usd.TimeCode(float(f_int)) if sample_times_in else Usd.TimeCode.Default())
-            if raw_cur is None or len(raw_cur) == 0:
-                continue
-            n_verts = len(raw_cur)
-            mask_map = cfg.get("maskWeights") if isinstance(cfg.get("maskWeights"), dict) else {}
-            mask_np = decode_mesh_mask(mask_map.get(prim_path), n_verts)
-            params_sig = _cloth_live_params_sig(cfg, prim_path, n_verts, mask_np, up_axis)
-
             runner = _CLOTH_LIVE_RUNNERS.get(prim_path)
             cache_entry = _CLOTH_LIVE_CACHE.get(prim_path)
             if cache_entry is None or cache_entry.get("version") != cache_ver:
                 cache_entry = {"version": cache_ver, "frames": {}}
                 _CLOTH_LIVE_CACHE[prim_path] = cache_entry
                 runner = None
+
+            # Determine vertex count & current mask for parameter signature check
+            # (avoid copying 200k+ USD vertices on every step when a live runner is already active)
+            if runner is not None and not reset and runner.get("last_frame") == f_int - 1 and runner.get("n_verts"):
+                n_verts = int(runner["n_verts"])
+            else:
+                sample_times_in = list(pts_attr.GetTimeSamples())
+                raw_cur = pts_attr.Get(Usd.TimeCode(float(f_int)) if sample_times_in else Usd.TimeCode.Default())
+                if raw_cur is None or len(raw_cur) == 0:
+                    continue
+                n_verts = len(raw_cur)
+            mask_map = cfg.get("maskWeights") if isinstance(cfg.get("maskWeights"), dict) else {}
+            mask_np = decode_mesh_mask(mask_map.get(prim_path), n_verts)
+            params_sig = _cloth_live_params_sig(cfg, prim_path, n_verts, mask_np, up_axis)
 
             is_new_session_start = (
                 session_id is not None
@@ -2257,6 +2383,8 @@ class CacheMeshSession:
         self._wp_collider_mesh = None
         self._wp_collider_pts = None
         self._wp_collider_tris = None
+        self._newton_brush_solver = None
+        self._newton_brush_sig = None
 
         self._init_gpu()
 
@@ -2303,6 +2431,9 @@ class CacheMeshSession:
         self._wp_p_tris = None
         self._wp_bind_idx = None
         self._wp_bind_w = None
+        self._wp_p_rot = None
+        self._wp_p_adj_off = None
+        self._wp_p_adj_nbr = None
         if self.use_proxy and self._proxy is not None:
             self._wp_p_pos = wp.array(self.proxy_pos, dtype=wp.vec3, device=dev)
             self._wp_p_prev_pos = wp.zeros(self.n_sim, dtype=wp.vec3, device=dev)
@@ -2315,6 +2446,9 @@ class CacheMeshSession:
             self._wp_p_tris = wp.array(self._proxy["tris"], dtype=int, device=dev)
             self._wp_bind_idx = wp.array(self._proxy["bind_idx"], dtype=int, device=dev)
             self._wp_bind_w = wp.array(self._proxy["bind_w"], dtype=float, device=dev)
+            self._wp_p_rot = wp.zeros(self.n_sim, dtype=wp.mat33, device=dev)
+            self._wp_p_adj_off = wp.array(self._proxy["adj_offsets"], dtype=int, device=dev)
+            self._wp_p_adj_nbr = wp.array(self._proxy["adj_neighbors"], dtype=int, device=dev)
 
         self._gpu_ready = True
         self._recompute_normals_gpu()
@@ -2991,6 +3125,94 @@ class CacheMeshSession:
                     self._recompute_normals_gpu()
             n_edges = int(self.edge_v0.size)
             n_bends = int(self.bend_v0.size)
+
+            cloth_solver = str(cfg.get("clothSolver") or "newton").strip().lower()
+            if cloth_solver == "newton":
+                up_str = "Z" if up_axis == UsdGeom.Tokens.z else "Y"
+                n_sig = (
+                    round(stretch_k, 4),
+                    round(bend_k, 4),
+                    round(damping, 4),
+                    round(unit_scale, 4),
+                    int(iterations),
+                    up_str,
+                )
+                if self._newton_brush_solver is None or self._newton_brush_sig != n_sig:
+                    try:
+                        import cloth_newton as cn
+
+                        rest_pts = self.proxy_pos if self.use_proxy else self.pos_world
+                        sim_tris = self._proxy["tris"] if (self.use_proxy and self._proxy is not None) else self.tris
+                        self._newton_brush_solver = cn.NewtonClothSolver(
+                            rest_pts,
+                            sim_tris,
+                            stretch_stiff=stretch_k,
+                            bend_stiff=bend_k,
+                            damping=damping,
+                            air_drag=0.0,
+                            unit_scale=unit_scale,
+                            up_axis=up_str,
+                            gravity_vec=g_vec,
+                            iterations=iterations,
+                            self_collision=False,
+                            self_thickness=max(0.002, margin) * unit_scale,
+                        )
+                        self._newton_brush_sig = n_sig
+                    except Exception:
+                        self._newton_brush_solver = None
+                        self._newton_brush_sig = None
+
+                if self._newton_brush_solver is not None:
+                    ns = self._newton_brush_solver
+                    ns.set_positions_and_velocities(s_pos, s_vel)
+                    ns.sync_mask_from_inv_mass(s_im)
+                    col_id = self._wp_collider_mesh.id if self._wp_collider_mesh is not None else None
+                    col_margin = float(margin * unit_scale)
+                    col_qdist = float(max(0.15 * unit_scale, col_margin * 8.0))
+                    for _ in range(substeps):
+                        ns.step_brush(
+                            dt,
+                            mode=mode,
+                            wp_stroke_start=s_start,
+                            wp_normals=s_norm,
+                            wp_brush_w=s_bw,
+                            wp_inv_mass=s_im,
+                            total_delta=total_delta,
+                            drag_spring=drag_spring,
+                            sub_inflate=sub_inflate,
+                            g_vec=g_vec,
+                            damping=damping,
+                            max_speed=brush_max_speed,
+                            collider_mesh_id=col_id,
+                            margin=col_margin,
+                            friction=friction,
+                            max_query_dist=col_qdist,
+                        )
+                    wp.copy(s_pos, ns.get_positions_wp())
+                    wp.copy(s_vel, ns.get_velocities_wp())
+                    if self.use_proxy:
+                        wp.launch(
+                            ck.cloth_compute_proxy_rotations_kernel,
+                            dim=self.n_sim,
+                            inputs=[self._wp_p_start, self._wp_p_pos, self._wp_p_adj_off, self._wp_p_adj_nbr, self._wp_p_rot],
+                            device=self._dev,
+                        )
+                        wp.launch(
+                            ck.cloth_reconstruct_fine_kernel,
+                            dim=self.n_verts,
+                            inputs=[
+                                self._wp_stroke_start,
+                                self._wp_pos,
+                                self._wp_mask,
+                                self._wp_p_start,
+                                self._wp_p_pos,
+                                self._wp_p_rot,
+                                self._wp_bind_idx,
+                                self._wp_bind_w,
+                            ],
+                            device=self._dev,
+                        )
+                    return
             for _ in range(substeps):
                 wp.launch(
                     ck.cloth_predict_kernel,
@@ -3134,6 +3356,12 @@ class CacheMeshSession:
             # Reconstruct full-resolution fine vertices smoothly from proxy deformation
             if self.use_proxy:
                 wp.launch(
+                    ck.cloth_compute_proxy_rotations_kernel,
+                    dim=self.n_sim,
+                    inputs=[self._wp_p_start, self._wp_p_pos, self._wp_p_adj_off, self._wp_p_adj_nbr, self._wp_p_rot],
+                    device=self._dev,
+                )
+                wp.launch(
                     ck.cloth_reconstruct_fine_kernel,
                     dim=self.n_verts,
                     inputs=[
@@ -3142,6 +3370,7 @@ class CacheMeshSession:
                         self._wp_mask,
                         self._wp_p_start,
                         self._wp_p_pos,
+                        self._wp_p_rot,
                         self._wp_bind_idx,
                         self._wp_bind_w,
                     ],
