@@ -8,7 +8,7 @@ Sublayer is an **open-source Windows desktop app** for connecting USD assets, sc
 
 > **Before installing:** Check the latest release for an attached Windows installer. First-run setup downloads the OpenUSD/Storm runtime separately; NVIDIA Omniverse RTX is optional. Sublayer is evolving, and some advanced workflows are experimental or headless-tested rather than fully desktop-verified. [Read setup and limitations](#installation).
 
-![Sublayer node graph and viewport](media_1795825394713_93521c1d.jpg)
+![Sublayer node graph over an Omniverse RTX character preview](sublayer-hero.png)
 
 ### What you can do
 
