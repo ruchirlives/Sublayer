@@ -2,6 +2,21 @@ import pathlib,tempfile,unittest
 import usd_worker
 from pxr import Usd,UsdGeom
 class SceneOverviewTests(unittest.TestCase):
+ def test_prim_browser_matches_wildcards_without_changing_literal_search(self):
+  from usd_graph import query_scene_children
+
+  stage = Usd.Stage.CreateInMemory()
+  for path in ('/Scene/Body', '/Scene/Bodyguard', '/Scene/Head', '/Other/Body'):
+   UsdGeom.Xform.Define(stage, path)
+  def paths(search, pattern=False):
+   result = query_scene_children(stage, {'search': search, 'searchPattern': pattern})
+   return [row['path'] for row in result['children']]
+
+  self.assertEqual(paths('*/body', True), ['/Scene/Body', '/Other/Body'])
+  self.assertEqual(paths('BODY*', True), ['/Scene/Body', '/Scene/Bodyguard', '/Other/Body'])
+  self.assertEqual(paths('*/body'), [])
+  self.assertEqual(paths('body'), ['/Scene/Body', '/Scene/Bodyguard', '/Other/Body'])
+
  def test_hierarchy_children_include_instance_proxies_without_source_edits(self):
   with tempfile.TemporaryDirectory() as folder:
    asset=pathlib.Path(folder)/'asset.usda';s=Usd.Stage.CreateNew(str(asset));x=UsdGeom.Xform.Define(s,'/Asset');s.SetDefaultPrim(x.GetPrim());UsdGeom.Sphere.Define(s,'/Asset/Sphere');s.GetRootLayer().Save()

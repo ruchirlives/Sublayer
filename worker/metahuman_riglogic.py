@@ -516,7 +516,9 @@ class BodyRigLogicSolver:
         # 3. Evaluate Swing and Twist setups -> quaternion overrides/multipliers on driven joints
         ts_quats: dict[int, tuple[float, float, float, float]] = {}
         identity = (0.0, 0.0, 0.0, 1.0)
+        swing_inputs: set[tuple[int, ...]] = set()
         for in_c, out_j, bw, ax in self.swings:
+            swing_inputs.add(tuple(in_c))
             q_in = (float(raw_controls[in_c[0]]), float(raw_controls[in_c[1]]), float(raw_controls[in_c[2]]), float(raw_controls[in_c[3]]))
             twist = _separate_twist(q_in, ax)
             inv_twist = _quat_inv(twist)
@@ -529,8 +531,13 @@ class BodyRigLogicSolver:
         for in_c, out_j, bw, ax in self.twists:
             q_in = (float(raw_controls[in_c[0]]), float(raw_controls[in_c[1]]), float(raw_controls[in_c[2]]), float(raw_controls[in_c[3]]))
             twist = _separate_twist(q_in, ax)
+            # Matches Epic OpenRigLogic TwistSwingJointsEvaluator.h:
+            # - When swing & twist share the same input control ("fromStart", e.g. upperarm -> upperarm_twist),
+            #   the twist joint counter-twists using inv(twist) so the shoulder doesn't candy-wrapper pinch.
+            # - When twist has no matching swing ("fromEnd", e.g. hand -> lowerarm_twist), use +twist directly.
+            twist_base = _quat_inv(twist) if tuple(in_c) in swing_inputs else twist
             for ji, w in zip(out_j, bw):
-                q_tw = _quat_slerp(twist, identity, w)
+                q_tw = _quat_slerp(twist_base, identity, w)
                 if ji in ts_quats:
                     ts_quats[ji] = _quat_mul(ts_quats[ji], q_tw)
                 else:

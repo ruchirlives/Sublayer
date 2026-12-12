@@ -7,11 +7,22 @@ from pxr import Gf, Sdf, Usd, UsdSkel, Vt
 def _find_body_dna_source(skel_prim):
     if not skel_prim or not skel_prim.IsValid():
         return None
-    for prim in (skel_prim, skel_prim.GetParent()):
-        if not prim or not prim.IsValid():
-            continue
-        for key in ('sublayer:bodyDnaSource', 'sublayer:dnaSource'):
+    ancestors = []
+    p = skel_prim
+    while p and p.IsValid() and not p.IsPseudoRoot():
+        ancestors.append(p)
+        p = p.GetParent()
+    # Prefer explicit bodyDnaSource anywhere along the ancestor chain first
+    for key in ('sublayer:bodyDnaSource', 'sublayer:dnaSource'):
+        for prim in ancestors:
             val = prim.GetCustomDataByKey(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    # Fallback: check sibling/descendant prims under the enclosing SkelRoot (e.g. after Character / Restructure / linked project)
+    skel_root = next((a for a in ancestors if a.IsA(UsdSkel.Root)), None)
+    if skel_root is not None:
+        for prim in Usd.PrimRange(skel_root):
+            val = prim.GetCustomDataByKey('sublayer:bodyDnaSource')
             if isinstance(val, str) and val.strip():
                 return val.strip()
     return None
@@ -192,6 +203,19 @@ def apply_pose(stage, node, files, keepalive, reload=False, live_poses=None):
         if row['skeletonPath'] in seen:
             raise ValueError('Pose contains multiple active mappings for the same skeleton')
         seen.add(row['skeletonPath'])
+        # Ensure the skeleton has a UsdSkel.Root ancestor so Storm, Aurora, and RTX
+        # UsdSkel.Cache discover its skinning bindings (e.g. imported .sublayer MetaHumans).
+        has_skel_root = False
+        anc = target.GetParent()
+        while anc and anc.IsValid() and not anc.IsPseudoRoot():
+            if anc.IsA(UsdSkel.Root):
+                has_skel_root = True
+                break
+            anc = anc.GetParent()
+        if not has_skel_root:
+            parent_prim = target.GetParent()
+            if parent_prim and parent_prim.IsValid() and not parent_prim.IsPseudoRoot():
+                UsdSkel.Root.Define(stage, parent_prim.GetPath())
         if entry.get('bvh') is not None:
             from bvh_pose import author_retarget
             settings = row.get('retarget')

@@ -1034,7 +1034,7 @@ def create_live_adjustment(request):
             'baselineDependencyId':request['baselineDependencyId'],'handoffDependencyId':request['handoffDependencyId']}
 
 def compose_live_adjustment(graph,adjustment,precompiled_stage=None):
-    from pxr import Sdf,Usd,UsdGeom,Gf
+    from pxr import Sdf,Usd,UsdGeom,UsdSkel,Gf
     preflight=globals().get('coordinate_preflight')
     if preflight is None:
         from usd_graph import coordinate_preflight as preflight
@@ -1078,13 +1078,20 @@ def compose_live_adjustment(graph,adjustment,precompiled_stage=None):
                 for time in [Usd.TimeCode.Default(),*[Usd.TimeCode(t) for t in attr.GetTimeSamples()]]:
                     value=attr.Get(time)
                     if value is not None:target.Set(value,time)
-    root=Usd.Stage.CreateInMemory();scene=UsdGeom.Xform.Define(root,'/Scene');root.SetDefaultPrim(scene.GetPrim())
+    # The handoff and return wrappers are stronger than their references.
+    # Preserve the input's SkelRoot so all sibling skinning targets remain
+    # discoverable after a material-only application adjustment.
+    upstream_stage=alive[-2] if len(alive)>=2 and hasattr(alive[-2],'GetPseudoRoot') else None
+    skin_source=upstream_stage if isinstance(conversion,dict) and upstream_stage is not None else current
+    root=Usd.Stage.CreateInMemory()
+    input_root=skin_source.GetDefaultPrim()
+    scene_type=UsdSkel.Root if input_root and input_root.IsA(UsdSkel.Root) else UsdGeom.Xform
+    scene=scene_type.Define(root,'/Scene');root.SetDefaultPrim(scene.GetPrim())
     UsdGeom.SetStageUpAxis(root,'Y');UsdGeom.SetStageMetersPerUnit(root,1)
     for setter,getter in [('SetStartTimeCode','GetStartTimeCode'),('SetEndTimeCode','GetEndTimeCode'),('SetTimeCodesPerSecond','GetTimeCodesPerSecond'),('SetFramesPerSecond','GetFramesPerSecond')]:getattr(root,setter)(getattr(output,getter)())
     scene.GetPrim().GetReferences().AddReference(layer.identifier,output.GetDefaultPrim().GetPath())
     if isinstance(conversion,dict) and conversion.get('inverse'):
         prepend_root_transform(scene.GetPrim(),Gf.Matrix4d(*[v for row in conversion['inverse'] for v in row]),'returnCoordinates')
-    upstream_stage=alive[-2] if len(alive)>=2 and hasattr(alive[-2],'GetPseudoRoot') else None
     if upstream_stage is not None:
         default_path=upstream_stage.GetDefaultPrim().GetPath() if upstream_stage.GetDefaultPrim() else Sdf.Path('/Scene')
         for sibling in upstream_stage.GetPseudoRoot().GetChildren():

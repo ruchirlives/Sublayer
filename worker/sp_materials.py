@@ -8,7 +8,7 @@ import re
 import time
 from typing import Any
 
-from pxr import Gf, Sdf, Tf, Usd, UsdGeom, UsdShade
+from pxr import Ar, Gf, Sdf, Tf, Usd, UsdGeom, UsdShade
 
 
 def _safe_name(name: str) -> str:
@@ -434,9 +434,9 @@ def build_sp_material_layer(
 
     selected_roots = []
     if selection is not None:
-        from usd_graph import normalize_handoff_selection
+        from usd_graph import resolve_handoff_selection
 
-        selected_roots = [Sdf.Path(path) for path in normalize_handoff_selection(selection)]
+        selected_roots = [Sdf.Path(path) for path in resolve_handoff_selection(upstream_stage, selection)]
         for path in selected_roots:
             prim = upstream_stage.GetPrimAtPath(path)
             if not prim or not prim.IsActive() or prim.IsInstanceProxy():
@@ -768,6 +768,46 @@ def _unpack_channel_to_grayscale(src_path: str, channel_index: int, channel_name
     return src_path
 
 
+def _painter_texture_file(path: str) -> str | None:
+    """Return a standalone file for Painter, materializing packaged USD assets on demand."""
+    import os
+    import tempfile
+    from pathlib import Path
+
+    if os.path.isfile(path):
+        return Path(path).absolute().as_posix()
+    if not Ar.IsPackageRelativePath(path):
+        return None
+
+    package, _ = Ar.SplitPackageRelativePathOuter(path)
+    _, member = Ar.SplitPackageRelativePathInner(path)
+    try:
+        stat = os.stat(package)
+        key = f"{os.path.normcase(os.path.abspath(package))}|{stat.st_mtime_ns}|{stat.st_size}|{path}"
+        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:20]
+        name = Path(member)
+        directory = Path(tempfile.gettempdir()) / "sublayer_sp_pbr"
+        output = directory / f"{name.stem}_{digest}{name.suffix}"
+        if output.is_file():
+            return output.as_posix()
+        asset = Ar.GetResolver().OpenAsset(Ar.ResolvedPath(path))
+        if not asset or not asset.GetSize():
+            return None
+        directory.mkdir(parents=True, exist_ok=True)
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=directory, delete=False) as handle:
+                temporary = Path(handle.name)
+                handle.write(asset.GetBuffer())
+            os.replace(temporary, output)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+        return output.as_posix()
+    except (OSError, Tf.ErrorException):
+        return None
+
+
 def extract_stage_pbr_maps(
     stage: Usd.Stage,
     selection: list[str] | None = None,
@@ -778,8 +818,6 @@ def extract_stage_pbr_maps(
     descendants) are included. Packed multi-channel textures (e.g. UE MetaHuman SRMF)
     referenced through extract/swizzle nodes are unpacked to single-channel grayscale PNGs.
     """
-    import os
-
     _EXTRACT_SHADERS = {
         "ND_extract_color4",
         "ND_extract_color3",
@@ -814,8 +852,9 @@ def extract_stage_pbr_maps(
             val = file_in.Get()
             if val is not None:
                 p = getattr(val, "resolvedPath", "") or getattr(val, "path", "")
-                if p and os.path.isfile(p):
-                    return (os.path.abspath(p).replace("\\", "/"), cur_idx)
+                texture = _painter_texture_file(p) if p else None
+                if texture:
+                    return (texture, cur_idx)
 
         for inp in shader.GetInputs():
             for src in inp.GetConnectedSources()[0]:

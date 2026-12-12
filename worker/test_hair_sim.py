@@ -82,6 +82,27 @@ class HairSimTests(unittest.TestCase):
         self.assertEqual(curves.GetPointsAttr().GetNumTimeSamples(), 0)
         self.assertAlmostEqual(float(curves.GetWidthsAttr().Get()[0]), 0.004, places=6)
 
+    def test_static_hair_starts_from_surface_bound_pose_sample(self):
+        from pxr import Gf, Sdf, Usd, Vt
+        import hair_sim
+        from usd_graph import _hair_query_matches
+
+        self.addCleanup(hair_sim.reset_hair_sessions)
+        stage, curves = self._make_stage()
+        points = curves.GetPointsAttr()
+        posed = Vt.Vec3fArray([p + Gf.Vec3f(0.2, 0, 0) for p in points.Get()])
+        points.Set(posed, 1)
+        curves.GetPrim().CreateRelationship("sublayer:surfaceBinding:mesh", custom=True).SetTargets(
+            [Sdf.Path("/Scene/HeadCollider")]
+        )
+        overlay = Sdf.Layer.CreateAnonymous()
+        overlay.subLayerPaths = [stage.GetRootLayer().identifier]
+        posed_stage = Usd.Stage.Open(overlay)
+        hair_sim.apply_hair_simulation(
+            posed_stage, {"simEnabled": True, "settleSteps": 0}, _hair_query_matches,
+        )
+        self.assertEqual(posed_stage.GetPrimAtPath("/Scene/Hair").GetAttribute("points").Get(), posed)
+
     def test_gpu_warp_hair_simulation_and_collision(self):
         from pxr import Usd
         from usd_graph import apply_hair

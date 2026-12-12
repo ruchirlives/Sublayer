@@ -1,5 +1,5 @@
 import { CanvasReferenceInput, CanvasReferenceSelect } from "./CanvasReferencePicker";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import {
   defaultCharacterSettings,
@@ -10,9 +10,12 @@ import {
   type CharacterJointAttachment,
   type CharacterSettings,
   type CharacterSkeletonBinding,
+  type CharacterSkeletonMerge,
   type Dependency,
 } from "./fileRegistry";
 import { NumberInput } from "./NumberInput";
+import { PrimSelectionPicker } from "./PrimSelectionPicker";
+import { InspectorHint } from "./InspectorHint";
 import { resetJointAttachmentPivot } from "./TransformGizmo";
 
 type SkeletonInfo = {
@@ -92,14 +95,6 @@ function makeRuleId(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
 }
 
-const GROOM_SCALE_PRESETS = [
-  { label: "×0.01", value: 0.01 },
-  { label: "×0.1", value: 0.1 },
-  { label: "×1", value: 1 },
-  { label: "×10", value: 10 },
-  { label: "×100", value: 100 },
-];
-
 function hairQueryMatches(rawQuery: string, primPath: string): boolean {
   const terms = rawQuery
     .split(",")
@@ -159,14 +154,31 @@ function filterOutermostStagePrims(prims: StagePrimInfo[]): StagePrimInfo[] {
   return out;
 }
 
+function CharacterOptions({ title, count, active, children }: {
+  title: string;
+  count: number;
+  active?: boolean;
+  children: ReactNode;
+}) {
+  const details = useRef<HTMLDetailsElement>(null);
+  useEffect(() => {
+    if (active && details.current) details.current.open = true;
+  }, [active]);
+  return (
+    <details className="inspector-section" ref={details}>
+      <summary><strong>{title}</strong>{count > 0 && <span className="inspector-section-count"> · {count}</span>}</summary>
+      <div className="inspector-section-body">{children}</div>
+    </details>
+  );
+}
+
 export function CharacterInspector({
   value,
   graph,
   dependencies,
+  currentFrame,
   onChange,
   onStatus,
-  activeGroomGizmoId,
-  onToggleGroomGizmo,
   activeJointGizmoId,
   onToggleJointGizmo,
   onSnapJointPivotToOrbit,
@@ -174,10 +186,9 @@ export function CharacterInspector({
   value: CharacterSettings | null | undefined;
   graph: string | null;
   dependencies: Dependency[];
+  currentFrame?: number;
   onChange: (next: CharacterSettings, nextDependencies?: Dependency[]) => void;
   onStatus?: (msg: string) => void;
-  activeGroomGizmoId?: string | null;
-  onToggleGroomGizmo?: (groomId: string) => void;
   activeJointGizmoId?: string | null;
   onToggleJointGizmo?: (ruleId: string) => void;
   onSnapJointPivotToOrbit?: (ruleId: string) => void;
@@ -185,6 +196,7 @@ export function CharacterInspector({
   const cfg: CharacterSettings = {
     ...defaultCharacterSettings,
     ...(value || {}),
+    skeletonMerges: value?.skeletonMerges || [],
     animationOverrides: value?.animationOverrides || [],
     jointAttachments: value?.jointAttachments || [],
     skeletonBindings: value?.skeletonBindings || [],
@@ -193,6 +205,21 @@ export function CharacterInspector({
   };
 
   const [draft, setDraft] = useState<CharacterSettings>(cfg);
+  const skeletonMerges = draft.skeletonMerges ?? [];
+  const [skinningPicker, setSkinningPicker] = useState<"body" | "clothing" | null>(null);
+  const [skinningPicks, setSkinningPicks] = useState<string[]>([]);
+  const [skinningPickerError, setSkinningPickerError] = useState("");
+  const clothingRows = draft.skinnedClothing ?? [];
+  const canPickSkinningMeshes = !!graph && isTauri();
+  let skinningPickerGraph = "";
+  if (skinningPicker && graph) {
+    const input = JSON.parse(graph);
+    skinningPickerGraph = JSON.stringify({
+      ...input,
+      nodes: input.nodes.map((node: { id: string }) => node.id === input.targetNodeId
+        ? { ...node, _inspectCharacterSkinningInputs: true } : node),
+    });
+  }
   const debounceRef = useRef<number | null>(null);
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
@@ -229,6 +256,40 @@ export function CharacterInspector({
       onChangeRef.current(next);
     }, 250);
   };
+
+  function setClothingBody(path: string) {
+    if (path === (draft.clothingBodyPath ?? "")) return;
+    commitNow({
+      clothingBodyPath: path,
+      skinnedClothing: clothingRows.map(row => ({ ...row, transferWeights: false, transferFrame: undefined })),
+    });
+  }
+
+  function openSkinningPicker(kind: "body" | "clothing") {
+    setSkinningPicks(kind === "body"
+      ? (draft.clothingBodyPath ? [draft.clothingBodyPath] : [])
+      : clothingRows.flatMap(row => row.primPath ? [row.primPath] : []));
+    setSkinningPickerError("");
+    setSkinningPicker(kind);
+  }
+
+  function applySkinningPicks() {
+    if (skinningPicker === "body") {
+      setClothingBody(skinningPicks[0] ?? "");
+    } else {
+      const picks = new Set(skinningPicks);
+      const next = clothingRows.filter(row => !row.primPath || picks.delete(row.primPath));
+      for (const path of picks) {
+        next.push({ id: makeRuleId("clothing"), primPath: path, transferWeights: false });
+      }
+      if (next.length > 256) {
+        setSkinningPickerError("A Character node can store up to 256 clothing rows.");
+        return;
+      }
+      commitNow({ skinnedClothing: next });
+    }
+    setSkinningPicker(null);
+  }
 
   const scanKey = characterScanCacheKey(graph);
   const cachedScan = scanKey ? characterScanCache.get(scanKey) ?? null : null;
@@ -334,6 +395,35 @@ export function CharacterInspector({
     commitNow({ animationOverrides: draft.animationOverrides.filter((r) => r.id !== id) });
   };
 
+  const addSkeletonMerge = () => {
+    const resolvedBase = draft.baseSkeletonPath || skeletons?.[0]?.path || "";
+    const usedAttached = new Set(skeletonMerges.map((r) => r.attachedSkeletonPath));
+    const suggestedAttached =
+      skeletons?.find((s) => s.path !== resolvedBase && !usedAttached.has(s.path))?.path || "";
+    const nextRule: CharacterSkeletonMerge = {
+      id: makeRuleId("merge"),
+      enabled: true,
+      baseSkeletonPath: draft.baseSkeletonPath || "",
+      attachedSkeletonPath: suggestedAttached,
+      alignToAnchor: true,
+    };
+    commitNow({ skeletonMerges: [...skeletonMerges, nextRule] });
+  };
+
+  const updateSkeletonMerge = (
+    id: string,
+    patch: Partial<CharacterSkeletonMerge>,
+    immediate = false
+  ) => {
+    const next = skeletonMerges.map((r) => (r.id === id ? { ...r, ...patch } : r));
+    if (immediate) commitNow({ skeletonMerges: next });
+    else commitDebounced({ skeletonMerges: next });
+  };
+
+  const removeSkeletonMerge = (id: string) => {
+    commitNow({ skeletonMerges: skeletonMerges.filter((r) => r.id !== id) });
+  };
+
   const addSkeletonBinding = () => {
     const nextRule: CharacterSkeletonBinding = {
       id: makeRuleId("skel"),
@@ -421,20 +511,13 @@ export function CharacterInspector({
     const nextRule: CharacterHeadGroom = {
       id: makeRuleId("groom"),
       enabled: true,
-      sourceMode: "file",
+      sourceMode: "upstream",
       dependencyId: null,
       targetQuery: "",
       attachMode: "joint",
       skeletonPath: draft.baseSkeletonPath || "",
       headJointName: "",
-      preserveRestPosition: true,
       headMeshPath: "",
-      axis: "preserve",
-      frontAxis: "preserve",
-      scale: 1.0,
-      offsetTranslation: [0, 0, 0],
-      offsetRotation: [0, 0, 0],
-      offsetScale: [1, 1, 1],
     };
     commitNow({ headGrooms: [...draft.headGrooms, nextRule] });
   };
@@ -537,18 +620,30 @@ export function CharacterInspector({
     }
   }
 
+  function skeletonField(value: string, label: string, onChange: (path: string, immediate: boolean) => void) {
+    if (!skeletons?.length) {
+      return <input aria-label={label} value={value} title={value} placeholder="Base skeleton"
+        onChange={event => onChange(event.target.value, false)} />;
+    }
+    return (
+      <CanvasReferenceSelect aria-label={label} value={value} title={value}
+        onValueChange={path => onChange(path, true)}>
+        <option value="">Base skeleton</option>
+        {value && !skeletons.some(skeleton => skeleton.path === value) && <option value={value}>{value}</option>}
+        {skeletons.map(skeleton => <option key={skeleton.path} value={skeleton.path} title={skeleton.path}>{skeleton.name}</option>)}
+      </CanvasReferenceSelect>
+    );
+  }
+
   return (
-    <div className="inspector-stack">
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "6px" }}>
-        <span className="field-label">Character Rig &amp; Assembly</span>
-        <div style={{ display: "flex", gap: "4px" }}>
-          <button type="button" onClick={() => void scanSkeletons()} disabled={!graph || scanning} style={{ padding: "3px 8px", fontSize: "11px" }}>
-            {scanning ? "Scanning..." : "Scan Skeletons & Anims"}
-          </button>
-          <button type="button" onClick={exportAnimatedBody} disabled={!graph || exportingBody} style={{ padding: "3px 8px", fontSize: "11px" }} title="Bake deformed/animated body meshes to USD for Marvelous Designer">
-            {exportingBody ? "Exporting..." : "Export Body USD..."}
-          </button>
-        </div>
+    <div className="inspector-stack character-inspector">
+      <div className="inspector-section-toolbar">
+        <button type="button" onClick={() => void scanSkeletons()} disabled={!graph || scanning}>
+          {scanning ? "Scanning…" : "Scan inputs"}
+        </button>
+        <button type="button" onClick={exportAnimatedBody} disabled={!graph || exportingBody} title="Bake animated body meshes to USD for Marvelous Designer">
+          {exportingBody ? "Exporting…" : "Export body USD…"}
+        </button>
       </div>
       {scanError && <p className="hint" style={{ color: "#f87171", margin: 0 }}>{scanError}</p>}
       {skeletons !== null && (
@@ -582,214 +677,241 @@ export function CharacterInspector({
         )}
       </label>
 
-      {/* Section 1: Animation & Pose */}
-      <div className="inspector-section inspector-stack">
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-          <span className="field-label">Animation &amp; Pose</span>
-          <button type="button" onClick={addAnimationOverride} style={{ padding: "2px 7px", fontSize: "11px" }}>
-            + Add Pose / Anim
+      <section className="inspector-section inspector-stack">
+        <div className="inspector-section-toolbar">
+          <strong>Merge skeletons (Head + Body)</strong>
+          <button type="button" onClick={addSkeletonMerge}>Add merge</button>
+        </div>
+        <p className="hint">
+          Stitch an attached skeleton (e.g. MetaHuman/Blender/USD head rig) onto a base body skeleton by shared joint names, grafting facial joints and remapping skin weights.
+        </p>
+        <div className="inspector-table-scroll inspector-table-panel">
+          <table className="inspector-table character-binding-table" aria-label="Skeleton merges">
+            <colgroup><col className="inspector-row-toggle" /><col /><col /><col className="inspector-row-action" /></colgroup>
+            <thead><tr>
+              <th scope="col">On</th><th scope="col">Base (Body)</th><th scope="col">Attached (Head)</th>
+              <th scope="col" aria-label="Actions" />
+            </tr></thead>
+            <tbody>
+              {!skeletonMerges.length && <tr><td colSpan={4} className="inspector-table-empty">No merged skeletons.</td></tr>}
+              {skeletonMerges.map(rule => (
+                <tr key={rule.id}>
+                  <td><input type="checkbox" aria-label="Enable skeleton merge" checked={rule.enabled}
+                    onChange={event => updateSkeletonMerge(rule.id, { enabled: event.target.checked }, true)} /></td>
+                  <td>{skeletonField(rule.baseSkeletonPath, "Base skeleton", (baseSkeletonPath, immediate) =>
+                    updateSkeletonMerge(rule.id, { baseSkeletonPath }, immediate))}</td>
+                  <td><div className="inspector-cell-fields">
+                    {skeletons?.length ? (
+                      <CanvasReferenceSelect aria-label="Attached skeleton" value={rule.attachedSkeletonPath} title={rule.attachedSkeletonPath}
+                        onValueChange={attachedSkeletonPath => updateSkeletonMerge(rule.id, { attachedSkeletonPath }, true)}>
+                        <option value="">Choose skeleton…</option>
+                        {rule.attachedSkeletonPath && !skeletons.some(s => s.path === rule.attachedSkeletonPath) && (
+                          <option value={rule.attachedSkeletonPath}>{rule.attachedSkeletonPath}</option>
+                        )}
+                        {skeletons.map(s => (
+                          <option key={s.path} value={s.path} title={s.path}>{s.name} ({s.joints.length})</option>
+                        ))}
+                      </CanvasReferenceSelect>
+                    ) : (
+                      <input aria-label="Attached skeleton" value={rule.attachedSkeletonPath} title={rule.attachedSkeletonPath}
+                        placeholder="/Scene/…/HeadSkeleton"
+                        onChange={event => updateSkeletonMerge(rule.id, { attachedSkeletonPath: event.target.value })} />
+                    )}
+                    <label className="checkbox-row" title="Align attached anchor joint onto base anchor joint; uncheck to keep current world placement">
+                      <input type="checkbox" checked={rule.alignToAnchor}
+                        onChange={event => updateSkeletonMerge(rule.id, { alignToAnchor: event.target.checked }, true)} />
+                      Align
+                    </label>
+                  </div></td>
+                  <td><button type="button" className="inspector-remove-row" aria-label="Remove skeleton merge"
+                    title="Remove skeleton merge" onClick={() => removeSkeletonMerge(rule.id)}>×</button></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section className="inspector-section inspector-stack">
+        <div className="inspector-section-toolbar">
+          <strong>Animation overrides</strong>
+          <button type="button" onClick={addAnimationOverride}>Add override</button>
+        </div>
+        <div className="inspector-table-scroll inspector-table-panel">
+          <table className="inspector-table character-animation-table" aria-label="Animation overrides">
+            <colgroup><col className="inspector-row-toggle" /><col /><col /><col className="character-mode-col" /><col className="inspector-row-action" /></colgroup>
+            <thead><tr><th scope="col">On</th><th scope="col">Skeleton</th><th scope="col">Animation</th><th scope="col">Playback</th><th scope="col" aria-label="Actions" /></tr></thead>
+            <tbody>
+              {!draft.animationOverrides.length && <tr><td colSpan={5} className="inspector-table-empty">Uses the source animation.</td></tr>}
+              {draft.animationOverrides.map(rule => (
+                <tr key={rule.id}>
+                  <td><input type="checkbox" aria-label="Enable animation override" checked={rule.enabled}
+                    onChange={event => updateAnimationOverride(rule.id, { enabled: event.target.checked }, true)} /></td>
+                  <td>{skeletonField(rule.skeletonPath, "Override skeleton", (skeletonPath, immediate) =>
+                    updateAnimationOverride(rule.id, { skeletonPath }, immediate))}</td>
+                  <td>{animations?.length ? (
+                    <select aria-label="Animation prim" value={rule.animationPath} title={rule.animationPath}
+                      onChange={event => updateAnimationOverride(rule.id, { animationPath: event.target.value }, true)}>
+                      <option value="">Choose animation…</option>
+                      {rule.animationPath && !animations.some(a => a.path === rule.animationPath) &&
+                        <option value={rule.animationPath}>{rule.animationPath}</option>}
+                      {animations.map(a => <option key={a.path} value={a.path} title={a.path}>{a.name} ({a.startTime}–{a.endTime})</option>)}
+                    </select>
+                  ) : (
+                    <input aria-label="Animation prim" title={rule.animationPath} value={rule.animationPath}
+                      onChange={event => updateAnimationOverride(rule.id, { animationPath: event.target.value })}
+                      placeholder="/Scene/…/Animation" />
+                  )}</td>
+                  <td><div className="inspector-cell-fields">
+                    <select aria-label="Playback mode" value={rule.mode}
+                      onChange={event => updateAnimationOverride(rule.id, { mode: event.target.value as "pose" | "clip" }, true)}>
+                      <option value="pose">Pose</option><option value="clip">Clip</option>
+                    </select>
+                    {rule.mode === "pose" && <NumberInput aria-label="Pose frame" title="Pose frame" value={rule.poseTime} step={1}
+                      onChange={event => {
+                        const poseTime = Number(event.target.value);
+                        if (Number.isFinite(poseTime)) updateAnimationOverride(rule.id, { poseTime });
+                      }} />}
+                  </div></td>
+                  <td><button type="button" className="inspector-remove-row" aria-label="Remove animation override"
+                    title="Remove animation override" onClick={() => removeAnimationOverride(rule.id)}>×</button></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section className="inspector-section inspector-stack">
+        <div className="inspector-section-toolbar">
+          <strong>Rebind skinned meshes</strong>
+          <button type="button" onClick={addSkeletonBinding}>Add binding</button>
+        </div>
+        <p className="hint">Assign already-weighted meshes to a compatible skeleton. Their existing joint weights are reused.</p>
+        <div className="inspector-table-scroll inspector-table-panel">
+          <table className="inspector-table character-binding-table" aria-label="Skeleton rebindings">
+            <colgroup><col className="inspector-row-toggle" /><col /><col /><col className="inspector-row-action" /></colgroup>
+            <thead><tr>
+              <th scope="col">On</th><th scope="col">Prim or pattern</th><th scope="col">Skeleton</th>
+              <th scope="col" aria-label="Actions" />
+            </tr></thead>
+            <tbody>
+              {!draft.skeletonBindings.length && <tr><td colSpan={4} className="inspector-table-empty">No skeleton rebindings.</td></tr>}
+              {draft.skeletonBindings.map(rule => (
+                <tr key={rule.id}>
+                  <td><input type="checkbox" aria-label="Enable skeleton binding" checked={rule.enabled}
+                    onChange={event => updateSkeletonBinding(rule.id, { enabled: event.target.checked }, true)} /></td>
+                  <td><CanvasReferenceInput multiplePrims aria-label="Prim or pattern to rebind" value={rule.targetQuery}
+                    onValueChange={targetQuery => updateSkeletonBinding(rule.id, { targetQuery })}
+                    placeholder="*Shirt*, *Pants*" /></td>
+                  <td><div className="inspector-cell-fields">
+                    {skeletonField(rule.skeletonPath, "Binding skeleton", (skeletonPath, immediate) =>
+                      updateSkeletonBinding(rule.id, { skeletonPath }, immediate))}
+                    <label className="checkbox-row" title="Deactivate duplicate source skeletons and animations">
+                      <input type="checkbox" checked={rule.deactivateSourceSkeletons}
+                        onChange={event => updateSkeletonBinding(rule.id, { deactivateSourceSkeletons: event.target.checked }, true)} />
+                      Mute source
+                    </label>
+                  </div></td>
+                  <td><button type="button" className="inspector-remove-row" aria-label="Remove skeleton binding"
+                    title="Remove skeleton binding" onClick={() => removeSkeletonBinding(rule.id)}>×</button></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section className="inspector-section inspector-stack">
+        <div className="inspector-section-toolbar">
+          <strong>Transfer clothing weights <InspectorHint label="Clothing pattern syntax"
+            text="Patterns match mesh names or full paths if they contain a slash. Use a term, * wildcards, or regex starting with ^ or ending with $. The weight source mesh is excluded." /></strong>
+          <button type="button" disabled={!canPickSkinningMeshes} onClick={() => openSkinningPicker("clothing")}>
+            Pick clothing…
+          </button>
+          <button type="button" disabled={clothingRows.length >= 256} onClick={() => commitNow({
+            skinnedClothing: [...clothingRows, { id: makeRuleId("clothing"), primPath: "", transferWeights: false }],
+          })}>Add path</button>
+          <button type="button" disabled={clothingRows.length >= 256} onClick={() => commitNow({
+            skinnedClothing: [...clothingRows, { id: makeRuleId("clothing"), primPath: "", meshPattern: "", transferWeights: false }],
+          })}>Add pattern</button>
+        </div>
+        <p className="hint">Copy joint weights from the body to clothing and bind it to the body&apos;s skeleton at the current pose.</p>
+        <div className="character-body-picker inspector-section-toolbar">
+          <label>
+            Weight source mesh
+            <CanvasReferenceInput value={draft.clothingBodyPath ?? ""} placeholder="/Scene/…/Body"
+              onValueChange={setClothingBody} />
+          </label>
+          <button type="button" disabled={!canPickSkinningMeshes} onClick={() => openSkinningPicker("body")}>
+            Browse meshes…
           </button>
         </div>
-        {draft.animationOverrides.length === 0 && (
-          <p className="hint" style={{ margin: 0 }}>No animation/pose overrides; uses source skeleton defaults.</p>
-        )}
-        {draft.animationOverrides.map((rule) => (
-          <div
-            key={rule.id}
-            style={{
-              padding: "6px",
-              borderRadius: "4px",
-              border: "1px solid rgba(255,255,255,0.12)",
-              background: "rgba(0,0,0,0.16)",
-              display: "flex",
-              flexDirection: "column",
-              gap: "5px",
-            }}
-          >
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "6px" }}>
-              <label style={{ display: "flex", alignItems: "center", gap: "5px", fontSize: "11px", margin: 0 }}>
-                <input
-                  type="checkbox"
-                  checked={rule.enabled}
-                  onChange={(e) => updateAnimationOverride(rule.id, { enabled: e.target.checked }, true)}
-                />
-                Enabled
-              </label>
-              <button
-                type="button"
-                onClick={() => removeAnimationOverride(rule.id)}
-                style={{ padding: "1px 6px", fontSize: "11px" }}
-              >
-                Remove
-              </button>
-            </div>
-            <label>
-              <span className="field-label">Target Skeleton</span>
-              {skeletons && skeletons.length > 0 ? (
-                <CanvasReferenceSelect
-                  value={rule.skeletonPath}
-                  onValueChange={path => updateAnimationOverride(rule.id, { skeletonPath: path }, true)}
-                >
-                  <option value="">Default Base Skeleton</option>
-                  {skeletons.map((s) => (
-                    <option key={s.path} value={s.path}>{s.path}</option>
-                  ))}
-                </CanvasReferenceSelect>
-              ) : (
-                <input
-                  type="text"
-                  title={rule.skeletonPath}
-                  value={rule.skeletonPath}
-                  onChange={(e) => updateAnimationOverride(rule.id, { skeletonPath: e.target.value })}
-                  placeholder="Default Base Skeleton"
-                />
-              )}
-            </label>
-            <label>
-              <span className="field-label">Animation Prim</span>
-              {animations && animations.length > 0 ? (
-                <select
-                  value={rule.animationPath}
-                  onChange={(e) => updateAnimationOverride(rule.id, { animationPath: e.target.value }, true)}
-                >
-                  <option value="">Select animation...</option>
-                  {animations.map((a) => (
-                    <option key={a.path} value={a.path}>
-                      {a.name} ({a.startTime}..{a.endTime}) — {a.path}
-                    </option>
-                  ))}
-                </select>
-              ) : (
-                <input
-                  type="text"
-                  title={rule.animationPath}
-                  value={rule.animationPath}
-                  onChange={(e) => updateAnimationOverride(rule.id, { animationPath: e.target.value })}
-                  placeholder="/Scene/Branch_.../Animation"
-                />
-              )}
-            </label>
-            <div style={{ display: "flex", gap: "6px", alignItems: "flex-end" }}>
-              <label style={{ flex: 1 }}>
-                <span className="field-label">Mode</span>
-                <select
-                  value={rule.mode}
-                  onChange={(e) =>
-                    updateAnimationOverride(rule.id, { mode: e.target.value as "pose" | "clip" }, true)
-                  }
-                >
-                  <option value="pose">Pose at Time</option>
-                  <option value="clip">Play Clip</option>
-                </select>
-              </label>
-              {rule.mode === "pose" && (
-                <label style={{ flex: 1 }}>
-                  <span className="field-label">Pose Time</span>
-                  <NumberInput
-                    value={rule.poseTime}
-                    step={1}
-                    onChange={(e) => {
-                      const v = Number(e.target.value);
-                      if (Number.isFinite(v)) updateAnimationOverride(rule.id, { poseTime: v });
-                    }}
-                  />
-                </label>
-              )}
-            </div>
-          </div>
-        ))}
-      </div>
-
-      {/* Section 2: Wildcard -> Skeleton Bindings */}
-      <div className="inspector-section inspector-stack">
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-          <span className="field-label">Skeleton Bindings (Wildcard → Skel)</span>
-          <button type="button" onClick={addSkeletonBinding} style={{ padding: "2px 7px", fontSize: "11px" }}>
-            + Add Binding
-          </button>
+        <div className="inspector-table-scroll inspector-table-panel">
+          <table className="inspector-table character-clothing-table" aria-label="Clothing weight transfers">
+            <colgroup><col /><col className="character-transfer-col" /><col className="inspector-row-action" /></colgroup>
+            <thead><tr>
+              <th scope="col">Clothing target</th>
+              <th scope="col">Weights</th><th scope="col" aria-label="Actions" />
+            </tr></thead>
+            <tbody>
+              {!clothingRows.length && <tr><td colSpan={3} className="inspector-table-empty">Pick clothing meshes or add a pattern.</td></tr>}
+              {clothingRows.map(row => {
+                const selector = row.meshPattern ?? row.primPath;
+                const mode = row.transferMode ?? "voxelHeat";
+                const update = (patch: Partial<typeof row>, debounced = false) => (debounced ? commitDebounced : commitNow)({
+                  skinnedClothing: clothingRows.map(item => item.id === row.id ? { ...item, ...patch } : item),
+                });
+                return <tr key={row.id}>
+                  <td>{row.meshPattern !== undefined
+                    ? <input aria-label="Clothing mesh pattern" placeholder="*Jacket*" title={selector}
+                        value={selector} maxLength={512} onChange={event => update({
+                          meshPattern: event.target.value, transferWeights: false, transferFrame: undefined,
+                        }, true)} />
+                    : <CanvasReferenceInput aria-label="Clothing mesh prim" value={row.primPath}
+                        placeholder="/Scene/…/Garment" onValueChange={path => update({ primPath: path, transferWeights: false, transferFrame: undefined })} />}
+                  </td>
+                  <td><div className="inspector-cell-fields">
+                    <select aria-label="Weight transfer method" value={mode}
+                      onChange={e => update({ transferMode: e.target.value as "voxelHeat" | "surface" })}>
+                      <option value="voxelHeat" title="Voxel Heat (GPU)">Voxel heat</option>
+                      <option value="surface">Closest surface</option>
+                    </select>
+                    <div className="inspector-transfer-actions">
+                      <span className="inspector-section-count">{row.transferWeights ? "From body" : "Source"}</span>
+                      {row.transferWeights ? (
+                        <button type="button" onClick={() => update({ transferWeights: false, transferFrame: undefined })}>Use source</button>
+                      ) : (
+                        <button type="button" disabled={!draft.clothingBodyPath?.trim() || !selector.trim() ||
+                          row.primPath === draft.clothingBodyPath ||
+                          clothingRows.some(item => item.id !== row.id &&
+                            (row.meshPattern === undefined ? item.primPath === row.primPath : item.meshPattern?.trim() === selector.trim()))}
+                          onClick={() => update({ transferWeights: true, transferFrame: currentFrame ?? 0, transferMode: mode })}>Transfer</button>
+                      )}
+                    </div>
+                  </div></td>
+                  <td><button type="button" className="inspector-remove-row" aria-label={`Remove clothing ${selector || "row"}`}
+                    title="Remove clothing row" onClick={() => commitNow({ skinnedClothing: clothingRows.filter(item => item.id !== row.id) })}>×</button></td>
+                </tr>;
+              })}
+            </tbody>
+          </table>
         </div>
-        {draft.skeletonBindings.length === 0 && (
-          <p className="hint" style={{ margin: 0 }}>Assign clothing/mesh wildcards to bind to a target skeleton.</p>
-        )}
-        {draft.skeletonBindings.map((rule) => (
-          <div
-            key={rule.id}
-            style={{
-              padding: "6px",
-              borderRadius: "4px",
-              border: "1px solid rgba(255,255,255,0.12)",
-              background: "rgba(0,0,0,0.16)",
-              display: "flex",
-              flexDirection: "column",
-              gap: "5px",
-            }}
-          >
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "6px" }}>
-              <label style={{ display: "flex", alignItems: "center", gap: "5px", fontSize: "11px", margin: 0 }}>
-                <input
-                  type="checkbox"
-                  checked={rule.enabled}
-                  onChange={(e) => updateSkeletonBinding(rule.id, { enabled: e.target.checked }, true)}
-                />
-                Enabled
-              </label>
-              <button
-                type="button"
-                onClick={() => removeSkeletonBinding(rule.id)}
-                style={{ padding: "1px 6px", fontSize: "11px" }}
-              >
-                Remove
-              </button>
-            </div>
-            <label>
-              <span className="field-label">Target Wildcard</span>
-              <CanvasReferenceInput multiplePrims
-                type="text"
-                value={rule.targetQuery}
-                onValueChange={path => updateSkeletonBinding(rule.id, { targetQuery: path })}
-                placeholder="*Shirt*, *Pants*, /Scene/Branch_..."
-              />
-            </label>
-            <label>
-              <span className="field-label">Target Skeleton</span>
-              {skeletons && skeletons.length > 0 ? (
-                <CanvasReferenceSelect
-                  value={rule.skeletonPath}
-                  onValueChange={path => updateSkeletonBinding(rule.id, { skeletonPath: path }, true)}
-                >
-                  <option value="">Default Base Skeleton</option>
-                  {skeletons.map((s) => (
-                    <option key={s.path} value={s.path}>{s.path}</option>
-                  ))}
-                </CanvasReferenceSelect>
-              ) : (
-                <input
-                  type="text"
-                  title={rule.skeletonPath}
-                  value={rule.skeletonPath}
-                  onChange={(e) => updateSkeletonBinding(rule.id, { skeletonPath: e.target.value })}
-                  placeholder="Default Base Skeleton"
-                />
-              )}
-            </label>
-            <label style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "11px", margin: 0 }}>
-              <input
-                type="checkbox"
-                checked={rule.deactivateSourceSkeletons}
-                onChange={(e) =>
-                  updateSkeletonBinding(rule.id, { deactivateSourceSkeletons: e.target.checked }, true)
-                }
-              />
-              Deactivate duplicate source skeletons/anims
-            </label>
-          </div>
-        ))}
-      </div>
+        {skinningPicker && <PrimSelectionPicker
+          open={!!skinningPickerGraph} graph={skinningPickerGraph}
+          selection={skinningPicks} onChange={setSkinningPicks}
+          onClose={() => setSkinningPicker(null)} onDone={applySkinningPicks}
+          selectType="Mesh" single={skinningPicker === "body"}
+          title={skinningPicker === "body" ? "Pick the skinning body mesh" : "Pick clothing meshes"}
+          description={skinningPickerError || (skinningPicker === "body"
+            ? "Choose the mesh that supplies the skeleton weights."
+            : "Select the meshes to include as individual clothing rows. Pattern rows stay in the table.")}
+          selectionHint={skinningPicker === "body" ? "Choose one mesh." : "Choose one or more meshes."}
+        />}
+      </section>
 
-      {/* Section 3: Wildcard -> Joint Attachments */}
-      <div className="inspector-section inspector-stack">
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-          <span className="field-label">Joint Attachments (Wildcard → Joint)</span>
+      <CharacterOptions title="Joint attachments" count={draft.jointAttachments.length} active={!!activeJointGizmoId}>
+        <div className="inspector-section-toolbar">
           <button type="button" onClick={addJointAttachment} style={{ padding: "2px 7px", fontSize: "11px" }}>
             + Add Attachment
           </button>
@@ -1036,55 +1158,10 @@ export function CharacterInspector({
             </div>
           );
         })}
-      </div>
+      </CharacterOptions>
 
-      <section className="inspector-section inspector-stack">
-        <div className="handoff-tree-heading">
-          <strong>Skinned Clothing</strong>
-          <button type="button" onClick={() => commitNow({
-            skinnedClothing: [...(draft.skinnedClothing ?? []), { id: makeRuleId("clothing"), primPath: "", transferWeights: false }],
-          })}>Add clothing</button>
-        </div>
-        <label>
-          Body mesh
-          <CanvasReferenceInput value={draft.clothingBodyPath ?? ""} placeholder="/Scene/…/Body"
-            onValueChange={path => commitNow({
-              clothingBodyPath: path,
-              skinnedClothing: draft.skinnedClothing?.map(row => ({ ...row, transferWeights: false })),
-            })} />
-        </label>
-        <p className="hint">Use the weighted body mesh and clothing in the same rest pose. Transfer Weights projects each clothing vertex onto the body surface and blends nearby joint weights.</p>
-        {!!draft.skinnedClothing?.length && <div className="inspector-table-scroll">
-          <table className="inspector-table">
-            <thead><tr><th>Clothing mesh</th><th>Weights</th><th>Actions</th></tr></thead>
-            <tbody>{draft.skinnedClothing.map(row => {
-              const rows = draft.skinnedClothing ?? [];
-              const update = (patch: Partial<typeof row>) => commitNow({
-                skinnedClothing: rows.map(item => item.id === row.id ? { ...item, ...patch } : item),
-              });
-              return <tr key={row.id}>
-                <td><CanvasReferenceInput aria-label="Clothing mesh prim" value={row.primPath}
-                  placeholder="/Scene/…/Garment" onValueChange={path => update({ primPath: path, transferWeights: false })} /></td>
-                <td>{row.transferWeights ? "From body" : "Source"}</td>
-                <td>
-                  <button type="button" disabled={!draft.clothingBodyPath?.trim() || !row.primPath.trim() ||
-                    row.primPath === draft.clothingBodyPath || row.transferWeights ||
-                    rows.some(item => item.id !== row.id && item.primPath === row.primPath)}
-                    onClick={() => update({ transferWeights: true })}>Transfer Weights</button>
-                  {row.transferWeights && <button type="button" onClick={() => update({ transferWeights: false })}>Use source weights</button>}
-                  <button type="button" aria-label={`Remove clothing ${row.primPath || "row"}`}
-                    onClick={() => commitNow({ skinnedClothing: rows.filter(item => item.id !== row.id) })}>Remove</button>
-                </td>
-              </tr>;
-            })}</tbody>
-          </table>
-        </div>}
-      </section>
-
-      {/* Section 4: Animated Cloth Caches */}
-      <div className="inspector-section inspector-stack">
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-          <span className="field-label">Animated Cloth Caches (MD / Sim)</span>
+      <CharacterOptions title="Animated cloth caches" count={draft.clothCaches.length}>
+        <div className="inspector-section-toolbar">
           <button type="button" onClick={addClothCache} style={{ padding: "2px 7px", fontSize: "11px" }}>
             + Add Cloth Cache
           </button>
@@ -1196,407 +1273,113 @@ export function CharacterInspector({
             </div>
           );
         })}
-      </div>
+      </CharacterOptions>
 
-      {/* Section 5: Head Grooms */}
-      <div className="inspector-section inspector-stack">
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-          <span className="field-label">Head Grooms</span>
-          <button type="button" onClick={addHeadGroom} style={{ padding: "2px 7px", fontSize: "11px" }}>
-            + Add Groom
-          </button>
+      <CharacterOptions title="Head grooms" count={draft.headGrooms.length}>
+        <div className="inspector-section-toolbar">
+          <button type="button" onClick={addHeadGroom}>Add groom</button>
         </div>
-        {draft.headGrooms.length === 0 && (
-          <p className="hint" style={{ margin: 0 }}>
-            Attach external .abc/.usd grooms or connected Hair/Source curves to the head joint or head mesh surface.
-          </p>
-        )}
-        {draft.headGrooms.map((rule) => {
-          const dep = rule.dependencyId
-            ? dependencies.find((d) => d.id === rule.dependencyId)
-            : undefined;
-          const joints = resolveJointsForSkeleton(rule.skeletonPath);
-          const scannedMeshes = (stagePrims || []).filter((p) => p.isMesh);
-          const scannedCurves = (stagePrims || []).filter((p) => p.isCurves);
-          const matchedGroomPrims =
-            rule.sourceMode === "upstream" && stagePrims && rule.targetQuery.trim()
-              ? filterOutermostStagePrims(
-                  stagePrims.filter((p) => characterQueryMatches(rule.targetQuery, p.path))
-                )
-              : null;
-          return (
-            <div
-              key={rule.id}
-              style={{
-                padding: "6px",
-                borderRadius: "4px",
-                border: "1px solid rgba(255,255,255,0.12)",
-                background: "rgba(0,0,0,0.16)",
-                display: "flex",
-                flexDirection: "column",
-                gap: "5px",
-              }}
-            >
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "6px" }}>
-                <label style={{ display: "flex", alignItems: "center", gap: "5px", fontSize: "11px", margin: 0 }}>
-                  <input
-                    type="checkbox"
-                    checked={rule.enabled}
-                    onChange={(e) => updateHeadGroom(rule.id, { enabled: e.target.checked }, true)}
-                  />
-                  Enabled
-                </label>
-                <div style={{ display: "flex", gap: "4px", alignItems: "center" }}>
-                  {rule.attachMode === "joint" && onToggleGroomGizmo && (
-                    <button
-                      type="button"
-                      disabled={!rule.enabled}
-                      onClick={() => onToggleGroomGizmo(rule.id)}
-                      title="Toggle 3D viewport gizmo (Q/W/E/R) to position this groom"
-                      style={{
-                        padding: "1px 6px",
-                        fontSize: "11px",
-                        ...(activeGroomGizmoId === rule.id
-                          ? {
-                              background: "rgba(99, 102, 241, 0.45)",
-                              borderColor: "rgba(129, 140, 248, 0.9)",
-                            }
-                          : {}),
-                      }}
-                    >
-                      {activeGroomGizmoId === rule.id ? "Gizmo On" : "Gizmo"}
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => removeHeadGroom(rule.id)}
-                    style={{ padding: "1px 6px", fontSize: "11px" }}
-                  >
-                    Remove
-                  </button>
-                </div>
-              </div>
-
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "6px" }}>
-                <label>
-                  <span className="field-label">Source</span>
-                  <select
-                    value={rule.sourceMode}
-                    onChange={(e) =>
-                      updateHeadGroom(rule.id, { sourceMode: e.target.value as "file" | "upstream" }, true)
-                    }
-                  >
-                    <option value="file">External File</option>
-                    <option value="upstream">Connected Input</option>
-                  </select>
-                </label>
-                <label>
-                  <span className="field-label">Attach Mode</span>
-                  <select
-                    value={rule.attachMode}
-                    onChange={(e) =>
-                      updateHeadGroom(rule.id, { attachMode: e.target.value as "joint" | "surface" }, true)
-                    }
-                  >
-                    <option value="joint">Head Joint (Rigid)</option>
-                    <option value="surface">Head Mesh (Surface)</option>
-                  </select>
-                </label>
-              </div>
-
-              {rule.sourceMode === "file" ? (
-                <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-                  <button
-                    type="button"
-                    onClick={() => browseHeadGroom(rule.id)}
-                    style={{ padding: "3px 8px", fontSize: "11px" }}
-                  >
-                    Browse Groom...
-                  </button>
-                  <span
-                    style={{
-                      fontSize: "11px",
-                      opacity: 0.85,
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
-                      flex: 1,
-                    }}
-                    title={dep?.path || ""}
-                  >
-                    {dep ? dep.path.split(/[\\/]/).pop() : "No groom file linked"}
-                  </span>
-                </div>
-              ) : (
-                <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
-                  <label>
-                    <span className="field-label">Groom Prim / Wildcard</span>
-                    <CanvasReferenceInput multiplePrims
-                      type="text"
-                      list={`groom-curves-${rule.id}`}
-                      value={rule.targetQuery}
-                      onValueChange={path => updateHeadGroom(rule.id, { targetQuery: path })}
-                      placeholder="*Hair*, *Groom*, *Eyebrows*, /Scene/..."
-                    />
-                    {scannedCurves.length > 0 && (
-                      <datalist id={`groom-curves-${rule.id}`}>
-                        {scannedCurves.map((c) => (
-                          <option key={c.path} value={c.path}>{c.name}</option>
-                        ))}
-                      </datalist>
-                    )}
-                  </label>
-                  {rule.targetQuery.trim() && (
-                    stagePrims === null ? (
-                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "6px", fontSize: "11px", opacity: 0.75 }}>
-                        <span>Scan to preview matched prims</span>
-                        <button
-                          type="button"
-                          onClick={() => void scanSkeletons()}
-                          disabled={!graph || scanning}
-                          style={{ padding: "1px 6px", fontSize: "10px" }}
-                        >
-                          {scanning ? "Scanning..." : "Scan"}
-                        </button>
-                      </div>
-                    ) : matchedGroomPrims && matchedGroomPrims.length > 0 ? (
-                      <div style={{ fontSize: "11px", display: "flex", flexWrap: "wrap", gap: "4px", alignItems: "center" }}>
-                        <span style={{ opacity: 0.75 }}>Matched ({matchedGroomPrims.length}):</span>
-                        {matchedGroomPrims.slice(0, 6).map((mp) => (
-                          <span
-                            key={mp.path}
-                            title={mp.path}
-                            style={{
-                              padding: "1px 5px",
-                              borderRadius: "3px",
-                              background: "rgba(99, 102, 241, 0.22)",
-                              border: "1px solid rgba(129, 140, 248, 0.4)",
-                              fontSize: "10px",
-                              maxWidth: "100%",
-                              overflow: "hidden",
-                              textOverflow: "ellipsis",
-                              whiteSpace: "nowrap",
-                            }}
-                          >
-                            {mp.name}
-                          </span>
-                        ))}
-                        {matchedGroomPrims.length > 6 && (
-                          <span style={{ opacity: 0.7, fontSize: "10px" }}>
-                            +{matchedGroomPrims.length - 6} more
-                          </span>
+        <p className="hint">Grooms keep their input alignment and follow the selected head joint or mesh.</p>
+        <div className="inspector-table-scroll inspector-table-panel">
+          <table className="inspector-table character-groom-table" aria-label="Head groom attachments">
+            <colgroup><col className="inspector-row-toggle" /><col /><col className="inspector-row-action" /></colgroup>
+            <thead><tr><th scope="col">On</th><th scope="col">Groom attachment</th><th scope="col" aria-label="Actions" /></tr></thead>
+            <tbody>
+              {!draft.headGrooms.length && <tr><td colSpan={3} className="inspector-table-empty">No groom attachments.</td></tr>}
+              {draft.headGrooms.map(rule => {
+                const file = dependencies.find(dep => dep.id === rule.dependencyId);
+                const joints = resolveJointsForSkeleton(rule.skeletonPath);
+                const meshes = stagePrims?.filter(prim => prim.isMesh) ?? [];
+                const curves = stagePrims?.filter(prim => prim.isCurves) ?? [];
+                const matches = rule.targetQuery.trim() && stagePrims
+                  ? filterOutermostStagePrims(stagePrims.filter(prim => characterQueryMatches(rule.targetQuery, prim.path)))
+                  : null;
+                return (
+                  <tr key={rule.id}>
+                    <td><input type="checkbox" aria-label="Enable groom attachment" checked={rule.enabled}
+                      onChange={event => updateHeadGroom(rule.id, { enabled: event.target.checked }, true)} /></td>
+                    <td>
+                      <div className="inspector-cell-fields">
+                        <div className="inspector-pair">
+                          <label>Source
+                            <select value={rule.sourceMode} onChange={event => updateHeadGroom(rule.id, {
+                              sourceMode: event.target.value as CharacterHeadGroom["sourceMode"],
+                            }, true)}>
+                              <option value="upstream">Connected input</option>
+                              <option value="file">External file</option>
+                            </select>
+                          </label>
+                          <label>Follow
+                            <select value={rule.attachMode} onChange={event => updateHeadGroom(rule.id, {
+                              attachMode: event.target.value as CharacterHeadGroom["attachMode"],
+                            }, true)}>
+                              <option value="joint">Head joint</option>
+                              <option value="surface">Head mesh surface</option>
+                            </select>
+                          </label>
+                        </div>
+                        {rule.sourceMode === "file" ? (
+                          <button type="button" className="groom-file-button" title={file?.path} onClick={() => void browseHeadGroom(rule.id)}>
+                            {file?.path.split(/[\\/]/).pop() ?? "Browse groom file…"}
+                          </button>
+                        ) : (
+                          <label>Curve prim or pattern
+                            <CanvasReferenceInput multiplePrims list={"groom-curves-" + rule.id} value={rule.targetQuery}
+                              placeholder="*Hair* or /Scene/…/Curves" onValueChange={targetQuery => updateHeadGroom(rule.id, { targetQuery })} />
+                            <datalist id={"groom-curves-" + rule.id}>
+                              {curves.map(curve => <option key={curve.path} value={curve.path}>{curve.name}</option>)}
+                            </datalist>
+                            {matches && <span className="hint">{matches.length ? matches.length + " matching prims" : "No matching prims"}</span>}
+                          </label>
+                        )}
+                        {rule.attachMode === "joint" ? (
+                          <div className="inspector-pair">
+                            <label>Skeleton
+                              {skeletonField(rule.skeletonPath, "Groom skeleton", (skeletonPath, immediate) =>
+                                updateHeadGroom(rule.id, { skeletonPath }, immediate))}
+                            </label>
+                            <label>Joint
+                              {joints.length ? (
+                                <select value={rule.headJointName} title={rule.headJointName}
+                                  onChange={event => updateHeadGroom(rule.id, { headJointName: event.target.value }, true)}>
+                                  <option value="">Auto-detect</option>
+                                  {rule.headJointName && !joints.includes(rule.headJointName) &&
+                                    <option value={rule.headJointName}>{rule.headJointName}</option>}
+                                  {joints.map(joint => <option key={joint} value={joint} title={joint}>{joint.split("/").pop()}</option>)}
+                                </select>
+                              ) : (
+                                <input value={rule.headJointName} title={rule.headJointName} placeholder="Auto-detect"
+                                  onChange={event => updateHeadGroom(rule.id, { headJointName: event.target.value })} />
+                              )}
+                            </label>
+                          </div>
+                        ) : (
+                          <label>Head mesh
+                            {meshes.length ? (
+                              <CanvasReferenceSelect value={rule.headMeshPath} title={rule.headMeshPath}
+                                onValueChange={headMeshPath => updateHeadGroom(rule.id, { headMeshPath }, true)}>
+                                <option value="">Auto-detect</option>
+                                {rule.headMeshPath && !meshes.some(mesh => mesh.path === rule.headMeshPath) &&
+                                  <option value={rule.headMeshPath}>{rule.headMeshPath}</option>}
+                                {meshes.map(mesh => <option key={mesh.path} value={mesh.path} title={mesh.path}>{mesh.name}</option>)}
+                              </CanvasReferenceSelect>
+                            ) : (
+                              <CanvasReferenceInput value={rule.headMeshPath} placeholder="Auto-detect"
+                                onValueChange={headMeshPath => updateHeadGroom(rule.id, { headMeshPath })} />
+                            )}
+                          </label>
                         )}
                       </div>
-                    ) : (
-                      <span style={{ fontSize: "11px", color: "#fbbf24" }}>
-                        No prims matched by query
-                      </span>
-                    )
-                  )}
-                </div>
-              )}
-
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "6px" }}>
-                <label>
-                  <span className="field-label">Up Axis</span>
-                  <select
-                    value={rule.axis}
-                    onChange={(e) => updateHeadGroom(rule.id, { axis: e.target.value }, true)}
-                  >
-                    {["preserve", "Y", "-Y", "Z", "-Z", "X", "-X"].map((ax) => (
-                      <option key={ax} value={ax}>{ax}</option>
-                    ))}
-                  </select>
-                </label>
-                <label>
-                  <span className="field-label">Front Axis</span>
-                  <select
-                    value={rule.frontAxis}
-                    onChange={(e) => updateHeadGroom(rule.id, { frontAxis: e.target.value }, true)}
-                  >
-                    {["preserve", "Y", "-Y", "Z", "-Z", "X", "-X"].map((ax) => (
-                      <option key={ax} value={ax}>{ax}</option>
-                    ))}
-                  </select>
-                </label>
-              </div>
-
-              <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
-                <label>
-                  <span className="field-label">Uniform Scale</span>
-                  <NumberInput
-                    value={rule.scale}
-                    min={0.0001}
-                    step={0.01}
-                    onChange={(e) => {
-                      const v = Number(e.target.value);
-                      if (Number.isFinite(v) && v > 0) updateHeadGroom(rule.id, { scale: v });
-                    }}
-                  />
-                </label>
-                <div style={{ display: "flex", gap: "4px", flexWrap: "wrap" }}>
-                  {GROOM_SCALE_PRESETS.map((preset) => {
-                    const active = Math.abs(rule.scale - preset.value) < 1e-6;
-                    return (
-                      <button
-                        key={preset.label}
-                        type="button"
-                        onClick={() => updateHeadGroom(rule.id, { scale: preset.value }, true)}
-                        style={{
-                          padding: "2px 6px",
-                          fontSize: "10px",
-                          flex: "1 1 auto",
-                          ...(active
-                            ? {
-                                background: "rgba(99, 102, 241, 0.35)",
-                                borderColor: "rgba(129, 140, 248, 0.8)",
-                              }
-                            : {}),
-                        }}
-                      >
-                        {preset.label}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {rule.attachMode === "joint" ? (
-                <>
-                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "6px" }}>
-                    <label>
-                      <span className="field-label">Skeleton</span>
-                      {skeletons && skeletons.length > 0 ? (
-                        <CanvasReferenceSelect
-                          value={rule.skeletonPath}
-                          onValueChange={path => updateHeadGroom(rule.id, { skeletonPath: path }, true)}
-                        >
-                          <option value="">Default Base Skeleton</option>
-                          {skeletons.map((s) => (
-                            <option key={s.path} value={s.path}>{s.path}</option>
-                          ))}
-                        </CanvasReferenceSelect>
-                      ) : (
-                        <input
-                          type="text"
-                          title={rule.skeletonPath}
-                          value={rule.skeletonPath}
-                          onChange={(e) => updateHeadGroom(rule.id, { skeletonPath: e.target.value })}
-                          placeholder="Default Base Skeleton"
-                        />
-                      )}
-                    </label>
-                    <label>
-                      <span className="field-label">Head Joint</span>
-                      {joints.length > 0 ? (
-                        <select
-                          value={rule.headJointName}
-                          onChange={(e) => updateHeadGroom(rule.id, { headJointName: e.target.value }, true)}
-                        >
-                          <option value="">Auto-detect head joint</option>
-                          {joints.map((j) => (
-                            <option key={j} value={j}>{j}</option>
-                          ))}
-                        </select>
-                      ) : (
-                        <input
-                          type="text"
-                          value={rule.headJointName}
-                          onChange={(e) => updateHeadGroom(rule.id, { headJointName: e.target.value })}
-                          placeholder="Auto-detect (head)"
-                        />
-                      )}
-                    </label>
-                  </div>
-                  <label style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "11px", margin: 0 }}>
-                    <input
-                      type="checkbox"
-                      checked={rule.preserveRestPosition}
-                      onChange={(e) =>
-                        updateHeadGroom(rule.id, { preserveRestPosition: e.target.checked }, true)
-                      }
-                    />
-                    Preserve rest position relative to head
-                  </label>
-                </>
-              ) : (
-                <label>
-                  <span className="field-label">Head Mesh (Surface Target)</span>
-                  {scannedMeshes.length > 0 ? (
-                    <CanvasReferenceSelect
-                      value={rule.headMeshPath}
-                      onValueChange={path => updateHeadGroom(rule.id, { headMeshPath: path }, true)}
-                    >
-                      <option value="">Auto-detect head mesh</option>
-                      {scannedMeshes.map((m) => (
-                        <option key={m.path} value={m.path}>{m.name} — {m.path}</option>
-                      ))}
-                    </CanvasReferenceSelect>
-                  ) : (
-                    <CanvasReferenceInput
-                      type="text"
-                      value={rule.headMeshPath}
-                      onValueChange={path => updateHeadGroom(rule.id, { headMeshPath: path })}
-                      placeholder="Auto-detect (or /Scene/.../head_lod0_mesh)"
-                    />
-                  )}
-                </label>
-              )}
-
-              <details style={{ fontSize: "11px" }}>
-                <summary style={{ cursor: "pointer", opacity: 0.8 }}>Offset Transform</summary>
-                <div style={{ display: "flex", flexDirection: "column", gap: "3px", marginTop: "4px" }}>
-                  <span className="field-label">Offset Translate (m)</span>
-                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: "4px" }}>
-                    {[0, 1, 2].map((idx) => (
-                      <NumberInput
-                        key={idx}
-                        value={rule.offsetTranslation[idx]}
-                        step={0.005}
-                        onChange={(e) => {
-                          const v = Number(e.target.value);
-                          if (!Number.isFinite(v)) return;
-                          const next: [number, number, number] = [...rule.offsetTranslation] as [number, number, number];
-                          next[idx] = v;
-                          updateHeadGroom(rule.id, { offsetTranslation: next });
-                        }}
-                      />
-                    ))}
-                  </div>
-                  <span className="field-label">Offset Rotate (deg)</span>
-                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: "4px" }}>
-                    {[0, 1, 2].map((idx) => (
-                      <NumberInput
-                        key={idx}
-                        value={rule.offsetRotation[idx]}
-                        step={1}
-                        onChange={(e) => {
-                          const v = Number(e.target.value);
-                          if (!Number.isFinite(v)) return;
-                          const next: [number, number, number] = [...rule.offsetRotation] as [number, number, number];
-                          next[idx] = v;
-                          updateHeadGroom(rule.id, { offsetRotation: next });
-                        }}
-                      />
-                    ))}
-                  </div>
-                  <span className="field-label">Uniform Offset Scale</span>
-                  <NumberInput
-                    value={rule.offsetScale[0]}
-                    min={0.0001}
-                    step={0.05}
-                    onChange={(e) => {
-                      const v = Number(e.target.value);
-                      if (!Number.isFinite(v) || v <= 0) return;
-                      updateHeadGroom(rule.id, { offsetScale: [v, v, v] });
-                    }}
-                  />
-                </div>
-              </details>
-            </div>
-          );
-        })}
-      </div>
+                    </td>
+                    <td><button type="button" className="inspector-remove-row" aria-label="Remove groom attachment"
+                      title="Remove groom attachment" onClick={() => removeHeadGroom(rule.id)}>×</button></td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </CharacterOptions>
     </div>
   );
 }

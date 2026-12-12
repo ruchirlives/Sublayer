@@ -173,9 +173,20 @@ def prepare_rtx_preview(stage, mdl_library, frame=0):
     overlay = Sdf.Layer.CreateAnonymous('fog-rtx-preview.usda')
     overlay.subLayerPaths = [stage.GetRootLayer().identifier]
     preview = Usd.Stage.Open(overlay)
+    from pxr import UsdGeom as _UgFog
+    _stage_mpu = float(_UgFog.GetStageMetersPerUnit(stage) or 1.0)
+    _UgFog.SetStageUpAxis(preview, _UgFog.GetStageUpAxis(stage))
+    _UgFog.SetStageMetersPerUnit(preview, _stage_mpu)
     preview.SetDefaultPrim(preview.GetPrimAtPath(stage.GetDefaultPrim().GetPath()))
+    _density_unit_comp = 0.01 / max(1e-6, _stage_mpu)
     for attr in attrs:
         preview.GetAttributeAtPath(attr.GetPath()).Set(Sdf.AssetPath(module.as_posix()))
+        if abs(_density_unit_comp - 1.0) > 1e-6:
+            _sh_prim = preview.GetPrimAtPath(attr.GetPrimPath())
+            if _sh_prim and _sh_prim.IsValid():
+                _ds_attr = _sh_prim.GetAttribute('inputs:volume_density_scale')
+                if _ds_attr and _ds_attr.Get() is not None:
+                    _ds_attr.Set(float(_ds_attr.Get()) * _density_unit_comp)
     from pxr import Gf, UsdGeom, UsdShade, UsdVol
     for prim in list(preview.Traverse()):
         if not prim.IsA(UsdVol.Volume) or prim.IsInstanceProxy():

@@ -313,6 +313,12 @@ _MAX_CLOTH_SIM_CACHE = 64
 _CLOTH_PROXY_CACHE: OrderedDict[str, dict] = OrderedDict()
 _CLOTH_LIVE_CACHE: dict[str, dict] = {}
 _CLOTH_LIVE_RUNNERS: dict[str, dict] = {}
+_CLOTH_LIVE_PHYSICS_RUNNERS: dict[str, dict] = {}
+_LAST_CLOTH_SOLVER_INFO: str = ""
+
+
+def get_last_cloth_solver_info() -> str:
+    return _LAST_CLOTH_SOLVER_INFO
 
 
 def clear_cloth_sim_cache(prim_paths: list[str] | None = None):
@@ -320,10 +326,12 @@ def clear_cloth_sim_cache(prim_paths: list[str] | None = None):
     if prim_paths is None:
         _CLOTH_LIVE_CACHE.clear()
         _CLOTH_LIVE_RUNNERS.clear()
+        _CLOTH_LIVE_PHYSICS_RUNNERS.clear()
     else:
         for pp in prim_paths:
             _CLOTH_LIVE_CACHE.pop(pp, None)
             _CLOTH_LIVE_RUNNERS.pop(pp, None)
+            _CLOTH_LIVE_PHYSICS_RUNNERS.pop(pp, None)
 
 
 def _emit_cloth_status(phase: str):
@@ -338,6 +346,37 @@ def _emit_cloth_status(phase: str):
         usd_graph.report_status(phase)
     except Exception:
         pass
+
+
+def _cloth_proxy_target(cfg: dict) -> int:
+    from cloth_proxy import TARGET_PROXY_NODES
+
+    target = cfg.get("clothProxyTarget", TARGET_PROXY_NODES)
+    if type(target) is not int or target not in (4000, 8000, 16000):
+        raise ValueError("Cloth proxy target must be 4000, 8000, or 16000 vertices.")
+    return target
+
+
+def _get_cloth_sim_proxy(prim_path, points, tris, target, status_label):
+    import cloth_proxy as cp
+
+    digest = hashlib.sha256()
+    digest.update(prim_path.encode("utf-8"))
+    digest.update(target.to_bytes(4, "little"))
+    digest.update(points.tobytes())
+    digest.update(np.ascontiguousarray(tris, dtype=np.int32).tobytes())
+    key = digest.hexdigest()
+    proxy = _CLOTH_PROXY_CACHE.get(key)
+    if proxy is not None:
+        _CLOTH_PROXY_CACHE.move_to_end(key)
+        return proxy
+
+    _emit_cloth_status(f"Cloth sim {status_label}: building proxy ({len(points):,} source verts, {target:,} target)...")
+    proxy = cp.build_cloth_proxy(points, tris, target_nodes=target)
+    _CLOTH_PROXY_CACHE[key] = proxy
+    while len(_CLOTH_PROXY_CACHE) > 4:
+        _CLOTH_PROXY_CACHE.popitem(last=False)
+    return proxy
 
 
 def _collect_collider_prims(stage, collider_query: str, exclude_path: str):
@@ -435,6 +474,26 @@ def _effective_stage_meters_per_unit(stage) -> float:
     return 1.0
 
 
+def _effective_cloth_unit_scale(stage, world_mat_np, sim_scale: float = 1.0) -> float:
+    """Return world-units-per-meter for cloth physics, combining stage `metersPerUnit` with any
+    order-of-magnitude unit-conversion transform on the cloth prim (e.g. a 100x Blender node on a
+    `metersPerUnit=1.0` stage, or a 0.01x rescale on a cm stage).
+    """
+    mpu = _effective_stage_meters_per_unit(stage)
+    stage_scale = 1.0 / max(1.0e-5, mpu)
+    xform_scale = 1.0
+    if world_mat_np is not None:
+        try:
+            det = abs(float(np.linalg.det(np.asarray(world_mat_np, dtype=np.float64)[:3, :3])))
+            if det > 1.0e-18:
+                s = det ** (1.0 / 3.0)
+                if s >= 8.0 or s <= 0.125:
+                    xform_scale = s
+        except Exception:
+            pass
+    return stage_scale * xform_scale * max(1.0e-4, min(10000.0, float(sim_scale or 1.0)))
+
+
 def _collider_is_animated(collider_prims, skel_ctx) -> bool:
     from pxr import UsdGeom
     from hair_colliders import _transform_might_be_time_varying
@@ -481,28 +540,18 @@ def _simulate_cloth_mesh(stage, prim, cfg: dict, status_label: str = ""):
     stretch_stiff = max(0.0, min(1.0, float(cfg.get("clothStretchStiffness", 0.95))))
     bend_stiff = max(0.0, min(1.0, float(cfg.get("clothBendStiffness", 0.35))))
     damping = max(0.0, min(0.95, float(cfg.get("clothDamping", 0.08))))
-    mpu = _effective_stage_meters_per_unit(stage)
     sim_scale = max(1.0e-3, min(10000.0, float(cfg.get("clothSimScale", 1.0))))
-    unit_scale = (1.0 / max(1.0e-5, mpu)) * sim_scale
-    gravity_mag = float(cfg.get("clothGravity", 9.81)) * unit_scale
-    margin = max(0.0, float(cfg.get("clothCollisionMargin", 0.004))) * unit_scale
     friction = max(0.0, min(1.0, float(cfg.get("clothFriction", 0.35))))
     air_drag = max(0.0, min(5.0, float(cfg.get("simAirDrag", 0.05))))
     wind_raw = cfg.get("simWind") or [0.0, 0.0, 0.0]
-    wind_vec = (
-        float(wind_raw[0]) * unit_scale,
-        float(wind_raw[1]) * unit_scale,
-        float(wind_raw[2]) * unit_scale,
-    )
     self_col = bool(cfg.get("simSelfCollision", True))
-    self_thick = max(0.0, float(cfg.get("simSelfThickness", 0.004))) * unit_scale
     pin_to_collider = bool(cfg.get("simPinToCollider", True))
     collider_query = str(cfg.get("colliderQuery") or "__none__")
     cache_ver = int(cfg.get("simCacheVersion", 0) or 0)
-    cloth_solver = str(cfg.get("clothSolver") or "newton").strip().lower()
+    cloth_solver = str(cfg.get("clothSolver") or "style3d").strip().lower()
+    proxy_target = _cloth_proxy_target(cfg)
 
     up_axis = str(UsdGeom.GetStageUpAxis(stage) or "Y").upper()
-    gravity_vec = (0.0, 0.0, -gravity_mag) if up_axis == "Z" else (0.0, -gravity_mag, 0.0)
 
     # Read start-frame mesh points & triangulation
     sample_times_in = list(pts_attr.GetTimeSamples())
@@ -522,6 +571,17 @@ def _simulate_cloth_mesh(stage, prim, cfg: dict, status_label: str = ""):
     world_mat_start = np.asarray(xform_start.GetLocalToWorldTransform(prim), dtype=np.float32)
     inv_world_start = np.asarray(xform_start.GetLocalToWorldTransform(prim).GetInverse(), dtype=np.float32)
     pos_world_start = _points_to_world_np(start_local_np, world_mat_start, np)
+
+    unit_scale = _effective_cloth_unit_scale(stage, world_mat_start, sim_scale)
+    gravity_mag = float(cfg.get("clothGravity", 9.81)) * unit_scale
+    margin = max(0.0, float(cfg.get("clothCollisionMargin", 0.004))) * unit_scale
+    wind_vec = (
+        float(wind_raw[0]) * unit_scale,
+        float(wind_raw[1]) * unit_scale,
+        float(wind_raw[2]) * unit_scale,
+    )
+    self_thick = max(0.0, float(cfg.get("simSelfThickness", 0.004))) * unit_scale
+    gravity_vec = (0.0, 0.0, -gravity_mag) if up_axis == "Z" else (0.0, -gravity_mag, 0.0)
 
     # Vertex pin mask (from Cache Sculptor maskWeights)
     mask_map = cfg.get("maskWeights") if isinstance(cfg.get("maskWeights"), dict) else {}
@@ -562,6 +622,7 @@ def _simulate_cloth_mesh(stage, prim, cfg: dict, status_label: str = ""):
         up_axis,
         cache_ver,
         cloth_solver,
+        proxy_target,
     )
     h.update(repr(params_sig).encode("utf-8"))
 
@@ -588,23 +649,11 @@ def _simulate_cloth_mesh(stage, prim, cfg: dict, status_label: str = ""):
 
     import cloth_proxy as cp
 
-    use_proxy = n_verts > cp.PROXY_VERTEX_THRESHOLD
+    proxy_threshold = 120000 if cloth_solver == "style3d" else cp.PROXY_VERTEX_THRESHOLD
+    use_proxy = n_verts > proxy_threshold
     proxy = None
     if use_proxy:
-        p_key_h = hashlib.sha256()
-        p_key_h.update(prim_path.encode("utf-8"))
-        p_key_h.update(pos_world_start.tobytes())
-        p_key_h.update(np.ascontiguousarray(tris, dtype=np.int32).tobytes())
-        p_key = p_key_h.hexdigest()
-        proxy = _CLOTH_PROXY_CACHE.get(p_key)
-        if proxy is not None:
-            _CLOTH_PROXY_CACHE.move_to_end(p_key)
-        else:
-            _emit_cloth_status(f"Cloth sim {status_label}: building coarse proxy ({n_verts:,} verts)...")
-            proxy = cp.build_cloth_proxy(pos_world_start, tris)
-            _CLOTH_PROXY_CACHE[p_key] = proxy
-            while len(_CLOTH_PROXY_CACHE) > 4:
-                _CLOTH_PROXY_CACHE.popitem(last=False)
+        proxy = _get_cloth_sim_proxy(prim_path, pos_world_start, tris, proxy_target, status_label)
         n_sim = proxy["n_proxy"]
         sim_pos_start = proxy["proxy_pos"]
         sim_mask = cp.aggregate_proxy_mask(mask_np, proxy["vert_to_cluster"], n_sim)
@@ -684,28 +733,63 @@ def _simulate_cloth_mesh(stage, prim, cfg: dict, status_label: str = ""):
         sim_bend_iters = max(1, min(4, iterations // 3)) if bend_stiff > 0.0 else 0
 
         hash_grid = None
+        global _LAST_CLOTH_SOLVER_INFO
         newton_solver = None
-        if cloth_solver == "newton":
+        if cloth_solver in ("style3d", "newton"):
             try:
                 import cloth_newton as cn
 
-                newton_solver = cn.NewtonClothSolver(
-                    sim_pos_start,
-                    topo["tris"],
-                    stretch_stiff=stretch_stiff,
-                    bend_stiff=bend_stiff,
-                    damping=damping,
-                    air_drag=air_drag,
-                    unit_scale=unit_scale,
-                    up_axis=up_axis,
-                    gravity_vec=gravity_vec,
-                    iterations=iterations,
-                    self_collision=self_col,
-                    self_thickness=self_thick,
-                )
+                if cloth_solver == "style3d":
+                    panel_verts, panel_indices = (None, None)
+                    if not use_proxy:
+                        orient = mesh.GetOrientationAttr().Get(start_tc)
+                        panel_verts, panel_indices = cn.extract_usd_uv_panels(
+                            mesh,
+                            pos_world_start,
+                            start_tc,
+                            flip_winding=(orient == UsdGeom.Tokens.leftHanded),
+                        )
+                    newton_solver = cn.NewtonStyle3DClothSolver(
+                        sim_pos_start,
+                        topo["tris"],
+                        panel_verts=panel_verts,
+                        panel_indices=panel_indices,
+                        stretch_stiff=stretch_stiff,
+                        bend_stiff=bend_stiff,
+                        damping=damping,
+                        air_drag=air_drag,
+                        unit_scale=unit_scale,
+                        up_axis=up_axis,
+                        gravity_vec=gravity_vec,
+                        iterations=iterations,
+                        self_collision=self_col,
+                        self_thickness=self_thick,
+                    )
+                    uv_tag = "UV" if newton_solver.using_uv_panels else "3D"
+                    _LAST_CLOTH_SOLVER_INFO = f"Style3D ({uv_tag}, {n_sim:,}v{' proxy' if use_proxy else ''})"
+                else:
+                    newton_solver = cn.NewtonClothSolver(
+                        sim_pos_start,
+                        topo["tris"],
+                        stretch_stiff=stretch_stiff,
+                        bend_stiff=bend_stiff,
+                        damping=damping,
+                        air_drag=air_drag,
+                        unit_scale=unit_scale,
+                        up_axis=up_axis,
+                        gravity_vec=gravity_vec,
+                        iterations=iterations,
+                        self_collision=self_col,
+                        self_thickness=self_thick,
+                    )
+                    _LAST_CLOTH_SOLVER_INFO = f"Newton VBD ({n_sim:,}v{' proxy' if use_proxy else ''})"
                 newton_solver.sync_mask_from_inv_mass(wp_inv_mass)
-            except Exception:
+            except Exception as _ns_err:
+                sys.stderr.write(f"[ClothSim] {cloth_solver} init failed ({_ns_err}), falling back\n")
                 newton_solver = None
+                _LAST_CLOTH_SOLVER_INFO = f"XPBD fallback ({n_sim:,}v)"
+        else:
+            _LAST_CLOTH_SOLVER_INFO = f"Warp XPBD ({n_sim:,}v{' proxy' if use_proxy else ''})"
 
         if newton_solver is None and self_col and self_thick > 1.0e-6:
             hash_grid = wp.HashGrid(dim_x=64, dim_y=64, dim_z=64, device=dev)
@@ -790,6 +874,15 @@ def _simulate_cloth_mesh(stage, prim, cfg: dict, status_label: str = ""):
                     friction=friction,
                     max_query_dist=max_query_dist,
                     is_settle=is_settle,
+                    wp_e0=wp_e0 if n_edges > 0 else None,
+                    wp_e1=wp_e1 if n_edges > 0 else None,
+                    wp_erest=wp_erest if n_edges > 0 else None,
+                    wp_corr_sum=wp_corr_sum,
+                    wp_corr_cnt=wp_corr_cnt,
+                    wp_tether_anchor=wp_tether_anchor if has_lra else None,
+                    wp_tether_dist=wp_tether_dist if has_lra else None,
+                    max_step=max_step,
+                    stretch_stiff=stretch_stiff,
                 )
                 wp.copy(wp_pos, newton_solver.get_positions_wp())
                 return
@@ -985,8 +1078,10 @@ def _simulate_cloth_mesh(stage, prim, cfg: dict, status_label: str = ""):
                     ],
                     device=dev,
                 )
-                # Final fine-vertex collider push-out so reconstructed 95k fine verts never poke through curved limbs
                 if wp_col_mesh is not None and wp_fine_inv_mass is not None:
+                    # The reconstructed mesh only needs near-surface cleanup. Deep
+                    # queries here bypass the solver and can separate adjacent vertices.
+                    fine_query = min(max_query_dist, margin) if cloth_solver == "style3d" and newton_solver is not None else max_query_dist
                     wp.launch(
                         ck.cloth_collider_kernel,
                         dim=n_verts,
@@ -997,7 +1092,7 @@ def _simulate_cloth_mesh(stage, prim, cfg: dict, status_label: str = ""):
                             wp_col_mesh.id,
                             margin,
                             0.0,
-                            max_query_dist,
+                            fine_query,
                         ],
                         device=dev,
                     )
@@ -1183,7 +1278,8 @@ def _cloth_live_params_sig(cfg: dict, prim_path: str, n_verts: int, mask_np: np.
         str(cfg.get("colliderQuery") or "__none__").strip(),
         int(cfg.get("simCacheVersion", 0) or 0),
         up_axis,
-        str(cfg.get("clothSolver") or "newton").strip().lower(),
+        str(cfg.get("clothSolver") or "style3d").strip().lower(),
+        _cloth_proxy_target(cfg),
     )
 
 
@@ -1204,9 +1300,7 @@ def _build_cloth_step_runner(
     if not pts_attr:
         return None
     prim_path = str(prim.GetPath())
-    mpu = _effective_stage_meters_per_unit(stage)
     sim_scale = max(1.0e-3, min(10000.0, float(cfg.get("clothSimScale", 1.0) or 1.0)))
-    unit_scale = (1.0 / max(1.0e-5, mpu)) * sim_scale
     up_axis = str(UsdGeom.GetStageUpAxis(stage) or "Y").upper()
     fps = max(1.0, float(cfg.get("simFps", stage.GetFramesPerSecond() or stage.GetTimeCodesPerSecond() or 24.0)))
 
@@ -1216,21 +1310,13 @@ def _build_cloth_step_runner(
     stretch_stiff = max(0.0, min(1.0, float(cfg.get("clothStretchStiffness", 0.95))))
     bend_stiff = max(0.0, min(1.0, float(cfg.get("clothBendStiffness", 0.35))))
     damping = max(0.0, min(0.95, float(cfg.get("clothDamping", 0.08))))
-    gravity_mag = float(cfg.get("clothGravity", 9.81)) * unit_scale
-    margin = max(0.0, float(cfg.get("clothCollisionMargin", 0.004))) * unit_scale
     friction = max(0.0, min(1.0, float(cfg.get("clothFriction", 0.35))))
     air_drag = max(0.0, min(5.0, float(cfg.get("simAirDrag", 0.05))))
     raw_wind = cfg.get("simWind")
-    if isinstance(raw_wind, (list, tuple)) and len(raw_wind) >= 3:
-        wind_vec = (float(raw_wind[0]) * unit_scale, float(raw_wind[1]) * unit_scale, float(raw_wind[2]) * unit_scale)
-    else:
-        wind_vec = (0.0, 0.0, 0.0)
     self_col = bool(cfg.get("simSelfCollision", True))
-    self_thick = max(0.0, float(cfg.get("simSelfThickness", 0.004))) * unit_scale
     pin_to_collider = bool(cfg.get("simPinToCollider", True))
     collider_query = str(cfg.get("colliderQuery") or "__none__").strip()
-    cloth_solver = str(cfg.get("clothSolver") or "newton").strip().lower()
-    gravity_vec = (0.0, 0.0, -gravity_mag) if up_axis == "Z" else (0.0, -gravity_mag, 0.0)
+    cloth_solver = str(cfg.get("clothSolver") or "style3d").strip().lower()
 
     sample_times_in = list(pts_attr.GetTimeSamples())
     start_tc = Usd.TimeCode(float(start_f))
@@ -1253,6 +1339,16 @@ def _build_cloth_step_runner(
     inv_world_start = np.asarray(xform_start.GetLocalToWorldTransform(prim).GetInverse(), dtype=np.float32)
     pos_world_start = _points_to_world_np(start_local_np, world_mat_start, np)
 
+    unit_scale = _effective_cloth_unit_scale(stage, world_mat_start, sim_scale)
+    gravity_mag = float(cfg.get("clothGravity", 9.81)) * unit_scale
+    margin = max(0.0, float(cfg.get("clothCollisionMargin", 0.004))) * unit_scale
+    if isinstance(raw_wind, (list, tuple)) and len(raw_wind) >= 3:
+        wind_vec = (float(raw_wind[0]) * unit_scale, float(raw_wind[1]) * unit_scale, float(raw_wind[2]) * unit_scale)
+    else:
+        wind_vec = (0.0, 0.0, 0.0)
+    self_thick = max(0.0, float(cfg.get("simSelfThickness", 0.004))) * unit_scale
+    gravity_vec = (0.0, 0.0, -gravity_mag) if up_axis == "Z" else (0.0, -gravity_mag, 0.0)
+
     mask_map = cfg.get("maskWeights") if isinstance(cfg.get("maskWeights"), dict) else {}
     mask_np = decode_mesh_mask(mask_map.get(prim_path), n_verts)
     params_sig = _cloth_live_params_sig(cfg, prim_path, n_verts, mask_np, up_axis)
@@ -1264,23 +1360,11 @@ def _build_cloth_step_runner(
 
     import cloth_proxy as cp
 
-    use_proxy = n_verts > cp.PROXY_VERTEX_THRESHOLD
+    proxy_threshold = 120000 if cloth_solver == "style3d" else cp.PROXY_VERTEX_THRESHOLD
+    use_proxy = n_verts > proxy_threshold
     proxy = None
     if use_proxy:
-        p_key_h = hashlib.sha256()
-        p_key_h.update(prim_path.encode("utf-8"))
-        p_key_h.update(pos_world_start.tobytes())
-        p_key_h.update(np.ascontiguousarray(tris, dtype=np.int32).tobytes())
-        p_key = p_key_h.hexdigest()
-        proxy = _CLOTH_PROXY_CACHE.get(p_key)
-        if proxy is not None:
-            _CLOTH_PROXY_CACHE.move_to_end(p_key)
-        else:
-            _emit_cloth_status(f"Cloth sim {status_label}: building coarse proxy ({n_verts:,} verts)...")
-            proxy = cp.build_cloth_proxy(pos_world_start, tris)
-            _CLOTH_PROXY_CACHE[p_key] = proxy
-            while len(_CLOTH_PROXY_CACHE) > 4:
-                _CLOTH_PROXY_CACHE.popitem(last=False)
+        proxy = _get_cloth_sim_proxy(prim_path, pos_world_start, tris, _cloth_proxy_target(cfg), status_label)
         n_sim = proxy["n_proxy"]
         sim_pos_start = proxy["proxy_pos"]
         sim_mask = cp.aggregate_proxy_mask(mask_np, proxy["vert_to_cluster"], n_sim)
@@ -1352,28 +1436,63 @@ def _build_cloth_step_runner(
         )
         sim_bend_iters = max(1, min(4, iterations // 3)) if bend_stiff > 0.0 else 0
 
+        global _LAST_CLOTH_SOLVER_INFO
         newton_solver = None
-        if cloth_solver == "newton":
+        if cloth_solver in ("style3d", "newton"):
             try:
                 import cloth_newton as cn
 
-                newton_solver = cn.NewtonClothSolver(
-                    sim_pos_start,
-                    topo["tris"],
-                    stretch_stiff=stretch_stiff,
-                    bend_stiff=bend_stiff,
-                    damping=damping,
-                    air_drag=air_drag,
-                    unit_scale=unit_scale,
-                    up_axis=up_axis,
-                    gravity_vec=gravity_vec,
-                    iterations=iterations,
-                    self_collision=self_col,
-                    self_thickness=self_thick,
-                )
+                if cloth_solver == "style3d":
+                    panel_verts, panel_indices = (None, None)
+                    if not use_proxy:
+                        orient = mesh.GetOrientationAttr().Get(start_tc)
+                        panel_verts, panel_indices = cn.extract_usd_uv_panels(
+                            mesh,
+                            pos_world_start,
+                            start_tc,
+                            flip_winding=(orient == UsdGeom.Tokens.leftHanded),
+                        )
+                    newton_solver = cn.NewtonStyle3DClothSolver(
+                        sim_pos_start,
+                        topo["tris"],
+                        panel_verts=panel_verts,
+                        panel_indices=panel_indices,
+                        stretch_stiff=stretch_stiff,
+                        bend_stiff=bend_stiff,
+                        damping=damping,
+                        air_drag=air_drag,
+                        unit_scale=unit_scale,
+                        up_axis=up_axis,
+                        gravity_vec=gravity_vec,
+                        iterations=iterations,
+                        self_collision=self_col,
+                        self_thickness=self_thick,
+                    )
+                    uv_tag = "UV" if newton_solver.using_uv_panels else "3D"
+                    _LAST_CLOTH_SOLVER_INFO = f"Style3D ({uv_tag}, {n_sim:,}v{' proxy' if use_proxy else ''})"
+                else:
+                    newton_solver = cn.NewtonClothSolver(
+                        sim_pos_start,
+                        topo["tris"],
+                        stretch_stiff=stretch_stiff,
+                        bend_stiff=bend_stiff,
+                        damping=damping,
+                        air_drag=air_drag,
+                        unit_scale=unit_scale,
+                        up_axis=up_axis,
+                        gravity_vec=gravity_vec,
+                        iterations=iterations,
+                        self_collision=self_col,
+                        self_thickness=self_thick,
+                    )
+                    _LAST_CLOTH_SOLVER_INFO = f"Newton VBD ({n_sim:,}v{' proxy' if use_proxy else ''})"
                 newton_solver.sync_mask_from_inv_mass(wp_inv_mass)
-            except Exception:
+            except Exception as _ns_err:
+                sys.stderr.write(f"[ClothSim] {cloth_solver} init failed ({_ns_err}), falling back\n")
                 newton_solver = None
+                _LAST_CLOTH_SOLVER_INFO = f"XPBD fallback ({n_sim:,}v)"
+        else:
+            _LAST_CLOTH_SOLVER_INFO = f"Warp XPBD ({n_sim:,}v{' proxy' if use_proxy else ''})"
 
         hash_grid = (
             wp.HashGrid(dim_x=64, dim_y=64, dim_z=64, device=dev)
@@ -1453,6 +1572,15 @@ def _build_cloth_step_runner(
                     friction=friction,
                     max_query_dist=max_query_dist,
                     is_settle=is_settle,
+                    wp_e0=wp_e0 if n_edges > 0 else None,
+                    wp_e1=wp_e1 if n_edges > 0 else None,
+                    wp_erest=wp_erest if n_edges > 0 else None,
+                    wp_corr_sum=wp_corr_sum,
+                    wp_corr_cnt=wp_corr_cnt,
+                    wp_tether_anchor=wp_tether_anchor if has_lra else None,
+                    wp_tether_dist=wp_tether_dist if has_lra else None,
+                    max_step=max_step,
+                    stretch_stiff=stretch_stiff,
                 )
                 wp.copy(wp_pos, newton_solver.get_positions_wp())
                 return
@@ -1581,10 +1709,11 @@ def _build_cloth_step_runner(
                     device=dev,
                 )
                 if state["wp_col_mesh"] is not None and wp_fine_inv_mass is not None:
+                    fine_query = min(max_query_dist, margin) if cloth_solver == "style3d" and newton_solver is not None else max_query_dist
                     wp.launch(
                         ck.cloth_collider_kernel,
                         dim=n_verts,
-                        inputs=[wp_fine_out, wp_fine_out, wp_fine_inv_mass, state["wp_col_mesh"].id, margin, 0.0, max_query_dist],
+                        inputs=[wp_fine_out, wp_fine_out, wp_fine_inv_mass, state["wp_col_mesh"].id, margin, 0.0, fine_query],
                         device=dev,
                     )
                 src_world = wp_fine_out
@@ -1680,11 +1809,125 @@ def _build_cloth_step_runner(
             )
             return _read_local_frame(inv_wm_f)
 
+        pull_state = {
+            "active": False,
+            "drag_id": -1,
+            "depth": 0.0,
+            "tri_idx": -1,
+            "bary": (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0),
+            "wp_pull_w": None,
+            "wp_pull_off": None,
+        }
+
+        def _step_live(mouse_pull: dict | None = None, cam_basis: dict | None = None) -> np.ndarray:
+            pull_active = bool(isinstance(mouse_pull, dict) and mouse_pull.get("active") and isinstance(cam_basis, dict))
+            target_world = None
+            pull_str = 0.75
+            # Use broad-radius hand pull (`apply_mouse_pull`) for ALL solvers including Style3D:
+            # Style3D's single-triangle `set_mouse_drag` only pulls 3 vertices out of ~96k,
+            # creating a tiny elastic cone that snaps right back on release.
+            use_implicit_drag = False
+            ray_tris = getattr(newton_solver, "clean_tris", None)
+            if ray_tris is None:
+                ray_tris = topo["tris"]
+            if pull_active:
+                nx_p = float(mouse_pull.get("nx", 0.5))
+                ny_p = float(mouse_pull.get("ny", 0.5))
+                pull_str = max(0.1, min(2.0, float(mouse_pull.get("strength", 0.75))))
+                drag_id = int(mouse_pull.get("dragId", 0) or 0)
+                origin, ray_dir = _ray_from_screen(nx_p, ny_p, cam_basis)
+                is_new_grab = (
+                    bool(mouse_pull.get("newDrag"))
+                    or (drag_id != 0 and drag_id != pull_state["drag_id"])
+                    or (not pull_state["active"])
+                )
+                if is_new_grab:
+                    pull_state["drag_id"] = drag_id
+                    cur_pts = wp_pos.numpy()
+                    hit_pos, _hit_dist, _hit_n, hit_tri = _raycast_mesh_triangles_with_face(origin, ray_dir, cur_pts, ray_tris)
+                    if hit_pos is not None:
+                        depth = float(np.dot(hit_pos - origin, ray_dir))
+                        pull_state["active"] = True
+                        pull_state["depth"] = depth
+                        pull_state["tri_idx"] = int(hit_tri) if hit_tri is not None else -1
+                        if hit_tri is not None and int(hit_tri) >= 0 and (int(hit_tri) * 3 + 2) < ray_tris.size:
+                            i0 = int(ray_tris[int(hit_tri) * 3 + 0])
+                            i1 = int(ray_tris[int(hit_tri) * 3 + 1])
+                            i2 = int(ray_tris[int(hit_tri) * 3 + 2])
+                            v0, v1, v2 = cur_pts[i0], cur_pts[i1], cur_pts[i2]
+                            e0, e1, ep = v1 - v0, v2 - v0, hit_pos - v0
+                            d00 = float(np.dot(e0, e0))
+                            d01 = float(np.dot(e0, e1))
+                            d11 = float(np.dot(e1, e1))
+                            d20 = float(np.dot(ep, e0))
+                            d21 = float(np.dot(ep, e1))
+                            denom = d00 * d11 - d01 * d01
+                            if abs(denom) > 1.0e-12:
+                                bv = max(0.0, min(1.0, (d11 * d20 - d01 * d21) / denom))
+                                bw = max(0.0, min(1.0, (d00 * d21 - d01 * d20) / denom))
+                                bu = max(0.0, 1.0 - bv - bw)
+                                s_b = bu + bv + bw
+                                pull_state["bary"] = (bu / s_b, bv / s_b, bw / s_b) if s_b > 1e-8 else (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
+                            else:
+                                pull_state["bary"] = (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
+                        if not use_implicit_drag:
+                            grab_r = max(0.03 * unit_scale, float(mouse_pull.get("radius", 0.08)) * unit_scale * 0.55)
+                            dists = np.linalg.norm(cur_pts - hit_pos[None, :], axis=1)
+                            t = np.clip(dists / max(1.0e-5, grab_r), 0.0, 1.0)
+                            pw = ((1.0 - t * t) ** 2).astype(np.float32)
+                            pw[dists >= grab_r] = 0.0
+                            if float(pw.max()) <= 1.0e-4:
+                                pw[int(np.argmin(dists))] = 1.0
+                            pw *= (inv_mass_np > 0.0).astype(np.float32)
+                            poff = np.ascontiguousarray(cur_pts - hit_pos[None, :], dtype=np.float32)
+                            pull_state["wp_pull_w"] = wp.array(pw, dtype=float, device=dev)
+                            pull_state["wp_pull_off"] = wp.array(poff, dtype=wp.vec3, device=dev)
+                    else:
+                        pull_state["active"] = False
+                        pull_state["tri_idx"] = -1
+                if pull_state["active"]:
+                    tw = origin + ray_dir * pull_state["depth"]
+                    target_world = (float(tw[0]), float(tw[1]), float(tw[2]))
+                    if (
+                        state["wp_col_mesh"] is not None
+                        and newton_solver is not None
+                        and hasattr(newton_solver, "clamp_drag_target_outside_collider")
+                    ):
+                        target_world = newton_solver.clamp_drag_target_outside_collider(
+                            target_world,
+                            state["wp_col_mesh"].id,
+                            proxy_margin,
+                            max_query_dist,
+                        )
+            else:
+                pull_state["active"] = False
+                pull_state["tri_idx"] = -1
+
+            if use_implicit_drag:
+                if target_world is not None and pull_state["tri_idx"] >= 0:
+                    newton_solver.set_mouse_drag(pull_state["tri_idx"], target_world, pull_state["bary"], pull_str)
+                else:
+                    newton_solver.set_mouse_drag(-1, None)
+
+            for s_i in range(substeps):
+                if (not use_implicit_drag) and target_world is not None and pull_state["wp_pull_w"] is not None:
+                    if newton_solver is not None:
+                        newton_solver.apply_mouse_pull(
+                            pull_state["wp_pull_w"],
+                            pull_state["wp_pull_off"],
+                            target_world,
+                            pull_str,
+                            dt_sub,
+                        )
+                _run_substep(state["wp_col_mesh"], dt_sub, inv_dt_sub, rebuild_hash=(s_i == 0))
+            return _read_local_frame(inv_world_start)
+
         return {
             "last_frame": int(start_f),
             "params_sig": params_sig,
             "n_verts": int(n_verts),
             "step_to": _step_to,
+            "step_live": _step_live,
             "initial_points": initial_out,
         }
 
@@ -1780,7 +2023,7 @@ def step_cloth_simulation(
         return []
     target_query = str(cfg.get("targetQuery") or "")
     col_q = str(cfg.get("colliderQuery") or "__none__").strip()
-    cache_ver = int(cfg.get("simCacheVersion", 0) or 0)
+    cache_ver = (int(cfg.get("simCacheVersion", 0) or 0), _cloth_proxy_target(cfg))
     up_axis = str(UsdGeom.GetStageUpAxis(stage) or "Y").upper()
     sim_start_cfg = int(round(float(cfg.get("simStartFrame", 0) or 0)))
 
@@ -1890,6 +2133,86 @@ def step_cloth_simulation(
 # ---------------------------------------------------------------------------
 
 
+def step_cloth_live_physics(
+    stage,
+    cfg: dict,
+    frame: int,
+    mouse_pull: dict | None = None,
+    cam_basis: dict | None = None,
+    reset: bool = False,
+    commit: bool = False,
+):
+    """Step live cloth physics in-place at `frame` without advancing the timeline (MD-style live drape & pull)."""
+    from pxr import Usd, UsdGeom, Vt
+
+    if stage is None or not isinstance(cfg, dict):
+        return []
+    f_int = int(round(float(frame)))
+    target_query = str(cfg.get("targetQuery") or "")
+    col_q = str(cfg.get("colliderQuery") or "__none__").strip()
+    up_axis = str(UsdGeom.GetStageUpAxis(stage) or "Y").upper()
+
+    overlay = _find_or_create_cache_overlay(stage)
+    updates = []
+
+    with Usd.EditContext(stage, overlay):
+        target_prims = _collect_target_meshes(stage, target_query, make_editable=True)
+        sim_prims = [
+            p
+            for p in target_prims
+            if not (col_q and col_q != "__none__" and _mesh_query_matches(str(p.GetPath()), col_q))
+        ]
+        if not sim_prims:
+            return []
+        mask_map = cfg.get("maskWeights") if isinstance(cfg.get("maskWeights"), dict) else {}
+
+        for prim in sim_prims:
+            prim_path = str(prim.GetPath())
+            mesh = UsdGeom.Mesh(prim)
+            pts_attr = mesh.GetPointsAttr()
+            if not pts_attr:
+                continue
+            sample_times = list(pts_attr.GetTimeSamples())
+            tc = Usd.TimeCode(float(f_int)) if sample_times else Usd.TimeCode.Default()
+            raw = pts_attr.Get(tc)
+            if not raw or len(raw) == 0:
+                continue
+            n_verts = len(raw)
+            mask_np = decode_mesh_mask(mask_map.get(prim_path), n_verts)
+            params_sig = _cloth_live_params_sig(cfg, prim_path, n_verts, mask_np, up_axis)
+
+            runner = _CLOTH_LIVE_PHYSICS_RUNNERS.get(prim_path)
+            if reset or runner is None or runner.get("params_sig") != params_sig or runner.get("frame") != f_int:
+                init_pts = np.ascontiguousarray(raw, dtype=np.float32) if not reset else None
+                runner = _build_cloth_step_runner(
+                    stage,
+                    prim,
+                    cfg,
+                    f_int,
+                    initial_local_pts=init_pts,
+                    do_preroll=False,
+                    status_label=f"[{prim.GetName()}]",
+                )
+                if runner is None or "step_live" not in runner:
+                    continue
+                runner["frame"] = f_int
+                _CLOTH_LIVE_PHYSICS_RUNNERS[prim_path] = runner
+                if reset:
+                    local_pts = runner["initial_points"]
+                else:
+                    local_pts = runner["step_live"](mouse_pull, cam_basis)
+            else:
+                local_pts = runner["step_live"](mouse_pull, cam_basis)
+
+            if commit:
+                pts_attr.Set(Vt.Vec3fArray.FromNumpy(np.ascontiguousarray(local_pts, dtype=np.float32)), tc)
+                # Also sync into live CacheMeshSession so subsequent brush edits start from the live-draped pose
+                _CACHE_SESSIONS.clear()
+            updates.append((prim_path, local_pts))
+
+    return updates
+
+
 def _deinstance_prim_if_needed(stage, prim):
     """Ensure `prim` is editable in the current anonymous EditTarget by clearing ancestor instanceable flags top-down."""
     from pxr import Sdf
@@ -1938,8 +2261,9 @@ def _collect_target_meshes(stage, target_query: str, make_editable: bool = False
     return result
 
 
-def apply_cache_edit(stage, cfg: dict | None):
+def apply_cache_edit(stage, cfg: dict | None, skip_deleted_paths=None):
     """Apply all enabled sculpt layers and temporal smoothing into an anonymous USD overlay."""
+    import time as _time
     from pxr import Sdf, Usd, UsdGeom, Vt
 
     if not isinstance(cfg, dict):
@@ -1954,6 +2278,59 @@ def apply_cache_edit(stage, cfg: dict | None):
     target_query = str(cfg.get("targetQuery") or "")
     sim_enabled = bool(cfg.get("simEnabled", False))
     sim_mode = str(cfg.get("simMode") or "animated")
+
+    skip_sim = False
+    manual_sim = False
+    try:
+        import usd_graph as _ug
+
+        skip_sim = bool(getattr(_ug, "_SKIP_SIMULATION", False))
+        manual_sim = bool(getattr(_ug, "_INTERACTIVE_MANUAL_SIM", False))
+    except Exception:
+        pass
+
+    # Per-item (per-prim) cache lookup: keyed ONLY by this CacheEdit's config +
+    # the specific target meshes & collider meshes it reads (never by unrelated siblings).
+    _ce_cache_key = None
+    _ce_t0 = _time.perf_counter()
+    if not skip_sim and not (sim_enabled and manual_sim):
+        try:
+            import prim_item_cache as _pic
+
+            _pre_target_paths = []
+            for _p in stage.Traverse(Usd.TraverseInstanceProxies()):
+                if not _p.IsA(UsdGeom.Mesh):
+                    continue
+                _ps = str(_p.GetPath())
+                if not _mesh_query_matches(_ps, target_query):
+                    continue
+                if skip_deleted_paths and (
+                    _ps.rstrip("/") in skip_deleted_paths
+                    or any(_ps.rstrip("/").startswith(d + "/") for d in skip_deleted_paths)
+                ):
+                    continue
+                _pre_target_paths.append(_ps)
+            if _pre_target_paths:
+                _dep_paths = list(_pre_target_paths)
+                if sim_enabled:
+                    _col_q = str(cfg.get("colliderQuery") or "__none__").strip()
+                    if _col_q and _col_q != "__none__":
+                        for _cp in _collect_collider_prims(stage, _col_q, _dep_paths[0]):
+                            _dep_paths.append(str(_cp.GetPath()))
+                _dep_fp = _pic.fingerprint_prims(stage, _dep_paths)
+                _ce_cache_key = _pic.make_item_key(
+                    "cache_edit",
+                    ",".join(sorted(_pre_target_paths)),
+                    cfg,
+                    _dep_fp,
+                )
+                _cached_ce = _pic.get_cached_layer("cache_edit", _ce_cache_key)
+                if _cached_ce is not None:
+                    _pic.attach_cached_layer(stage, _cached_ce)
+                    return
+        except Exception:
+            _ce_cache_key = None
+
     overlay = Sdf.Layer.CreateAnonymous("cache_edit.usda")
     stage.GetRootLayer().subLayerPaths.insert(0, overlay.identifier)
 
@@ -1961,23 +2338,19 @@ def apply_cache_edit(stage, cfg: dict | None):
         # Always de-instance matching target meshes in the private overlay so live
         # Storm & Omniverse RTX sculpting can edit `points` directly on them.
         target_prims = _collect_target_meshes(stage, target_query, make_editable=True)
+        if skip_deleted_paths:
+            def _is_del(p_str: str) -> bool:
+                norm = p_str.rstrip("/")
+                return norm in skip_deleted_paths or any(norm.startswith(d + "/") for d in skip_deleted_paths)
+            target_prims = [p for p in target_prims if not _is_del(str(p.GetPath()))]
         if not target_prims:
             return
 
         # Step 1: Full-garment GPU cloth simulation ("Simulate in Sublayer")
-        skip_sim = False
-        manual_sim = False
-        try:
-            import usd_graph as _ug
-
-            skip_sim = bool(getattr(_ug, "_SKIP_SIMULATION", False))
-            manual_sim = bool(getattr(_ug, "_INTERACTIVE_MANUAL_SIM", False))
-        except Exception:
-            pass
         if sim_enabled and not skip_sim:
             root_layer = stage.GetRootLayer()
             col_q = str(cfg.get("colliderQuery") or "__none__").strip()
-            cache_ver = int(cfg.get("simCacheVersion", 0) or 0)
+            cache_ver = (int(cfg.get("simCacheVersion", 0) or 0), _cloth_proxy_target(cfg))
             sim_prims = [
                 p
                 for p in target_prims
@@ -2183,6 +2556,14 @@ def apply_cache_edit(stage, cfg: dict | None):
                     continue
                 pts_attr.Set(Vt.Vec3fArray.FromNumpy(np.ascontiguousarray(p_np, dtype=np.float32)), t)
 
+    if _ce_cache_key is not None:
+        try:
+            import prim_item_cache as _pic
+
+            _pic.put_cached_layer("cache_edit", _ce_cache_key, overlay, elapsed_s=_time.perf_counter() - _ce_t0)
+        except Exception:
+            pass
+
 
 # ---------------------------------------------------------------------------
 # Interactive Viewport Sculpt & Cloth Physics Session
@@ -2222,6 +2603,58 @@ def _ray_from_screen(nx: float, ny: float, cam_basis: dict):
     if dl > 1.0e-8:
         d = d / dl
     return origin, d
+
+
+def _raycast_mesh_triangles_with_face(origin: np.ndarray, ray_dir: np.ndarray, pos: np.ndarray, tris: np.ndarray):
+    """Vectorized Moller-Trumbore ray-mesh intersection. Returns `(hit_pos, hit_dist, hit_normal, hit_tri_idx)`."""
+    t = tris.reshape(-1, 3)
+    if t.shape[0] == 0:
+        return None, float("inf"), None, -1
+    v0 = pos[t[:, 0]]
+    v1 = pos[t[:, 1]]
+    v2 = pos[t[:, 2]]
+    e1 = v1 - v0
+    e2 = v2 - v0
+    h = np.cross(ray_dir[None, :], e2)
+    a = np.einsum("ij,ij->i", e1, h)
+    valid = np.abs(a) > 1.0e-7
+    if not np.any(valid):
+        return None, float("inf"), None, -1
+    idx = np.flatnonzero(valid)
+    f = 1.0 / a[idx]
+    s = origin[None, :] - v0[idx]
+    u = f * np.einsum("ij,ij->i", s, h[idx])
+    m1 = (u >= -1.0e-5) & (u <= 1.0 + 1.0e-5)
+    if not np.any(m1):
+        return None, float("inf"), None, -1
+    idx = idx[m1]
+    f = f[m1]
+    s = s[m1]
+    u = u[m1]
+    q = np.cross(s, e1[idx])
+    v = f * np.einsum("ij,j->i", q, ray_dir)
+    m2 = (v >= -1.0e-5) & (u + v <= 1.0 + 1.0e-5)
+    if not np.any(m2):
+        return None, float("inf"), None, -1
+    idx = idx[m2]
+    f = f[m2]
+    q = q[m2]
+    dist = f * np.einsum("ij,ij->i", e2[idx], q)
+    m3 = dist > 1.0e-5
+    if not np.any(m3):
+        return None, float("inf"), None, -1
+    idx = idx[m3]
+    dist = dist[m3]
+    best = int(np.argmin(dist))
+    best_dist = float(dist[best])
+    best_tri = int(idx[best])
+    hit_pos = (origin + ray_dir * best_dist).astype(np.float32)
+    fn = np.cross(e1[best_tri], e2[best_tri])
+    fl = float(np.linalg.norm(fn))
+    hit_normal = (fn / fl).astype(np.float32) if fl > 1.0e-8 else (-ray_dir).astype(np.float32)
+    if float(np.dot(hit_normal, ray_dir)) > 0.0:
+        hit_normal = -hit_normal
+    return hit_pos, best_dist, hit_normal, best_tri
 
 
 def _raycast_mesh_triangles(origin: np.ndarray, ray_dir: np.ndarray, pos: np.ndarray, tris: np.ndarray):
@@ -2292,6 +2725,7 @@ class CacheMeshSession:
         is_animated: bool,
         active_layer_id: str,
         effective_layer_scale: float,
+        proxy_target: int,
     ):
         self.prim_path = prim_path
         self.base_local_pts = np.ascontiguousarray(base_local_pts, dtype=np.float32)
@@ -2301,6 +2735,7 @@ class CacheMeshSession:
         self.is_animated = bool(is_animated)
         self.active_layer_id = active_layer_id
         self.effective_layer_scale = float(effective_layer_scale)
+        self.proxy_target = proxy_target
 
         self.pos_world = _points_to_world_np(cur_local_pts, self.world_mat, np)
         self.n_verts = int(self.pos_world.shape[0])
@@ -2321,7 +2756,7 @@ class CacheMeshSession:
         self.adj_neighbors = None
 
         if self.use_proxy:
-            self._proxy = cp.build_cloth_proxy(self.pos_world, self.tris)
+            self._proxy = cp.build_cloth_proxy(self.pos_world, self.tris, target_nodes=proxy_target)
             self.n_sim = int(self._proxy["n_proxy"])
             self.proxy_pos = self._proxy["proxy_pos"].copy()
             self.proxy_start_pos = self.proxy_pos.copy()
@@ -2627,9 +3062,8 @@ class CacheMeshSession:
         from pxr import UsdGeom
 
         tool = str(brush.get("tool") or "grab")
-        mpu = _effective_stage_meters_per_unit(stage)
         sim_scale = max(1.0e-4, min(10000.0, float(cfg.get("clothSimScale", 1.0) or 1.0)))
-        unit_scale = (1.0 / max(1.0e-5, mpu)) * sim_scale
+        unit_scale = _effective_cloth_unit_scale(stage, self.world_mat, sim_scale)
         fallback_radius = max(1.0e-4, float(brush.get("radius", 0.08)) * unit_scale)
         screen_rad_frac = brush.get("screenRadiusFrac")
         screen_rad_frac = float(screen_rad_frac) if isinstance(screen_rad_frac, (int, float)) and screen_rad_frac > 0.0 else None
@@ -3082,9 +3516,8 @@ class CacheMeshSession:
         friction = max(0.0, min(1.0, float(cfg.get("clothFriction", 0.35))))
 
         up_axis = UsdGeom.GetStageUpAxis(stage) if stage is not None else UsdGeom.Tokens.y
-        mpu = _effective_stage_meters_per_unit(stage)
         sim_scale = max(1.0e-4, min(10000.0, float(cfg.get("clothSimScale", 1.0) or 1.0)))
-        unit_scale = (1.0 / max(1.0e-5, mpu)) * sim_scale
+        unit_scale = _effective_cloth_unit_scale(stage, self.world_mat, sim_scale)
         g_mag = gravity * unit_scale
         if up_axis == UsdGeom.Tokens.z:
             g_vec = (0.0, 0.0, -g_mag)
@@ -3126,10 +3559,11 @@ class CacheMeshSession:
             n_edges = int(self.edge_v0.size)
             n_bends = int(self.bend_v0.size)
 
-            cloth_solver = str(cfg.get("clothSolver") or "newton").strip().lower()
-            if cloth_solver == "newton":
+            cloth_solver = str(cfg.get("clothSolver") or "style3d").strip().lower()
+            if cloth_solver in ("style3d", "newton"):
                 up_str = "Z" if up_axis == UsdGeom.Tokens.z else "Y"
                 n_sig = (
+                    cloth_solver,
                     round(stretch_k, 4),
                     round(bend_k, 4),
                     round(damping, 4),
@@ -3143,6 +3577,8 @@ class CacheMeshSession:
 
                         rest_pts = self.proxy_pos if self.use_proxy else self.pos_world
                         sim_tris = self._proxy["tris"] if (self.use_proxy and self._proxy is not None) else self.tris
+                        # Interactive brushes always use Newton SolverVBD + strain-limiting for ~60 FPS
+                        # responsiveness (global Style3D PCG is reserved for full-garment simulation).
                         self._newton_brush_solver = cn.NewtonClothSolver(
                             rest_pts,
                             sim_tris,
@@ -3187,6 +3623,13 @@ class CacheMeshSession:
                             margin=col_margin,
                             friction=friction,
                             max_query_dist=col_qdist,
+                            wp_e0=self._wp_e0 if n_edges > 0 else None,
+                            wp_e1=self._wp_e1 if n_edges > 0 else None,
+                            wp_erest=self._wp_erest if n_edges > 0 else None,
+                            wp_corr_sum=self._wp_corr_sum,
+                            wp_corr_cnt=self._wp_corr_cnt,
+                            max_step=max_step,
+                            stretch_stiff=stretch_k,
                         )
                     wp.copy(s_pos, ns.get_positions_wp())
                     wp.copy(s_vel, ns.get_velocities_wp())
@@ -3469,6 +3912,7 @@ def _get_or_create_sessions(stage, cfg: dict, frame: float):
             eff_scale = w
 
     masks_map = cfg.get("maskWeights") if isinstance(cfg.get("maskWeights"), dict) else {}
+    proxy_target = _cloth_proxy_target(cfg)
     sessions = []
 
     for prim in target_prims:
@@ -3481,7 +3925,7 @@ def _get_or_create_sessions(stage, cfg: dict, frame: float):
         tc = Usd.TimeCode(frame) if is_anim else Usd.TimeCode.Default()
         sess_key = (id(stage), pp, round(frame, 4) if is_anim else None, active_layer_id)
         sess = _CACHE_SESSIONS.get(sess_key)
-        if sess is not None:
+        if sess is not None and sess.proxy_target == proxy_target:
             _CACHE_SESSIONS.move_to_end(sess_key)
             sessions.append((prim, sess))
             continue
@@ -3531,6 +3975,7 @@ def _get_or_create_sessions(stage, cfg: dict, frame: float):
             is_animated=is_anim,
             active_layer_id=active_layer_id,
             effective_layer_scale=eff_scale,
+            proxy_target=proxy_target,
         )
         _CACHE_SESSIONS[sess_key] = sess
         while len(_CACHE_SESSIONS) > _MAX_CACHE_SESSIONS:

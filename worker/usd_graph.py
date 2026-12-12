@@ -87,6 +87,11 @@ def clear_graph_caches():
     _BLENDER_FULL_LAYER_CACHE.clear()
     _BLENDER_STAGE_CACHE.clear()
     _BLENDER_GN_STAGE_CACHE.clear()
+    try:
+        import prim_item_cache as _pic
+        _pic.clear_item_cache()
+    except Exception:
+        pass
 
 
 def _shared_cache_root():
@@ -121,6 +126,7 @@ def _disk_cache_dirs():
         os.path.join(tmp, 'sublayer_gltf_cache'),
         os.path.join(tmp, 'sublayer_metahuman_cache'),
         os.path.join(tmp, 'sublayer_hdri_blur_cache'),
+        os.path.join(tmp, 'sublayer_sp_pbr'),
     ]
     seen = set()
     unique = []
@@ -278,6 +284,8 @@ def compute_material_users(stage):
 
 
 def query_scene_children(stage, request):
+    import fnmatch
+    import re
     from pxr import Sdf, Usd
     path = Sdf.Path(request.get('parent', '/'))
     if not path.IsAbsolutePath() or not path.IsPrimPath() and path != Sdf.Path.absoluteRootPath:
@@ -291,13 +299,23 @@ def query_scene_children(stage, request):
     search = request.get('search', '')
     if not isinstance(search, str) or len(search) > 512:
         raise ValueError('Invalid object search')
-    if search:
+    replacement_choices = request.get('replacementChoices') is True
+    replacement_picker = replacement_choices or request.get('replacementPicker') is True
+    if replacement_picker:
+        from source_replacements import selectable_prim
+    if search or replacement_choices:
         children = []
         needle = search.casefold()
+        pattern = re.compile(fnmatch.translate(needle)) if request.get('searchPattern') is True and search else None
         for count, prim in enumerate(stage.Traverse(Usd.TraverseInstanceProxies())):
             if count >= 100000:
                 raise ValueError('Object search exceeds the 100,000-prim budget; narrow the scene')
-            if needle not in str(prim.GetPath()).casefold():
+            prim_path = str(prim.GetPath()).casefold()
+            if pattern and not (pattern.fullmatch(prim_path) or pattern.fullmatch(prim.GetName().casefold())):
+                continue
+            if not pattern and needle not in prim_path:
+                continue
+            if replacement_choices and (prim == stage.GetDefaultPrim() or not selectable_prim(prim)):
                 continue
             children.append(prim)
             if len(children) > offset + 500:
@@ -313,6 +331,7 @@ def query_scene_children(stage, request):
             'instance': prim.IsInstance(),
             'instanceProxy': prim.IsInstanceProxy(),
             'hasChildren': bool(prim.GetFilteredChildren(Usd.TraverseInstanceProxies())),
+            **({'replaceable': prim != stage.GetDefaultPrim() and selectable_prim(prim)} if replacement_picker else {}),
         })
     return {'children': rows, 'nextOffset': offset + 500 if offset + 500 < len(children) else None}
 
@@ -2764,6 +2783,20 @@ def _filter_blender_stage_in_memory(stage, sel_set):
                 stage.RemovePrim(mat_prim.GetPath())
 
 
+def _blender_stage_layer(source_layer, name):
+    from pxr import Sdf
+
+    layer = Sdf.Layer.CreateAnonymous(name)
+    layer.subLayerPaths = [source_layer.identifier]
+    # USD reads stage metrics from the root layer. A sublayer alone would
+    # silently give a meter-authored Blender export centimeter units.
+    for key in ('defaultPrim', 'metersPerUnit', 'upAxis', 'startTimeCode',
+                'endTimeCode', 'timeCodesPerSecond', 'framesPerSecond'):
+        if source_layer.pseudoRoot.HasInfo(key):
+            layer.pseudoRoot.SetInfo(key, source_layer.pseudoRoot.GetInfo(key))
+    return layer
+
+
 def get_or_extract_blender_memory_stage(blend_path, selections=None, reload=False, material_mode='off', est_seconds=None, convert_procedurals=False, export_skeletons=False, scene_name=None):
     import os
     from pxr import Sdf, Usd, UsdGeom
@@ -2795,10 +2828,7 @@ def get_or_extract_blender_memory_stage(blend_path, selections=None, reload=Fals
 
     entry = _get_or_extract_full_blender_layer(blend_path, mtime, selected_objects=selections, reload=reload, material_mode=material_mode, est_seconds=est_seconds, convert_procedurals=convert_procedurals, export_skeletons=export_skeletons, scene_name=scene_name)
     full_layer = entry["layer"]
-    mem_layer = Sdf.Layer.CreateAnonymous('blender_stage.usdc')
-    mem_layer.subLayerPaths = [full_layer.identifier]
-    if full_layer.defaultPrim:
-        mem_layer.defaultPrim = full_layer.defaultPrim
+    mem_layer = _blender_stage_layer(full_layer, 'blender_stage.usdc')
     stage = Usd.Stage.Open(mem_layer)
     if not stage:
         raise RuntimeError("Failed to open in-memory stage from Blender layer")
@@ -2967,10 +2997,7 @@ def get_or_process_blender_geometry_node_stage(
                                 pass
             else:
                 active_layer = raw_layer
-            mem_layer = Sdf.Layer.CreateAnonymous('blender_gn_stage.usdc')
-            mem_layer.subLayerPaths = [active_layer.identifier]
-            if active_layer.defaultPrim:
-                mem_layer.defaultPrim = active_layer.defaultPrim
+            mem_layer = _blender_stage_layer(active_layer, 'blender_gn_stage.usdc')
             stage = Usd.Stage.Open(mem_layer)
             if not stage:
                 raise RuntimeError("Failed to open in-memory stage from Blender Geometry Nodes layer")
@@ -3706,15 +3733,24 @@ def _generated_stage_cache_versions(nodes):
     versions = {}
     for node in nodes:
         op = node.get('operation')
+        if op == 'blender':
+            versions['blenderStageMetricsVersion'] = 1
         if node.get('mdSolidify'):
             versions['garmentSolidifyVersion'] = 2
+        if node.get('mdGarmentCache'):
+            versions['mdGarmentCacheVersion'] = 1
         hdri = node.get('hdri')
         if isinstance(hdri, dict) and hdri.get('blur'):
             versions['hdriBlurVersion'] = 2
         if op in ('character', 'pose'):
             versions['animAlignSurfaceHairVersion'] = 2
+            versions['rigidHeadGroomVersion'] = 2
         if op in ('hair', 'fur'):
             versions['surfaceBindingPersistVersion'] = 4
+        if op == 'hair':
+            versions['staticBoundHairSampleVersion'] = 2
+        if op == 'character' and (node.get('character') or {}).get('headGrooms'):
+            versions['headGroomSurfaceTargetVersion'] = 1
     return versions
 
 
@@ -3910,6 +3946,7 @@ def _load_node_disk_cache(cache_usdc):
         mem_layer = Sdf.Layer.CreateAnonymous('node_disk_cache.usdc')
         mem_layer.TransferContent(disk_layer)
         del disk_layer
+        _touch_cache_file(cache_usdc)
         stage = Usd.Stage.Open(mem_layer)
         return stage if stage is not None else None
     except Exception:
@@ -4116,6 +4153,52 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
                 bounds_passthrough.add(nid)
             elif op == 'fur' and len(incoming[nid]) == 1:
                 fur_bounds_nodes.add(nid)
+    # Reverse topological pass: compute prim paths guaranteed to be deactivated by
+    # downstream Delete nodes along every path to `target`. Conservative across
+    # multi-input merges, scatter, and instancer (which remap prim namespaces).
+    def _is_path_deleted(prim_path, deleted_set):
+        if not deleted_set or not prim_path:
+            return False
+        norm = str(prim_path).rstrip('/')
+        if not norm:
+            return False
+        if norm in deleted_set:
+            return True
+        for d in deleted_set:
+            if norm.startswith(d + '/'):
+                return True
+        return False
+
+    downstream_deleted = {}
+    _node_deleted_out = {}
+    _NAMESPACE_REMAP_OPS = ('instancer', 'scatter')
+    for nid in reversed(order):
+        if nid not in needed:
+            continue
+        if nid == target:
+            post_del = set()
+        else:
+            needed_outs = [dst for dst in outgoing[nid] if dst in needed]
+            if not needed_outs:
+                post_del = set()
+            else:
+                branch_sets = []
+                for dst in needed_outs:
+                    dst_op = lookup[dst]['operation']
+                    if len(incoming[dst]) > 1 or dst_op in _NAMESPACE_REMAP_OPS:
+                        branch_sets.append(set())
+                    else:
+                        branch_sets.append(_node_deleted_out.get(dst, set()))
+                post_del = set.intersection(*branch_sets) if branch_sets else set()
+        downstream_deleted[nid] = post_del
+        out_del = set(post_del)
+        if lookup[nid]['operation'] == 'delete':
+            for dp in (lookup[nid].get('deletePaths') or []):
+                if isinstance(dp, str):
+                    ndp = dp.strip().rstrip('/')
+                    if ndp.startswith('/'):
+                        out_del.add(ndp)
+        _node_deleted_out[nid] = out_del
     live_hair_nodes = {nid for nid in needed if interactive_hair and is_live_hair_node(lookup[nid])}
     can_disk_cache = (
         not bounds_preview
@@ -4123,11 +4206,13 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
         and not live_hair_nodes
         and all(lookup[nid].get('loadPayloads', True) is not False for nid in needed)
         and not any(lookup[nid].get('useAsPayload') or 'sourceFrame' in lookup[nid] for nid in needed)
+        and not any(lookup[nid].get('sourceReplacements') or lookup[nid].get('sourcePassThrough') is False for nid in needed)
         and not any(lookup[nid].get('operation') in ('blender', 'metahuman', 'instancer', 'fog', 'fur', 'animation') for nid in needed)
         and not any(entry.get('bvh') is not None for nid in needed
                     for entry in (lookup[nid].get('pose') or {}).get('entries', []))
         and not any(str(files.get(lookup[nid].get('inputDependencyId'), '')).lower().endswith('.bvh') for nid in needed)
         and not any(lookup[nid].get('operation') in ('application', 'substance_painter', 'marvelous_designer') and lookup[nid].get('liveAdjustment') for nid in needed)
+        and not any(lookup[nid].get('operation') == 'cache_edit' and (lookup[nid].get('cacheEdit') or {}).get('simEnabled') for nid in needed)
     )
     graph_cache_paths = _compiled_graph_cache_paths(graph, needed, lookup, files, target) if can_disk_cache else None
     if reload and graph_cache_paths is not None:
@@ -4797,11 +4882,15 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
             keepalive.extend([upstream, overlay, stage])
             from pose_node import apply_pose
             apply_pose(stage, node, files, keepalive, reload, live_poses=live_poses)
+            update_rigid_head_grooms(stage)
             update_surface_bound_hair(stage, frame, all_timecodes=True)
             results[id] = stage
             return
         if operation == 'character':
-            stage, alive_char = compose_character_node(inputs, node, files=files, reload=reload, wrap_fn=wrap_source_stage, live_grooms=live_grooms)
+            stage, alive_char = compose_character_node(
+                inputs, node, files=files, reload=reload,
+                wrap_fn=wrap_source_stage, live_grooms=live_grooms, frame=frame,
+            )
             keepalive.extend(alive_char)
             results[id] = stage
             return
@@ -4861,7 +4950,13 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
             stage = Usd.Stage.Open(overlay)
             inherit_stage_metrics(stage, upstream)
             stage.SetDefaultPrim(stage.GetPrimAtPath(upstream.GetDefaultPrim().GetPath()))
-            apply_hair(stage, node.get('hair'))
+            apply_hair(
+                stage,
+                node.get('hair'),
+                skip_deleted_paths=downstream_deleted.get(id),
+                interactive_hair=(id in live_hair_nodes),
+                keepalive=keepalive,
+            )
             keepalive.extend([upstream, overlay, stage])
             results[id] = stage
             return
@@ -4872,12 +4967,34 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
             stage = Usd.Stage.Open(overlay)
             inherit_stage_metrics(stage, upstream)
             stage.SetDefaultPrim(stage.GetPrimAtPath(upstream.GetDefaultPrim().GetPath()))
+            del_set = downstream_deleted.get(id)
+            fur_cfg_eff = node.get('fur')
+            if del_set and isinstance(fur_cfg_eff, dict) and isinstance(fur_cfg_eff.get('grooms'), list):
+                kept_grooms = []
+                for entry in fur_cfg_eff['grooms']:
+                    if not isinstance(entry, dict):
+                        continue
+                    op_str = str(entry.get('outputPrimPath') or '').strip()
+                    if not op_str or not op_str.startswith('/'):
+                        safe_name = ''.join(ch if (ch.isalnum() or ch == '_') else '_' for ch in str(entry.get('name') or 'Fur'))
+                        op_str = f"/Scene/{safe_name or 'Fur'}"
+                    if not _is_path_deleted(op_str, del_set):
+                        kept_grooms.append(entry)
+                fur_cfg_eff = {**fur_cfg_eff, 'grooms': kept_grooms}
             if not globals().get('_SKIP_SIMULATION', False):
                 from fur_node import apply_fur, apply_fur_bounds
-                if id not in fur_bounds_nodes or not apply_fur_bounds(stage, node.get('fur')):
-                    apply_fur(stage, node.get('fur'), dep_paths=files, node_id=str(node.get('id') or ''))
+                grooms_list = fur_cfg_eff.get('grooms') if isinstance(fur_cfg_eff, dict) else None
+                if isinstance(grooms_list, list):
+                    if len(grooms_list) > 0:
+                        if id in fur_bounds_nodes and apply_fur_bounds(stage, fur_cfg_eff):
+                            pass
+                        else:
+                            _apply_fur_per_item_cached(stage, fur_cfg_eff, files, str(node.get('id') or ''), keepalive)
+                else:
+                    if id not in fur_bounds_nodes or not apply_fur_bounds(stage, fur_cfg_eff):
+                        apply_fur(stage, fur_cfg_eff, dep_paths=files, node_id=str(node.get('id') or ''))
             else:
-                fur_cfg = node.get('fur') or {}
+                fur_cfg = fur_cfg_eff or {}
                 for entry in (fur_cfg.get('grooms') or []):
                     if not isinstance(entry, dict) or not entry.get('enabled', True):
                         continue
@@ -4898,7 +5015,7 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
             stage = Usd.Stage.Open(overlay)
             inherit_stage_metrics(stage, upstream)
             stage.SetDefaultPrim(stage.GetPrimAtPath(upstream.GetDefaultPrim().GetPath()))
-            apply_cache_edit(stage, node.get('cacheEdit'))
+            apply_cache_edit(stage, node.get('cacheEdit'), skip_deleted_paths=downstream_deleted.get(id))
             keepalive.extend([upstream, overlay, stage])
             results[id] = stage
             return
@@ -4909,7 +5026,21 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
             stage=Usd.Stage.Open(overlay)
             inherit_stage_metrics(stage,upstream)
             stage.SetDefaultPrim(stage.GetPrimAtPath(upstream.GetDefaultPrim().GetPath()))
-            author_node_materials(stage, node, inputs)
+            del_set = downstream_deleted.get(id)
+            eff_node = node
+            if del_set and isinstance(node.get('materialXRules'), list) and mx_selections_out is None:
+                kept_rules = []
+                for rule in node['materialXRules']:
+                    if not isinstance(rule, dict):
+                        continue
+                    sel = str(rule.get('selector') or '').strip()
+                    mode = str(rule.get('matchMode') or 'simple').strip().lower()
+                    if mode == 'simple' and sel.startswith('/') and '*' not in sel and _is_path_deleted(sel, del_set):
+                        continue
+                    kept_rules.append(rule)
+                eff_node = {**node, 'materialXRules': kept_rules}
+            if not (isinstance(eff_node.get('materialXRules'), list) and len(eff_node['materialXRules']) == 0 and isinstance(node.get('materialXRules'), list) and len(node['materialXRules']) > 0):
+                author_node_materials(stage, eff_node, inputs)
             keepalive.extend([upstream,overlay,stage])
             results[id]=stage
             return
@@ -4930,7 +5061,13 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
             apply_transform(stage,node,stage.GetDefaultPrim(),live_transforms[id] if id in live_node_ids else None,downstream_prefixes=ds_pfxs)
             keepalive.extend([upstream,overlay,stage]);results[id]=stage;return
         if operation in ('source', 'blender', 'metahuman', 'assetOverride', 'output') and len(inputs) == 1:
-            results[id] = inputs[0][1]
+            stage = inputs[0][1]
+            if operation == 'source' and (node.get('sourceReplacements') or node.get('sourcePassThrough') is False):
+                from source_replacements import replace_source_prims
+                suppressed = (stage.GetDefaultPrim().GetPath(),) if node.get('sourcePassThrough') is False and incoming[id] else ()
+                stage, layers = replace_source_prims(stage, node.get('sourceReplacements', []), suppressed)
+                keepalive.extend(layers)
+            results[id] = stage
             return
         if operation == 'group':
             import re
@@ -5058,13 +5195,32 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
             from fog import apply_volumes
             apply_volumes(stage, node)
         if operation == 'hdri':apply_hdri(stage,node.get('hdri'),files)
-        if operation == 'hair':apply_hair(stage,node.get('hair'))
+        if operation == 'hair':apply_hair(stage,node.get('hair'),skip_deleted_paths=downstream_deleted.get(id),interactive_hair=(id in live_hair_nodes),keepalive=keepalive)
         if operation == 'fur':
+            del_set = downstream_deleted.get(id)
+            fur_cfg_eff = node.get('fur')
+            if del_set and isinstance(fur_cfg_eff, dict) and isinstance(fur_cfg_eff.get('grooms'), list):
+                kept_grooms = []
+                for entry in fur_cfg_eff['grooms']:
+                    if not isinstance(entry, dict):
+                        continue
+                    op_str = str(entry.get('outputPrimPath') or '').strip()
+                    if not op_str or not op_str.startswith('/'):
+                        safe_name = ''.join(ch if (ch.isalnum() or ch == '_') else '_' for ch in str(entry.get('name') or 'Fur'))
+                        op_str = f"/Scene/{safe_name or 'Fur'}"
+                    if not _is_path_deleted(op_str, del_set):
+                        kept_grooms.append(entry)
+                fur_cfg_eff = {**fur_cfg_eff, 'grooms': kept_grooms}
             if not globals().get('_SKIP_SIMULATION', False):
                 from fur_node import apply_fur
-                apply_fur(stage, node.get('fur'), dep_paths=files, node_id=str(node.get('id') or ''))
+                grooms_list = fur_cfg_eff.get('grooms') if isinstance(fur_cfg_eff, dict) else None
+                if isinstance(grooms_list, list):
+                    if len(grooms_list) > 0:
+                        _apply_fur_per_item_cached(stage, fur_cfg_eff, files, str(node.get('id') or ''), keepalive)
+                else:
+                    apply_fur(stage, fur_cfg_eff, dep_paths=files, node_id=str(node.get('id') or ''))
             else:
-                fur_cfg = node.get('fur') or {}
+                fur_cfg = fur_cfg_eff or {}
                 for entry in (fur_cfg.get('grooms') or []):
                     if not isinstance(entry, dict) or not entry.get('enabled', True):
                         continue
@@ -5075,11 +5231,21 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
                         safe_name = ''.join(ch if (ch.isalnum() or ch == '_') else '_' for ch in str(entry.get('name') or 'Fur'))
                         op_str = f"/Scene/{safe_name or 'Fur'}"
                     UsdGeom.BasisCurves.Define(stage, op_str)
-        if operation == 'cache_edit':apply_cache_edit(stage,node.get('cacheEdit'))
+        if operation == 'cache_edit':apply_cache_edit(stage,node.get('cacheEdit'),skip_deleted_paths=downstream_deleted.get(id))
         if operation == 'pose':
             from pose_node import apply_pose
             apply_pose(stage, node, files, keepalive, reload, live_poses=live_poses)
+            update_rigid_head_grooms(stage)
             update_surface_bound_hair(stage, frame, all_timecodes=True)
+        if operation == 'source' and (node.get('sourceReplacements') or node.get('sourcePassThrough') is False):
+            from source_replacements import replace_source_prims
+            suppressed = (
+                tuple(Sdf.Path('/Scene/Branch_' + hashlib.sha256(edge['id'].encode()).hexdigest()[:16])
+                      for edge in incoming[id])
+                if node.get('sourcePassThrough') is False else ()
+            )
+            stage, layers = replace_source_prims(stage, node.get('sourceReplacements', []), suppressed)
+            keepalive.extend(layers)
         results[id] = stage
 
     _DISK_UNSAFE_OPS = (
@@ -5092,6 +5258,7 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
     # downstream nodes (such as Hair) to use the shared node disk cache.
     _DISK_SKIP_SELF_OPS = ('blender', 'metahuman')
     node_disk_safe = {}
+    node_deterministic = {}
     active_order = [nid for nid in order if nid in needed]
     total_nodes = len(active_order)
     for step_idx, id in enumerate(active_order, start=1):
@@ -5105,6 +5272,7 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
             src_id = incoming[id][0]['source']
             if src_id in results:
                 node_disk_safe[id] = False
+                node_deterministic[id] = False
                 node_hashes[id] = node_hashes.get(src_id, src_id)
                 results[id] = results[src_id]
                 continue
@@ -5131,19 +5299,44 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
         )
         can_store_node_cache = can_node_cache and not skip_any
         upstream_disk_safe = all(node_disk_safe.get(e['source'], False) for e in incoming[id])
+        upstream_deterministic = all(node_deterministic.get(e['source'], False) for e in incoming[id])
+        is_deterministic = (
+            not bounds_preview
+            and can_node_cache
+            and upstream_deterministic
+            and op != 'animation'
+            and not (op == 'cache_edit' and (node.get('cacheEdit') or {}).get('simEnabled'))
+            and node.get('loadPayloads', True) is not False
+            and not node.get('useAsPayload')
+            and 'sourceFrame' not in node
+        )
+        node_deterministic[id] = is_deterministic
         node_chain_disk_safe = (
             not bounds_preview
             and can_node_cache
             and upstream_disk_safe
             and op not in _DISK_UNSAFE_OPS
+            and not node.get('sourceReplacements')
+            and node.get('sourcePassThrough') is not False
             and node.get('loadPayloads', True) is not False
             and not node.get('useAsPayload')
             and 'sourceFrame' not in node
         )
-        can_node_disk_cache = node_chain_disk_safe and op not in _DISK_SKIP_SELF_OPS
+        can_md_disk_cache = (
+            op == 'marvelous_designer'
+            and not node.get('liveAdjustment')
+            and bool(node.get('mdGarmentCacheDependencyId') or node.get('mdBridgeDependencyId'))
+            and is_deterministic
+        )
+        can_node_disk_cache = (node_chain_disk_safe and op not in _DISK_SKIP_SELF_OPS) or can_md_disk_cache
         node_disk_safe[id] = node_chain_disk_safe
         node_reload = bool(reload) and (reload_nodes is None or id in reload_nodes)
-        sig = _node_cache_sig(id) + animation_environment_revision({"nodes": [node]})
+        del_sig = (
+            ":del:" + hashlib.sha256("\n".join(sorted(downstream_deleted[id])).encode("utf-8")).hexdigest()[:16]
+            if downstream_deleted.get(id)
+            else ""
+        )
+        sig = _node_cache_sig(id) + animation_environment_revision({"nodes": [node]}) + del_sig
         node_hashes[id] = sig
         if can_node_cache and not node_reload and sig in _NODE_RESULT_CACHE:
             c_stage, c_keep = _NODE_RESULT_CACHE.pop(sig)
@@ -5152,12 +5345,13 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
             keepalive.extend(c_keep)
             continue
         node_cache_dir, node_cache_usdc = _node_disk_cache_path(sig) if can_node_disk_cache else (None, None)
+        use_node_disk_cache = bool(node_cache_usdc) and (graph_cache_paths is None or can_md_disk_cache)
         if node_reload and node_cache_usdc and os.path.isfile(node_cache_usdc):
             try:
                 os.remove(node_cache_usdc)
             except Exception:
                 pass
-        elif not node_reload and node_cache_usdc and graph_cache_paths is None:
+        elif not node_reload and use_node_disk_cache:
             disk_stage = _load_node_disk_cache(node_cache_usdc)
             if disk_stage is not None:
                 report_status(f"Loading cached {node_label} ({step_idx}/{total_nodes})...")
@@ -5175,7 +5369,7 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
             while len(_NODE_RESULT_CACHE) >= _MAX_NODE_RESULT_CACHE:
                 _NODE_RESULT_CACHE.pop(next(iter(_NODE_RESULT_CACHE)), None)
             _NODE_RESULT_CACHE[sig] = (results[id], keepalive[before_keep:])
-        if can_store_node_cache and can_node_disk_cache and graph_cache_paths is None and node_cache_usdc and (time.perf_counter() - node_t0) >= _disk_cache_threshold:
+        if can_store_node_cache and can_node_disk_cache and use_node_disk_cache and (time.perf_counter() - node_t0) >= _disk_cache_threshold:
             _save_node_disk_cache(node_cache_dir, node_cache_usdc, results[id])
     result = results[target]
     point_instance_count = 0
@@ -5903,6 +6097,44 @@ def normalize_handoff_selection(selection):
     return [str(path) for path in roots]
 
 
+def resolve_handoff_selection(stage, selection):
+    """Evaluate saved wildcard rules while keeping exported roots concrete."""
+    import fnmatch
+    import re
+
+    if selection is None:
+        return None
+    if not isinstance(selection, list) or not 1 <= len(selection) <= 1000:
+        raise ValueError('Select between 1 and 1000 handoff object roots or patterns')
+    paths, patterns = set(), {}
+    for value in selection:
+        if not isinstance(value, str):
+            raise ValueError('Handoff selection must contain prim paths or wildcard patterns')
+        if '*' in value or '?' in value:
+            if len(value) > 512 or any(char.isspace() for char in value):
+                raise ValueError('Invalid handoff wildcard pattern')
+            patterns[value] = re.compile(fnmatch.translate(value.casefold()))
+        else:
+            paths.update(normalize_handoff_selection([value]))
+    if patterns:
+        unmatched = set(patterns)
+        for count, prim in enumerate(stage.Traverse()):
+            if count >= 100000:
+                raise ValueError('Handoff wildcard matching exceeds the 100,000-prim budget')
+            path = str(prim.GetPath())
+            folded_path = path.casefold()
+            name = prim.GetName().casefold()
+            for rule, pattern in patterns.items():
+                if pattern.fullmatch(folded_path) or pattern.fullmatch(name):
+                    paths.add(path)
+                    unmatched.discard(rule)
+            if len(paths) > 1000:
+                raise ValueError('Handoff selection matches more than 1,000 roots; narrow the patterns')
+        if unmatched:
+            raise ValueError('Handoff pattern matched no selectable prims: ' + ', '.join(sorted(unmatched)))
+    return normalize_handoff_selection(list(paths))
+
+
 def selected_handoff_input(upstream,selection):
     """Prune export-only composition; keep namespaces, ancestors and required
     material/rig/connection targets. The live graph and upstream stay intact."""
@@ -5975,7 +6207,8 @@ def coordinate_preflight(request, include_stage=False, precompiled_stage=None):
         stats = {}
     else:
         stage, alive, stats = compile_graph(graph, reload=bool(request.get('reload', True)))
-    selection=normalize_handoff_selection(request.get('selection'))
+    selection_rules=request.get('selection')
+    selection=resolve_handoff_selection(stage,selection_rules)
     if selection is not None:
         stage,selected_alive=selected_handoff_input(stage,selection);alive.extend(selected_alive)
     rotation = Gf.Matrix4d(1)
@@ -6005,6 +6238,8 @@ def coordinate_preflight(request, include_stage=False, precompiled_stage=None):
             'inputDimensions':bounds(stage) if request.get('measure',True) else [], 'handoffDimensions':bounds(handoff) if request.get('measure',True) else [], 'graphStats':stats,
             'note':'Draft only. No native project was created or imported. Return inverse applies only if the exporter retains the complete handoff convention.'}
 
+    if selection_rules and any('*' in rule or '?' in rule for rule in selection_rules):
+        report['selectionRules'] = selection_rules
     return (report, handoff, [*alive, stage, handoff]) if include_stage else report
 
 
@@ -8521,6 +8756,7 @@ def inspect_stage_skeletons(request):
                 if changed is not None:
                     from pose_node import update_live_pose
                     if update_live_pose(changed, c_poses[changed['id']]):
+                        update_rigid_head_grooms(c_stage)
                         _SKELETON_INSPECT_CACHE = (graph, c_stage, c_alive, c_poses)
                         stage, alive = c_stage, c_alive
         if stage is None:
@@ -8555,12 +8791,17 @@ def inspect_stage_skeletons(request):
             blend_shapes = list(anim_query.GetBlendShapeOrder()) if anim_query else []
             blend_weights = list(anim_query.ComputeBlendShapeWeights(sample_time) or []) if anim_query else []
             local = query.ComputeJointLocalTransforms(sample_time) if query else skel.GetRestTransformsAttr().Get()
+            rest_local = skel.GetRestTransformsAttr().Get() or local
             joint_data = []
+            rest_joint_data = []
             world_points = []
             world_axes = []
             if local:
                 translations, rotations, scales = UsdSkel.DecomposeTransforms(local)
                 joint_data = [{'name':str(name), 'translation':list(t), 'rotation':[q.GetReal(), *q.GetImaginary()], 'scale':list(scale), 'rotationOffset':[0,0,0], 'translationOffset':[0,0,0]} for name,t,q,scale in zip(joints, translations, rotations, scales)]
+                if rest_local and len(rest_local) == len(joints):
+                    r_t, r_q, r_s = UsdSkel.DecomposeTransforms(rest_local)
+                    rest_joint_data = [{'translation':list(t), 'rotation':[q.GetReal(), *q.GetImaginary()], 'scale':list(scale)} for t,q,scale in zip(r_t, r_q, r_s)]
                 world = xforms.GetLocalToWorldTransform(prim)
                 skel_transforms = query.ComputeJointSkelTransforms(sample_time) if query else []
                 world_mats = [m * world for m in skel_transforms]
@@ -8578,7 +8819,8 @@ def inspect_stage_skeletons(request):
                 'name': prim.GetName(),
                 'joints': [str(j) for j in joints] if joints else [],
                 'blendShapes':blend_shapes, 'blendShapeWeights':blend_weights,
-                'poseJoints': joint_data, 'worldPoints':world_points, 'worldAxes': world_axes, 'parents':list(UsdSkel.Topology(joints).GetParentIndices()),
+                'poseJoints': joint_data, 'restJoints': rest_joint_data, 'worldPoints':world_points, 'worldAxes': world_axes, 'parents':list(UsdSkel.Topology(joints).GetParentIndices()),
+                'skelToWorld': [[float(world[r][c]) for c in range(4)] for r in range(4)] if local else None,
                 'instanceProxy': bool(prim.IsInstanceProxy()),
                 'bvhSource': bool(prim.GetCustomDataByKey('sublayer:bvhSourceSkeleton')),
             })
@@ -8639,43 +8881,6 @@ def _build_offset_matrix(translation, rotation_deg, scale, pivot=None):
             return mat
     mat.SetTranslateOnly(Gf.Vec3d(tx, ty, tz))
     return mat
-
-
-def _build_axis_scale_matrix(axis_token='preserve', front_token='preserve', scale=1.0):
-    import math
-    from pxr import Gf
-
-    s = float(scale if scale is not None else 1.0)
-    scale_mat = Gf.Matrix4d(1.0)
-    if abs(s - 1.0) > 1e-9:
-        scale_mat.SetScale(Gf.Vec3d(s, s, s))
-    rot = Gf.Matrix4d(1.0)
-    ax = str(axis_token or 'preserve')
-    if ax == 'Z':
-        rot.SetRotate(Gf.Rotation(Gf.Vec3d(1, 0, 0), -90))
-    elif ax == '-Z':
-        rot.SetRotate(Gf.Rotation(Gf.Vec3d(1, 0, 0), 90))
-    elif ax == '-Y':
-        rot.SetRotate(Gf.Rotation(Gf.Vec3d(1, 0, 0), 180))
-    elif ax == 'X':
-        rot.SetRotate(Gf.Rotation(Gf.Vec3d(0, 0, 1), 90))
-    elif ax == '-X':
-        rot.SetRotate(Gf.Rotation(Gf.Vec3d(0, 0, 1), -90))
-    ft = str(front_token or 'preserve')
-    if ft != 'preserve':
-        axis_dirs = {
-            'X': Gf.Vec3d(1, 0, 0), '-X': Gf.Vec3d(-1, 0, 0),
-            'Y': Gf.Vec3d(0, 1, 0), '-Y': Gf.Vec3d(0, -1, 0),
-            'Z': Gf.Vec3d(0, 0, 1), '-Z': Gf.Vec3d(0, 0, -1),
-        }
-        if ft in axis_dirs:
-            v_up = rot.TransformDir(axis_dirs[ft])
-            if abs(v_up[0]) >= 1e-6 or abs(v_up[2]) >= 1e-6:
-                yaw_deg = -math.degrees(math.atan2(v_up[0], v_up[2]))
-                front_rot = Gf.Matrix4d(1.0)
-                front_rot.SetRotate(Gf.Rotation(Gf.Vec3d(0, 1, 0), yaw_deg))
-                rot = rot * front_rot
-    return scale_mat * rot
 
 
 def _character_query_matches(raw_query, prim_path_str):
@@ -8826,8 +9031,8 @@ def _find_head_joint_index(joint_order, wanted_name):
     return None
 
 
-def _find_head_mesh_prim(stage, wanted_path):
-    from pxr import UsdGeom
+def _find_head_mesh_prim(stage, wanted_path, skel_cache=None, wanted_skeleton=None):
+    from pxr import UsdGeom, UsdSkel
 
     cand = str(wanted_path or '').strip()
     if cand:
@@ -8843,7 +9048,7 @@ def _find_head_mesh_prim(stage, wanted_path):
     if not meshes:
         return None
     best = None
-    best_score = -1
+    best_rank = None
     for m in meshes:
         name_low = m.GetName().lower()
         path_low = str(m.GetPath()).lower()
@@ -8856,8 +9061,12 @@ def _find_head_mesh_prim(stage, wanted_path):
             score += 3
         if any(k in name_low for k in ('eye', 'lash', 'teeth', 'tooth', 'saliva', 'cartilage', 'cornea', 'brow', 'beard')):
             score -= 6
-        if score > best_score:
-            best_score = score
+        skeleton = UsdSkel.BindingAPI(m).GetInheritedSkeleton() if score >= 5 else None
+        is_skinned = bool(skeleton and skel_cache and skel_cache.GetSkinningQuery(m))
+        matches_rig = bool(is_skinned and wanted_skeleton and skeleton.GetPath() == wanted_skeleton.GetPath())
+        rank = (matches_rig, score, is_skinned)
+        if best_rank is None or rank > best_rank:
+            best_rank = rank
             best = m
     return best or meshes[0]
 
@@ -9336,7 +9545,7 @@ def align_animation_to_skeleton(
     return dest_anim.GetPrim(), True
 
 
-def _apply_surface_bound_groom(curves_prim, offset_mat, head_mesh_prim, timecodes, xform_cache, skin_entry, surface_cache=None):
+def _apply_surface_bound_groom(curves_prim, head_mesh_prim, timecodes, xform_cache, skin_entry, surface_cache=None):
     import numpy as np
     from pxr import Usd, UsdGeom, Vt
 
@@ -9363,7 +9572,7 @@ def _apply_surface_bound_groom(curves_prim, offset_mat, head_mesh_prim, timecode
         tris = _triangulate_mesh_indices(head_mesh_prim)
         if tris.shape[0] == 0:
             return
-        verts_rest = _evaluate_mesh_world_points(head_mesh_prim, Usd.TimeCode.Default(), xform_cache, skin_entry, rest_only=True)
+        verts_rest = _evaluate_mesh_world_points(head_mesh_prim, Usd.TimeCode.Default(), xform_cache, skin_entry, rest_only=False)
         if verts_rest.shape[0] == 0:
             return
         centroids = (verts_rest[tris[:, 0]] + verts_rest[tris[:, 1]] + verts_rest[tris[:, 2]]) / 3.0
@@ -9379,7 +9588,7 @@ def _apply_surface_bound_groom(curves_prim, offset_mat, head_mesh_prim, timecode
 
     xform_cache.SetTime(Usd.TimeCode.Default())
     curves_world_rest = xform_cache.GetLocalToWorldTransform(curves_prim)
-    rest_mat = np.asarray(curves_world_rest * offset_mat, dtype=np.float64)
+    rest_mat = np.asarray(curves_world_rest, dtype=np.float64)
     pts_world_rest = pts_rest_local @ rest_mat[:3, :3] + rest_mat[3, :3]
 
     root_offsets = np.zeros(len(counts_np), dtype=np.int32)
@@ -9440,7 +9649,7 @@ def _apply_surface_bound_groom(curves_prim, offset_mat, head_mesh_prim, timecode
 
 
 def groom_xform_only_changes(prev_graph, next_graph, live_grooms):
-    """Return list of changed rigid head-groom or joint-attachment rules if graphs differ ONLY in their offsets."""
+    """Return changed joint-attachment rules when only their offsets changed."""
     if not isinstance(prev_graph, dict) or not isinstance(next_graph, dict) or not live_grooms:
         return None
     target_id = next_graph.get('targetNodeId')
@@ -9476,36 +9685,10 @@ def groom_xform_only_changes(prev_graph, next_graph, live_grooms):
         if any(
             pc.get(k) != nc.get(k)
             for k in set(pc.keys()) | set(nc.keys())
-            if k not in ('headGrooms', 'jointAttachments')
+            if k != 'jointAttachments'
         ):
             return None
         node_id = nn.get('id')
-
-        pgs = pc.get('headGrooms') or []
-        ngs = nc.get('headGrooms') or []
-        if len(pgs) != len(ngs):
-            return None
-        for pg, ng in zip(pgs, ngs):
-            if pg == ng:
-                continue
-            if not isinstance(pg, dict) or not isinstance(ng, dict):
-                return None
-            if (
-                pg.get('id') != ng.get('id')
-                or not ng.get('enabled', True)
-                or pg.get('attachMode', 'joint') != 'joint'
-                or ng.get('attachMode', 'joint') != 'joint'
-            ):
-                return None
-            allowed = {'offsetTranslation', 'offsetRotation', 'offsetScale'}
-            if ng.get('sourceMode', 'file') == 'upstream':
-                allowed |= {'scale', 'axis', 'frontAxis'}
-            for k in set(pg.keys()) | set(ng.keys()):
-                if k not in allowed and pg.get(k) != ng.get(k):
-                    return None
-            if (node_id, ng.get('id')) not in live_grooms:
-                return None
-            changed_grooms.append((node_id, ng.get('id'), ng))
 
         pjs = pc.get('jointAttachments') or []
         njs = nc.get('jointAttachments') or []
@@ -9526,67 +9709,167 @@ def groom_xform_only_changes(prev_graph, next_graph, live_grooms):
                 return None
             changed_grooms.append(('joint', node_id, nj.get('id'), nj))
 
-    return changed_grooms if changed_grooms else None
+    return changed_grooms or None
 
 
 def apply_live_groom_xforms(changed_grooms, live_grooms):
-    """Apply updated head-groom or joint-attachment transforms in-place and return [(prim_path, [(tc, mat), ...])]."""
+    """Apply updated joint-attachment transforms in-place and return [(prim_path, [(tc, mat), ...])]."""
     prim_updates = []
     for item in changed_grooms:
-        if len(item) == 4 and item[0] == 'joint':
-            _, node_id, rule_id, nj = item
-            entry = live_grooms.get(('joint', node_id, rule_id))
-            if not entry:
-                continue
-            offset_mat = _build_offset_matrix(
-                nj.get('offsetTranslation'),
-                nj.get('offsetRotation'),
-                nj.get('offsetScale'),
-                nj.get('offsetPivot'),
-            )
-            for pe in entry.get('prim_entries') or []:
-                mat_op = pe['mat_op']
-                tc_mats = []
-                for tc, post_mat in pe['samples']:
-                    local_mat = offset_mat * post_mat
-                    mat_op.Set(local_mat, tc)
-                    tc_mats.append((tc, local_mat))
-                prim_updates.append((pe['prim_path'], tc_mats))
-            continue
-
-        node_id, groom_id, ng = item
-        entry = live_grooms.get((node_id, groom_id))
+        _, node_id, rule_id, nj = item
+        entry = live_grooms.get(('joint', node_id, rule_id))
         if not entry:
             continue
         offset_mat = _build_offset_matrix(
-            ng.get('offsetTranslation'),
-            ng.get('offsetRotation'),
-            ng.get('offsetScale'),
+            nj.get('offsetTranslation'),
+            nj.get('offsetRotation'),
+            nj.get('offsetScale'),
+            nj.get('offsetPivot'),
         )
-        if ng.get('sourceMode', 'file') == 'upstream':
-            extra_scale_rot = _build_axis_scale_matrix(
-                ng.get('axis', 'preserve'),
-                ng.get('frontAxis', 'preserve'),
-                ng.get('scale', 1.0),
-            )
-            combined_offset = extra_scale_rot * offset_mat
-        else:
-            combined_offset = offset_mat
         for pe in entry.get('prim_entries') or []:
             mat_op = pe['mat_op']
             tc_mats = []
-            for tc, pre_mat, post_mat in pe['samples']:
-                local_mat = pre_mat * combined_offset * post_mat
+            for tc, post_mat in pe['samples']:
+                local_mat = offset_mat * post_mat
                 mat_op.Set(local_mat, tc)
                 tc_mats.append((tc, local_mat))
             prim_updates.append((pe['prim_path'], tc_mats))
     return prim_updates
 
 
-def _transfer_character_clothing_weights(stage, root, body_path, clothing):
-    import numpy as np
-    from pxr import Gf, Usd, UsdGeom, UsdSkel, Vt
+def _closest_triangles_gpu(query_pts_f32, mesh_verts_f32, mesh_tris_i32):
+    """Fast GPU BVH closest-triangle + barycentric query via NVIDIA Warp (~5ms for 200k verts).
 
+    Returns `(tri_idx_i32, bary_f64)` or `None` if Warp/CUDA is unavailable.
+    """
+    import numpy as np
+    try:
+        import cloth_kernels as ck
+        wp, dev = ck.get_warp()
+        if wp is None or not str(dev).startswith("cuda"):
+            return None
+
+        if not hasattr(_closest_triangles_gpu, "_kernel"):
+            @wp.kernel
+            def _query_closest_tri_kernel(
+                mesh_id: wp.uint64,
+                pts: wp.array(dtype=wp.vec3),
+                max_dist: float,
+                out_face: wp.array(dtype=int),
+                out_bary: wp.array(dtype=wp.vec3),
+            ):
+                i = wp.tid()
+                p = pts[i]
+                res = wp.mesh_query_point_no_sign(mesh_id, p, max_dist)
+                if res.result:
+                    out_face[i] = res.face
+                    u = res.u
+                    v = res.v
+                    w = 1.0 - u - v
+                    out_bary[i] = wp.vec3(u, v, w)
+                else:
+                    out_face[i] = -1
+                    out_bary[i] = wp.vec3(1.0, 0.0, 0.0)
+
+            _closest_triangles_gpu._kernel = _query_closest_tri_kernel
+
+        n_q = int(query_pts_f32.shape[0])
+        if n_q == 0 or mesh_tris_i32.shape[0] == 0:
+            return np.zeros((n_q,), dtype=np.int32), np.zeros((n_q, 3), dtype=np.float64)
+
+        bmin = mesh_verts_f32.min(axis=0)
+        bmax = mesh_verts_f32.max(axis=0)
+        qmin = query_pts_f32.min(axis=0)
+        qmax = query_pts_f32.max(axis=0)
+        diag = float(np.linalg.norm(np.maximum(bmax, qmax) - np.minimum(bmin, qmin)))
+        max_dist = max(diag * 4.0, 1.0e4)
+
+        wp_verts = wp.array(np.ascontiguousarray(mesh_verts_f32, dtype=np.float32), dtype=wp.vec3, device=dev)
+        wp_idx = wp.array(np.ascontiguousarray(mesh_tris_i32.reshape(-1), dtype=np.int32), dtype=int, device=dev)
+        wp_mesh = wp.Mesh(points=wp_verts, indices=wp_idx)
+        wp_q = wp.array(np.ascontiguousarray(query_pts_f32, dtype=np.float32), dtype=wp.vec3, device=dev)
+        wp_face = wp.zeros(n_q, dtype=int, device=dev)
+        wp_bary = wp.zeros(n_q, dtype=wp.vec3, device=dev)
+
+        wp.launch(
+            _closest_triangles_gpu._kernel,
+            dim=n_q,
+            inputs=[wp_mesh.id, wp_q, max_dist, wp_face, wp_bary],
+            device=dev,
+        )
+        faces_np = wp_face.numpy().astype(np.int32, copy=False)
+        if np.any(faces_np < 0):
+            return None
+        bary_np = wp_bary.numpy().astype(np.float64, copy=False)
+        return faces_np, bary_np
+    except Exception:
+        return None
+
+
+def _combine_transferred_weights_vectorized(tri_verts, barycentric, indices, weights, influence_limit):
+    """Vectorized merge + top-K normalization of barycentric joint weights (~50ms for 200k verts)."""
+    import numpy as np
+
+    n_cloth = int(tri_verts.shape[0])
+    per_v = int(indices.shape[1])
+    m = 3 * per_v
+    result_indices = np.zeros((n_cloth, influence_limit), dtype=np.int32)
+    result_weights = np.zeros((n_cloth, influence_limit), dtype=np.float32)
+
+    chunk = 32768
+    for start in range(0, n_cloth, chunk):
+        end = min(start + chunk, n_cloth)
+        c = end - start
+        tv = tri_verts[start:end]  # (c, 3)
+        b = np.maximum(barycentric[start:end], 0.0).astype(np.float64, copy=False)  # (c, 3)
+
+        # Gather (c, 3, per_v) -> (c, m)
+        c_idx = indices[tv].reshape(c, m).astype(np.int32, copy=False)
+        c_w = (weights[tv].astype(np.float64, copy=False) * b[:, :, None]).reshape(c, m)
+
+        # Sort by joint index within each row so duplicate joint indices are adjacent
+        order = np.argsort(c_idx, axis=1, kind='mergesort')
+        ar = np.arange(c)[:, None]
+        s_idx = c_idx[ar, order]
+        s_w = c_w[ar, order]
+
+        # Merge adjacent duplicate joint indices into the first slot of each run (m <= 24 typically)
+        for col in range(m - 1, 0, -1):
+            same = s_idx[:, col] == s_idx[:, col - 1]
+            if np.any(same):
+                s_w[same, col - 1] += s_w[same, col]
+                s_w[same, col] = 0.0
+
+        # Sort descending by weight, tie-breaking ascending by joint index
+        # Use stable sort on index first (already sorted ascending!), then descending on weight
+        # Negating s_w gives largest weights first while preserving ascending s_idx order for ties.
+        w_order = np.argsort(-s_w, axis=1, kind='mergesort')
+        top_k = w_order[:, :influence_limit]
+        top_idx = s_idx[ar, top_k]
+        top_w = s_w[ar, top_k]
+
+        totals = top_w.sum(axis=1)
+        if np.any(totals <= 0.0):
+            bad_v = int(start + np.flatnonzero(totals <= 0.0)[0])
+            raise ValueError(f"Body surface has no weights near clothing vertex {bad_v}")
+        norm_w = (top_w / totals[:, None]).astype(np.float32, copy=False)
+        # Zero-weight slots keep index 0 cleanly
+        zero_mask = top_w <= 0.0
+        if np.any(zero_mask):
+            top_idx = np.where(zero_mask, 0, top_idx)
+
+        result_indices[start:end] = top_idx
+        result_weights[start:end] = norm_w
+
+    return result_indices, result_weights
+
+
+def _transfer_character_clothing_weights(stage, root, body_path, clothing, transfer_frame=None, transfer_mode="surface"):
+    import time as _time
+    import numpy as np
+    from pxr import Gf, Sdf, Usd, UsdGeom, UsdSkel, Vt
+
+    t0 = _time.perf_counter()
     body = stage.GetPrimAtPath(body_path)
     if not body or not body.IsA(UsdGeom.Mesh) or body == clothing:
         raise ValueError(f"Choose a weighted body mesh distinct from {clothing.GetPath()}")
@@ -9597,10 +9880,12 @@ def _transfer_character_clothing_weights(stage, root, body_path, clothing):
     skin = cache.GetSkinningQuery(body)
     if not skeleton or not skin or not skin.HasJointInfluences():
         raise ValueError(f"Body mesh has no usable skeleton weights: {body_path}")
-    body_points = UsdGeom.Mesh(body).GetPointsAttr().Get()
-    clothing_points = UsdGeom.Mesh(clothing).GetPointsAttr().Get()
+
+    tc = Usd.TimeCode(float(transfer_frame)) if transfer_frame is not None else Usd.TimeCode(stage.GetStartTimeCode())
+    body_points = UsdGeom.Mesh(body).GetPointsAttr().Get(tc) or UsdGeom.Mesh(body).GetPointsAttr().Get()
+    clothing_points = UsdGeom.Mesh(clothing).GetPointsAttr().Get(tc) or UsdGeom.Mesh(clothing).GetPointsAttr().Get()
     if not body_points or not clothing_points:
-        raise ValueError("Weight transfer requires default-time points on both meshes")
+        raise ValueError("Weight transfer requires points on both meshes")
     joint_order = skin.GetJointOrder() or skeleton.GetJointsAttr().Get()
     influences = skin.ComputeVaryingJointInfluences(len(body_points))
     if not joint_order or not influences:
@@ -9611,15 +9896,52 @@ def _transfer_character_clothing_weights(stage, root, body_path, clothing):
             not np.isfinite(weights).all() or np.any(weights < 0)):
         raise ValueError(f"Invalid skinning influences on {body_path}")
 
-    xforms = UsdGeom.XformCache()
+    # Evaluate the skeleton's current pose at tc so weight transfer projects onto
+    # the posed body surface and sets that current pose as the clothing's rest pose.
+    skel_query = cache.GetSkelQuery(skeleton)
+    skin_xforms = skel_query.ComputeSkinningTransforms(tc) if skel_query else None
+    if skin_xforms:
+        mapper = skin.GetJointMapper()
+        if mapper and not mapper.IsIdentity():
+            remapped = Vt.Matrix4dArray(len(joint_order))
+            if mapper.RemapTransforms(skin_xforms, remapped):
+                skin_xforms = remapped
+    skin_mats = np.asarray(skin_xforms, dtype=np.float64) if skin_xforms else None
+    has_pose = (
+        skin_mats is not None
+        and skin_mats.ndim == 3
+        and len(skin_mats) == len(joint_order)
+        and not np.allclose(skin_mats, np.eye(4, dtype=np.float64), atol=1e-6)
+    )
+
+    xforms = UsdGeom.XformCache(tc)
     body_world = xforms.GetLocalToWorldTransform(body)
     if abs(body_world.GetDeterminant()) < 1e-12:
         raise ValueError(f"Body mesh transform is singular: {body_path}")
-    clothing_to_body = xforms.GetLocalToWorldTransform(clothing) * body_world.GetInverse()
+    clothing_world = xforms.GetLocalToWorldTransform(clothing)
     body_bind = skin.GetGeomBindTransform()
-    clothing_bind = clothing_to_body * body_bind
-    body_surface = np.asarray([body_bind.Transform(Gf.Vec3d(*point)) for point in body_points])
-    clothing_surface = np.asarray([clothing_bind.Transform(Gf.Vec3d(*point)) for point in clothing_points])
+    if has_pose:
+        skel_world = xforms.GetLocalToWorldTransform(skeleton.GetPrim())
+        if abs(skel_world.GetDeterminant()) >= 1e-12:
+            clothing_bind = clothing_world * skel_world.GetInverse()
+        else:
+            clothing_bind = (clothing_world * body_world.GetInverse()) * body_bind
+    else:
+        clothing_bind = (clothing_world * body_world.GetInverse()) * body_bind
+
+    # Vectorized transform (200x faster than Python Gf.Vec3d loop)
+    cloth_pts_np = np.asarray(clothing_points, dtype=np.float64)
+    c_mat = np.asarray(clothing_bind, dtype=np.float64)
+    clothing_surface = cloth_pts_np @ c_mat[:3, :3] + c_mat[3, :3]
+    if has_pose:
+        posed_body_pts = Vt.Vec3fArray(body_points)
+        skin.ComputeSkinnedPoints(skin_xforms, posed_body_pts, tc)
+        body_surface = np.asarray(posed_body_pts, dtype=np.float64)
+    else:
+        body_pts_np = np.asarray(body_points, dtype=np.float64)
+        b_mat = np.asarray(body_bind, dtype=np.float64)
+        body_surface = body_pts_np @ b_mat[:3, :3] + b_mat[3, :3]
+
     triangles = _triangulate_mesh_indices(body)
     if not len(triangles) or np.any(triangles < 0) or np.any(triangles >= len(body_points)):
         raise ValueError(f"Body mesh has invalid face topology: {body_path}")
@@ -9627,60 +9949,568 @@ def _transfer_character_clothing_weights(stage, root, body_path, clothing):
     triangles = triangles[np.linalg.norm(np.cross(points[:, 1] - points[:, 0], points[:, 2] - points[:, 0]), axis=1) > 1e-14]
     if not len(triangles) or not np.isfinite(body_surface).all() or not np.isfinite(clothing_surface).all():
         raise ValueError("Weight transfer requires finite points and a nondegenerate body surface")
-    nearest, barycentric = _bind_roots_to_triangles(clothing_surface, body_surface, triangles)
+
+    mode = "voxelHeat" if str(transfer_mode or "").strip() == "voxelHeat" else "surface"
+
+    # Per-item cache lookup (reuses transferred weights across edits in <1ms)
+    wt_cache_key = None
+    try:
+        import prim_item_cache as _pic
+        pose_fp = (
+            hashlib.sha256(skin_mats.astype(np.float32).tobytes()).hexdigest()[:24]
+            if has_pose
+            else "rest"
+        )
+        dep_fp = _pic.fingerprint_prims(
+            stage,
+            [str(body.GetPath()), str(clothing.GetPath())],
+            include_skel=True,
+            frame=float(tc.GetValue()) if not tc.IsDefault() else None,
+        )
+        wt_cache_key = _pic.make_item_key(
+            "weight_transfer_v2",
+            str(clothing.GetPath()),
+            {"body": str(body.GetPath()), "skel": str(skeleton.GetPath()), "n_j": len(joint_order), "pose": pose_fp, "mode": mode},
+            dep_fp,
+        )
+        cached_wt = _pic.get_cached_layer("weight_transfer_v2", wt_cache_key)
+        if cached_wt is not None:
+            _pic.attach_cached_layer(stage, cached_wt)
+            return body, skeleton.GetPrim()
+    except Exception:
+        wt_cache_key = None
 
     influence_limit = min(8, len(joint_order))
-    result_indices = np.zeros((len(clothing_points), influence_limit), dtype=np.int32)
-    result_weights = np.zeros((len(clothing_points), influence_limit), dtype=np.float32)
-    for vertex, (triangle, bary) in enumerate(zip(triangles[nearest], barycentric)):
-        combined = {}
-        for body_vertex, factor in zip(triangle, bary):
-            for index, weight in zip(indices[body_vertex], weights[body_vertex]):
-                index = int(index)
-                combined[index] = combined.get(index, 0.0) + max(0.0, float(factor)) * float(weight)
-        strongest = sorted(combined.items(), key=lambda item: (-item[1], item[0]))[:influence_limit]
-        total = sum(weight for _, weight in strongest)
-        if total <= 0:
-            raise ValueError(f"Body surface has no weights near clothing vertex {vertex}")
-        for slot, (index, weight) in enumerate(strongest):
-            result_indices[vertex, slot] = index
-            result_weights[vertex, slot] = weight / total
+    result_indices = None
+    result_weights = None
+    if mode == "voxelHeat":
+        report_status(f"Transferring skin weights via Voxel Heat ({len(clothing_points):,} verts)...")
+        try:
+            from voxel_weight_transfer import transfer_weights_voxel_heat_gpu
+            vh_res = transfer_weights_voxel_heat_gpu(
+                clothing_surface.astype(np.float32, copy=False),
+                body_surface.astype(np.float32, copy=False),
+                triangles.astype(np.int32, copy=False),
+                indices.astype(np.int32, copy=False),
+                weights.astype(np.float32, copy=False),
+                influence_limit,
+            )
+            if vh_res is not None:
+                result_indices, result_weights = vh_res
+        except Exception:
+            result_indices = None
+            result_weights = None
 
-    binding = UsdSkel.BindingAPI.Apply(clothing)
-    binding.CreateSkeletonRel().SetTargets([skeleton.GetPath()])
-    binding.CreateJointsAttr().Set(joint_order)
-    binding.CreateGeomBindTransformAttr().Set(clothing_bind)
-    binding.CreateSkinningMethodAttr().Set(skin.GetSkinningMethod())
-    joint_indices = binding.CreateJointIndicesPrimvar(False, influence_limit)
-    joint_weights = binding.CreateJointWeightsPrimvar(False, influence_limit)
-    for primvar, array in ((joint_indices, Vt.IntArray.FromNumpy(result_indices.ravel())),
-                           (joint_weights, Vt.FloatArray.FromNumpy(result_weights.ravel()))):
-        primvar.BlockIndices()
-        primvar.Set(array)
+    if result_indices is None or result_weights is None:
+        report_status(f"Transferring skin weights ({len(clothing_points):,} verts)...")
+        gpu_res = _closest_triangles_gpu(
+            clothing_surface.astype(np.float32, copy=False),
+            body_surface.astype(np.float32, copy=False),
+            triangles.astype(np.int32, copy=False),
+        )
+        if gpu_res is not None:
+            nearest, barycentric = gpu_res
+        else:
+            nearest, barycentric = _bind_roots_to_triangles(clothing_surface, body_surface, triangles)
+
+        result_indices, result_weights = _combine_transferred_weights_vectorized(
+            triangles[nearest], barycentric, indices, weights, influence_limit
+        )
+
+    # When the character is posed at transfer time, inversely skin the clothing vertices
+    # back to skeleton bind space so that skinning at the current pose lands exactly on
+    # the clothing's current positions (making the current pose the clothing's rest pose).
+    rest_local_pts = None
+    rest_local_normals = None
+    if has_pose and abs(clothing_bind.GetDeterminant()) >= 1e-12:
+        n_verts = len(clothing_surface)
+        p_bind = np.empty_like(clothing_surface)
+        c_inv = np.asarray(clothing_bind.GetInverse(), dtype=np.float64)
+
+        normals_attr = UsdGeom.Mesh(clothing).GetNormalsAttr()
+        src_normals = normals_attr.Get(tc) or normals_attr.Get() if normals_attr else None
+        has_vertex_normals = (
+            src_normals is not None
+            and len(src_normals) == n_verts
+            and UsdGeom.Mesh(clothing).GetNormalsInterpolation() == UsdGeom.Tokens.vertex
+        )
+        n_bind = None
+        if has_vertex_normals:
+            n_local = np.asarray(src_normals, dtype=np.float64)
+            # Transform normals from clothing local space into skeleton space
+            n_skel = n_local @ np.linalg.inv(c_mat[:3, :3]).T
+            n_bind = np.empty_like(n_skel)
+
+        chunk_size = 32768
+        for start in range(0, n_verts, chunk_size):
+            end = min(start + chunk_size, n_verts)
+            idx_c = result_indices[start:end]
+            w_c = result_weights[start:end].astype(np.float64, copy=False)
+            # Blended 4x4 row-vector skinning matrix per vertex: M_i = sum_k w_{i,k} * skin_mats[j_{i,k}]
+            M_c = np.einsum('nk,nkij->nij', w_c, skin_mats[idx_c])
+            A = M_c[:, :3, :3]
+            t = M_c[:, 3, :3]
+            rhs = clothing_surface[start:end] - t
+            det = np.linalg.det(A)
+            good = np.abs(det) > 1e-6
+            pb = clothing_surface[start:end].copy()
+            if np.any(good):
+                # Solve p_bind @ A = rhs  <=>  A^T @ p_bind^T = rhs^T
+                pb[good] = np.linalg.solve(
+                    np.swapaxes(A[good], 1, 2),
+                    rhs[good, :, None],
+                )[:, :, 0]
+            p_bind[start:end] = pb
+            if n_bind is not None:
+                nb = n_skel[start:end].copy()
+                if np.any(good):
+                    # Forward normal transform: n_posed = n_bind @ inv(A)^T  =>  n_bind = n_posed @ A^T
+                    nb[good] = np.einsum('ni,nji->nj', n_skel[start:end][good], A[good])
+                n_bind[start:end] = nb
+
+        rest_local_pts = (p_bind @ c_inv[:3, :3] + c_inv[3, :3]).astype(np.float32)
+        if n_bind is not None:
+            n_rest_local = n_bind @ np.linalg.inv(c_inv[:3, :3]).T
+            lens = np.linalg.norm(n_rest_local, axis=1, keepdims=True)
+            n_rest_local = np.where(lens > 1e-8, n_rest_local / np.maximum(lens, 1e-8), n_rest_local)
+            rest_local_normals = n_rest_local.astype(np.float32)
+
+    # Author into a sparse layer so it can be cached by prim_item_cache
+    wt_layer = Sdf.Layer.CreateAnonymous("weight_transfer_item.usda")
+    stage.GetRootLayer().subLayerPaths.insert(0, wt_layer.identifier)
+    with Usd.EditContext(stage, wt_layer):
+        if rest_local_pts is not None:
+            pts_attr = UsdGeom.Mesh(clothing).CreatePointsAttr()
+            pts_attr.Clear()
+            pts_attr.Set(Vt.Vec3fArray.FromNumpy(rest_local_pts))
+        if rest_local_normals is not None:
+            n_attr = UsdGeom.Mesh(clothing).CreateNormalsAttr()
+            n_attr.Clear()
+            n_attr.Set(Vt.Vec3fArray.FromNumpy(rest_local_normals))
+        binding = UsdSkel.BindingAPI.Apply(clothing)
+        binding.CreateSkeletonRel().SetTargets([skeleton.GetPath()])
+        binding.CreateJointsAttr().Set(joint_order)
+        binding.CreateGeomBindTransformAttr().Set(clothing_bind)
+        binding.CreateSkinningMethodAttr().Set(skin.GetSkinningMethod())
+        joint_indices = binding.CreateJointIndicesPrimvar(False, influence_limit)
+        joint_weights = binding.CreateJointWeightsPrimvar(False, influence_limit)
+        for primvar, array in ((joint_indices, Vt.IntArray.FromNumpy(result_indices.ravel())),
+                               (joint_weights, Vt.FloatArray.FromNumpy(result_weights.ravel()))):
+            primvar.BlockIndices()
+            primvar.Set(array)
+    if wt_cache_key is not None:
+        try:
+            import prim_item_cache as _pic
+            _pic.put_cached_layer("weight_transfer_v2", wt_cache_key, wt_layer, elapsed_s=_time.perf_counter() - t0)
+        except Exception:
+            pass
     return body, skeleton.GetPrim()
 
 
-def compose_character_node(inputs, node, files=None, reload=False, wrap_fn=None, live_grooms=None):
+def _stitch_character_skeletons(stage, base_skel_prim, attached_skel_prim, *, align_to_anchor=True, deactivate_attached=True):
+    """Merge an attached skeleton (e.g. head rig) into a base skeleton (e.g. body rig).
+
+    Matches shared joints by leaf name (exact first, then unique case-insensitive),
+    grafts unique attached joints onto their matching base parent, remaps bound meshes'
+    joint indices or per-mesh skel:joints, updates geomBindTransform for world/anchor
+    alignment, and merges blend-shape channels if present.
+    """
+    from pxr import Gf, Usd, UsdGeom, UsdSkel
+
+    if not base_skel_prim or not base_skel_prim.IsValid() or not base_skel_prim.IsA(UsdSkel.Skeleton):
+        return [], False
+    if not attached_skel_prim or not attached_skel_prim.IsValid() or not attached_skel_prim.IsA(UsdSkel.Skeleton):
+        return [], False
+    if base_skel_prim.GetPath() == attached_skel_prim.GetPath():
+        return [], False
+
+    base_skel = UsdSkel.Skeleton(base_skel_prim)
+    att_skel = UsdSkel.Skeleton(attached_skel_prim)
+
+    def _extract_skel_data(skel):
+        paths = [str(p) for p in (skel.GetJointsAttr().Get() or [])]
+        if not paths:
+            return [], [], [], []
+        names = [str(n) for n in (skel.GetJointNamesAttr().Get() or [])]
+        if len(names) != len(paths):
+            names = [p.rsplit('/', 1)[-1] for p in paths]
+        rests = list(skel.GetRestTransformsAttr().Get() or [])
+        binds = list(skel.GetBindTransformsAttr().Get() or [])
+        topo = UsdSkel.Topology(paths)
+        if len(binds) != len(paths) and len(rests) == len(paths):
+            computed = UsdSkel.ComputeJointSkelTransforms(topo, rests)
+            if computed is not None and len(computed) == len(paths):
+                binds = list(computed)
+        if len(rests) != len(paths) and len(binds) == len(paths):
+            computed = UsdSkel.ComputeJointLocalTransforms(topo, binds)
+            if computed is not None and len(computed) == len(paths):
+                rests = list(computed)
+        if len(binds) != len(paths):
+            binds = [Gf.Matrix4d(1.0) for _ in paths]
+        if len(rests) != len(paths):
+            rests = [Gf.Matrix4d(1.0) for _ in paths]
+        return paths, names, rests, binds
+
+    base_paths, base_jnames, base_rests, base_binds = _extract_skel_data(base_skel)
+    att_paths, att_jnames, att_rests, att_binds = _extract_skel_data(att_skel)
+    if not base_paths or not att_paths:
+        return [], False
+
+    base_name_to_idx = {name: i for i, name in enumerate(base_jnames)}
+    lower_counts = {}
+    base_lower_to_idx = {}
+    for i, name in enumerate(base_jnames):
+        low = name.lower()
+        lower_counts[low] = lower_counts.get(low, 0) + 1
+        base_lower_to_idx[low] = i
+
+    att_to_base = {}
+    for ai, name in enumerate(att_jnames):
+        if name in base_name_to_idx:
+            att_to_base[ai] = base_name_to_idx[name]
+        else:
+            low = name.lower()
+            if lower_counts.get(low) == 1:
+                att_to_base[ai] = base_lower_to_idx[low]
+
+    anchor_a = next((i for i in range(len(att_jnames)) if i in att_to_base), None)
+    if anchor_a is None:
+        raise ValueError(
+            f"Cannot merge skeletons: no shared joint names between "
+            f"'{base_skel_prim.GetPath()}' and '{attached_skel_prim.GetPath()}'"
+        )
+
+    xform_cache = UsdGeom.XformCache()
+    w_base = xform_cache.GetLocalToWorldTransform(base_skel_prim)
+    w_att = xform_cache.GetLocalToWorldTransform(attached_skel_prim)
+    w_rel = w_att * w_base.GetInverse()
+    row_lens = [
+        Gf.Vec3d(w_rel[0][0], w_rel[0][1], w_rel[0][2]).GetLength(),
+        Gf.Vec3d(w_rel[1][0], w_rel[1][1], w_rel[1][2]).GetLength(),
+        Gf.Vec3d(w_rel[2][0], w_rel[2][1], w_rel[2][2]).GetLength(),
+    ]
+    s_rel = (sum(row_lens) / 3.0) if all(v > 1e-12 for v in row_lens) else 1.0
+
+    def _scale_mat_t(m, s):
+        out = Gf.Matrix4d(m)
+        t = out.ExtractTranslation()
+        out.SetTranslateOnly(Gf.Vec3d(t[0] * s, t[1] * s, t[2] * s))
+        return out
+
+    if abs(s_rel - 1.0) > 1e-9:
+        att_binds_scaled = [_scale_mat_t(m, s_rel) for m in att_binds]
+    else:
+        att_binds_scaled = list(att_binds)
+
+    if align_to_anchor:
+        anchor_b = att_to_base[anchor_a]
+        rigid_to_base = att_binds_scaled[anchor_a].GetInverse() * base_binds[anchor_b]
+        if abs(s_rel - 1.0) > 1e-9:
+            geom_to_base = Gf.Matrix4d().SetScale(Gf.Vec3d(s_rel, s_rel, s_rel)) * rigid_to_base
+        else:
+            geom_to_base = rigid_to_base
+    else:
+        if abs(s_rel - 1.0) > 1e-9:
+            rigid_to_base = Gf.Matrix4d().SetScale(Gf.Vec3d(1.0 / s_rel, 1.0 / s_rel, 1.0 / s_rel)) * w_rel
+        else:
+            rigid_to_base = w_rel
+        geom_to_base = w_rel
+
+    uni_paths = list(base_paths)
+    uni_jnames = list(base_jnames)
+    uni_rests = list(base_rests)
+    uni_binds = list(base_binds)
+    uni_path_set = set(uni_paths)
+    att_path_to_idx = {p: i for i, p in enumerate(att_paths)}
+    att_to_uni = {}
+
+    for ai, apath in enumerate(att_paths):
+        aname = att_jnames[ai]
+        if ai in att_to_base:
+            att_to_uni[ai] = att_to_base[ai]
+            continue
+        new_bind = att_binds_scaled[ai] * rigid_to_base
+        if '/' in apath:
+            parent_apath, leaf = apath.rsplit('/', 1)
+            if parent_apath in att_path_to_idx and att_path_to_idx[parent_apath] in att_to_uni:
+                parent_ui = att_to_uni[att_path_to_idx[parent_apath]]
+                new_path = f'{uni_paths[parent_ui]}/{leaf}'
+                new_rest = new_bind * uni_binds[parent_ui].GetInverse()
+            else:
+                new_path = apath
+                new_rest = new_bind
+        else:
+            new_path = apath
+            new_rest = new_bind
+        if new_path in uni_path_set:
+            new_path = f'{new_path}_merged_{ai}'
+        ui = len(uni_paths)
+        uni_paths.append(new_path)
+        uni_jnames.append(aname)
+        uni_rests.append(new_rest)
+        uni_binds.append(new_bind)
+        uni_path_set.add(new_path)
+        att_to_uni[ai] = ui
+
+    base_skel.CreateJointsAttr().Set(uni_paths)
+    base_skel.CreateJointNamesAttr().Set(uni_jnames)
+    base_skel.CreateRestTransformsAttr().Set(uni_rests)
+    base_skel.CreateBindTransformsAttr().Set(uni_binds)
+
+    att_head_dna = (
+        attached_skel_prim.GetCustomDataByKey('sublayer:headDnaSource')
+        or attached_skel_prim.GetCustomDataByKey('sublayer:dnaSource')
+    )
+    if att_head_dna and not base_skel_prim.GetCustomDataByKey('sublayer:headDnaSource'):
+        base_skel_prim.SetCustomDataByKey('sublayer:headDnaSource', str(att_head_dna))
+
+    # Merge blend-shape channels if the attached skeleton has a bound animation with blendShapes.
+    base_binding = UsdSkel.BindingAPI(base_skel_prim)
+    att_binding = UsdSkel.BindingAPI(attached_skel_prim)
+    base_anim_targets = list(base_binding.GetAnimationSourceRel().GetTargets()) if base_binding else []
+    att_anim_targets = list(att_binding.GetAnimationSourceRel().GetTargets()) if att_binding else []
+    if att_anim_targets:
+        att_anim_prim = stage.GetPrimAtPath(att_anim_targets[0])
+        att_bs = list(UsdSkel.Animation(att_anim_prim).GetBlendShapesAttr().Get() or []) if (
+            att_anim_prim and att_anim_prim.IsValid() and att_anim_prim.IsA(UsdSkel.Animation)
+        ) else []
+        if att_bs:
+            if base_anim_targets:
+                base_anim_prim = stage.GetPrimAtPath(base_anim_targets[0])
+                if base_anim_prim and base_anim_prim.IsValid() and base_anim_prim.IsA(UsdSkel.Animation):
+                    base_anim = UsdSkel.Animation(base_anim_prim)
+                    base_bs = list(base_anim.GetBlendShapesAttr().Get() or [])
+                    seen_bs = set(base_bs)
+                    added = [ch for ch in att_bs if ch not in seen_bs]
+                    if added:
+                        merged_bs = base_bs + added
+                        base_anim.CreateBlendShapesAttr().Set(merged_bs)
+                        weights_attr = base_anim.GetBlendShapeWeightsAttr()
+                        time_samples = weights_attr.GetTimeSamples() if weights_attr else []
+                        if time_samples:
+                            for tc in time_samples:
+                                cur = list(weights_attr.Get(tc) or [])
+                                if len(cur) < len(merged_bs):
+                                    weights_attr.Set(cur + [0.0] * (len(merged_bs) - len(cur)), tc)
+                        else:
+                            cur = list(weights_attr.Get() or []) if weights_attr else []
+                            if len(cur) < len(merged_bs):
+                                base_anim.CreateBlendShapeWeightsAttr().Set(
+                                    cur + [0.0] * (len(merged_bs) - len(cur))
+                                )
+
+    att_name_to_idx = {name: i for i, name in enumerate(att_jnames)}
+    rebound_meshes = []
+    att_skel_path = attached_skel_prim.GetPath()
+    base_skel_path = base_skel_prim.GetPath()
+
+    for prim in stage.Traverse():
+        if not prim.IsA(UsdGeom.Mesh):
+            continue
+        binding = UsdSkel.BindingAPI(prim)
+        bound = binding.GetInheritedSkeleton()
+        if not bound or bound.GetPath() != att_skel_path:
+            continue
+        binding = UsdSkel.BindingAPI.Apply(prim)
+        mesh_joints = None
+        cur = prim
+        while cur and cur.IsValid() and not cur.IsPseudoRoot():
+            jb = UsdSkel.BindingAPI(cur)
+            ja = jb.GetJointsAttr() if jb else None
+            if ja and ja.HasAuthoredValue():
+                mesh_joints = ja.Get()
+                break
+            if cur.IsA(UsdSkel.Root):
+                break
+            cur = cur.GetParent()
+        if mesh_joints:
+            remapped_joints = []
+            for jp in mesh_joints:
+                jp_str = str(jp)
+                ai = att_path_to_idx.get(jp_str)
+                if ai is None:
+                    ai = att_name_to_idx.get(jp_str.rsplit('/', 1)[-1])
+                if ai is not None and ai in att_to_uni:
+                    remapped_joints.append(uni_paths[att_to_uni[ai]])
+                else:
+                    remapped_joints.append(jp_str)
+            binding.CreateJointsAttr().Set(remapped_joints)
+        else:
+            ji_pv = binding.GetJointIndicesPrimvar()
+            if ji_pv and ji_pv.IsDefined():
+                ts = ji_pv.GetTimeSamples()
+                if ts:
+                    for tc in ts:
+                        old_vals = list(ji_pv.Get(tc) or [])
+                        ji_pv.Set([att_to_uni.get(j, j) for j in old_vals], tc)
+                else:
+                    old_vals = list(ji_pv.Get() or [])
+                    if old_vals:
+                        ji_pv.Set([att_to_uni.get(j, j) for j in old_vals])
+
+        old_gbt = binding.GetGeomBindTransformAttr().Get()
+        if old_gbt is None:
+            old_gbt = Gf.Matrix4d(1.0)
+        binding.CreateGeomBindTransformAttr().Set(old_gbt * geom_to_base)
+        binding.CreateSkeletonRel().SetTargets([base_skel_path])
+        rebound_meshes.append(prim)
+
+    if deactivate_attached:
+        base_anim_set = {str(t) for t in base_anim_targets}
+        for anim_t in att_anim_targets:
+            if str(anim_t) not in base_anim_set:
+                ap = stage.GetPrimAtPath(anim_t)
+                if ap and ap.IsValid():
+                    ap.SetActive(False)
+        attached_skel_prim.SetActive(False)
+
+    return rebound_meshes, True
+
+
+def _character_cfg_has_active_rules(cfg):
+    if not isinstance(cfg, dict):
+        return False
+    if any(r.get('enabled', True) and str(r.get('attachedSkeletonPath') or '').strip() for r in (cfg.get('skeletonMerges') or [])):
+        return True
+    if any(r.get('enabled', True) and str(r.get('animationPath') or '').strip() for r in (cfg.get('animationOverrides') or [])):
+        return True
+    if any(r.get('enabled', True) and str(r.get('targetQuery') or '').strip() for r in (cfg.get('skeletonBindings') or [])):
+        return True
+    if any(str(r.get('meshPattern') or r.get('primPath') or '').strip() for r in (cfg.get('skinnedClothing') or [])):
+        return True
+    if any(r.get('enabled', True) and str(r.get('targetQuery') or '').strip() and str(r.get('jointName') or '').strip() for r in (cfg.get('jointAttachments') or [])):
+        return True
+    if any(r.get('enabled', True) and str(r.get('dependencyId') or '').strip() for r in (cfg.get('clothCaches') or [])):
+        return True
+    if any(
+        r.get('enabled', True)
+        and (
+            (str(r.get('sourceMode') or 'file') == 'file' and str(r.get('dependencyId') or '').strip())
+            or (str(r.get('sourceMode') or 'file') == 'upstream' and str(r.get('targetQuery') or '').strip())
+        )
+        for r in (cfg.get('headGrooms') or [])
+    ):
+        return True
+    return False
+
+
+def _character_cfg_references_branch(cfg):
+    if not isinstance(cfg, dict):
+        return False
+    for key in ('baseSkeletonPath', 'clothingBodyPath'):
+        if '/Scene/Branch_' in str(cfg.get(key) or ''):
+            return True
+    for list_key in ('skeletonMerges', 'animationOverrides', 'skeletonBindings', 'skinnedClothing', 'jointAttachments', 'headGrooms'):
+        for row in (cfg.get(list_key) or []):
+            if not isinstance(row, dict):
+                continue
+            for key, value in row.items():
+                if key != 'meshPattern' and isinstance(value, str) and '/Scene/Branch_' in value:
+                    return True
+    return False
+
+
+def update_rigid_head_grooms(stage, grooms=None):
+    """Recompose rigid groom xforms from the skeleton visible on this stage."""
+    from pxr import Usd, UsdGeom, UsdSkel
+
+    skeleton_rel = 'sublayer:headGroom:skeleton'
+    if grooms is None:
+        grooms = [prim for prim in stage.Traverse() if prim.HasRelationship(skeleton_rel)]
+    if not grooms:
+        return []
+    cache = UsdSkel.Cache()
+    for prim in stage.Traverse():
+        if prim.IsA(UsdSkel.Root):
+            cache.Populate(UsdSkel.Root(prim), Usd.TraverseInstanceProxies())
+
+    xforms = UsdGeom.XformCache()
+    updates = []
+    for groom in grooms:
+        targets = groom.GetRelationship(skeleton_rel).GetTargets()
+        skeleton = stage.GetPrimAtPath(targets[0]) if targets else None
+        if not skeleton or not skeleton.IsA(UsdSkel.Skeleton):
+            continue
+        query = cache.GetSkelQuery(UsdSkel.Skeleton(skeleton))
+        joint = groom.GetAttribute('sublayer:headGroom:joint').Get()
+        if not query or not joint:
+            continue
+        joint_index = _find_joint_index(query.GetJointOrder(), joint)
+        anchor = groom.GetAttribute('sublayer:headGroom:jointSpace').Get()
+        transform = UsdGeom.XformOp(groom.GetAttribute('xformOp:transform'))
+        if joint_index is None or anchor is None or not transform:
+            continue
+        parent = groom.GetParent()
+        animation = query.GetAnimQuery()
+        samples = set(animation.GetJointTransformTimeSamples()) if animation else set()
+        for prim in (skeleton, parent):
+            while prim and not prim.IsPseudoRoot():
+                xf = UsdGeom.Xformable(prim)
+                if xf:
+                    samples.update(xf.GetTimeSamples())
+                    if xf.GetResetXformStack():
+                        break
+                prim = prim.GetParent()
+        start, end = stage.GetStartTimeCode(), stage.GetEndTimeCode()
+        if len(samples) > 1 and 0 < end - start <= 1000:
+            samples.update(float(frame) for frame in range(int(round(start)), int(round(end)) + 1))
+
+        transform.GetAttr().Clear()
+        for timecode in [Usd.TimeCode.Default(), *map(Usd.TimeCode, sorted(samples))]:
+            joints = query.ComputeJointSkelTransforms(timecode)
+            if joints is None or joint_index >= len(joints):
+                continue
+            xforms.SetTime(timecode)
+            joint_world = joints[joint_index] * xforms.GetLocalToWorldTransform(skeleton)
+            parent_world = xforms.GetLocalToWorldTransform(parent)
+            transform.Set(anchor * joint_world * parent_world.GetInverse(), timecode)
+        updates.append(groom)
+    return updates
+
+
+def compose_character_node(inputs, node, files=None, reload=False, wrap_fn=None, live_grooms=None, frame=None):
     from pxr import Gf, Sdf, Usd, UsdGeom, UsdSkel
 
-    stage = Usd.Stage.CreateInMemory()
-    root = UsdSkel.Root.Define(stage, '/Scene').GetPrim()
-    stage.SetDefaultPrim(root)
-    UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.y)
-    UsdGeom.SetStageMetersPerUnit(stage, 1.0)
-    stage.SetStartTimeCode(min(s.GetStartTimeCode() for _, s in inputs))
-    stage.SetEndTimeCode(max(s.GetEndTimeCode() for _, s in inputs))
-    keepalive = [stage]
+    cfg = node.get('character') or {}
+    has_rules = _character_cfg_has_active_rules(cfg)
+    single_sublayer = len(inputs) == 1 and not _character_cfg_references_branch(cfg)
 
-    for edge_id, upstream in inputs:
-        name = 'Branch_' + hashlib.sha256(edge_id.encode()).hexdigest()[:16]
-        prim = stage.OverridePrim('/Scene/' + name)
-        prim.GetReferences().AddReference(
-            upstream.GetRootLayer().identifier,
-            upstream.GetDefaultPrim().GetPath(),
-        )
-        mark_reference_instanceable(prim, upstream, enable=False)
-        keepalive.append(upstream)
+    if single_sublayer:
+        upstream = inputs[0][1]
+        overlay = Sdf.Layer.CreateAnonymous('character.usda')
+        overlay.subLayerPaths = [upstream.GetRootLayer().identifier]
+        stage = Usd.Stage.Open(overlay)
+        inherit_stage_metrics(stage, upstream)
+        default_prim = stage.GetPrimAtPath(upstream.GetDefaultPrim().GetPath())
+        stage.SetDefaultPrim(default_prim)
+        root = default_prim
+        keepalive = [upstream, overlay, stage]
+        if not has_rules:
+            # No active character rules: preserve upstream prim paths, SkelRoots, and
+            # instancing identically so adding a Character node is a 0 ms stage-diff no-op.
+            return stage, keepalive
+    else:
+        stage = Usd.Stage.CreateInMemory()
+        root = UsdSkel.Root.Define(stage, '/Scene').GetPrim()
+        stage.SetDefaultPrim(root)
+        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.y)
+        UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+        stage.SetStartTimeCode(min(s.GetStartTimeCode() for _, s in inputs))
+        stage.SetEndTimeCode(max(s.GetEndTimeCode() for _, s in inputs))
+        keepalive = [stage]
+
+        for edge_id, upstream in inputs:
+            name = 'Branch_' + hashlib.sha256(edge_id.encode()).hexdigest()[:16]
+            prim = stage.OverridePrim('/Scene/' + name)
+            prim.GetReferences().AddReference(
+                upstream.GetRootLayer().identifier,
+                upstream.GetDefaultPrim().GetPath(),
+            )
+            mark_reference_instanceable(prim, upstream, enable=False)
+            keepalive.append(upstream)
+
+    if node.get('_inspectCharacterSkinningInputs'):
+        return stage, keepalive
 
     # Consolidate everything under one UsdSkel.Root at /Scene so UsdSkel.Cache
     # and Hydra skinning evaluate bound clothing and accessories uniformly.
@@ -9697,7 +10527,6 @@ def compose_character_node(inputs, node, files=None, reload=False, wrap_fn=None,
         if prim.GetPath() != root.GetPath() and prim.GetTypeName() == 'SkelRoot':
             prim.SetTypeName('Xform')
 
-    cfg = node.get('character') or {}
     base_skel_path = str(cfg.get('baseSkeletonPath') or '').strip()
     referenced_prims = []
     deformed_surfaces = False
@@ -9715,6 +10544,36 @@ def compose_character_node(inputs, node, files=None, reload=False, wrap_fn=None,
             if sk.IsA(UsdSkel.Skeleton):
                 return sk
         return None
+
+    # -1. Skeleton merges (stitch secondary/head skeletons into a base skeleton before animations/bindings/attachments)
+    include_all_inputs = bool(node.get('_includeAllCharacterInputs'))
+    for rule in cfg.get('skeletonMerges') or []:
+        if not rule.get('enabled', True):
+            continue
+        attached_path_str = str(rule.get('attachedSkeletonPath') or '').strip()
+        if not attached_path_str:
+            continue
+        base_target = _resolve_skeleton(rule.get('baseSkeletonPath'))
+        attached_target = stage.GetPrimAtPath(attached_path_str)
+        if not attached_target or not attached_target.IsValid() or not attached_target.IsA(UsdSkel.Skeleton):
+            attached_target = None
+            for sk in stage.Traverse():
+                if sk.IsA(UsdSkel.Skeleton) and str(sk.GetPath()).endswith(attached_path_str):
+                    attached_target = sk
+                    break
+        if not base_target or not attached_target or base_target.GetPath() == attached_target.GetPath():
+            continue
+        rebound_meshes, merged = _stitch_character_skeletons(
+            stage,
+            base_target,
+            attached_target,
+            align_to_anchor=bool(rule.get('alignToAnchor', True)),
+            deactivate_attached=not include_all_inputs,
+        )
+        if merged:
+            referenced_prims.append(base_target)
+            referenced_prims.extend(rebound_meshes)
+            deformed_surfaces = True
 
     # 0. Animation / Pose overrides (applied before skeleton bindings and joint attachments)
     anim_overrides = [
@@ -9790,21 +10649,57 @@ def compose_character_node(inputs, node, files=None, reload=False, wrap_fn=None,
                     binding.CreateSkeletonRel().SetTargets([target_skel.GetPath()])
                     deformed_surfaces = True
 
+    body_path = cfg.get('clothingBodyPath') or ''
+    clothing_meshes = {}
+    transfers = {}
+    mesh_candidates = None
     for row in cfg.get('skinnedClothing') or []:
+        pattern = str(row.get('meshPattern') or '').strip()
         path = row.get('primPath')
-        if not path:
+        if pattern:
+            import re
+
+            try:
+                match = _compile_prim_path_query(pattern)
+            except re.error as error:
+                raise ValueError(f"Invalid clothing mesh pattern {pattern!r}: {error}") from error
+            if mesh_candidates is None:
+                mesh_candidates = {
+                    str(prim.GetPath()): prim for prim in stage.Traverse()
+                    if prim.IsA(UsdGeom.Mesh) and str(prim.GetPath()) != body_path
+                }
+            full_path = '/' in pattern
+            matches = [prim for path, prim in mesh_candidates.items() if match(path if full_path else prim.GetName())]
+            if not matches and row.get('transferWeights'):
+                raise ValueError(f"Clothing mesh pattern matched no meshes: {pattern}")
+        elif path:
+            clothing = stage.GetPrimAtPath(path)
+            if not clothing or not clothing.IsA(UsdGeom.Mesh):
+                if row.get('transferWeights'):
+                    raise ValueError(f"Skinned clothing transfer requires a mesh prim: {path}")
+                continue
+            matches = [clothing]
+        else:
             continue
-        clothing = stage.GetPrimAtPath(path)
-        if not clothing or not clothing.IsA(UsdGeom.Mesh):
+        for clothing in matches:
+            mesh_path = str(clothing.GetPath())
+            clothing_meshes[mesh_path] = clothing
             if row.get('transferWeights'):
-                raise ValueError(f"Skinned clothing transfer requires a mesh prim: {path}")
-            continue
-        referenced_prims.append(clothing)
-        deformed_surfaces = True
-        if row.get('transferWeights'):
-            referenced_prims.extend(_transfer_character_clothing_weights(
-                stage, root, cfg.get('clothingBodyPath') or '', clothing,
-            ))
+                transfer_frame = row.get('transferFrame')
+                if transfer_frame is None:
+                    transfer_frame = frame
+                transfer = (transfer_frame, str(row.get('transferMode') or 'surface'))
+                if mesh_path in transfers and transfers[mesh_path] != transfer:
+                    raise ValueError(f"Clothing mesh {mesh_path} has conflicting weight transfers")
+                transfers[mesh_path] = transfer
+
+    referenced_prims.extend(clothing_meshes.values())
+    deformed_surfaces = deformed_surfaces or bool(clothing_meshes)
+    for mesh_path, (transfer_frame, transfer_mode) in transfers.items():
+        referenced_prims.extend(_transfer_character_clothing_weights(
+            stage, root, body_path, clothing_meshes[mesh_path],
+            transfer_frame=transfer_frame, transfer_mode=transfer_mode,
+        ))
 
     # 2. Joint attachments (assign wildcard prims/Xforms to follow joints via UsdSkel.Cache)
     joint_rules = [
@@ -9987,6 +10882,7 @@ def compose_character_node(inputs, node, files=None, reload=False, wrap_fn=None,
     bound_in_this_node = set()
     head_surface_caches = {}
     if head_grooms:
+        rigid_grooms = {}
         skel_cache = UsdSkel.Cache()
         skel_cache.Populate(UsdSkel.Root(root), Usd.TraverseInstanceProxies())
         xform_cache = UsdGeom.XformCache()
@@ -10008,14 +10904,7 @@ def compose_character_node(inputs, node, files=None, reload=False, wrap_fn=None,
         for idx, hg in enumerate(head_grooms):
             source_mode = str(hg.get('sourceMode') or 'file')
             attach_mode = str(hg.get('attachMode') or 'joint')
-            offset_mat = _build_offset_matrix(
-                hg.get('offsetTranslation'),
-                hg.get('offsetRotation'),
-                hg.get('offsetScale'),
-            )
-
             groom_prims = []
-            extra_scale_rot = Gf.Matrix4d(1.0)
             if source_mode == 'file':
                 if not files:
                     continue
@@ -10027,9 +10916,6 @@ def compose_character_node(inputs, node, files=None, reload=False, wrap_fn=None,
                     raise ValueError(f'Head groom file does not exist: {groom_path}')
                 src_stage = _open_source_stage(groom_path, reload=reload)
                 keepalive.append(src_stage)
-                axis = str(hg.get('axis') or 'preserve')
-                front_axis = str(hg.get('frontAxis') or 'preserve')
-                scale = float(hg.get('scale', 1.0))
                 if wrap_fn is not None:
                     norm_path = os.path.normcase(os.path.abspath(groom_path))
                     mtime = os.path.getmtime(groom_path)
@@ -10038,9 +10924,6 @@ def compose_character_node(inputs, node, files=None, reload=False, wrap_fn=None,
                         instanced=False,
                         norm_path=norm_path,
                         mtime=mtime,
-                        axis=axis,
-                        front_axis=front_axis,
-                        node_scale=scale,
                     )
                 else:
                     wrapped = src_stage
@@ -10073,19 +10956,13 @@ def compose_character_node(inputs, node, files=None, reload=False, wrap_fn=None,
                 groom_prims = _filter_outermost_prims(matched)
                 if groom_prims:
                     referenced_prims.extend(groom_prims)
-                extra_scale_rot = _build_axis_scale_matrix(
-                    hg.get('axis', 'preserve'),
-                    hg.get('frontAxis', 'preserve'),
-                    hg.get('scale', 1.0),
-                )
-
             if not groom_prims:
                 continue
 
-            combined_offset = extra_scale_rot * offset_mat
-
             if attach_mode == 'surface':
-                head_mesh = _find_head_mesh_prim(stage, hg.get('headMeshPath'))
+                head_mesh = _find_head_mesh_prim(
+                    stage, hg.get('headMeshPath'), skel_cache, _resolve_skeleton(hg.get('skeletonPath')),
+                )
                 if not head_mesh:
                     continue
                 skin_entry = None
@@ -10093,11 +10970,9 @@ def compose_character_node(inputs, node, files=None, reload=False, wrap_fn=None,
                 if head_mesh.HasAPI(UsdSkel.BindingAPI):
                     sq_skin = skel_cache.GetSkinningQuery(head_mesh)
                     if sq_skin:
-                        rel = UsdSkel.BindingAPI(head_mesh).GetSkeletonRel()
-                        targets = rel.GetTargets() if rel else []
-                        skel_prim = stage.GetPrimAtPath(targets[0]) if targets else None
-                        if skel_prim and skel_prim.IsValid() and skel_prim.IsA(UsdSkel.Skeleton):
-                            sq = skel_cache.GetSkelQuery(UsdSkel.Skeleton(skel_prim))
+                        skeleton = UsdSkel.BindingAPI(head_mesh).GetInheritedSkeleton()
+                        if skeleton:
+                            sq = skel_cache.GetSkelQuery(skeleton)
                             if sq:
                                 bs_query = None
                                 try:
@@ -10116,7 +10991,7 @@ def compose_character_node(inputs, node, files=None, reload=False, wrap_fn=None,
                 mesh_cache_key = str(head_mesh.GetPath())
                 surface_cache = head_surface_caches.setdefault(mesh_cache_key, {'verts_def': {}})
                 for cp in curve_prims:
-                    _apply_surface_bound_groom(cp, combined_offset, head_mesh, timecodes, xform_cache, skin_entry, surface_cache=surface_cache)
+                    _apply_surface_bound_groom(cp, head_mesh, timecodes, xform_cache, skin_entry, surface_cache=surface_cache)
                     bound_in_this_node.add(str(cp.GetPath()))
             else:
                 target_skel = _resolve_skeleton(hg.get('skeletonPath'))
@@ -10128,88 +11003,33 @@ def compose_character_node(inputs, node, files=None, reload=False, wrap_fn=None,
                 joint_idx = _find_head_joint_index(skel_query.GetJointOrder(), hg.get('headJointName'))
                 if joint_idx is None:
                     continue
+                referenced_prims.append(target_skel)
 
-                timecodes = _timecodes_for_skel_query(skel_query)
-                preserve_rest = bool(hg.get('preserveRestPosition', True))
-
-                # Compute rest/bind joint world transform once for world-aligned head-pivot attachment
-                joint_rest_world = None
-                xform_cache.SetTime(Usd.TimeCode.Default())
-                skel_world_rest = xform_cache.GetLocalToWorldTransform(target_skel)
-                bind_xforms = skel_query.GetJointWorldBindTransforms()
-                if bind_xforms and joint_idx < len(bind_xforms):
-                    joint_rest_world = bind_xforms[joint_idx] * skel_world_rest
-                else:
-                    rest_xforms = UsdSkel.Skeleton(target_skel).GetRestTransformsAttr().Get()
-                    if rest_xforms:
-                        topo = skel_query.GetTopology()
-                        concat = UsdSkel.ConcatJointTransforms(topo, rest_xforms)
-                        if concat and joint_idx < len(concat):
-                            joint_rest_world = concat[joint_idx] * skel_world_rest
-
-                if joint_rest_world is not None:
-                    head_pivot_pos = joint_rest_world.ExtractTranslation()
-                    head_pivot_mat = Gf.Matrix4d(1.0).SetTranslate(head_pivot_pos)
-                    head_pivot_inv = Gf.Matrix4d(1.0).SetTranslate(-head_pivot_pos)
-                    joint_rest_inv = joint_rest_world.GetInverse()
-                else:
-                    head_pivot_pos = Gf.Vec3d(0.0, 0.0, 0.0)
-                    head_pivot_mat = Gf.Matrix4d(1.0)
-                    head_pivot_inv = Gf.Matrix4d(1.0)
-                    joint_rest_inv = Gf.Matrix4d(1.0)
-
-                live_prim_entries = []
-                head_world_pos_sample = [float(head_pivot_pos[0]), float(head_pivot_pos[1]), float(head_pivot_pos[2])]
-
+                default_time = Usd.TimeCode.Default()
+                xform_cache.SetTime(default_time)
+                input_joints = skel_query.ComputeJointSkelTransforms(default_time)
+                if input_joints is None or joint_idx >= len(input_joints):
+                    continue
+                input_head = input_joints[joint_idx] * xform_cache.GetLocalToWorldTransform(target_skel)
+                world_to_head = input_head.GetInverse()
                 for prim in groom_prims:
                     if prim.HasAPI(UsdSkel.BindingAPI):
                         rel = prim.GetRelationship('skel:skeleton')
                         if rel and rel.HasAuthoredTargets():
                             rel.ClearTargets(True)
-                    xform_cache.SetTime(Usd.TimeCode.Default())
-                    orig_world = xform_cache.GetLocalToWorldTransform(prim)
-                    orig_linear = Gf.Matrix4d(orig_world)
-                    orig_linear.SetTranslateOnly(Gf.Vec3d(0.0, 0.0, 0.0))
+                    input_world = xform_cache.GetLocalToWorldTransform(prim)
+                    prim.CreateRelationship('sublayer:headGroom:skeleton').SetTargets([target_skel.GetPath()])
+                    prim.CreateAttribute('sublayer:headGroom:joint', Sdf.ValueTypeNames.Token).Set(
+                        skel_query.GetJointOrder()[joint_idx],
+                    )
+                    prim.CreateAttribute('sublayer:headGroom:jointSpace', Sdf.ValueTypeNames.Matrix4d).Set(
+                        input_world * world_to_head,
+                    )
                     xf = UsdGeom.Xformable(prim)
                     xf.ClearXformOpOrder()
-                    mat_op = xf.AddTransformOp()
-                    sample_records = []
-                    for tc in timecodes:
-                        xform_cache.SetTime(tc)
-                        joint_skel_xforms = skel_query.ComputeJointSkelTransforms(tc)
-                        if not joint_skel_xforms or joint_idx >= len(joint_skel_xforms):
-                            continue
-                        skel_world = xform_cache.GetLocalToWorldTransform(target_skel)
-                        joint_world = joint_skel_xforms[joint_idx] * skel_world
-                        if not sample_records:
-                            hp = joint_world.ExtractTranslation()
-                            head_world_pos_sample = [float(hp[0]), float(hp[1]), float(hp[2])]
-                        parent = prim.GetParent()
-                        parent_world = (
-                            xform_cache.GetLocalToWorldTransform(parent)
-                            if parent and parent.GetPath() != Sdf.Path.absoluteRootPath
-                            else Gf.Matrix4d(1.0)
-                        )
-                        if joint_rest_world is not None:
-                            pre_mat = (orig_world * head_pivot_inv) if preserve_rest else orig_linear
-                            post_mat = head_pivot_mat * joint_rest_inv * joint_world * parent_world.GetInverse()
-                        else:
-                            pre_mat = orig_linear
-                            post_mat = joint_world * parent_world.GetInverse()
-                        local_mat = pre_mat * combined_offset * post_mat
-                        mat_op.Set(local_mat, tc)
-                        sample_records.append((tc, pre_mat, post_mat))
-                    if live_grooms is not None:
-                        live_prim_entries.append({
-                            'prim_path': str(prim.GetPath()),
-                            'mat_op': mat_op,
-                            'samples': sample_records,
-                        })
-                if live_grooms is not None and live_prim_entries:
-                    live_grooms[(node.get('id'), hg.get('id'))] = {
-                        'prim_entries': live_prim_entries,
-                        'head_world_pos': head_world_pos_sample,
-                    }
+                    xf.AddTransformOp()
+                    rigid_grooms[prim.GetPath()] = prim
+        update_rigid_head_grooms(stage, rigid_grooms.values())
 
     # Disable pass-through for non-base connected inputs: only keep the base character
     # branch (owning the base skeleton) and prims explicitly referenced by active rules.
@@ -10432,8 +11252,7 @@ def export_md_bridge_handoff(request):
         rot.SetRotate(Gf.Rotation(Gf.Vec3d(1, 0, 0), 90))
         conv_mat = conv_mat * rot
 
-    selection = request.get('selection')
-    selected_prefixes = [str(p).rstrip('/') for p in selection] if isinstance(selection, list) else None
+    selected_prefixes = resolve_handoff_selection(stage, request.get('selection'))
 
     tc = Usd.TimeCode(float(request['timeCode'])) if request.get('timeCode') is not None else Usd.TimeCode.Default()
 
@@ -10818,7 +11637,7 @@ def inspect_stage_curves(request):
     }
 
 
-def apply_cache_edit(stage, cache_cfg):
+def apply_cache_edit(stage, cache_cfg, skip_deleted_paths=None):
     if not isinstance(cache_cfg, dict):
         return
     import os as _os, sys as _sys
@@ -10833,7 +11652,7 @@ def apply_cache_edit(stage, cache_cfg):
             _sys.path.insert(0, _cand)
             break
     from cache_edit import apply_cache_edit as _apply_cache_edit
-    _apply_cache_edit(stage, cache_cfg)
+    _apply_cache_edit(stage, cache_cfg, skip_deleted_paths=skip_deleted_paths)
 
 
 def update_surface_bound_hair(stage, frame=0.0, all_timecodes=False, skip_paths=None):
@@ -11206,19 +12025,173 @@ def _apply_hair_surface_binding_row(stage, cfg, explicit_query=False):
     return bound_any
 
 
-def apply_hair(stage, hair_cfg):
+def _apply_fur_per_item_cached(stage, fur_cfg, files, node_id, keepalive):
+    """Evaluate each Fur groom entry independently with per-item USD layer caching."""
+    import time as _time
+    from pxr import Sdf, Usd, UsdGeom
+    from fur_node import apply_fur
+    import prim_item_cache as _pic
+
+    grooms = fur_cfg.get('grooms') if isinstance(fur_cfg, dict) else None
+    if not isinstance(grooms, list) or not grooms:
+        return
+
+    for entry in grooms:
+        if not isinstance(entry, dict) or not entry.get('enabled', True):
+            continue
+        op_str = str(entry.get('outputPrimPath') or '').strip()
+        if not op_str or not op_str.startswith('/'):
+            safe_name = ''.join(ch if (ch.isalnum() or ch == '_') else '_' for ch in str(entry.get('name') or 'Fur'))
+            op_str = f"/Scene/{safe_name or 'Fur'}"
+
+        # Collect only the upstream prims this single groom reads
+        dep_paths = []
+        tq = str(entry.get('targetQuery') or entry.get('surfaceMeshPath') or '').strip()
+        for p in stage.Traverse():
+            if not p.IsValid() or not p.IsActive():
+                continue
+            p_str = str(p.GetPath())
+            if p.IsA(UsdGeom.Mesh) and (not tq or tq.lower() in p_str.lower() or p_str == tq):
+                dep_paths.append(p_str)
+            elif str(entry.get('mode') or 'generate').strip().lower() == 'existing' and p.IsA(UsdGeom.BasisCurves):
+                if not tq or tq.lower() in p_str.lower() or p_str == tq:
+                    dep_paths.append(p_str)
+        # Stamp any referenced texture dependencies for this groom
+        tex_stamps = []
+        for k, v in sorted(entry.items()):
+            if isinstance(v, str) and v in files:
+                fp = files[v]
+                try:
+                    st = os.stat(fp)
+                    tex_stamps.append(f"{k}:{fp}:{st.st_size}:{st.st_mtime_ns}")
+                except OSError:
+                    tex_stamps.append(f"{k}:{fp}:missing")
+
+        dep_fp = _pic.fingerprint_prims(stage, dep_paths)
+        key = _pic.make_item_key("fur", op_str, entry, dep_fp, extra="|".join(tex_stamps))
+        cached = _pic.get_cached_layer("fur", key)
+        if cached is not None:
+            _pic.attach_cached_layer(stage, cached, keepalive)
+            continue
+
+        item_layer = Sdf.Layer.CreateAnonymous(f"fur_item_{key[:8]}.usda")
+        stage.GetRootLayer().subLayerPaths.insert(0, item_layer.identifier)
+        keepalive.append(item_layer)
+        t0 = _time.perf_counter()
+        with Usd.EditContext(stage, item_layer):
+            apply_fur(stage, {**fur_cfg, 'grooms': [entry]}, dep_paths=files, node_id=node_id)
+        elapsed = _time.perf_counter() - t0
+        _pic.put_cached_layer("fur", key, item_layer, elapsed_s=elapsed)
+
+
+def apply_hair(stage, hair_cfg, skip_deleted_paths=None, interactive_hair=False, keepalive=None):
     if globals().get('_SKIP_HAIR_GENERATION', False):
         return
     import math
-    from pxr import UsdGeom, Vt
+    import time as _time
+    from pxr import Sdf, Usd, UsdGeom, Vt
+
+    def _skip_deleted(p_str):
+        if not skip_deleted_paths or not p_str:
+            return False
+        norm = str(p_str).rstrip('/')
+        if norm in skip_deleted_paths:
+            return True
+        for d in skip_deleted_paths:
+            if norm.startswith(d + '/'):
+                return True
+        return False
 
     cfg = hair_cfg if isinstance(hair_cfg, dict) else {}
     eyebrow_cfg = cfg.get('eyebrow')
     eyelash_cfg = cfg.get('eyelash')
     hair_locks_cfg = cfg.get('hairLocks')
-    _has_brow = isinstance(eyebrow_cfg, dict) and len(eyebrow_cfg.get('points') or []) >= 2
-    _has_lash = isinstance(eyelash_cfg, dict) and (len(eyelash_cfg.get('upperPoints') or []) >= 2 or len(eyelash_cfg.get('lowerPoints') or []) >= 2)
-    _has_locks = isinstance(hair_locks_cfg, list) and any(isinstance(l, dict) and l.get('enabled', True) and len(l.get('points') or []) >= 2 for l in hair_locks_cfg)
+    _has_brow = isinstance(eyebrow_cfg, dict) and len(eyebrow_cfg.get('points') or []) >= 2 and not _skip_deleted('/Scene/Eyebrow_Groom')
+    _has_lash = isinstance(eyelash_cfg, dict) and (len(eyelash_cfg.get('upperPoints') or []) >= 2 or len(eyelash_cfg.get('lowerPoints') or []) >= 2) and not _skip_deleted('/Scene/Eyelash_Groom')
+    _has_locks = isinstance(hair_locks_cfg, list) and any(isinstance(l, dict) and l.get('enabled', True) and len(l.get('points') or []) >= 2 for l in hair_locks_cfg) and not _skip_deleted('/Scene/HairLocks_Groom')
+
+    # Per-item (per-prim) cache lookup: keyed ONLY by this Hair node's config +
+    # the specific curves/scalp/collider prims it actually reads (never by unrelated siblings).
+    # The layer cache only restores USD opinions. Simulated hair also sets
+    # stage metadata and initializes GPU state for subsequent brush strokes.
+    _use_item_cache = (
+        keepalive is not None
+        and not interactive_hair
+        and not cfg.get('simEnabled')
+        and not globals().get('_SKIP_SIMULATION', False)
+    )
+    _hair_cache_key = None
+    _hair_item_layer = None
+    _hair_t0 = _time.perf_counter()
+    if _use_item_cache:
+        try:
+            import prim_item_cache as _pic
+            _dep_paths = set()
+            _raw_q = str(cfg.get('targetQuery') or '').strip()
+            for _p in stage.Traverse():
+                if not _p.IsValid() or not _p.IsActive():
+                    continue
+                _ps = str(_p.GetPath())
+                if _p.IsA(UsdGeom.BasisCurves) and (not _skip_deleted(_ps)) and _hair_query_matches(_ps, _raw_q):
+                    _dep_paths.add(_ps)
+            if isinstance(cfg.get('surfaceMeshPath'), str) and cfg['surfaceMeshPath'].strip():
+                _dep_paths.add(cfg['surfaceMeshPath'].strip())
+            if isinstance(cfg.get('surfaceBindings'), list):
+                for _row in cfg['surfaceBindings']:
+                    if isinstance(_row, dict) and _row.get('targetMeshPath'):
+                        _dep_paths.add(str(_row['targetMeshPath']).strip())
+            for _sub in (eyebrow_cfg if _has_brow else None, eyelash_cfg if _has_lash else None):
+                if isinstance(_sub, dict) and _sub.get('targetPrim'):
+                    _dep_paths.add(str(_sub['targetPrim']).strip())
+            if _has_locks:
+                for _lk in hair_locks_cfg:
+                    if isinstance(_lk, dict) and _lk.get('targetPrim'):
+                        _dep_paths.add(str(_lk['targetPrim']).strip())
+            _dep_fp = _pic.fingerprint_prims(stage, _dep_paths)
+            _eff_cfg = {
+                **cfg,
+                "eyebrow": eyebrow_cfg if _has_brow else None,
+                "eyelash": eyelash_cfg if _has_lash else None,
+                "hairLocks": hair_locks_cfg if _has_locks else None,
+            }
+            _hair_cache_key = _pic.make_item_key(
+                "hair",
+                ",".join(sorted(_dep_paths)) or "/Scene/Hair_Groom",
+                _eff_cfg,
+                _dep_fp,
+                extra=",".join(sorted(skip_deleted_paths)) if skip_deleted_paths else "",
+            )
+            _cached_hair = _pic.get_cached_layer("hair", _hair_cache_key)
+            if _cached_hair is not None:
+                _pic.attach_cached_layer(stage, _cached_hair, keepalive)
+                return
+            _hair_item_layer = Sdf.Layer.CreateAnonymous(f"hair_item_{_hair_cache_key[:8]}.usda")
+            stage.GetRootLayer().subLayerPaths.insert(0, _hair_item_layer.identifier)
+            if keepalive is not None:
+                keepalive.append(_hair_item_layer)
+        except Exception:
+            _hair_cache_key = None
+            _hair_item_layer = None
+
+    _prev_edit_target = stage.GetEditTarget()
+    if _hair_item_layer is not None:
+        stage.SetEditTarget(Usd.EditTarget(_hair_item_layer))
+    try:
+        _apply_hair_body(stage, cfg, eyebrow_cfg, eyelash_cfg, hair_locks_cfg, _has_brow, _has_lash, _has_locks, skip_deleted_paths, _skip_deleted)
+    finally:
+        if _hair_item_layer is not None:
+            stage.SetEditTarget(_prev_edit_target)
+    if _hair_cache_key is not None and _hair_item_layer is not None:
+        try:
+            import prim_item_cache as _pic
+            _pic.put_cached_layer("hair", _hair_cache_key, _hair_item_layer, elapsed_s=_time.perf_counter() - _hair_t0)
+        except Exception:
+            pass
+
+
+def _apply_hair_body(stage, cfg, eyebrow_cfg, eyelash_cfg, hair_locks_cfg, _has_brow, _has_lash, _has_locks, skip_deleted_paths, _skip_deleted):
+    import math
+    from pxr import UsdGeom, Vt
     if _has_brow or _has_lash or _has_locks:
         import os, sys
         _here = globals().get('__file__')
@@ -11286,12 +12259,17 @@ def apply_hair(stage, hair_cfg):
                 sys.path.insert(0, _cand)
                 break
         from hair_sim import apply_hair_simulation
+        hair_matcher = (
+            (lambda path_str, query: (not _skip_deleted(path_str)) and _hair_query_matches(path_str, query))
+            if skip_deleted_paths
+            else _hair_query_matches
+        )
         if sim_mode == 'groom_only':
             # Initialize the Warp interactive brush session with 0 settle steps (keeps real gravity for LivePhys).
             apply_hair_simulation(
                 stage,
                 {**cfg, 'simMode': 'static', 'settleSteps': 0},
-                _hair_query_matches,
+                hair_matcher,
             )
             if surface_mesh_path:
                 _apply_hair_surface_binding(stage, cfg)
@@ -11299,12 +12277,12 @@ def apply_hair(stage, hair_cfg):
             # Bake static groom/created hair first, bind to the deforming surface across frames,
             # then run animated GPU physics with roots locked to the moving surface.
             if cfg.get('groomDeltas'):
-                apply_hair_simulation(stage, {**cfg, 'simMode': 'static', 'settleSteps': 1, 'gravity': 0.0}, _hair_query_matches)
+                apply_hair_simulation(stage, {**cfg, 'simMode': 'static', 'settleSteps': 1, 'gravity': 0.0}, hair_matcher)
             _apply_hair_surface_binding(stage, cfg)
             sim_cfg = {k: v for k, v in cfg.items() if k != 'groomDeltas'}
-            apply_hair_simulation(stage, sim_cfg, _hair_query_matches)
+            apply_hair_simulation(stage, sim_cfg, hair_matcher)
         else:
-            apply_hair_simulation(stage, cfg, _hair_query_matches)
+            apply_hair_simulation(stage, cfg, hair_matcher)
             if surface_mesh_path:
                 _apply_hair_surface_binding(stage, cfg)
     elif surface_mesh_path and evaluate_geometry:
@@ -12503,6 +13481,8 @@ def _sublayer_project_stamp(path, _seen=None):
             ndata = node.get('data') if isinstance(node, dict) and isinstance(node.get('data'), dict) else node
             if not isinstance(ndata, dict):
                 continue
+            if ndata.get('operation') == 'blender':
+                dep_entries.append(str(_generated_stage_cache_versions((ndata,))))
             np_raw = (ndata.get('nativePath') or '').strip()
             if np_raw:
                 nnp = os.path.normcase(os.path.realpath(np_raw))

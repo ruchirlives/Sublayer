@@ -1,4 +1,4 @@
-import { CanvasPickButton, ReferenceChoice, appendPrimReference } from "./CanvasReferencePicker";
+import { CanvasPickButton, PrimBrowseButton, ReferenceChoice, appendPrimReference } from "./CanvasReferencePicker";
 import { OperationProgress } from "./OperationProgress";
 import { NumberInput } from "./NumberInput";
 import { ProceduralEditor } from "./ProceduralEditor";
@@ -637,6 +637,8 @@ export function MaterialXPanel({
                       }}
                     />
                     {!busy && <CanvasPickButton onPick={path => handlePrimDrop(row.id, path)} />}
+                    {!busy && <PrimBrowseButton getBrowseGraph={() => graphPreview(latest.current, nodeId)}
+                      onApply={path => { if (path) handlePrimDrop(row.id, path); }} />}
                     </div>
                   </td>
                   <td>

@@ -433,6 +433,98 @@ class MdGarmentWrapTests(unittest.TestCase):
                     "md-node",
                 )
 
+    def test_md_node_disk_cache_reused_across_worker_restarts_and_upstream_character(self):
+        import os
+        import md_garment_cache
+        import usd_graph
+
+        upstream, cache = self._build_retopo_target_and_triangle_cache()
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_root = Path(tmp) / "shared_cache"
+            src_usd = Path(tmp) / "character.usda"
+            abc_file = Path(tmp) / "garment_sim.abc"
+            upstream.GetRootLayer().Export(str(src_usd))
+            abc_file.write_bytes(b"fake-alembic")
+
+            def make_graph(start_frame=1, tx=0.0):
+                return {
+                    "targetNodeId": "xf",
+                    "nodes": [
+                        {"id": "src", "operation": "source", "inputDependencyId": "dep-src"},
+                        {"id": "char", "operation": "character", "character": {}},
+                        {
+                            "id": "md",
+                            "operation": "marvelous_designer",
+                            "applicationMetersPerUnit": 0.001,
+                            "mdGarmentCacheDependencyId": "dep-abc",
+                            "mdGarmentCache": {
+                                "targetMeshPaths": ["/Scene/Scene/RetopoDress"],
+                                "startFrame": start_frame,
+                            },
+                        },
+                        {
+                            "id": "xf",
+                            "operation": "transform",
+                            "transform": {"translation": [tx, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0], "scale": [1.0, 1.0, 1.0]},
+                        },
+                    ],
+                    "edges": [
+                        {"id": "e1", "source": "src", "target": "char"},
+                        {"id": "e2", "source": "char", "target": "md"},
+                        {"id": "e3", "source": "md", "target": "xf"},
+                    ],
+                    "dependencies": [
+                        {"id": "dep-src", "kind": "usd", "path": str(src_usd)},
+                        {"id": "dep-abc", "kind": "asset", "path": str(abc_file)},
+                    ],
+                }
+
+            real_replace = md_garment_cache.replace_garment
+            with mock.patch.dict(os.environ, {"ORCHFLOW_SHARED_CACHE_DIR": str(cache_root)}), \
+                 mock.patch("usd_graph._open_alembic_source_stage", return_value=cache), \
+                 mock.patch("md_garment_cache.replace_garment", wraps=real_replace) as spy_replace:
+                usd_graph.clear_graph_caches()
+
+                # First compile (with live_transforms active, like ovrtx_worker): evaluates MD once and writes disk cache.
+                stage1, _, _ = usd_graph.compile_graph(
+                    make_graph(start_frame=1, tx=0.0),
+                    live_transforms={},
+                    _disk_cache_threshold=0.0,
+                )
+                self.assertEqual(spy_replace.call_count, 1)
+                self.assertTrue(stage1.GetPrimAtPath("/Scene/MD_Alembic/GarmentSim").IsA(UsdGeom.Mesh))
+                node_cache_files = list((cache_root / "nodes").glob("node_*.usdc"))
+                self.assertEqual(len(node_cache_files), 2)
+
+                # Simulate fresh worker / reopened file + downstream transform change: must load MD from disk cache!
+                usd_graph.clear_graph_caches()
+                stage2, _, _ = usd_graph.compile_graph(
+                    make_graph(start_frame=1, tx=2.5),
+                    live_transforms={},
+                    _disk_cache_threshold=0.0,
+                )
+                self.assertEqual(spy_replace.call_count, 1)
+                self.assertTrue(stage2.GetPrimAtPath("/Scene/MD_Alembic/GarmentSim").IsA(UsdGeom.Mesh))
+
+                # Changing MD cache settings invalidates the key and recalculates.
+                usd_graph.clear_graph_caches()
+                usd_graph.compile_graph(
+                    make_graph(start_frame=5, tx=2.5),
+                    live_transforms={},
+                    _disk_cache_threshold=0.0,
+                )
+                self.assertEqual(spy_replace.call_count, 2)
+
+                # Explicit reload bypasses disk cache and recalculates.
+                usd_graph.clear_graph_caches()
+                usd_graph.compile_graph(
+                    make_graph(start_frame=5, tx=2.5),
+                    reload=True,
+                    live_transforms={},
+                    _disk_cache_threshold=0.0,
+                )
+                self.assertEqual(spy_replace.call_count, 3)
+
 
 if __name__ == "__main__":
     unittest.main()

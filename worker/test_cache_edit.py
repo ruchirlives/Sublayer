@@ -857,6 +857,25 @@ class TestCacheEdit(unittest.TestCase):
             usd_graph._INTERACTIVE_MANUAL_SIM = prev_manual
             ce.clear_cloth_sim_cache()
 
+    def test_style3d_uv_extraction_keeps_valid_triangles_and_resolves_indices(self):
+        from pxr import Sdf, Usd, UsdGeom
+        from cloth_newton import extract_usd_uv_panels
+
+        stage = Usd.Stage.CreateInMemory()
+        mesh = UsdGeom.Mesh.Define(stage, "/Cloth")
+        points = np.array([(0, 0, 0), (1, 0, 0), (0, 1, 0), (2, 0, 0)], dtype=np.float32)
+        mesh.CreateFaceVertexCountsAttr([3, 3])
+        mesh.CreateFaceVertexIndicesAttr([0, 1, 2, 0, 1, 3])
+        time = Usd.TimeCode.Default()
+        for interpolation in (UsdGeom.Tokens.vertex, UsdGeom.Tokens.varying, UsdGeom.Tokens.faceVarying):
+            with self.subTest(interpolation=interpolation):
+                uv = UsdGeom.PrimvarsAPI(mesh).CreatePrimvar("st", Sdf.ValueTypeNames.TexCoord2fArray, interpolation)
+                uv.Set([(1, 0), (2, 0), (0, 1), (0, 0), (2, 2)])
+                uv.SetIndices([3, 0, 2, 3, 0, 1] if interpolation == UsdGeom.Tokens.faceVarying else [3, 0, 2, 1])
+                panel, indices = extract_usd_uv_panels(mesh, points, time)
+                np.testing.assert_array_equal(indices, [3, 0, 2])
+                np.testing.assert_allclose(panel[indices], points[:3, :2])
+
     def test_newton_vbd_and_xpbd_solver_backends(self):
         from pxr import Sdf, Usd, UsdGeom, Vt
         import cloth_newton as cn
@@ -865,11 +884,15 @@ class TestCacheEdit(unittest.TestCase):
         self.assertIsNotNone(newton, "NVIDIA Newton should be installed in shared packages")
 
         cloth_pts, cloth_cnt, cloth_idx = _make_grid_mesh(13, 13, size=0.8, z_height=0.5)
+        # Normalized [0, 1] UVs to verify auto-calibrated UV pattern scaling in Style3D
+        uv_pts = np.stack(
+            [(cloth_pts[:, 0] + 0.4) / 0.8, (cloth_pts[:, 2] + 0.4) / 0.8], axis=1
+        ).astype(np.float32)
         mask = np.zeros((len(cloth_pts),), dtype=np.float32)
         mask[:13] = 1.0  # pin top edge
 
         results = {}
-        for solver_name in ("newton", "xpbd"):
+        for solver_name in ("style3d", "newton", "xpbd"):
             ce.clear_cloth_sim_cache()
             ce.reset_cache_sessions()
             src_stage = Usd.Stage.CreateInMemory()
@@ -879,6 +902,9 @@ class TestCacheEdit(unittest.TestCase):
             mesh.CreatePointsAttr(Vt.Vec3fArray.FromNumpy(cloth_pts))
             mesh.CreateFaceVertexCountsAttr(Vt.IntArray.FromNumpy(cloth_cnt))
             mesh.CreateFaceVertexIndicesAttr(Vt.IntArray.FromNumpy(cloth_idx))
+            from pxr import Sdf as _Sdf
+            uv_pv = UsdGeom.PrimvarsAPI(mesh).CreatePrimvar("st", _Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.vertex)
+            uv_pv.Set(Vt.Vec2fArray.FromNumpy(uv_pts))
             wrap = Sdf.Layer.CreateAnonymous(f"wrap_{solver_name}.usda")
             wrap.subLayerPaths = [src_stage.GetRootLayer().identifier]
             stage = Usd.Stage.Open(wrap)
@@ -905,15 +931,85 @@ class TestCacheEdit(unittest.TestCase):
                 "layers": [],
             }
             ce.apply_cache_edit(stage, cfg)
+            expected_solver = {"style3d": "Style3D (UV,", "newton": "Newton VBD (", "xpbd": "Warp XPBD ("}
+            self.assertTrue(ce.get_last_cloth_solver_info().startswith(expected_solver[solver_name]), ce.get_last_cloth_solver_info())
             draped = np.asarray(UsdGeom.Mesh(stage.GetPrimAtPath("/Scene/Cloth")).GetPointsAttr().Get(0.0), dtype=np.float32)
             # Pinned top edge stays anchored; free bottom edge drapes under gravity
             np.testing.assert_allclose(draped[:13], cloth_pts[:13], atol=1e-4)
             self.assertLess(float(draped[-1, 1]), float(cloth_pts[-1, 1]) - 0.015)
             results[solver_name] = draped
 
-        # Newton VBD and Legacy XPBD should both produce valid, finite drapes
+        # Newton Style3D, VBD, and Legacy XPBD should all produce valid, finite drapes
+        self.assertTrue(np.all(np.isfinite(results["style3d"])))
         self.assertTrue(np.all(np.isfinite(results["newton"])))
         self.assertTrue(np.all(np.isfinite(results["xpbd"])))
+
+    def test_proxy_target_changes_simulation_and_brush_resolution(self):
+        from pxr import Usd, UsdGeom, Vt
+
+        stage = Usd.Stage.CreateInMemory()
+        path = "/Cloth"
+        mesh = UsdGeom.Mesh.Define(stage, path)
+        points, counts, triangles = _make_grid_mesh(101, 101)
+        mesh.CreatePointsAttr(Vt.Vec3fArray.FromNumpy(points))
+        mesh.CreateFaceVertexCountsAttr(Vt.IntArray.FromNumpy(counts))
+        mesh.CreateFaceVertexIndicesAttr(Vt.IntArray.FromNumpy(triangles))
+        cfg = {
+            "targetQuery": path, "clothSolver": "xpbd", "simMode": "static",
+            "simSettleSteps": 0, "clothSubsteps": 1, "clothIterations": 1,
+            "simSelfCollision": False,
+        }
+        ce.clear_cloth_sim_cache([path])
+        self.addCleanup(ce.clear_cloth_sim_cache, [path])
+        self.addCleanup(ce.reset_cache_sessions)
+        standard = ce._get_or_create_sessions(stage, cfg, 0.0)[0][1]
+        self.assertTrue(standard.use_proxy)
+        ce._simulate_cloth_mesh(stage, mesh.GetPrim(), cfg)
+        self.assertEqual(ce.get_last_cloth_solver_info(), f"Warp XPBD ({standard.n_sim:,}v proxy)")
+        self.assertEqual(len(ce.step_cloth_simulation(stage, cfg, 0, origin_frame=0)), 1)
+        standard_runner = ce._CLOTH_LIVE_RUNNERS[path]
+
+        high_cfg = {**cfg, "clothProxyTarget": 8000}
+        high = ce._get_or_create_sessions(stage, high_cfg, 0.0)[0][1]
+        self.assertGreater(high.n_sim, standard.n_sim)
+        ce._simulate_cloth_mesh(stage, mesh.GetPrim(), high_cfg)
+        self.assertEqual(ce.get_last_cloth_solver_info(), f"Warp XPBD ({high.n_sim:,}v proxy)")
+        self.assertEqual(len(ce.step_cloth_simulation(stage, high_cfg, 1, origin_frame=0)), 1)
+        self.assertIsNot(ce._CLOTH_LIVE_RUNNERS[path], standard_runner)
+        self.assertEqual(ce.get_last_cloth_solver_info(), f"Warp XPBD ({high.n_sim:,}v proxy)")
+        self.assertEqual(set(ce._CLOTH_LIVE_CACHE[path]["frames"]), {1})
+
+    def test_proxy_keeps_surface_support_for_thin_garment_details(self):
+        import cloth_proxy as cp
+
+        body, _, body_triangles = _make_grid_mesh(31, 31)
+        # A thin tab spans two voxels. Collapsing its vertices into a line
+        # would leave the tip connected by an edge with no elastic face.
+        tab = np.array([(0.8, 0, 0), (0.801, 0, 0.001), (0.9, 0, 0)], dtype=np.float32)
+        points = np.concatenate([body, tab])
+        triangles = np.concatenate([body_triangles, np.arange(len(body), len(points), dtype=np.int32)])
+        proxy = cp.build_cloth_proxy(points, triangles, target_nodes=400)
+        faces = proxy["tris"].reshape(-1, 3)
+        tab_clusters = np.sort(proxy["vert_to_cluster"][-len(tab):])
+        self.assertEqual(len(np.unique(tab_clusters)), 3)
+        self.assertTrue(np.any(np.all(np.sort(faces, axis=1) == tab_clusters, axis=1)))
+        self.assertEqual(np.unique(faces).size, proxy["n_proxy"])
+        self.assertLess(proxy["n_proxy"], len(points))
+
+    def test_proxy_keeps_nearby_disconnected_cloth_layers_separate(self):
+        import cloth_proxy as cp
+
+        points, _, tris = _make_grid_mesh(41, 41)
+        n = len(points)
+        two_layers = np.concatenate([points, points + np.array([0, 0.0001, 0], dtype=np.float32)])
+        proxy = cp.build_cloth_proxy(two_layers, np.concatenate([tris, tris + n]), target_nodes=400)
+        clusters = proxy["vert_to_cluster"]
+        bindings = proxy["bind_idx"].reshape(len(two_layers), -1)
+        weights = proxy["bind_w"].reshape(bindings.shape)
+        self.assertEqual(np.intersect1d(clusters[:n], clusters[n:]).size, 0)
+        self.assertEqual(np.intersect1d(bindings[:n][weights[:n] > 0], clusters[n:]).size, 0)
+        self.assertEqual(np.intersect1d(bindings[n:][weights[n:] > 0], clusters[:n]).size, 0)
+        self.assertLess(proxy["n_proxy"], n)
 
     def test_proxy_reconstruction_rotates_fine_offsets_without_jagginess(self):
         import math

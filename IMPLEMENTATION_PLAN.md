@@ -1517,6 +1517,17 @@ NVIDIA viewport exposes Real-Time Path Tracing and Path Tracing. The mode is par
 
 ## Hair comb root masking
 
+- [x] Restore Live Physics guide solving for dense grooms and the final collider guard. Use the full solver while strands are pinned and initialize cold static brush sessions from the displayed curves when there are no saved groom deltas.
+- [x] Route simulated Hair through normal evaluation so cached layers cannot skip GPU session setup or intercept stage metadata writes. Keep per-item layers for non-simulated graph evaluation with layer ownership.
+- [x] All 15 hair tests passed on the RTX 3090. Headless Comb and Live Physics moved the 12,600-strand groom in `Miko.usda` with finite points and fixed roots. Live Physics used 1,024 guides. Frontend build and Rust formatting passed.
+- [ ] Verify Comb and Live Physics in the desktop viewport on `MikoHair.sublayer` after restarting Sublayer.
+
+### Blender scene units and converted SSS
+
+- [x] Preserve authored units, axis and timing when wrapping Blender scene and Geometry Nodes exports, including cached Octane-to-MaterialX layers. Invalidate compiled and linked-project caches that depended on the old unit fallback.
+- [x] Cached Miko import at corrected scale 1 matched the legacy scale-100 import at 1 m/unit, with a 0.852 m groom and head Subsurface Scale of 0.035. Cached scene and Geometry Nodes regression checks passed without launching Blender.
+- [ ] Verify Miko hair and skin side by side in RTX after changing the saved Blender node scale from 100 to 1. The old workaround remains in the saved project until explicitly changed.
+
 - [x] Comb and Surface Comb exclude camera-backfacing roots before picking stroke depth and strands. The mask uses the nearest collider face normal when available and the first nondegenerate root segment otherwise. Root eligibility stays fixed through the stroke.
 - [x] Six hair worker tests passed on the RTX 3090, including overlapping roots with and without a collider. The frontend and desktop builds and Rust formatting check passed. Rust library tests recorded 31 passes, four ignored tests and one failure in Blender executable discovery.
 - [ ] Verify both comb brushes on a groom in the desktop viewport. Orbit to the other side and start a new stroke to check that root eligibility follows the view.
@@ -1692,6 +1703,19 @@ NVIDIA viewport exposes Real-Time Path Tracing and Path Tracing. The mode is par
 - [x] Headless OpenUSD graph coverage verifies separate BVH and character connections, channel rotation order, timing, fixed-frame calibration, proportion-based motion scales, preserved target offsets and read-only inputs.
 - [ ] Desktop verification with a real BVH clip and paired MetaHuman body/head rig remains pending. Foot locking and interpolation across differently sized joint chains remain future work.
 
+## Pose IK target accuracy — 2026-12-09
+
+- [x] Apply follow-through joint limits before solving the active limb. The two-bone solve enforces reach and maximum bend while keeping reachable targets. An unmoved handle preserves the original pose.
+- [x] Verified with both Persian MetaHuman hands using body DNA rest transforms. A 5 cm forward target that previously ended about 6.3 cm off was reached with planted feet. Fifteen targeted frontend tests, the production build and Rust formatting passed.
+- [ ] Desktop verification of handle motion and committed mesh deformation remains pending.
+
+## Pose shoulder and hand controls — 2026-12-09
+
+- [x] Added left and right shoulder IK handles at the upper-arm joint. Dragging solves the clavicle and arm against the wrist’s drag-start transform and holds the elbow pole control in place, independent of hand pinning and full-body follow-through. Selecting the handle also selects the clavicle rotation rings.
+- [x] Finger curl and spread use the posed parent axes. Resting finger geometry selects the palm side, and spread uses the index-to-pinky direction for each hand.
+- [x] Headless checks with Persian MetaHuman body DNA confirmed both shoulders move upward and forward with fixed wrist transforms and no movement in the torso, opposite hand, or feet. Grip curls inward before and after wrist roll. Automated tests cover the unpinned wrist and grip under wrist rotation.
+- [ ] Desktop verification of the controls and visible deformation remains pending.
+
 ## MetaHuman Paired Head + Body DNA & Unified Skeleton — 2026-11-23
 
 - [x] Extended the `MetaHuman` node across `src-tauri/src/project.rs` (`metahuman_body_dependency_id` with `.dna` asset validation), `src-tauri/src/application.rs`, `src-tauri/src/lib.rs` (`find_metahuman_companion_dna` read-only sibling discovery), `src/fileRegistry.ts`, `src/previewTarget.ts`, `src/App.tsx`, `src/MetahumanInspector.tsx`, `worker/metahuman.py` (`compose_dna_pair` / `_compose_unified_dna_pair`), and `worker/usd_graph.py`:
@@ -1735,6 +1759,10 @@ Runtime note: rebuilt `I:/AI/Sublayer/build/debug/Sublayer.exe` without launchin
   - `cargo fmt --manifest-path src-tauri/Cargo.toml --check`: passed cleanly.
   - `npm run build` (`tsc && vite build`): passed cleanly in 369 ms.
 - [ ] **Remaining manual/desktop verification**: Rebuild/restart the desktop app (`.\scripts\build.ps1`), attach an external `.abc`/`.usd` groom or connected Hair/Source groom in a `Character` node, test both **Head Joint (Rigid)** and **Head Mesh (Surface)** modes while posing/animating the head in Storm/RTX, and verify project save/reload.
+
+- [x] Persist a rigid groom's joint-space anchor in the generated USD layer and recompute the attachment after downstream Pose mappings and live joint edits. Label rest placement as **Keep existing alignment** or **Snap groom origin to head joint** so already-positioned hair can retain its authored offset.
+- [x] Verified 19 Character and 9 Pose OpenUSD tests, including a rigid groom following a downstream sampled pose and a live joint edit. On the real Miko asset, origin snapping moved the sampled hair root by 1.55 m. Keeping alignment preserved its rest position, and the compiled Pose moved it with the head. The frontend build, Rust formatting, and 32 Rust project tests passed.
+- [x] Simplify Head Grooms to selecting the groom and the joint or mesh it follows. Build each attachment from the aligned input pose and curves. Retain old placement fields in project files and evaluate existing rules using their input alignment. The frontend build, Rust formatting and 29 Character/Pose OpenUSD tests passed, including both attachment modes on an already posed input. Desktop verification remains pending.
 
 ## Megascans & Fab Central Library Importer + Webpage Drag-to-Canvas — 2026-11-27
 
@@ -1905,6 +1933,13 @@ Runtime note: rebuilt `I:/AI/Sublayer/build/debug/Sublayer.exe` without launchin
 
 - [x] RTX Frame All and Frame Selected share the viewport framer. Explicit fits use the current composed stage at the requested frame. The headless regression test verifies matching camera parameters for a full-scene fit and an all-geometry selection on an animated stage with a stale anchor. Desktop framing verification remains pending.
 
+## RTX preview status and recovery — 2026-12-12
+
+- [x] Report the first render after a rebuild with its known request trigger. Distinguish a prepared preview, material updates and preview refinement from that rebuild.
+- [x] Keep the last completed frame visible on a render failure and expose Retry preview and the original error. The render watchdog reports a timeout and the backend clears the stopped worker so the retry can start another.
+- [x] Eight RTX preview tests passed. Two opt-in headless RTX rendering tests were skipped.
+- [ ] Verify status text, recovery controls and elapsed time in the desktop viewport during a slow RTX rebuild.
+
 ## RTX resize reuses the populated stage — 2026-11-29
 
 - [x] On a size-only resize, detach and recreate the RTX renderer around the existing populated stage. Commit the new render-product dimensions while the renderer is detached and preserve them when USD population reapplies scene opinions. Keep the geometry snapshot intact and reapply viewport selection to the new renderer.
@@ -1984,6 +2019,11 @@ Runtime note: rebuilt `I:/AI/Sublayer/build/debug/Sublayer.exe` without launchin
 
 - [x] Add a Skinned Clothing table with a body mesh picker, clothing prim assignments and a per-row Transfer Weights action. The project stores each assignment and transfer choice. Character evaluation uses the existing triangle projection to interpolate rest-pose body weights, normalizes up to eight influences, and binds the garment to the body's skeleton in the composed USD layer.
 - [x] Verify a garment supplied as a separate input, including its bind transform, mixed weights, UsdSkel skinning query and unmodified source. Four OpenUSD Character tests, 26 Rust project tests, formatting and the frontend build passed. Desktop verification on production garments remains pending.
+- [x] Add a searchable input hierarchy picker for the body mesh and individual clothing meshes, and saved clothing patterns for mesh names or paths. Transfer a pattern's matches at the recorded frame, excluding the body mesh. Overlapping transfers with identical settings run once, and conflicting settings report the affected mesh.
+- [x] Verify multi-mesh transfers, overlapping selectors, body exclusion, visibility of unused inputs in the picker hierarchy, and source preservation with OpenUSD. The Character worker suite, Rust project tests, formatting and frontend build passed.
+- [ ] Verify the body and clothing pickers and pattern entry in the desktop inspector.
+- [x] Use the shared inspector table layout for Character animation overrides, skeleton rebindings and clothing weight transfers, and for Pose assignments and its library. Label the Character workflows by whether they reuse mesh weights or transfer weights from the body. Put BVH retargeting and Pose library editors below their rows, and make Character attachment, cache and groom editors collapsible.
+- [ ] Verify the table layout at narrow and wide desktop inspector widths, including row expansion, mesh picking and active viewport gizmos.
 
 ## Blender extraction estimates — 2026-11-30
 
@@ -2180,6 +2220,18 @@ Runtime note: rebuilt `I:/AI/Sublayer/build/debug/Sublayer.exe` without launchin
 
 ## Surface-bound hair following pose edits — 2026-12-05
 
+- [x] Check the full-resolution groom against the posed colliders after dense static guide simulation and invalidate older simulation results. On the saved Miko graph the new collision pass changed 28,714 points by more than 5 mm, with no root movement compared with the same solve without the pass. All 36 hair and Character tests passed.
+- [ ] Verify the final Hair appearance around the scalp and face in RTX.
+
+- [x] Preserve the incoming skeleton root when placing a live application adjustment back into scene coordinates. Re-upload evaluated skinning and bound groom points after RTX reopens a preview snapshot for a material or visibility delta. The saved Ocean graph produced identical posed points across all 11 skinned meshes at Pose and Substance Painter. The sync check confirmed that all 11 meshes and three bound grooms were queued for upload after the material delta.
+- [ ] Verify the Pose to Substance Painter switch in the desktop RTX viewport.
+
+- [x] Prefer a skinned head surface on the selected rig when Character auto-selects a groom target. Keep explicit Head Mesh selections and allow inherited skeleton bindings. All 20 Character tests passed. The saved Ocean graph selected Miko's rigged scalp automatically and preserved all 12,600 posed roots when stepping through Pose, Substance Painter, Hair and back to Pose headlessly.
+- [ ] Confirm the automatic target during the same sequence in the desktop RTX viewport.
+
+- [x] Start static Hair from the first authored point sample for surface-bound grooms so a later Hair node does not restore inherited rest roots after Pose. A regression test and a headless test of the saved Ocean graph with an in-memory rigged scalp selection passed. All 12,600 Miko roots stayed within 1 µm of their Pose positions through Substance Painter and Hair.
+- [ ] Verify the last Hair node in the desktop viewport with the rigged head mesh selected explicitly in Character.
+
 - [x] Implement saved barycentric bind frames in anonymous graph layers, inherited skeleton lookup, and binding of meshes without time samples. Downstream Pose evaluation and the Storm/RTX incremental pose paths now update attached hair points from the original bind frame.
 - [x] Python syntax validation passed for all three changed worker modules; Rust formatting check and the updated Sublayer-groom.exe build passed. No runtime tests run, as requested.
 - [ ] User verification: existing groom row targeting the MetaHuman head follows head rotation in the active RTX viewport, without cumulative drift.
@@ -2246,11 +2298,22 @@ Runtime note: rebuilt `I:/AI/Sublayer/build/debug/Sublayer.exe` without launchin
 - [x] Wired `NewtonClothSolver` into `worker/cache_edit.py` for full-garment simulation (`_simulate_cloth_mesh`), interactive frame-by-frame **Sim** stepping (`_build_cloth_step_runner`), and interactive cloth brushes (`Cloth Drag`, `Cloth Relax`, `Cloth Push` in `CacheMeshSession._run_cloth_substeps`), with seamless fallback to the legacy Warp XPBD solver when `clothSolver: "xpbd"` is selected or Newton is unavailable.
 - [x] Added `clothSolver` (`"newton"` | `"xpbd"`, default `"newton"`) to `CacheEditSettings` across `src-tauri/src/project.rs` (with serde default and boundary validation), `src/fileRegistry.ts`, and `src/CacheEditInspector.tsx` (**Physics Solver** dropdown).
 - [x] Verified:
-  - `worker/test_cache_edit.py`: 13/13 passed on `cuda:0` (RTX 3090) in 4.40s, including explicit Newton VBD + Legacy XPBD backend checks and 96,100-vertex coarse proxy interactive brush stepping (11.5 ms/step).
+  - `worker/test_cache_edit.py`: 14/14 passed on `cuda:0` (RTX 3090) in 6.47s, including explicit Newton VBD + Legacy XPBD backend checks and 96,100-vertex coarse proxy interactive brush stepping (17.1 ms/step).
+  - Stretch-limiting follow-up: added post-VBD stretch-only edge strain limiting (`_strain_limit_edge` in `worker/cloth_newton.py`), global LRA geodesic tether enforcement, velocity reconciliation, and lighter areal density (`0.05 / unit_scale^2`). Reduced 41×41 hanging curtain sag over 24 frames at 9.81 m/s² from **19.94%** (172% max edge stretch) down to **0.60%** (0.24% mean / 0.60% max edge stretch) while preserving Newton VBD's compression folds and dihedral bending.
   - `npm run build` (`tsc && vite build`): passed in 214 ms.
   - `cargo test --manifest-path src-tauri/Cargo.toml --target-dir I:/AI/Sublayer/build project::tests`: 29/29 passed in both `tauri_app_lib` and `sublayer_mcp`.
   - `rustfmt --edition 2024 --check src-tauri/src/project.rs` and Python `py_compile` passed cleanly.
-- [ ] **Remaining manual/desktop verification**: Rebuild/launch the desktop app (`.\scripts\build-and-launch.ps1`), test `Cloth Drag` / `Cloth Relax` / `Cloth Push` brushes and **Sim** playback in Storm and Omniverse RTX viewports with **NVIDIA Newton (VBD)** selected, and compare fold crispness/stretch resistance against **Legacy Warp (XPBD)**.
+- [x] Upgraded the native Win32 D3D11/CUDA RTX cloth pop-up window (`worker/native_cuda_viewport.py`, `worker/ovrtx_worker.py`, `src/NativeViewport.tsx`) to a 2-row toolbar containing all 10 Cache Sculptor / Cloth Physics brushes (`Nav`, `CDrag`, `CRelax`, `CPush`, `Grab`, `Smooth`, `Inflate`, `Pinch`, `Flat`, `Mask`, `Unmask`), brush controls (`Inv`, `Masks`, `Rad-`/`Rad+`, `Str-`/`Str+`, `Undo`, CUDA brush cursor circle, `[`/`]` hotkeys), simulation controls (`Sim`, `Sim+1`, `Reset`), and playback controls (`|<`, `<`, `Play`, `>`, `Loop`, `RT/PT`, `Frame`, `Done`), and wired **Sculpt / Cloth** in RTX mode to open the RTX cloth window directly.
+- [x] Added **NVIDIA Newton `SolverStyle3D`** (`clothSolver: "style3d"`, now default for new Cache Sculptor nodes) in `worker/cloth_newton.py` (`NewtonStyle3DClothSolver` + `extract_usd_uv_panels`): uses global GPU Projective Dynamics + PCG, anisotropic warp/weft/bias stiffness calibrated to Style3D's `~1e3` garment sweet spot, built-in GPU BVH self-collision, automatic 3D-area-to-UV-area physical scale calibration for Marvelous Designer 2D UV pattern islands (with isometric per-triangle tangent-plane fallback when UVs are absent), and raised the full-resolution direct-solve threshold to **40,000 vertices** for `style3d` (while keeping interactive cloth brushes on fast ~16 ms/step Newton VBD + strain-limiting). Verified across all 14 tests in `worker/test_cache_edit.py` (including normalized `[0, 1]` UV pattern auto-calibration, animated body collider + bound pins, static drape, and 24-frame hanging curtain), `npm run build`, `rustfmt --check`, and 29/29 Rust `project::tests`.
+- [x] Fixed mirrored/negative-signed-area 2D UV panels (common on symmetrical Marvelous Designer garment panels) in `extract_usd_uv_panels()` and `NewtonStyle3DClothSolver` by un-mirroring `U -> -U` on flipped triangles so `SolverStyle3D` never rejects them or silently falls back to XPBD; added live active-solver readout (`get_last_cloth_solver_info()`, e.g. `Style3D (UV, 18,420v)`) to the RTX window status bar.
+- [x] Moved the main-canvas **Sim** button back to simulating directly on the main viewport without opening the RTX pop-up window; added **LivePhys** (fixed-frame continuous cloth simulation without advancing the timeline) and **Pull** (MD-style interactive mouse grab & pull on the live simulating cloth mesh via `step_cloth_live_physics` and `newton_apply_mouse_pull_kernel`) to the RTX Cloth window (`worker/native_cuda_viewport.py`, `worker/ovrtx_worker.py`, `worker/cache_edit.py`, `src/NativeViewport.tsx`).
+- [x] Wired deforming character body mesh contacts directly into `SolverStyle3D`'s implicit PCG contact pipeline (`newton_detect_body_contacts_kernel` populating `contacts.soft_contact_*` with `eval_body_contact_kernel` + implicit Coulomb friction + contact Hessian diagonal), replacing post-step hard collider teleportation; added per-island UV scale calibration, calibrated dihedral bending (`edge_aniso_ke`), and median-edge-capped self-collision radius. Verified 14/14 in `worker/test_cache_edit.py` on `cuda:0`.
+- [x] Checked an existing Marvelous Designer Alembic garment headlessly on the RTX 3090. Its 236,322 vertices exceeded the current 120,000-vertex Style3D cutoff, so the first step ran as `Style3D (3D, 4,008v proxy)` and returned finite positions without an avatar collider. Direct UV extraction exposed a triangle-filtering shape mismatch. With the filter aligned in memory, 89.2% of triangles passed the UV edge-ratio check, below the 95% requirement. A separate synthetic case confirmed valid indexed vertex UVs can be rejected. Garment parity and these UV issues remain open. Current Cache Sculptor and garment-wrap suites passed 14/14 and 13/13.
+- [ ] **Remaining manual/desktop verification**: Rebuild/launch the desktop app (`.\scripts\build-and-launch.ps1`), confirm **Sim** runs directly on the main viewport, open **Sculpt / Cloth** in RTX mode, confirm the status bar shows `Style3D (UV, ...)` on a Marvelous Designer rest garment, toggle **LivePhys** (or press `Space`) and left-drag points on the cloth with **Pull** while it simulates in place, and verify brushes keep their sculpt on release.
+- [x] Fixed the Style3D UV extraction shape mismatch and indexed vertex/varying UV handling. The saved Alembic now completes direct extraction with a clean 3D fallback. Its UVs still fail the distortion check, and it exceeds the direct-solve cutoff. Verified 28 Cache Sculptor and garment-wrap tests on the RTX 3090, including a regression test for indexed UVs and degenerate triangles, plus `npm run build`, `rustfmt --check` for `project.rs`, and 29 Rust project tests.
+- [x] Dense cloth proxies now cluster only vertices connected by edges within each voxel, avoiding artificial joins between nearby cloth layers. Of the original 4,008 proxy nodes on the saved Alembic, 246 mixed disconnected source components. The revised 6,212-node proxy produced finite output at frames 0–2 headlessly without an avatar collider. Verified 29 Cache Sculptor and garment-wrap tests, including independent bindings for two adjacent layers, plus the frontend build, Rust formatting and 29 Rust project tests. Desktop drape and avatar contact remain unverified.
+- [x] Cache Sculptor exposes per-node **Proxy resolution** targets of 4,000, 8,000 and 16,000 vertices. Standard preserves the previous default. Full simulation, interactive Sim/LivePhys and cloth brushes use the saved target whenever a proxy is needed. Changing the setting invalidates cached simulation frames. Headless Style3D produced 6,212, 11,503 and 22,146 proxy vertices on the existing 236,322-vertex garment. Verified the frontend build, Rust formatting, 30 Rust project tests and 30 Cache Sculptor/garment-wrap tests. Desktop dropdown and drape comparison remain manual checks.
+- [x] Fixed a Style3D spike regression at the Standard target. The proxy now retains source detail where collapsing faces would leave unsupported edges, and its reconstruction uses the same edges as its solved surface. Style3D sizes self-contact for short edges and restricts avatar contact to the near-surface band. No additional stretch constraint was kept. On the saved 236,322-vertex garment, Standard built a 21,705-vertex proxy and its longest rendered edge fell from 29.4 cm to 7.2 cm in a 20-frame no-avatar comparison. With the recorded avatar the maximum was 7.3 cm for timeline stepping and fixed-frame LivePhys. The Very high target passed the 20-frame no-avatar check at 32,056 proxy vertices. Verified 31 Cache Sculptor and garment-wrap tests, including a thin-detail topology regression. Desktop drape and interactive pulling remain manual checks.
 
 ## Rotation-aware cloth proxy reconstruction & direct RTX Cloth Sim popup — 2026-12-09
 
@@ -2264,3 +2327,56 @@ Runtime note: rebuilt `I:/AI/Sublayer/build/debug/Sublayer.exe` without launchin
   - `npm run build` (`tsc && vite build`) + 34/34 JS tests (`tests/fileRegistry.test.mjs`, `tests/poseNode.test.mjs`).
   - `cargo fmt --check` + 65/65 Rust unit tests (`cargo test --lib -- --skip blender`).
 - [ ] **Remaining manual/desktop verification**: Restart the rebuilt desktop app, open `BVHAnimated.sublayer` in Omniverse RTX, click **Sim** to verify smooth per-frame cloth simulation speed without RTX reloads or jagginess, and inspect the redesigned **Applications** tab.
+
+## Per-item (per-prim) USD layer cache & RTX instant Delete/un-Delete reactivation — 2026-12-11
+
+- [x] Added `worker/prim_item_cache.py`: content-addressed sparse `Sdf.Layer` cache (in-memory LRU + persistent shared disk cache under `%LOCALAPPDATA%/Sublayer/cache/items/`) keyed ONLY by `(kind, prim_path, item_cfg, dep_prims_fingerprint)` where `fingerprint_prims` hashes only the specific upstream prims (geometry/xform/bound skeleton) that item actually reads — never unrelated sibling prims or downstream visibility/Delete state.
+- [x] Wired per-item caching into Hair (`apply_hair`), per-groom Fur (`_apply_fur_per_item_cached`), and Cloth/Cache Sculptor (`apply_cache_edit`), plus reverse-pass downstream `Delete` pruning in `worker/usd_graph.py`. Multiple versions of the same prim (e.g., pinned upstream node vs. altered downstream node) coexist naturally via content-addressed keys without needing node-ID keying.
+- [x] Added `_try_fast_delete_delta` in `worker/ovrtx_worker.py`: editing `Delete` node paths now toggles `visibility` in-place on the live RTX `ovstage` (<5 ms, zero flatten/repopulation) whenever the prims are already resident, and falls back cleanly to compile + `prim_item_cache` reactivation otherwise.
+- [x] Added `worker/ovstage_sync.py` (`OvstageSyncEngine`) and wired Unified Stage Diff Sync into `worker/ovrtx_worker.py`: diffs any newly compiled `Usd.Stage` against the per-prim baseline resident in RTX `ovstage` and applies no-ops (0 ms), point/skinned-point updates, transform updates, scalar light updates, PostFX updates, and visibility hide/show deltas directly in-memory without flattening USD, tearing down RTX, or recompiling shaders. Also fixed orphan `UsdSkel.Skeleton` discovery (`_cache_stage_skel_bindings` + `pose_node.apply_pose`) so imported `.sublayer` MetaHuman rigs deform live without needing to reselect the node.
+- [x] Verified:
+  - `worker/test_ovstage_sync.py`, `worker/test_prim_item_cache.py`, `worker/test_ovrtx_prepared_preview.py`, `worker/test_shared_material_and_blender_cache.py`, `worker/test_cache_edit.py` (all passed on RTX 3090 CUDA).
+  - `npm run build` and `cargo fmt --check` passed cleanly.
+- [ ] **Remaining manual/desktop verification**: Restart/refresh the RTX renderer in the desktop app, attach/switch between `Light`, `PostFX`, `Pose`, `Delete`, `Transform`, and `CacheEdit` nodes in `BoatSceneAtNight.sublayer`, and confirm zero full RTX shader recompiles and live mesh posing.
+
+## Source prim replacement
+
+- [x] Add a **Replace** table to Source nodes. Source and target selectors each support the prim dropdown, hierarchy picker, and patterns over the node's composed input. Save and validate the rows in the project JSON.
+- [x] Place referenced donor content under the original target transform in a private USD layer. Keep the donor available, preserve its materials and relationship targets where resolvable, and reject overlapping targets and ambiguous matches. One donor can serve several targets. Rows with multiple donors and targets pair by unique prim name.
+- [x] Headless OpenUSD checks verified branch-local replacement, instance-proxy targets, retained placement and donor materials, and deterministic pattern pairing. The frontend build, registry tests, Rust project tests and focused Rust round-trip test passed.
+- [ ] Verify the Replace table, dropdowns and hierarchy picker in the desktop app.
+- [x] Preserve the donor's source-coordinate conversion at the target placement. Verified a linked Sublayer project with a connected MetaHuman node using a test DNA reader. The replacement retained its centimetre conversion and resolved its skin binding to the replacement skeleton.
+- [x] Add **Pass through connected inputs** inside **Replace**. Default to passing inputs through. When disabled, omit the original connected geometry and keep replacement placements and their required dependencies. Verified the linked MetaHuman swap without a duplicate, a replacement using an external donor material and shader, and an empty output with only a disabled connected input.
+- [x] Match the node inspector selection tables with one compact row per replacement. Keep the checkbox, inline Source and Target selectors, Pick actions and remove action in the table, with an empty state and horizontal scrolling for narrow inspectors.
+
+## Orbit pivot through volumes
+
+- [x] Skip USD Volumes and Fog preview boundaries for **Set orbit pivot**. When a volume intercepts the click, look through it for the nearest visible mesh, cube or sphere. Keep the existing pivot when the ray has no supported surface. The context menu still receives the original hit for selection and other actions.
+- [x] Headless Storm and Omniverse RTX tests verified the solid hit behind a Fog boundary, hidden geometry, a volume-only click, and the resulting camera anchor. Frontend build and Rust check passed. Rust formatting reported an existing difference in the skeleton-merge test.
+- [ ] Verify the right-click interaction in the desktop viewport.
+- [x] Apply the same volume pass-through to viewport Pick buttons and their hover previews. Use the hit behind the volume for prim and material references, surface placement, and focus distance. The fallback handles visible meshes, cubes and spheres. Headless Storm and NVIDIA RTX tests verified reference and surface hits, material resolution, and clicks with only the volume visible. The frontend build, Rust formatting and 32 Rust project tests passed.
+- [ ] Verify Pick button hover and clicks through Fog in the desktop viewport.
+
+## Character node skeleton merging (Head + Body for Blender/USD imports) — 2026-12-11
+
+- [x] Added `skeletonMerges` (`CharacterSkeletonMerge`) to `CharacterSettings` across `src-tauri/src/project.rs` (with serde defaults and boundary validation rejecting self-merges), `src/fileRegistry.ts`, `src/CharacterInspector.tsx` (**Merge skeletons (Head + Body)** table with Base/Attached skeleton selectors and **Align** toggle), and `worker/usd_graph.py`.
+- [x] Implemented `_stitch_character_skeletons` in `worker/usd_graph.py` and wired it ahead of animation overrides, bindings, and joint attachments in `compose_character_node`: matches shared joints by leaf name (exact first, then unique case-insensitive), grafts unique attached/facial joints onto their matching base parent, handles world-space transforms and scale ratios across single-file or multi-branch Blender/USD inputs, remaps both per-mesh `skel:joints` arrays and direct `primvars:skel:jointIndices`, updates `skel:geomBindTransform`, merges blend-shape channels onto the base animation, and deactivates the redundant attached skeleton in the anonymous overlay layer without touching source files.
+- [x] Verified:
+  - `worker/test_character.py`: 18/18 passed with real OpenUSD 25.08 (including single-stage Blender-style per-mesh `skel:joints`, two-branch cm-to-m anchor-aligned merge with blend-shape merging, and disjoint-skeleton rejection).
+  - `npm run build` (`tsc && vite build`) and `tests/fileRegistry.test.mjs` (33/33 passed).
+  - `rustfmt --edition 2024 --check src-tauri/src/project.rs` and `cargo test --manifest-path src-tauri/Cargo.toml --target-dir I:/AI/Sublayer/build project::tests` (32/32 passed in both `tauri_app_lib` and `sublayer_mcp`).
+- [ ] **Remaining manual/desktop verification**: Import a Blender `.blend` (with **Export Skeletons** enabled) or USD asset(s) with separate Head and Body rigs into a **Character** node, click **Scan**, add a row under **Merge skeletons (Head + Body)**, and verify the unified rig deforms smoothly in a downstream **Pose** node in the desktop viewport.
+
+## Shared prim selection
+
+- [x] Use the shared scene browser and selection table for application handoffs, Character mesh picks, Delete, source replacements, and other node reference controls. Preserve typed, single-selection, and subtree constraints.
+- [x] Add case-insensitive wildcard searches by path or name with bulk selection of loaded matches. Allow direct path and pattern row edits where the node accepts them.
+- [x] Expose Browse, viewport Pick, and a multi-row path and pattern table in application handoff contents. Evaluate saved wildcard rules on handoff creation and record concrete roots for later sync. Verify that creating a new handoff picks up a new matching prim while the previous export retains its original scope.
+- [x] Verify wildcard and literal search with real OpenUSD and run the frontend build and Rust checks.
+- [ ] Verify browse, pattern entry, and selection edits in the desktop inspectors.
+
+## Send packaged PBR textures to Painter
+
+- [x] Resolve USDZ texture members with OpenUSD and provide temporary standalone images for Painter's resource importer.
+- [x] Verify package bytes remain unchanged and that the selected Megascans boat yields base color, roughness, metallic, normal, and AO maps from the saved project.
+- [ ] Verify import and assignment in the open Painter project from the rebuilt desktop app.

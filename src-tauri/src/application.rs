@@ -511,6 +511,10 @@ if n.data.operation=="camera"{if let Some(cam)=&n.data.camera{value["camera"]=se
         if n.data.operation=="delete" {value["deletePaths"]=serde_json::to_value(&n.data.delete_paths).unwrap();}
         if n.data.operation=="group"{if let Some(gn)=&n.data.group_name {value["groupName"]=serde_json::to_value(gn).unwrap();}}
         if n.data.operation=="restructure"{if let Some(rr)=&n.data.restructure_rules {value["restructureRules"]=serde_json::to_value(rr).unwrap();}}
+        if n.data.operation=="source"{if let Some(rules)=&n.data.source_replacements {value["sourceReplacements"]=serde_json::to_value(rules).unwrap();}}
+        if operation == "source" && n.data.source_pass_through == Some(false) {
+            value["sourcePassThrough"] = serde_json::Value::Bool(false);
+        }
         if n.data.operation=="materialx"{value["materialX"]=serde_json::to_value(&n.data.material_x).unwrap();if let Some(rules)=&n.data.material_x_rules {value["materialXRules"]=serde_json::to_value(rules).unwrap();}}
         if n.data.operation=="material_bind"{if let Some(bindings)=&n.data.material_bindings {value["materialBindings"]=serde_json::to_value(bindings).unwrap();}}
         if n.data.operation=="light"{if let Some(overrides)=&n.data.light_overrides {value["lightOverrides"]=serde_json::to_value(overrides).unwrap();}if let Some(ls)=n.data.light_intensity_scale {value["lightIntensityScale"]=serde_json::to_value(ls).unwrap();}}

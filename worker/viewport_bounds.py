@@ -10,22 +10,6 @@ def transform_gizmo_translation(graph, node_id=None):
     target_id = node_id if node_id is not None else graph.get("targetNodeId")
     if not target_id:
         return None, None
-    if isinstance(target_id, str) and target_id.startswith("groom:"):
-        parts = target_id.split(":", 2)
-        if len(parts) == 3:
-            char_node_id, groom_id = parts[1], parts[2]
-            for node in graph.get("nodes") or []:
-                if isinstance(node, dict) and node.get("id") == char_node_id and node.get("operation") == "character":
-                    for hg in (node.get("character") or {}).get("headGrooms") or []:
-                        if isinstance(hg, dict) and hg.get("id") == groom_id and hg.get("enabled", True):
-                            translation = hg.get("offsetTranslation")
-                            if isinstance(translation, list) and len(translation) == 3 and all(
-                                isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
-                                for v in translation
-                            ):
-                                return target_id, [float(v) for v in translation]
-                            return target_id, [0.0, 0.0, 0.0]
-        return None, None
     if isinstance(target_id, str) and target_id.startswith("joint:"):
         parts = target_id.split(":", 2)
         if len(parts) == 3:
@@ -110,18 +94,6 @@ def transform_gizmo_offset(stage, graph, anchor_target, live_transforms, live_gr
                     float(jp[0] - anchor_center[0]),
                     float(jp[1] - anchor_center[1]),
                     float(jp[2] - anchor_center[2]),
-                ]
-        return None
-    if isinstance(anchor_target, str) and anchor_target.startswith("groom:"):
-        parts = anchor_target.split(":", 2)
-        if len(parts) == 3:
-            g_entry = (live_grooms or {}).get((parts[1], parts[2]))
-            if g_entry and g_entry.get("head_world_pos"):
-                hp = g_entry["head_world_pos"]
-                return [
-                    float(hp[0] - anchor_center[0]),
-                    float(hp[1] - anchor_center[1]),
-                    float(hp[2] - anchor_center[2]),
                 ]
         return None
     if not stage or not isinstance(graph, dict):
@@ -502,6 +474,63 @@ def is_excluded_mesh_pick(stage, prim_path, exclude_substrings=("_groom", "light
     if prim.IsA(UsdGeom.BasisCurves):
         return True
     return not prim.IsA(UsdGeom.Mesh)
+
+
+def is_volume_pick(stage, path):
+    """Identify raw USD volumes and the preview geometry used to render Fog."""
+    from pxr import UsdVol
+
+    prim = stage.GetPrimAtPath(path) if stage and path else None
+    while prim and not prim.IsPseudoRoot():
+        if prim.IsA(UsdVol.Volume) or prim.GetAttribute('sublayer:fog:sourceVolume'):
+            return True
+        prim = prim.GetParent()
+    return False
+
+
+def raycast_through_volume(stage, ray_origin, ray_dir, time_code):
+    """Find the nearest visible mesh, cube or sphere when a volume intercepts a pick."""
+    from pxr import Gf, Usd, UsdGeom
+
+    origin = Gf.Vec3d(*ray_origin)
+    direction = Gf.Vec3d(*ray_dir).GetNormalized()
+    cache = UsdGeom.XformCache(time_code)
+    nearest = float('inf')
+    pick = None
+    for prim in stage.Traverse(Usd.TraverseInstanceProxies()):
+        if not (prim.IsA(UsdGeom.Mesh) or prim.IsA(UsdGeom.Cube) or prim.IsA(UsdGeom.Sphere)):
+            continue
+        path = prim.GetPath()
+        imageable = UsdGeom.Imageable(prim)
+        if (is_volume_pick(stage, path) or imageable.ComputeVisibility(time_code) == UsdGeom.Tokens.invisible
+                or imageable.ComputePurpose() == UsdGeom.Tokens.guide):
+            continue
+        if prim.IsA(UsdGeom.Mesh):
+            hit = _raycast_single_mesh_prim(prim, origin, direction, time_code, cache)
+            if hit is None:
+                continue
+            distance, result = hit
+        else:
+            world = cache.GetLocalToWorldTransform(prim)
+            if abs(world.GetDeterminant()) < 1e-12:
+                continue
+            local = world.GetInverse()
+            ray = Gf.Ray(local.Transform(origin), local.TransformDir(direction))
+            if prim.IsA(UsdGeom.Cube):
+                half_size = UsdGeom.Cube(prim).GetSizeAttr().Get(time_code) / 2
+                hit, near, far = ray.Intersect(Gf.Range3d(Gf.Vec3d(-half_size), Gf.Vec3d(half_size)))
+            else:
+                radius = UsdGeom.Sphere(prim).GetRadiusAttr().Get(time_code)
+                hit, near, far = ray.Intersect(Gf.Vec3d(0), radius)
+            if not hit:
+                continue
+            world_point = world.Transform(ray.GetPoint(near if near > 1e-5 else far))
+            distance = Gf.Dot(world_point - origin, direction)
+            result = {'point': list(world_point)}
+        if 1e-5 < distance < nearest:
+            nearest = distance
+            pick = {'prim': str(path), **result}
+    return pick
 
 
 def raycast_stage_mesh_hit(

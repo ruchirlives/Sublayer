@@ -104,7 +104,7 @@ def _save_hair_disk_cache(cache_key: str, frame_results: dict) -> None:
 def _compute_cache_key(prim_path, cfg, rest_pts_np, counts_np, collider_paths, fps):
     """Compute a deterministic SHA-256 key for a Hair node simulation cache entry."""
     h = hashlib.sha256()
-    h.update(b"solver_v=7;")
+    h.update(b"solver_v=8;")
     h.update(str(prim_path).encode("utf-8"))
     for k in (
         "simMode",

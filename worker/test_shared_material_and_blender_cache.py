@@ -107,6 +107,7 @@ class SharedMaterialAndBlenderCacheTests(unittest.TestCase):
         raw_stage = Usd.Stage.CreateInMemory()
         root = UsdGeom.Xform.Define(raw_stage, "/root")
         raw_stage.SetDefaultPrim(root.GetPrim())
+        UsdGeom.SetStageMetersPerUnit(raw_stage, 1.0)
         mesh = UsdGeom.Mesh.Define(raw_stage, "/root/Body")
         old_mat = UsdShade.Material.Define(raw_stage, "/root/_materials/BodyMat")
         UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim()).Bind(old_mat)
@@ -124,6 +125,8 @@ class SharedMaterialAndBlenderCacheTests(unittest.TestCase):
                             "BodyMat": {
                                 "baseColor": [0.2, 0.4, 0.8],
                                 "roughness": 0.25,
+                                "subsurface": 0.5,
+                                "subsurfaceScale": 0.035,
                             }
                         }
                     },
@@ -153,6 +156,10 @@ class SharedMaterialAndBlenderCacheTests(unittest.TestCase):
         bound_mat, _ = UsdShade.MaterialBindingAPI(stage2.GetPrimAtPath("/root/Body")).ComputeBoundMaterial()
         self.assertTrue(bound_mat)
         self.assertIn("_OrchFlowMaterials", str(bound_mat.GetPath()))
+        wrapped = usd_graph.get_or_extract_blender_memory_stage(blend_path, material_mode="auto")
+        self.assertEqual(UsdGeom.GetStageMetersPerUnit(wrapped), 1.0)
+        surface = UsdShade.Shader(wrapped.GetPrimAtPath(bound_mat.GetPath().AppendChild("StandardSurface")))
+        self.assertAlmostEqual(surface.GetInput("subsurface_scale").Get(), 0.035)
 
     def test_imported_sublayer_project_cached_for_source_frame(self):
         src_usd = os.path.join(self.root, "prop.usda")
@@ -362,6 +369,9 @@ class SharedMaterialAndBlenderCacheTests(unittest.TestCase):
         root = UsdGeom.Xform.Define(raw_stage, "/root")
         raw_stage.SetDefaultPrim(root.GetPrim())
         mesh = UsdGeom.Mesh.Define(raw_stage, "/root/GNMesh")
+        UsdGeom.SetStageMetersPerUnit(raw_stage, 0.001)
+        UsdGeom.SetStageUpAxis(raw_stage, UsdGeom.Tokens.z)
+        raw_stage.SetTimeCodesPerSecond(30)
         old_mat = UsdShade.Material.Define(raw_stage, "/root/_materials/GNMat")
         UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim()).Bind(old_mat)
         raw_stage.GetRootLayer().Export(disk_usdc)
@@ -402,6 +412,9 @@ class SharedMaterialAndBlenderCacheTests(unittest.TestCase):
         bound, _ = UsdShade.MaterialBindingAPI(st2.GetPrimAtPath("/root/GNMesh")).ComputeBoundMaterial()
         self.assertTrue(bound)
         self.assertIn("_OrchFlowMaterials", str(bound.GetPath()))
+        self.assertEqual(UsdGeom.GetStageMetersPerUnit(st2), 0.001)
+        self.assertEqual(UsdGeom.GetStageUpAxis(st2), UsdGeom.Tokens.z)
+        self.assertEqual(st2.GetTimeCodesPerSecond(), 30)
 
 
 if __name__ == "__main__":

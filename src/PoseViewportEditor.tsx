@@ -1,25 +1,77 @@
 import { projectPosePoint } from "./poseProjection";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { PoseJoint } from "./fileRegistry";
+import { detectMetaHumanRig, type LimbId } from "./poseRigMetaHuman";
+import {
+  clampPrimaryBoneConstraints,
+  cloneJoints,
+  computeDefaultPolePos,
+  computeSkeletonFK,
+  detectSkeletonBasis,
+  invertAffineRowMajor,
+  solveFullBodyHandleDrag,
+  transformPointRowMajor,
+  vAdd,
+  type ControlHandleId,
+  type Mat4,
+  type RestJoint,
+  type RigPins,
+  type Vec3,
+} from "./poseRigSolver";
 
 export type PoseEditing = { nodeId: string; entryId: string; skeletonPath: string; jointIndex: number };
+export type PoseRigMode = "rig" | "fk";
+export type PoseRigUiState = {
+  mode: PoseRigMode;
+  followThrough: boolean;
+  followStrength: number;
+  pins: RigPins;
+  showPoles: boolean;
+  constraints: boolean;
+};
+export const defaultPoseRigUiState: PoseRigUiState = {
+  mode: "rig",
+  followThrough: true,
+  followStrength: 0.75,
+  pins: { leftFoot: true, rightFoot: true, leftHand: false, rightHand: false },
+  showPoles: true,
+  constraints: true,
+};
+export type LivePoseJointUpdate = {
+  jointIndex: number;
+  baseRotation: [number, number, number, number];
+  rotationOffset: [number, number, number];
+  baseTranslation?: [number, number, number];
+  translationOffset?: [number, number, number];
+};
 export type LivePoseOverride = {
   nodeId: string;
   entryId: string;
   skeletonPath: string;
-  jointIndex: number;
-  baseRotation: [number, number, number, number];
-  rotationOffset: [number, number, number];
+  jointIndex?: number;
+  baseRotation?: [number, number, number, number];
+  rotationOffset?: [number, number, number];
+  joints?: LivePoseJointUpdate[];
 };
 export type PoseViewportProps = PoseEditing & {
   joints: PoseJoint[];
+  rigState: PoseRigUiState;
+  onChangeRigState: (patch: Partial<PoseRigUiState>) => void;
   onSelectJoint: (index: number) => void;
   onRotateJoint: (index: number, axis: number, value: number) => void;
+  onUpdateJoints: (joints: PoseJoint[], label?: string) => void;
   onCommit: () => void;
 };
-type Vec3 = [number, number, number];
-type Bones = { path: string; worldPoints: number[][]; worldAxes?: number[][][]; parents: number[]; joints: string[] };
+type Bones = {
+  path: string;
+  worldPoints: number[][];
+  worldAxes?: number[][][];
+  parents: number[];
+  joints: string[];
+  restJoints?: RestJoint[];
+  skelToWorld?: Mat4 | null;
+};
 type BoneVisMode = "primary" | "chain" | "all";
 
 const GIZMO_AXES: { idx: 0 | 1 | 2; label: "X" | "Y" | "Z"; color: string }[] = [
@@ -78,6 +130,32 @@ function norm3(v: Vec3): Vec3 {
   return [v[0] / len, v[1] / len, v[2] / len];
 }
 
+function screenDeltaToWorldPlane(
+  originWorld: Vec3,
+  dsx: number,
+  dsy: number,
+  projectFn: (p: number[]) => [number, number] | null,
+): Vec3 | null {
+  const p0 = projectFn(originWorld);
+  if (!p0) return null;
+  const h = 0.05;
+  const px = projectFn([originWorld[0] + h, originWorld[1], originWorld[2]]);
+  const py = projectFn([originWorld[0], originWorld[1] + h, originWorld[2]]);
+  const pz = projectFn([originWorld[0], originWorld[1], originWorld[2] + h]);
+  if (!px || !py || !pz) return null;
+  const r0: Vec3 = [(px[0] - p0[0]) / h, (py[0] - p0[0]) / h, (pz[0] - p0[0]) / h];
+  const r1: Vec3 = [(px[1] - p0[1]) / h, (py[1] - p0[1]) / h, (pz[1] - p0[1]) / h];
+  const a00 = r0[0] * r0[0] + r0[1] * r0[1] + r0[2] * r0[2];
+  const a01 = r0[0] * r1[0] + r0[1] * r1[1] + r0[2] * r1[2];
+  const a11 = r1[0] * r1[0] + r1[1] * r1[1] + r1[2] * r1[2];
+  const det = a00 * a11 - a01 * a01;
+  if (Math.abs(det) < 1e-10) return null;
+  const invDet = 1 / det;
+  const u = (a11 * dsx - a01 * dsy) * invDet;
+  const v = (-a01 * dsx + a00 * dsy) * invDet;
+  return [u * r0[0] + v * r1[0], u * r0[1] + v * r1[1], u * r0[2] + v * r1[2]];
+}
+
 export function PoseViewportEditor({
   editor,
   graph,
@@ -107,6 +185,10 @@ export function PoseViewportEditor({
   const [hoverAxis, setHoverAxis] = useState<number | null>(null);
   const [activeAxis, setActiveAxis] = useState<number | null>(null);
   const [liveDeg, setLiveDeg] = useState<number | null>(null);
+  const [activeRigHandle, setActiveRigHandle] = useState<ControlHandleId | null>(null);
+  const [hoverRigHandle, setHoverRigHandle] = useState<ControlHandleId | null>(null);
+  const [dragJointsPreview, setDragJointsPreview] = useState<PoseJoint[] | null>(null);
+  const [poleOverrides, setPoleOverrides] = useState<Partial<Record<LimbId, Vec3>>>({});
   const drag = useRef<{
     index: number;
     pivotX: number;
@@ -120,6 +202,16 @@ export function PoseViewportEditor({
     axis: number;
     baseRotation: [number, number, number, number];
     startOffset: [number, number, number];
+  } | null>(null);
+  const rigDrag = useRef<{
+    handle: ControlHandleId;
+    startX: number;
+    startY: number;
+    startWorldPos: Vec3;
+    startJoints: PoseJoint[];
+    latestJoints: PoseJoint[];
+    latestPole?: { limbId: LimbId; pos: Vec3 };
+    shoulderPole?: { limbId: LimbId; pos: Vec3 };
   } | null>(null);
   const callbacks = useRef(editor);
   callbacks.current = editor;
@@ -142,6 +234,14 @@ export function PoseViewportEditor({
         liveRotateCb.current?.(null);
         interactingCb.current?.(false);
         callbacks.current.onRotateJoint(d.index, d.axis, d.latestValue);
+        callbacks.current.onCommit();
+      }
+      if (rigDrag.current) {
+        const rd = rigDrag.current;
+        rigDrag.current = null;
+        liveRotateCb.current?.(null);
+        interactingCb.current?.(false);
+        callbacks.current.onUpdateJoints(rd.latestJoints, `Pose ${rd.handle}`);
         callbacks.current.onCommit();
       }
     };
@@ -177,6 +277,9 @@ export function PoseViewportEditor({
     run(req);
   }, [graph, frame, editor.skeletonPath]);
 
+  const rig = useMemo(() => (bones ? detectMetaHumanRig(bones.joints, bones.parents) : null), [bones]);
+  const rigActive = Boolean(rig && editor.rigState.mode === "rig");
+
   function project(p: number[]) {
     return matrix ? projectPosePoint(p, matrix, width, height) : null;
   }
@@ -186,8 +289,21 @@ export function PoseViewportEditor({
     return p[0] * matrix[0][3] + p[1] * matrix[1][3] + p[2] * matrix[2][3] + matrix[3][3];
   }
 
-  const activeWorldPoints = activeAxis !== null && liveBones?.worldPoints ? liveBones.worldPoints : bones?.worldPoints;
-  const activeWorldAxes = activeAxis !== null && liveBones?.worldAxes ? liveBones.worldAxes : bones?.worldAxes;
+  const isDraggingAny = activeAxis !== null || activeRigHandle !== null;
+  const localDragWorldPoints = useMemo(() => {
+    if (!dragJointsPreview || !bones) return null;
+    const fk = computeSkeletonFK(dragJointsPreview, bones.parents);
+    const m = bones.skelToWorld;
+    return fk.pos.map((p) => (m ? transformPointRowMajor(p, m) : p));
+  }, [dragJointsPreview, bones]);
+
+  const activeWorldPoints =
+    localDragWorldPoints
+      ? localDragWorldPoints
+      : isDraggingAny && liveBones?.worldPoints
+        ? liveBones.worldPoints
+        : bones?.worldPoints;
+  const activeWorldAxes = isDraggingAny && liveBones?.worldAxes ? liveBones.worldAxes : bones?.worldAxes;
 
   const points = activeWorldPoints?.map(project) || [];
   const depths = activeWorldPoints?.map(pointDepth) || [];
@@ -278,6 +394,11 @@ export function PoseViewportEditor({
           const midPt2D = arc2D[midK];
           const midPt3D = arc3D[midK];
           let guideD = "";
+          let sweepD = "";
+          let wedgeD = "";
+          let startPt2D: [number, number] | null = null;
+          let endPt2D: [number, number] | null = null;
+          let deltaDeg = 0;
           if (activeAxis === idx) {
             const guide2D: ([number, number] | null)[] = [];
             for (let k = 0; k <= GUIDE_STEPS; k++) {
@@ -286,10 +407,318 @@ export function PoseViewportEditor({
               guide2D.push(project(pt));
             }
             guideD = buildPath(guide2D);
+
+            const midA = (ARC_START + ARC_END) * 0.5;
+            const startVal = drag.current?.value ?? liveDeg ?? 0;
+            deltaDeg = (liveDeg ?? startVal) - startVal;
+            const deltaRad = (deltaDeg * Math.PI) / 180;
+            startPt2D = project(add3(add3(selWorld, u, Math.cos(midA) * worldRingRadius), v, Math.sin(midA) * worldRingRadius));
+            endPt2D = project(
+              add3(
+                add3(selWorld, u, Math.cos(midA + deltaRad) * worldRingRadius),
+                v,
+                Math.sin(midA + deltaRad) * worldRingRadius,
+              ),
+            );
+            const sweepSteps = Math.max(4, Math.min(48, Math.ceil((Math.abs(deltaRad) / (Math.PI * 2)) * 48)));
+            const sweep2D: ([number, number] | null)[] = [];
+            for (let k = 0; k <= sweepSteps; k++) {
+              const a = midA + (k / sweepSteps) * deltaRad;
+              const pt = add3(add3(selWorld, u, Math.cos(a) * worldRingRadius), v, Math.sin(a) * worldRingRadius);
+              sweep2D.push(project(pt));
+            }
+            sweepD = buildPath(sweep2D);
+            const validSweep = sweep2D.filter((p): p is [number, number] => p !== null);
+            if (validSweep.length >= 2) {
+              wedgeD =
+                `M ${selScreen[0].toFixed(1)} ${selScreen[1].toFixed(1)} ` +
+                validSweep.map((p) => `L ${p[0].toFixed(1)} ${p[1].toFixed(1)}`).join(" ") +
+                " Z";
+            }
           }
-          return { idx, label, color, axisNormal, arc3D, arc2D, midPt2D, midPt3D, d: buildPath(arc2D), guideD };
+          return {
+            idx,
+            label,
+            color,
+            axisNormal,
+            arc3D,
+            arc2D,
+            midPt2D,
+            midPt3D,
+            d: buildPath(arc2D),
+            guideD,
+            sweepD,
+            wedgeD,
+            startPt2D,
+            endPt2D,
+            deltaDeg,
+          };
         })
       : [];
+
+  const controlHandles = useMemo(() => {
+    if (!rigActive || !rig || !bones || !activeWorldPoints?.length) return [];
+    const currentJoints = dragJointsPreview ?? editor.joints;
+    const fk = computeSkeletonFK(currentJoints, bones.parents);
+    const basis = detectSkeletonBasis(currentJoints, bones.parents, rig, bones.restJoints);
+    const toWorld = (skelPos: Vec3): Vec3 =>
+      bones.skelToWorld ? transformPointRowMajor(skelPos, bones.skelToWorld) : skelPos;
+
+    type HandleDef = {
+      id: ControlHandleId;
+      label: string;
+      jointIndex: number;
+      worldPos: Vec3;
+      color: string;
+      shape: "pelvis" | "effector" | "torso" | "pole" | "shoulder";
+      pinned?: boolean;
+      tetherWorld?: Vec3;
+      limbId?: LimbId;
+    };
+    const list: HandleDef[] = [];
+    const worldOf = (idx: number): Vec3 => (activeWorldPoints[idx] as Vec3 | undefined) ?? toWorld(fk.pos[idx]);
+
+    list.push({
+      id: "pelvis",
+      label: "Pelvis (drag to move)",
+      jointIndex: rig.pelvis,
+      worldPos: worldOf(rig.pelvis),
+      color: "#facc15",
+      shape: "pelvis",
+    });
+    if (rig.spine.length > 0) {
+      const chestIdx = rig.spine[rig.spine.length - 1];
+      list.push({
+        id: "chest",
+        label: "Chest / Spine",
+        jointIndex: chestIdx,
+        worldPos: worldOf(chestIdx),
+        color: "#e2e8f0",
+        shape: "torso",
+      });
+    }
+    if (rig.head !== null) {
+      list.push({
+        id: "head",
+        label: "Head",
+        jointIndex: rig.head,
+        worldPos: worldOf(rig.head),
+        color: "#e2e8f0",
+        shape: "torso",
+      });
+    }
+
+    const limbSpecs: Array<{
+      limbId: LimbId;
+      endHandle: ControlHandleId;
+      poleHandle: ControlHandleId;
+      label: string;
+      poleLabel: string;
+      color: string;
+      pinned: boolean;
+    }> = [
+      {
+        limbId: "leftArm",
+        endHandle: "leftHand",
+        poleHandle: "leftElbowPole",
+        label: "Left Hand IK",
+        poleLabel: "Left Elbow Pole",
+        color: "#38bdf8",
+        pinned: editor.rigState.pins.leftHand,
+      },
+      {
+        limbId: "rightArm",
+        endHandle: "rightHand",
+        poleHandle: "rightElbowPole",
+        label: "Right Hand IK",
+        poleLabel: "Right Elbow Pole",
+        color: "#fb7185",
+        pinned: editor.rigState.pins.rightHand,
+      },
+      {
+        limbId: "leftLeg",
+        endHandle: "leftFoot",
+        poleHandle: "leftKneePole",
+        label: "Left Foot IK",
+        poleLabel: "Left Knee Pole",
+        color: "#38bdf8",
+        pinned: editor.rigState.pins.leftFoot,
+      },
+      {
+        limbId: "rightLeg",
+        endHandle: "rightFoot",
+        poleHandle: "rightKneePole",
+        label: "Right Foot IK",
+        poleLabel: "Right Knee Pole",
+        color: "#fb7185",
+        pinned: editor.rigState.pins.rightFoot,
+      },
+    ];
+
+    for (const spec of limbSpecs) {
+      const limb = rig.limbs[spec.limbId];
+      if (!limb) continue;
+      if (limb.kind === "arm" && limb.clavicle !== null) {
+        list.push({
+          id: limb.side === "L" ? "leftShoulder" : "rightShoulder",
+          label: limb.side === "L" ? "Left Shoulder IK" : "Right Shoulder IK",
+          jointIndex: limb.clavicle,
+          worldPos: worldOf(limb.upper),
+          color: spec.color,
+          shape: "shoulder",
+          limbId: limb.id,
+        });
+      }
+      if (limb.kind === "leg" && limb.tip !== null) {
+        list.push({
+          id: spec.endHandle,
+          label: limb.side === "L" ? "Left Ankle" : "Right Ankle",
+          jointIndex: limb.end,
+          worldPos: worldOf(limb.end),
+          color: spec.color,
+          shape: "shoulder",
+          limbId: spec.limbId,
+        });
+        list.push({
+          id: limb.side === "L" ? "leftToe" : "rightToe",
+          label: limb.side === "L" ? "Left Toe IK" : "Right Toe IK",
+          jointIndex: limb.tip,
+          worldPos: worldOf(limb.tip),
+          color: spec.color,
+          shape: "effector",
+          pinned: spec.pinned,
+          limbId: spec.limbId,
+        });
+      } else {
+        list.push({
+          id: spec.endHandle,
+          label: spec.label,
+          jointIndex: limb.end,
+          worldPos: worldOf(limb.end),
+          color: spec.color,
+          shape: "effector",
+          pinned: spec.pinned,
+          limbId: spec.limbId,
+        });
+      }
+      if (editor.rigState.showPoles) {
+        const poleSkel = poleOverrides[spec.limbId] ?? computeDefaultPolePos(fk, limb, basis);
+        list.push({
+          id: spec.poleHandle,
+          label: spec.poleLabel,
+          jointIndex: limb.lower,
+          worldPos: toWorld(poleSkel),
+          color: spec.color,
+          shape: "pole",
+          tetherWorld: worldOf(limb.lower),
+          limbId: spec.limbId,
+        });
+      }
+    }
+    return list;
+  }, [rigActive, rig, bones, activeWorldPoints, dragJointsPreview, editor.joints, editor.rigState.pins, editor.rigState.showPoles, poleOverrides]);
+
+  const startRigDrag = (
+    e: React.PointerEvent<SVGElement>,
+    handle: ControlHandleId,
+    jointIndex: number,
+    worldPos: Vec3,
+    limbId?: LimbId,
+  ) => {
+    if (!rig || !bones) return;
+    e.stopPropagation();
+    e.preventDefault();
+    callbacks.current.onSelectJoint(jointIndex);
+    const svg = e.currentTarget.ownerSVGElement;
+    const rect = svg?.getBoundingClientRect();
+    const px = ((e.clientX - (rect?.left ?? 0)) / Math.max(1, rect?.width ?? width)) * width;
+    const py = ((e.clientY - (rect?.top ?? 0)) / Math.max(1, rect?.height ?? height)) * height;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setActiveRigHandle(handle);
+    interactingCb.current?.(true);
+    const startJoints = callbacks.current.joints;
+    const arm = handle.endsWith("Shoulder") && limbId ? rig.limbs[limbId] : undefined;
+    const shoulderPole = arm ? {
+      limbId: arm.id,
+      pos: poleOverrides[arm.id] ?? computeDefaultPolePos(
+        computeSkeletonFK(startJoints, bones.parents),
+        arm,
+        detectSkeletonBasis(startJoints, bones.parents, rig, bones.restJoints),
+      ),
+    } : undefined;
+    if (limbId && !handle.endsWith("Pole") && poleOverrides[limbId]) {
+      setPoleOverrides((prev) => {
+        const next = { ...prev };
+        delete next[limbId];
+        return next;
+      });
+    }
+    rigDrag.current = {
+      handle,
+      startX: px,
+      startY: py,
+      startWorldPos: [...worldPos] as Vec3,
+      startJoints,
+      latestJoints: startJoints,
+      shoulderPole,
+      ...(limbId && handle.endsWith("Pole") ? { latestPole: { limbId, pos: worldPos } } : {}),
+    };
+  };
+
+  const moveRigDrag = (e: React.PointerEvent<SVGElement>) => {
+    const rd = rigDrag.current;
+    if (!rd || !rig || !bones) return;
+    e.stopPropagation();
+    const svg = e.currentTarget.ownerSVGElement;
+    const rect = svg?.getBoundingClientRect();
+    const px = ((e.clientX - (rect?.left ?? 0)) / Math.max(1, rect?.width ?? width)) * width;
+    const py = ((e.clientY - (rect?.top ?? 0)) / Math.max(1, rect?.height ?? height)) * height;
+    const dsx = px - rd.startX;
+    const dsy = py - rd.startY;
+    const worldDelta = screenDeltaToWorldPlane(rd.startWorldPos, dsx, dsy, project);
+    if (!worldDelta) return;
+    const targetWorld = vAdd(rd.startWorldPos, worldDelta);
+    const invM = bones.skelToWorld ? invertAffineRowMajor(bones.skelToWorld) : null;
+    const targetSkel = invM ? transformPointRowMajor(targetWorld, invM) : targetWorld;
+    const isPole = rd.handle.endsWith("Pole");
+    const fixedPole = rd.shoulderPole;
+    const nextPoles = isPole && rd.latestPole ? { ...poleOverrides, [rd.latestPole.limbId]: targetSkel }
+      : fixedPole ? { ...poleOverrides, [fixedPole.limbId]: fixedPole.pos } : poleOverrides;
+    if (isPole && rd.latestPole) {
+      rd.latestPole = { limbId: rd.latestPole.limbId, pos: targetSkel };
+      setPoleOverrides(nextPoles);
+    }
+
+    const solved = solveFullBodyHandleDrag(rd.startJoints, bones.parents, rig, rd.handle, targetSkel, {
+      followThrough: callbacks.current.rigState.followThrough,
+      followStrength: callbacks.current.rigState.followStrength,
+      pins: callbacks.current.rigState.pins,
+      constraints: callbacks.current.rigState.constraints,
+      poleOverrides: nextPoles,
+      restJoints: bones.restJoints,
+    });
+    if (fixedPole && solved !== rd.startJoints && poleOverrides[fixedPole.limbId] !== fixedPole.pos) {
+      setPoleOverrides(nextPoles);
+    }
+    rd.latestJoints = solved;
+    // Update only the lightweight SVG rig overlay during drag; commit to mesh on mouse release
+    setDragJointsPreview(solved);
+  };
+
+  const endRigDrag = (e: React.PointerEvent<SVGElement>, isCancel = false) => {
+    const rd = rigDrag.current;
+    if (!rd) return;
+    if (!isCancel) e.stopPropagation();
+    rigDrag.current = null;
+    setActiveRigHandle(null);
+    setDragJointsPreview(null);
+    liveRotateCb.current?.(null);
+    interactingCb.current?.(false);
+    if (rd.latestJoints !== rd.startJoints) {
+      callbacks.current.onUpdateJoints(rd.latestJoints, `Pose ${rd.handle}`);
+      callbacks.current.onCommit();
+    }
+  };
 
   return (
     <>
@@ -299,7 +728,7 @@ export function PoseViewportEditor({
         style={{ position: "absolute", inset: 0, width: "100%", height: "100%", zIndex: 8, pointerEvents: "none" }}
         aria-label="Pose skeleton bones"
       >
-        {points.map((p, i) => {
+        {!rigActive && points.map((p, i) => {
           const par = bones?.parents[i] ?? -1;
           const pp = par >= 0 ? points[par] : null;
           if (!p || !pp || !isJointVisible(i) || !isJointVisible(par)) return null;
@@ -355,7 +784,7 @@ export function PoseViewportEditor({
             </line>
           );
         })}
-        {points.map((p, i) => {
+        {!rigActive && points.map((p, i) => {
           if (!p || !isJointVisible(i)) return null;
           const isSel = i === selected;
           const jPath = bones?.joints[i] || "";
@@ -381,7 +810,121 @@ export function PoseViewportEditor({
             </circle>
           );
         })}
-        {selScreen &&
+        {rigActive && rig && points.map((p, i) => {
+          const par = bones?.parents[i] ?? -1;
+          const pp = par >= 0 ? points[par] : null;
+          if (!p || !pp || !rig.controlJointSet.has(i) || !rig.controlJointSet.has(par)) return null;
+          const jPath = bones?.joints[i] || "";
+          const colors = jointSideColor(jPath);
+          return (
+            <line
+              key={`rig-bone-${i}`}
+              x1={pp[0]}
+              y1={pp[1]}
+              x2={p[0]}
+              y2={p[1]}
+              stroke={isDraggingAny ? "#ffd37d" : colors.stroke}
+              strokeWidth={isDraggingAny ? 2.75 : 2}
+              opacity={isDraggingAny ? 0.92 : 0.45}
+              style={{ pointerEvents: "none" }}
+            />
+          );
+        })}
+        {rigActive &&
+          controlHandles.map((h) => {
+            const p2 = project(h.worldPos);
+            if (!p2) return null;
+            const isHot = activeRigHandle === h.id || hoverRigHandle === h.id;
+            const isSel = h.jointIndex === selected && h.shape !== "pole";
+            const tether2 = h.tetherWorld ? project(h.tetherWorld) : null;
+            return (
+              <g key={`rig-handle-${h.id}`}>
+                {tether2 && (
+                  <line
+                    x1={tether2[0]}
+                    y1={tether2[1]}
+                    x2={p2[0]}
+                    y2={p2[1]}
+                    stroke={h.color}
+                    strokeWidth={1.25}
+                    strokeDasharray="3 3"
+                    opacity={isHot ? 0.9 : 0.55}
+                    style={{ pointerEvents: "none" }}
+                  />
+                )}
+                <g
+                  style={{ pointerEvents: interactive ? "all" : "none", cursor: activeRigHandle === h.id ? "grabbing" : "grab" }}
+                  onPointerEnter={() => setHoverRigHandle(h.id)}
+                  onPointerLeave={() => setHoverRigHandle((cur) => (cur === h.id ? null : cur))}
+                  onPointerDown={(e) => startRigDrag(e, h.id, h.jointIndex, h.worldPos, h.limbId)}
+                  onPointerMove={moveRigDrag}
+                  onPointerUp={(e) => endRigDrag(e)}
+                  onPointerCancel={(e) => endRigDrag(e, true)}
+                >
+                  {h.shape === "pelvis" && (
+                    <polygon
+                      points={`${p2[0]},${p2[1] - 12} ${p2[0] + 12},${p2[1]} ${p2[0]},${p2[1] + 12} ${p2[0] - 12},${p2[1]}`}
+                      fill={isHot || isSel ? "rgba(250, 204, 21, 0.5)" : "rgba(250, 204, 21, 0.28)"}
+                      stroke={h.color}
+                      strokeWidth={isHot || isSel ? 2.5 : 1.75}
+                    />
+                  )}
+                  {h.shape === "effector" && (
+                    <rect
+                      x={p2[0] - 8}
+                      y={p2[1] - 8}
+                      width={16}
+                      height={16}
+                      rx={4}
+                      fill={isHot || isSel ? h.color : "rgba(15, 23, 42, 0.72)"}
+                      stroke={h.pinned ? "#facc15" : h.color}
+                      strokeWidth={h.pinned ? 2.5 : isHot || isSel ? 2.25 : 1.75}
+                    />
+                  )}
+                  {h.shape === "torso" && (
+                    <circle
+                      cx={p2[0]}
+                      cy={p2[1]}
+                      r={isHot || isSel ? 9 : 7.5}
+                      fill={isHot || isSel ? "rgba(226, 232, 240, 0.45)" : "rgba(15, 23, 42, 0.65)"}
+                      stroke={h.color}
+                      strokeWidth={isHot || isSel ? 2.25 : 1.5}
+                    />
+                  )}
+                  {h.shape === "shoulder" && (
+                    <>
+                      <circle cx={p2[0]} cy={p2[1]} r={8}
+                        fill={isHot || isSel ? h.color : "rgba(15, 23, 42, 0.75)"}
+                        stroke={h.color} strokeWidth={isHot || isSel ? 2.25 : 1.75} />
+                      <circle cx={p2[0]} cy={p2[1]} r={2.5}
+                        fill={isHot || isSel ? "#0f172a" : h.color} />
+                    </>
+                  )}
+                  {h.shape === "pole" && (
+                    <polygon
+                      points={`${p2[0]},${p2[1] - 6} ${p2[0] + 6},${p2[1]} ${p2[0]},${p2[1] + 6} ${p2[0] - 6},${p2[1]}`}
+                      fill={isHot ? h.color : "rgba(15, 23, 42, 0.75)"}
+                      stroke={h.color}
+                      strokeWidth={1.5}
+                    />
+                  )}
+                  {h.pinned && (
+                    <circle
+                      cx={p2[0] + 8}
+                      cy={p2[1] - 8}
+                      r={3.5}
+                      fill="#facc15"
+                      stroke="#0f172a"
+                      strokeWidth={1}
+                      style={{ pointerEvents: "none" }}
+                    />
+                  )}
+                  <title>{`${h.label}${h.pinned ? " (Pinned)" : ""} — drag to pose`}</title>
+                </g>
+              </g>
+            );
+          })}
+        {selScreen && !activeRigHandle &&
           arcHandles.map((arc) => {
             if (!arc.d) return null;
             const isHot = activeAxis === arc.idx || hoverAxis === arc.idx;
@@ -445,7 +988,20 @@ export function PoseViewportEditor({
               const nextVal = d.value + (d.accumRad * 180) / Math.PI;
               d.latestValue = nextVal;
               setLiveDeg(nextVal);
-              if (liveRotateCb.current) {
+              if (rigActive && bones && rig) {
+                const nextJoints = cloneJoints(callbacks.current.joints);
+                if (nextJoints[d.index]) {
+                  const rotationOffset: [number, number, number] = [...d.startOffset];
+                  rotationOffset[d.axis] = nextVal;
+                  nextJoints[d.index].rotationOffset = rotationOffset;
+                  if (callbacks.current.rigState.constraints) {
+                    clampPrimaryBoneConstraints(nextJoints, bones.parents, rig, undefined, undefined, bones.restJoints);
+                  }
+                  d.latestValue = nextJoints[d.index].rotationOffset[d.axis];
+                  setLiveDeg(d.latestValue);
+                  setDragJointsPreview(nextJoints);
+                }
+              } else if (liveRotateCb.current) {
                 const rotationOffset: [number, number, number] = [...d.startOffset];
                 rotationOffset[d.axis] = nextVal;
                 liveRotateCb.current({
@@ -469,8 +1025,24 @@ export function PoseViewportEditor({
               setLiveDeg(null);
               liveRotateCb.current?.(null);
               interactingCb.current?.(false);
-              callbacks.current.onRotateJoint(d.index, d.axis, d.latestValue);
-              callbacks.current.onCommit();
+              if (rigActive && bones && rig) {
+                const nextJoints = cloneJoints(callbacks.current.joints);
+                if (nextJoints[d.index]) {
+                  const rotationOffset: [number, number, number] = [...d.startOffset];
+                  rotationOffset[d.axis] = d.latestValue;
+                  nextJoints[d.index].rotationOffset = rotationOffset;
+                  if (callbacks.current.rigState.constraints) {
+                    clampPrimaryBoneConstraints(nextJoints, bones.parents, rig, undefined, undefined, bones.restJoints);
+                  }
+                }
+                setDragJointsPreview(null);
+                callbacks.current.onUpdateJoints(nextJoints, "Rotate pose control");
+                callbacks.current.onCommit();
+              } else {
+                setDragJointsPreview(null);
+                callbacks.current.onRotateJoint(d.index, d.axis, d.latestValue);
+                callbacks.current.onCommit();
+              }
             };
             return (
               <g key={`arc-handle-${arc.label}`}>
@@ -484,6 +1056,89 @@ export function PoseViewportEditor({
                     opacity={0.45}
                     style={{ pointerEvents: "none" }}
                   />
+                )}
+                {arc.wedgeD && (
+                  <path
+                    d={arc.wedgeD}
+                    fill={arc.color}
+                    opacity={0.22}
+                    style={{ pointerEvents: "none" }}
+                  />
+                )}
+                {arc.sweepD && (
+                  <path
+                    d={arc.sweepD}
+                    fill="none"
+                    stroke={arc.color}
+                    strokeWidth={3.5}
+                    strokeLinecap="round"
+                    opacity={0.95}
+                    style={{ pointerEvents: "none" }}
+                  />
+                )}
+                {arc.startPt2D && selScreen && (
+                  <line
+                    x1={selScreen[0]}
+                    y1={selScreen[1]}
+                    x2={arc.startPt2D[0]}
+                    y2={arc.startPt2D[1]}
+                    stroke={arc.color}
+                    strokeWidth={1.25}
+                    strokeDasharray="3 3"
+                    opacity={0.7}
+                    style={{ pointerEvents: "none" }}
+                  />
+                )}
+                {arc.endPt2D && selScreen && (
+                  <>
+                    <line
+                      x1={selScreen[0]}
+                      y1={selScreen[1]}
+                      x2={arc.endPt2D[0]}
+                      y2={arc.endPt2D[1]}
+                      stroke={arc.color}
+                      strokeWidth={2}
+                      opacity={0.95}
+                      style={{ pointerEvents: "none" }}
+                    />
+                    <circle
+                      cx={arc.endPt2D[0]}
+                      cy={arc.endPt2D[1]}
+                      r={5}
+                      fill={arc.color}
+                      stroke="#ffffff"
+                      strokeWidth={1.5}
+                      style={{ pointerEvents: "none" }}
+                    />
+                    {liveDeg !== null && (
+                      <g
+                        transform={`translate(${(arc.endPt2D[0] + 12).toFixed(1)}, ${(arc.endPt2D[1] - 12).toFixed(1)})`}
+                        style={{ pointerEvents: "none" }}
+                      >
+                        <rect
+                          x={-4}
+                          y={-12}
+                          width={106}
+                          height={18}
+                          rx={4}
+                          fill="rgba(15, 23, 42, 0.92)"
+                          stroke={arc.color}
+                          strokeWidth={1.25}
+                        />
+                        <text
+                          x={49}
+                          y={0}
+                          textAnchor="middle"
+                          fontSize={10}
+                          fontWeight={700}
+                          fill="#f8fafc"
+                          style={{ userSelect: "none" }}
+                        >
+                          {`${arc.label} ${liveDeg >= 0 ? "+" : ""}${liveDeg.toFixed(1)}° (${arc.deltaDeg >= 0 ? "+" : ""}${arc.deltaDeg.toFixed(0)}°)`}
+                        </text>
+                      </g>
+                    )}
+                  </>
                 )}
                 <path
                   d={arc.d}
@@ -560,29 +1215,94 @@ export function PoseViewportEditor({
         }}
         onPointerDown={(e) => e.stopPropagation()}
       >
-        <strong>Pose bones · X-ray</strong>
+        <strong>{rigActive ? (rig?.isMetaHuman ? "MetaHuman Control Rig" : "Humanoid Control Rig") : "Pose bones · X-ray"}</strong>
         <div style={{ margin: "5px 0", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-          {editor.joints[selected]?.name.split("/").pop() || "Select a joint"}
+          {activeRigHandle
+            ? `Dragging ${activeRigHandle}${editor.rigState.followThrough ? " · Full-Body IK" : " · Limb IK"}`
+            : editor.joints[selected]?.name.split("/").pop() || "Select a control"}
           {activeAxis !== null && liveDeg !== null ? ` · ${"XYZ"[activeAxis]}: ${liveDeg.toFixed(1)}°` : ""}
         </div>
-        <div style={{ display: "flex", gap: 4 }}>
-          {(["primary", "chain", "all"] as BoneVisMode[]).map((m) => (
-            <button
-              key={m}
-              aria-pressed={visMode === m}
-              onClick={() => setVisMode(m)}
-              style={{
-                padding: "3px 8px",
-                borderColor: visMode === m ? "#f2ca80" : undefined,
-                textTransform: "capitalize",
-              }}
-            >
-              {m === "primary" ? "Primary bones" : m === "chain" ? "Selected chain" : "All joints"}
-            </button>
-          ))}
+        <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+          {rig && (
+            <>
+              <button
+                aria-pressed={rigActive}
+                onClick={() => editor.onChangeRigState({ mode: "rig" })}
+                style={{ padding: "3px 8px", borderColor: rigActive ? "#f2ca80" : undefined }}
+              >
+                Control Rig
+              </button>
+              <button
+                aria-pressed={!rigActive}
+                onClick={() => editor.onChangeRigState({ mode: "fk" })}
+                style={{ padding: "3px 8px", borderColor: !rigActive ? "#f2ca80" : undefined }}
+              >
+                FK Bones
+              </button>
+            </>
+          )}
+          {rigActive ? (
+            <>
+              <button
+                aria-pressed={editor.rigState.followThrough}
+                onClick={() => editor.onChangeRigState({ followThrough: !editor.rigState.followThrough })}
+                style={{ padding: "3px 8px", borderColor: editor.rigState.followThrough ? "#38bdf8" : undefined }}
+                title="Dragging an arm or leg pulls clavicle, spine, and pelvis naturally"
+              >
+                Follow-Through
+              </button>
+              <button
+                aria-pressed={editor.rigState.pins.leftFoot && editor.rigState.pins.rightFoot}
+                onClick={() => {
+                  const bothPinned = editor.rigState.pins.leftFoot && editor.rigState.pins.rightFoot;
+                  editor.onChangeRigState({
+                    pins: { ...editor.rigState.pins, leftFoot: !bothPinned, rightFoot: !bothPinned },
+                  });
+                }}
+                style={{
+                  padding: "3px 8px",
+                  borderColor: editor.rigState.pins.leftFoot || editor.rigState.pins.rightFoot ? "#facc15" : undefined,
+                }}
+              >
+                Pin Feet
+              </button>
+              <button
+                aria-pressed={editor.rigState.constraints}
+                onClick={() => editor.onChangeRigState({ constraints: !editor.rigState.constraints })}
+                style={{ padding: "3px 8px", borderColor: editor.rigState.constraints ? "#22c55e" : undefined }}
+                title="Enforce natural anatomical bend limits on primary bones"
+              >
+                Limits
+              </button>
+              <button
+                aria-pressed={editor.rigState.showPoles}
+                onClick={() => editor.onChangeRigState({ showPoles: !editor.rigState.showPoles })}
+                style={{ padding: "3px 8px", borderColor: editor.rigState.showPoles ? "#f2ca80" : undefined }}
+              >
+                Poles
+              </button>
+            </>
+          ) : (
+            (["primary", "chain", "all"] as BoneVisMode[]).map((m) => (
+              <button
+                key={m}
+                aria-pressed={visMode === m}
+                onClick={() => setVisMode(m)}
+                style={{
+                  padding: "3px 8px",
+                  borderColor: visMode === m ? "#f2ca80" : undefined,
+                  textTransform: "capitalize",
+                }}
+              >
+                {m === "primary" ? "Primary bones" : m === "chain" ? "Selected chain" : "All joints"}
+              </button>
+            ))
+          )}
         </div>
         <div style={{ marginTop: 5, color: "#b0c2cd" }}>
-          Click a bone or joint pivot; drag an X/Y/Z arc handle along its arc to rotate.
+          {rigActive
+            ? "Drag Pelvis/Hand/Foot handles for IK posing, diamond poles to aim elbows/knees, or X/Y/Z arcs to rotate."
+            : "Click a bone or joint pivot; drag an X/Y/Z arc handle along its arc to rotate."}
         </div>
         {(!matrix || error) && <div role="status">{error || "Waiting for viewport camera…"}</div>}
       </div>

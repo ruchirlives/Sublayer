@@ -21,8 +21,8 @@ export const identityTransform: Transform = {
 };
 export type AssetOverride = { originalPath: string; replacementDependencyId: string };
 export type CoordinateDraft = {version: number; app: string; upAxis: string; metersPerUnit: number; scale: number; factor: number; forward: number[][]; inverse: number[][]; inputRevision: string; graphRevision: string; usdVersion: string;};
-export type HandoffResult = {fileSizeBytes?:number;selection?:string[]|null;inputEdges?:Record<string,string>;policy:PolicySnapshot;path:string; layerPaths:string[]; draft:CoordinateDraft};
-export type Handoff = {selection?:string[]|null;inputEdges?:Record<string,string>;policy:PolicySnapshot;dependencyId:string; layerDependencyIds:string[]; conversion:CoordinateDraft};
+export type HandoffResult = {fileSizeBytes?:number;selection?:string[]|null;selectionRules?:string[];inputEdges?:Record<string,string>;policy:PolicySnapshot;path:string; layerPaths:string[]; draft:CoordinateDraft};
+export type Handoff = {selection?:string[]|null;selectionRules?:string[];inputEdges?:Record<string,string>;policy:PolicySnapshot;dependencyId:string; layerDependencyIds:string[]; conversion:CoordinateDraft};
 export type NativeCreationResult = {baselinePath?:string|null;policy:PolicySnapshot;path:string;handoffDependencyId:string;conversion:CoordinateDraft;report:Record<string,unknown>};
 export type ManualBaselineResult = {baselinePath:string;nativeDependencyId:string|null;handoffDependencyId:string;policy:PolicySnapshot;conversion:CoordinateDraft;report:Record<string,unknown>};
 export type NativeImport = {baselineDependencyId:string;policy:PolicySnapshot;nativeDependencyId:string|null;handoffDependencyId:string;conversion:CoordinateDraft;report:Record<string,unknown>};
@@ -853,7 +853,8 @@ export type CacheEditLayer = {
 
 export type CacheEditSimMode = "animated" | "static";
 export type CacheEditFabricPreset = "custom" | "silk" | "cotton" | "denim" | "wool" | "leather";
-export type CacheEditClothSolver = "newton" | "xpbd";
+export type CacheEditClothSolver = "style3d" | "newton" | "xpbd";
+export type CacheEditClothProxyTarget = 4000 | 8000 | 16000;
 
 export type CacheEditSettings = {
   targetQuery: string;
@@ -872,6 +873,7 @@ export type CacheEditSettings = {
   clothDragPinFalloff: number;
   clothSimScale?: number;
   clothSolver?: CacheEditClothSolver;
+  clothProxyTarget?: CacheEditClothProxyTarget;
   simEnabled?: boolean;
   simMode?: CacheEditSimMode;
   simStartFrame?: number;
@@ -919,8 +921,9 @@ export const defaultCacheEditSettings: CacheEditSettings = {
   clothFriction: 0.35,
   clothDragPinFalloff: 1.4,
   clothSimScale: 1.0,
-  clothSolver: "newton",
-  simEnabled: false,
+  clothSolver: "style3d",
+  clothProxyTarget: 4000,
+  simEnabled: true,
   simMode: "animated",
   simStartFrame: 0,
   simEndFrame: 48,
@@ -960,6 +963,14 @@ export type CharacterJointAttachment = {
   offsetPivot?: [number, number, number];
 };
 
+export type CharacterSkeletonMerge = {
+  id: string;
+  enabled: boolean;
+  baseSkeletonPath: string;
+  attachedSkeletonPath: string;
+  alignToAnchor: boolean;
+};
+
 export type CharacterSkeletonBinding = {
   id: string;
   enabled: boolean;
@@ -997,14 +1008,15 @@ export type CharacterHeadGroom = {
   attachMode: "joint" | "surface";
   skeletonPath: string;
   headJointName: string;
-  preserveRestPosition: boolean;
   headMeshPath: string;
-  axis: string;
-  frontAxis: string;
-  scale: number;
-  offsetTranslation: [number, number, number];
-  offsetRotation: [number, number, number];
-  offsetScale: [number, number, number];
+  // Legacy placement data is retained in project saves.
+  preserveRestPosition?: boolean;
+  axis?: string;
+  frontAxis?: string;
+  scale?: number;
+  offsetTranslation?: [number, number, number];
+  offsetRotation?: [number, number, number];
+  offsetScale?: [number, number, number];
 };
 
 export type PoseJoint = { name:string; translation:[number,number,number]; rotation:[number,number,number,number]; scale:[number,number,number]; rotationOffset:[number,number,number]; translationOffset:[number,number,number] };
@@ -1022,8 +1034,9 @@ export type PoseMapping = { id: string; enabled?: boolean; skeletonPath: string;
 export type PoseSettings = { mappings: PoseMapping[]; entries: PoseEntry[] };
 export type CharacterSettings = {
   clothingBodyPath?: string;
-  skinnedClothing?: { id: string; primPath: string; transferWeights: boolean }[];
+  skinnedClothing?: { id: string; primPath: string; meshPattern?: string; transferWeights: boolean; transferFrame?: number; transferMode?: "voxelHeat" | "surface" }[];
   baseSkeletonPath: string;
+  skeletonMerges?: CharacterSkeletonMerge[];
   animationOverrides: CharacterAnimationOverride[];
   jointAttachments: CharacterJointAttachment[];
   skeletonBindings: CharacterSkeletonBinding[];
@@ -1035,6 +1048,7 @@ export const defaultCharacterSettings: CharacterSettings = {
   clothingBodyPath: "",
   skinnedClothing: [],
   baseSkeletonPath: "",
+  skeletonMerges: [],
   animationOverrides: [],
   jointAttachments: [],
   skeletonBindings: [],
@@ -1356,6 +1370,8 @@ export type Data = {
   instancer?: InstancerSettings | null;
   groupName?: string;
   restructureRules?: RestructureRule[];
+  sourceReplacements?: SourceReplacementRule[];
+  sourcePassThrough?: boolean;
   loadPayloads?: boolean;
   useAsPayload?: boolean;
   handoff?: Handoff | null;
@@ -1457,6 +1473,14 @@ export type ViewportSettings = {
   camera?: ViewportCamera | null;
   activeCameraViewId?: string | null;
 };
+export type SourceReplacementSelector = { mode: "prim" | "pattern"; value: string };
+export type SourceReplacementRule = {
+  id: string;
+  enabled: boolean;
+  source: SourceReplacementSelector;
+  target: SourceReplacementSelector;
+};
+
 export type RestructureRule = {
   id: string;
   enabled: boolean;
@@ -2105,6 +2129,10 @@ export function graphPreview(
       ...(n.data.operation==="instancer" ? {instancer: n.data.instancer || defaultInstancer}:{}),
       ...(n.data.operation==="group" && n.data.groupName ? {groupName: n.data.groupName}:{}),
       ...(n.data.operation==="restructure" && n.data.restructureRules ? {restructureRules: n.data.restructureRules}:{}),
+      ...(n.data.operation === "source" && n.data.sourceReplacements?.length
+        ? { sourceReplacements: n.data.sourceReplacements } : {}),
+      ...(n.data.operation === "source" && n.data.sourcePassThrough === false
+        ? { sourcePassThrough: false } : {}),
       ...(n.data.operation==="material_bind" ? {materialBindings:n.data.materialBindings || []}:{}),
       ...(n.data.operation==="light" ? {lightOverrides:n.data.lightOverrides || [], ...(typeof n.data.lightIntensityScale === "number" && n.data.lightIntensityScale > 0 ? {lightIntensityScale: n.data.lightIntensityScale} : {})}:{}),
       ...(n.data.operation === "camera" && n.data.cameraOverrides && Object.keys(n.data.cameraOverrides).length
@@ -2251,7 +2279,7 @@ export function overrideInputs(project: StoredProject, nodeId: string) {
 export function recordHandoff(project:StoredProject,nodeId:string,result:HandoffResult):StoredProject {
   const root=registerFiles(project.dependencies,[result.path],"usd");
   const layers=registerFiles(root.dependencies,result.layerPaths,"usd");
-  return {...project,dependencies:layers.dependencies.map(d=>layers.ids.includes(d.id) ? {...d,usdReferences:uniqueReferences([...(d.usdReferences || []),{sourceDependencyId:root.ids[0],path:d.path}])} : d),nodes:project.nodes.map(n=>n.id !== nodeId ? n : {...n,data:{...n.data,handoffSelection:result.selection ?? null,handoff:{selection:result.selection ?? null,inputEdges:result.inputEdges,dependencyId:root.ids[0],layerDependencyIds:layers.ids,conversion:result.draft,policy:result.policy}}})};
+  return {...project,dependencies:layers.dependencies.map(d=>layers.ids.includes(d.id) ? {...d,usdReferences:uniqueReferences([...(d.usdReferences || []),{sourceDependencyId:root.ids[0],path:d.path}])} : d),nodes:project.nodes.map(n=>n.id !== nodeId ? n : {...n,data:{...n.data,handoffSelection:result.selectionRules ?? result.selection ?? null,handoff:{selection:result.selection ?? null,selectionRules:result.selectionRules,inputEdges:result.inputEdges,dependencyId:root.ids[0],layerDependencyIds:layers.ids,conversion:result.draft,policy:result.policy}}})};
 }
 
 export function prepareQuickstart(project: StoredProject, nodeId: string, handoff: HandoffResult): StoredProject {

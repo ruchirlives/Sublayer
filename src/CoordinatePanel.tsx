@@ -85,7 +85,7 @@ export function CoordinatePanel({
     }
     if (
       JSON.stringify(data.handoffSelection ?? null) !==
-      JSON.stringify(data.handoff.selection ?? null)
+      JSON.stringify(data.handoff.selectionRules ?? data.handoff.selection ?? null)
     ) {
       return true;
     }
@@ -391,6 +391,9 @@ export function CoordinatePanel({
                   "Existing handoff linked unchanged. Save Sublayer to retain it.",
                 );
               } catch {
+                if (data.handoffSelection?.some(value => /[*?]/.test(value))) {
+                  throw new Error("Create a new handoff to resolve the selected wildcard rules and record the exported prims.");
+                }
                 // Previous-session handoff (no donor node in current project):
                 // link the existing USD file directly using the current preflight draft.
                 if (!profile) return;

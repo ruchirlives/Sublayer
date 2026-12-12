@@ -56,6 +56,7 @@ VK_CONTROL = 0x11
 VK_MENU = 0x12
 
 TOOLBAR_H = 38
+CLOTH_TOOLBAR_H = 66
 
 DXGI_FORMAT_R8G8B8A8_UNORM = 28
 DXGI_USAGE_RENDER_TARGET_OUTPUT = 0x20
@@ -103,12 +104,39 @@ TOOLBAR_ITEMS = [
 ]
 
 CLOTH_TOOLBAR_ITEMS = [
-    ("toggle:simRunning", "Sim", True, 52),
-    ("action:stepFrame", "Step +1", False, 60),
-    ("action:resetSim", "Reset", False, 52),
-    ("toggle:realtime", "RT/PT", True, 48),
-    ("action:frame", "Frame", False, 52),
-    ("action:done", "Done", False, 48),
+    # Row 0: Navigation, MD Pull & Cache Sculptor / Cloth Physics brushes
+    ("tool:orbit", "Nav", True, 36, 0),
+    ("tool:pull", "Pull", True, 38, 0),
+    ("tool:clothDrag", "CDrag", True, 44, 0),
+    ("tool:clothRelax", "CRelax", True, 48, 0),
+    ("tool:clothInflate", "CPush", True, 44, 0),
+    ("tool:grab", "Grab", True, 38, 0),
+    ("tool:smooth", "Smooth", True, 48, 0),
+    ("tool:inflate", "Inflate", True, 46, 0),
+    ("tool:pinch", "Pinch", True, 40, 0),
+    ("tool:flatten", "Flat", True, 36, 0),
+    ("tool:mask", "Mask", True, 40, 0),
+    ("tool:unmask", "Unmask", True, 50, 0),
+    ("toggle:invert", "Inv", True, 30, 0),
+    ("toggle:showMask", "Masks", True, 44, 0),
+    ("action:radiusDown", "Rad-", False, 36, 0),
+    ("action:radiusUp", "Rad+", False, 36, 0),
+    ("action:strengthDown", "Str-", False, 34, 0),
+    ("action:strengthUp", "Str+", False, 34, 0),
+    ("action:undo", "Undo", False, 40, 0),
+    # Row 1: Live Physics, Timeline Sim, Playback & Viewport controls
+    ("toggle:livePhysics", "LivePhys", True, 56, 1),
+    ("toggle:simRunning", "Sim", True, 40, 1),
+    ("action:stepFrame", "Sim+1", False, 46, 1),
+    ("action:resetSim", "Reset", False, 44, 1),
+    ("action:jumpStart", "|<", False, 26, 1),
+    ("action:prevFrame", "<", False, 24, 1),
+    ("toggle:playing", "Play", True, 40, 1),
+    ("action:nextFrame", ">", False, 24, 1),
+    ("toggle:playLoop", "Loop", True, 38, 1),
+    ("toggle:realtime", "RT/PT", True, 44, 1),
+    ("action:frame", "Frame", False, 46, 1),
+    ("action:done", "Done", False, 42, 1),
 ]
 
 
@@ -335,17 +363,27 @@ class NativeCudaViewport:
         self.on_input = on_input
         self.mode = mode if mode in ("hair", "cloth") else "hair"
         self._toolbar_items = CLOTH_TOOLBAR_ITEMS if self.mode == "cloth" else TOOLBAR_ITEMS
+        self._toolbar_h = CLOTH_TOOLBAR_H if self.mode == "cloth" else TOOLBAR_H
         self._hwnd = None
         self._canvas_hwnd = None
         self._status_hwnd = None
         self._btn_hwnds = {}
-        self._active_tool = "comb"
+        self._active_tool = "orbit" if self.mode == "cloth" else "comb"
         self._toggles = (
-            {"simRunning": True, "realtime": True}
+            {
+                "livePhysics": False,
+                "simRunning": False,
+                "playing": False,
+                "playLoop": True,
+                "invert": False,
+                "showMask": False,
+                "realtime": True,
+            }
             if self.mode == "cloth"
             else {"livePhysics": False, "showPins": False, "realtime": True}
         )
         self._pending_toggles = None
+        self._pending_tool = None
         self._canvas_size = (1180, 760)
         self._last_move_emit = 0.0
         self._last_hover_norm = (0.5, 0.5)
@@ -390,6 +428,10 @@ class NativeCudaViewport:
         if isinstance(toggles, dict):
             self._pending_toggles = {str(k): bool(v) for k, v in toggles.items()}
 
+    def set_active_tool(self, tool_name):
+        if isinstance(tool_name, str) and tool_name:
+            self._pending_tool = tool_name
+
     def set_rect(self, x, y, width, height):
         pass
 
@@ -432,7 +474,8 @@ class NativeCudaViewport:
             self._ready.set()
 
     def _sync_button_states(self):
-        for idx, (cmd_id, _, is_toggle, _) in enumerate(self._toolbar_items, start=100):
+        for idx, item in enumerate(self._toolbar_items, start=100):
+            cmd_id, _, is_toggle = item[0], item[1], item[2]
             bh = self._btn_hwnds.get(idx)
             if not bh or not is_toggle:
                 continue
@@ -474,14 +517,19 @@ class NativeCudaViewport:
             if msg == WM_SIZE:
                 nw = max(64, lp & 0xFFFF)
                 nh = max(64, (lp >> 16) & 0xFFFF)
-                ch = max(64, nh - TOOLBAR_H)
+                ch = max(64, nh - self._toolbar_h)
                 self._canvas_size = (nw, ch)
                 if self._canvas_hwnd:
-                    user32.SetWindowPos(self._canvas_hwnd, None, 0, TOOLBAR_H, nw, ch, SWP_NOZORDER | SWP_NOACTIVATE)
+                    user32.SetWindowPos(self._canvas_hwnd, None, 0, self._toolbar_h, nw, ch, SWP_NOZORDER | SWP_NOACTIVATE)
                 if self._status_hwnd:
-                    sw = 420 if self.mode == "cloth" else 244
-                    sx = max(6, nw - sw - 6)
-                    user32.SetWindowPos(self._status_hwnd, None, sx, 9, sw, TOOLBAR_H - 16, SWP_NOZORDER | SWP_NOACTIVATE)
+                    if self.mode == "cloth":
+                        sx = getattr(self, "_cloth_status_x", 480)
+                        sw = max(120, nw - sx - 6)
+                        user32.SetWindowPos(self._status_hwnd, None, sx, 39, sw, 20, SWP_NOZORDER | SWP_NOACTIVATE)
+                    else:
+                        sw = 244
+                        sx = max(6, nw - sw - 6)
+                        user32.SetWindowPos(self._status_hwnd, None, sx, 9, sw, TOOLBAR_H - 16, SWP_NOZORDER | SWP_NOACTIVATE)
                 if self.on_input is not None:
                     self.on_input({"type": "resize", "width": nw, "height": ch})
                 return 0
@@ -530,7 +578,7 @@ class NativeCudaViewport:
                         })
                     return 0
                 idx = ctrl_id - 100
-                if 0 <= idx < len(self._toolbar_items):
+                if notify_code == 0 and 0 <= idx < len(self._toolbar_items):
                     cmd_id = self._toolbar_items[idx][0]
                     if cmd_id == "action:done":
                         user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
@@ -616,7 +664,7 @@ class NativeCudaViewport:
 
         hwnd = user32.CreateWindowExW(
             0, cls_name, self.title, WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN,
-            CW_USEDEFAULT, CW_USEDEFAULT, width, height + TOOLBAR_H,
+            CW_USEDEFAULT, CW_USEDEFAULT, width, height + self._toolbar_h,
             None, None, hinst, None,
         )
         if not hwnd:
@@ -626,20 +674,27 @@ class NativeCudaViewport:
             return
         self._hwnd = hwnd
 
-        # Create toolbar buttons along the top strip
+        # Create toolbar buttons along the top strip (1 row for hair, 2 rows for cloth)
         gui_font = gdi32.GetStockObject(DEFAULT_GUI_FONT)
-        bx = 6
-        for idx, (_cmd, label, is_toggle, bw) in enumerate(self._toolbar_items, start=100):
+        row_x = {0: 6, 1: 6}
+        for idx, item in enumerate(self._toolbar_items, start=100):
+            _cmd, label, is_toggle, bw = item[0], item[1], item[2], item[3]
+            row = item[4] if len(item) > 4 else 0
+            bx = row_x.get(row, 6)
+            by = (5 if row == 0 else 35) if self.mode == "cloth" else 6
+            bh_px = 26 if self.mode == "cloth" else (TOOLBAR_H - 12)
             bstyle = WS_CHILD | WS_VISIBLE | (BS_CHECKBOX | BS_PUSHLIKE if is_toggle else BS_PUSHBUTTON)
             bh = user32.CreateWindowExW(
                 0, "BUTTON", label, bstyle,
-                bx, 6, bw, TOOLBAR_H - 12,
+                bx, by, bw, bh_px,
                 hwnd, ctypes.c_void_p(idx), hinst, None,
             )
             if bh:
                 user32.SendMessageW(bh, WM_SETFONT, gui_font, 1)
                 self._btn_hwnds[idx] = bh
-            bx += bw + 3
+            row_x[row] = bx + bw + 3
+        bx = row_x[0]
+        self._cloth_status_x = row_x[1] + 6
         self._sync_button_states()
         if self.mode != "cloth":
             self._vertex_pct = 100
@@ -687,15 +742,24 @@ class NativeCudaViewport:
                 user32.SendMessageW(self._den_hwnd, TBM_SETPOS, 1, 120)
                 bx += 90
         default_status = (
-            "Cloth Simulation | LMB Orbit · RMB Pan · Wheel Zoom · Space Sim/Pause"
+            "Cloth & Sculpt | Space Sim/Pause · [ ] Radius · RMB Pan"
             if self.mode == "cloth"
             else "Rad: 0.060 | Str: 1.00 | comb"
         )
-        status_w = 420 if self.mode == "cloth" else 240
+        if self.mode == "cloth":
+            status_x = self._cloth_status_x
+            status_y = 39
+            status_w = max(120, width - status_x - 6)
+            status_h = 20
+        else:
+            status_x = bx + 4
+            status_y = 9
+            status_w = 240
+            status_h = TOOLBAR_H - 16
         self._status_hwnd = user32.CreateWindowExW(
             0, "STATIC", default_status,
             WS_CHILD | WS_VISIBLE,
-            bx + 4, 9, status_w, TOOLBAR_H - 16,
+            status_x, status_y, status_w, status_h,
             hwnd, None, hinst, None,
         )
         if self._status_hwnd:
@@ -705,10 +769,10 @@ class NativeCudaViewport:
         crect = wt.RECT()
         user32.GetClientRect(hwnd, ctypes.byref(crect))
         cw = max(64, crect.right - crect.left)
-        ch = max(64, crect.bottom - crect.top - TOOLBAR_H)
+        ch = max(64, crect.bottom - crect.top - self._toolbar_h)
         canvas_hwnd = user32.CreateWindowExW(
             0, canvas_cls, "", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
-            0, TOOLBAR_H, cw, ch,
+            0, self._toolbar_h, cw, ch,
             hwnd, None, hinst, None,
         )
         if not canvas_hwnd:
@@ -887,15 +951,21 @@ class NativeCudaViewport:
             if self._status_hwnd:
                 user32.SetWindowTextW(self._status_hwnd, st)
         tg = self._pending_toggles
+        tool_sync = self._pending_tool
+        changed = False
         if tg is not None:
             self._pending_toggles = None
-            changed = False
             for k, v in tg.items():
                 if self._toggles.get(k) != v:
                     self._toggles[k] = v
                     changed = True
-            if changed:
-                self._sync_button_states()
+        if tool_sync is not None:
+            self._pending_tool = None
+            if self._active_tool != tool_sync:
+                self._active_tool = tool_sync
+                changed = True
+        if changed:
+            self._sync_button_states()
         self._pending_resize = None
         self._ensure_texture(width, height)
         if self._cu_event:

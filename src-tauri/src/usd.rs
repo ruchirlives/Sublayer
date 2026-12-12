@@ -709,7 +709,10 @@ impl UsdService {
                         if !message.contains("Unknown render graph handle") {
                             eprintln!("OVRTX error: {message}");
                         }
-                        if message.contains("stalled") || message.contains("CUDA") {
+                        if message.starts_with("NVIDIA RTX timed out")
+                            || message.contains("stalled")
+                            || message.contains("CUDA")
+                        {
                             *slot = None;
                         }
                         return Err(message);

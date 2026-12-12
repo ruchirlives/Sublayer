@@ -4,6 +4,27 @@ from pxr import Usd,UsdGeom,UsdShade,Sdf,Gf
 from usd_publish import review_publication,publish_reviewed,file_digest
 
 class PublishTests(unittest.TestCase):
+ def test_material_adjustment_keeps_the_input_skeleton_root(self):
+  from pxr import UsdSkel
+  from usd_publish import compose_live_adjustment
+
+  source = Usd.Stage.CreateInMemory()
+  scene = UsdSkel.Root.Define(source, '/Scene')
+  source.SetDefaultPrim(scene.GetPrim())
+  UsdShade.Material.Define(source, '/Scene/Skin')
+  edit = Sdf.Layer.CreateAnonymous()
+  edit.customLayerData = {'orchflowNamespaceVersion': 2}
+  edited = Usd.Stage.Open(edit)
+  edited.SetDefaultPrim(edited.OverridePrim('/Handoff'))
+  edited.OverridePrim('/Handoff/Skin').CreateAttribute('test:materialEdit', Sdf.ValueTypeNames.Float).Set(0.5)
+  output, keepalive = compose_live_adjustment(
+   {'nodes': [], 'edges': []},
+   {'layer': edit.ExportToString(), 'conversion': {'app': 'substance_painter', 'upAxis': 'Y', 'metersPerUnit': 1, 'scale': 1}},
+   precompiled_stage=(source, []),
+  )
+  self.assertTrue(output.GetDefaultPrim().IsA(UsdSkel.Root))
+  self.assertEqual(output.GetPrimAtPath('/Scene/Skin').GetAttribute('test:materialEdit').Get(), 0.5)
+
  def fixture(self,folder,scope):
   root=pathlib.Path(folder);source=root/'handoff.usda'
   s=Usd.Stage.CreateNew(str(source));x=UsdGeom.Xform.Define(s,'/Handoff');s.SetDefaultPrim(x.GetPrim());x.GetPrim().CreateAttribute('userProperties:orchflowRoundTripId',Sdf.ValueTypeNames.String).Set('test-round-trip');x.AddScaleOp().Set((2,2,2));UsdGeom.SetStageUpAxis(s,'Y');UsdGeom.SetStageMetersPerUnit(s,1)

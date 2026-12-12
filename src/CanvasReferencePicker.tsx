@@ -1,5 +1,7 @@
 import { createContext, useContext, useEffect, useId, useRef, useState, type ComponentPropsWithoutRef } from "react";
 import { createPortal } from "react-dom";
+import { isTauri } from "@tauri-apps/api/core";
+import { PrimSelectionPicker } from "./PrimSelectionPicker";
 
 type ReferenceKind = "prim" | "material" | "node";
 type Pick = { id: string; kind: ReferenceKind; accept: (value: string) => boolean };
@@ -41,6 +43,45 @@ export function useCanvasReferencePicker(scope: string) {
 }
 
 export const CanvasReferenceContext = createContext<ReturnType<typeof useCanvasReferencePicker> | null>(null);
+export const PrimBrowserGraphContext = createContext<(() => string) | null>(null);
+
+export function PrimBrowseButton({ value = "", multiple, material, disabled, accepts, getBrowseGraph, onApply }: {
+  value?: string;
+  multiple?: boolean;
+  material?: boolean;
+  disabled?: boolean;
+  accepts?: (path: string) => boolean;
+  getBrowseGraph?: () => string;
+  onApply: (value: string) => void;
+}) {
+  const contextGraph = useContext(PrimBrowserGraphContext);
+  const getGraph = getBrowseGraph ?? contextGraph;
+  const [graph, setGraph] = useState("");
+  const [draft, setDraft] = useState<string[]>([]);
+  const [initial, setInitial] = useState<string[]>([]);
+  if (!getGraph || !isTauri()) return null;
+  return <>
+    <button type="button" className="canvas-reference-button" disabled={disabled} onClick={() => {
+      const values = multiple ? value.split(",").map(item => item.trim()).filter(Boolean) : value ? [value] : [];
+      setDraft(values);
+      setInitial(values);
+      setGraph(getGraph());
+    }}>Browse</button>
+    {graph && <PrimSelectionPicker graph={graph} open selection={draft} onChange={setDraft}
+      onClose={() => setGraph("")} onDone={() => {
+        if (draft.length !== initial.length || draft.some((item, index) => item !== initial[index])) {
+          onApply(draft.join(", "));
+        }
+        setGraph("");
+      }}
+      title={material ? "Choose a material" : "Choose prims"} single={!multiple}
+      selectType={material ? "Material" : "Any"} accepts={accepts}
+      description="Browse the stage or search for prims by name, path, or wildcard."
+      selectionHint={multiple ? "Add paths or patterns to this field." : "Choose one prim."}
+      validate={multiple ? value => value.includes(",") ? "Enter one path or pattern per row." : undefined : undefined}
+      isPattern={multiple ? value => !value.startsWith("/") || value.includes("*") : undefined} />}
+  </>;
+}
 
 export function CanvasPickButton({ kind = "prim", onPick, accepts }: {
   kind?: ReferenceKind;
@@ -111,6 +152,8 @@ export function CanvasReferenceInput({ pickMaterial, multiplePrims, onValueChang
   }
   return <span className="canvas-reference-field">
     <input {...input} title={current || input.title} onChange={event => onValueChange(event.target.value)} />
+    {!input.disabled && !input.readOnly && <PrimBrowseButton value={current} multiple={multiplePrims}
+      material={pickMaterial} onApply={choose} />}
     {!input.disabled && !input.readOnly && <CanvasPickButton kind={pickMaterial ? "material" : "prim"} onPick={path => {
       if (multiplePrims && current && current !== "*") setPicked(path);
       else choose(path);
@@ -126,9 +169,12 @@ export function CanvasReferenceSelect({ kind = "prim", onValueChange, ...select 
 }) {
   const ref = useRef<HTMLSelectElement>(null);
   const current = String(select.value ?? "");
+  const accepts = (value: string) => Array.from(ref.current?.options ?? []).some(option => option.value === value && !option.disabled);
   return <span className="canvas-reference-field">
     <select {...select} ref={ref} title={current || select.title} onChange={event => onValueChange(event.target.value)} />
+    {kind !== "node" && !select.disabled && <PrimBrowseButton value={current} material={kind === "material"}
+      accepts={accepts} onApply={value => { if (accepts(value)) onValueChange(value); }} />}
     {!select.disabled && <CanvasPickButton kind={kind} onPick={onValueChange}
-      accepts={value => Array.from(ref.current?.options ?? []).some(option => option.value === value && !option.disabled)} />}
+      accepts={accepts} />}
   </span>;
 }

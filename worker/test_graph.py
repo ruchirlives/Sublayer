@@ -280,6 +280,37 @@ class GraphTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'already exists'): export_handoff(request)
             self.assertEqual(path.read_bytes(),before)
 
+    def test_handoff_resolves_saved_patterns_against_each_upstream_revision(self):
+        from usd_graph import export_handoff
+
+        with tempfile.TemporaryDirectory() as folder:
+            source = pathlib.Path(folder) / 'source.usda'
+            stage = Usd.Stage.CreateNew(str(source))
+            stage.SetDefaultPrim(UsdGeom.Xform.Define(stage, '/Asset').GetPrim())
+            for name in ('CoatA', 'Boots', 'Body'):
+                UsdGeom.Cube.Define(stage, '/Asset/' + name)
+            stage.GetRootLayer().Save()
+            single = {
+                'targetNodeId': 'source',
+                'nodes': [{'id': 'source', 'operation': 'source', 'inputDependencyId': 'asset', 'instanced': False}],
+                'edges': [],
+                'dependencies': [{'id': 'asset', 'path': str(source)}],
+            }
+            rules = ['coat*', '/Scene/Asset/Boots']
+            request = {'graph': single, 'upAxis': 'Y', 'metersPerUnit': 1, 'selection': rules}
+            first = export_handoff({**request, 'destination': str(pathlib.Path(folder) / 'one.usda')})
+            self.assertEqual(first['selectionRules'], rules)
+            self.assertCountEqual(first['selection'], ['/Scene/Asset/CoatA', '/Scene/Asset/Boots'])
+            UsdGeom.Cube.Define(stage, '/Asset/CoatB')
+            stage.GetRootLayer().Save()
+            second = export_handoff({**request, 'destination': str(pathlib.Path(folder) / 'two.usda')})
+            self.assertEqual(second['selectionRules'], rules)
+            self.assertIn('/Scene/Asset/CoatB', second['selection'])
+            self.assertNotIn('/Scene/Asset/CoatB', first['selection'])
+            with self.assertRaisesRegex(ValueError, 'matched no selectable prims'):
+                export_handoff({**request, 'selection': ['Missing*'],
+                                'destination': str(pathlib.Path(folder) / 'missing.usda')})
+
     def test_handoff_export_persists_branch_asset_overrides(self):
         from usd_graph import export_handoff
         with tempfile.TemporaryDirectory() as folder:
@@ -405,6 +436,142 @@ class GraphTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'needs'):compile_graph(spec)
             spec=graph(path);spec['nodes'][2]['transform']={'scale':[1,float('nan'),1]}
             with self.assertRaisesRegex(ValueError,'Invalid'):compile_graph(spec)
+
+class SourceReplacementTests(unittest.TestCase):
+    def test_replacement_preserves_placement_and_donor_material(self):
+        from pxr import Gf
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = pathlib.Path(folder) / 'asset.usda'
+            original = Usd.Stage.CreateNew(str(path))
+            original.SetDefaultPrim(UsdGeom.Xform.Define(original, '/Asset').GetPrim())
+            UsdGeom.SetStageMetersPerUnit(original, 1)
+            donor = UsdGeom.Sphere.Define(original, '/Asset/Donor')
+            donor.AddTranslateOp().Set(Gf.Vec3d(50, 0, 0))
+            material = UsdShade.Material.Define(original, '/Asset/Look')
+            UsdShade.MaterialBindingAPI.Apply(donor.GetPrim()).Bind(material)
+            for name in ('OldA', 'OldB'):
+                cube = UsdGeom.Cube.Define(original, '/Asset/' + name)
+                cube.AddTranslateOp().Set(Gf.Vec3d(3, 0, 0))
+                UsdGeom.Sphere.Define(original, '/Asset/' + name + '/Obsolete')
+            original.GetRootLayer().Save()
+            before = path.read_bytes()
+            rule = {'id': 'row', 'source': {'mode': 'prim', 'value': '/Scene/Asset/Donor'},
+                    'target': {'mode': 'pattern', 'value': 'Old*'}}
+            graph = {'targetNodeId': 'src', 'dependencies': [{'id': 'asset', 'path': str(path)}],
+                     'nodes': [{'id': 'src', 'operation': 'source', 'inputDependencyId': 'asset',
+                                'instanced': True, 'sourceReplacements': [rule]}], 'edges': []}
+            stage, alive, _ = compile_graph(graph)
+            for name in ('OldA', 'OldB'):
+                root = '/Scene/Asset/' + name
+                replacement = UsdGeom.Sphere.Get(stage, root + '/Replacement')
+                self.assertTrue(replacement)
+                self.assertEqual(replacement.ComputeLocalToWorldTransform(Usd.TimeCode.Default()).ExtractTranslation(), Gf.Vec3d(3, 0, 0))
+                self.assertEqual(str(UsdShade.MaterialBindingAPI(replacement.GetPrim()).ComputeBoundMaterial()[0].GetPath()), '/Scene/Asset/Look')
+                self.assertFalse(stage.GetPrimAtPath(root + '/Obsolete').IsActive())
+            self.assertTrue(stage.GetPrimAtPath('/Scene/Asset/Donor').IsA(UsdGeom.Sphere))
+            self.assertTrue(original.GetPrimAtPath('/Asset/OldA').IsA(UsdGeom.Cube))
+            self.assertEqual(path.read_bytes(), before)
+            graph['nodes'][0]['sourceReplacements'].append({**rule, 'id': 'duplicate'})
+            with self.assertRaisesRegex(ValueError, 'Target already has a replacement'):
+                compile_graph(graph)
+
+    def test_patterns_on_both_sides_pair_by_name(self):
+        from source_replacements import replace_source_prims
+
+        base = Usd.Stage.CreateInMemory()
+        base.SetDefaultPrim(UsdGeom.Xform.Define(base, '/Scene').GetPrim())
+        for branch in ('Library', 'Targets'):
+            UsdGeom.Xform.Define(base, '/Scene/' + branch)
+        UsdGeom.Sphere.Define(base, '/Scene/Library/A')
+        UsdGeom.Capsule.Define(base, '/Scene/Library/B')
+        UsdGeom.Cube.Define(base, '/Scene/Targets/B')
+        UsdGeom.Cube.Define(base, '/Scene/Targets/A')
+        rule = {'id': 'row', 'source': {'mode': 'pattern', 'value': '/Scene/Library/*'},
+                'target': {'mode': 'pattern', 'value': '/Scene/Targets/*'}}
+        result, alive = replace_source_prims(base, [rule])
+        self.assertTrue(result.GetPrimAtPath('/Scene/Targets/A/Replacement').IsA(UsdGeom.Sphere))
+        self.assertTrue(result.GetPrimAtPath('/Scene/Targets/B/Replacement').IsA(UsdGeom.Capsule))
+        UsdGeom.Cube.Define(base, '/Scene/Targets/C')
+        with self.assertRaisesRegex(ValueError, 'unique prim name'):
+            replace_source_prims(base, [rule])
+
+    def test_replacement_preserves_source_units_and_rebases_skeleton_binding(self):
+        from pxr import Gf, UsdSkel
+        from source_replacements import replace_source_prims
+
+        base = Usd.Stage.CreateInMemory()
+        base.SetDefaultPrim(UsdGeom.Xform.Define(base, '/Scene').GetPrim())
+        donor_branch = UsdGeom.Xform.Define(base, '/Scene/Donor')
+        donor_branch.AddTransformOp(opSuffix='sourceUnits').Set(Gf.Matrix4d().SetScale(0.01))
+        UsdSkel.Root.Define(base, '/Scene/Donor/Human')
+        skel = UsdSkel.Skeleton.Define(base, '/Scene/Donor/Human/Skeleton')
+        mesh = UsdGeom.Mesh.Define(base, '/Scene/Donor/Human/Body')
+        UsdSkel.BindingAPI.Apply(mesh.GetPrim()).CreateSkeletonRel().SetTargets([skel.GetPath()])
+        UsdGeom.Xform.Define(base, '/Scene/Target').AddTranslateOp().Set(Gf.Vec3d(3, 0, 0))
+        rule = {'id': 'row', 'source': {'mode': 'prim', 'value': '/Scene/Donor/Human'},
+                'target': {'mode': 'prim', 'value': '/Scene/Target'}}
+        result, alive = replace_source_prims(base, [rule])
+        replacement = UsdSkel.Root.Get(result, '/Scene/Target/Replacement')
+        world = replacement.ComputeLocalToWorldTransform(Usd.TimeCode.Default())
+        self.assertAlmostEqual(world.ExtractRotationMatrix().GetRow(0).GetLength(), 0.01)
+        self.assertEqual(world.ExtractTranslation(), Gf.Vec3d(3, 0, 0))
+        binding = UsdSkel.BindingAPI(result.GetPrimAtPath('/Scene/Target/Replacement/Body'))
+        self.assertEqual(binding.GetSkeletonRel().GetTargets(), [Sdf.Path('/Scene/Target/Replacement/Skeleton')])
+
+    def test_source_pass_through_omits_connected_geometry_but_keeps_replacement_material(self):
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as folder:
+            linked_path = pathlib.Path(folder) / 'linked.usda'
+            linked = Usd.Stage.CreateNew(str(linked_path))
+            linked.SetDefaultPrim(UsdGeom.Xform.Define(linked, '/Shot').GetPrim())
+            UsdGeom.Cube.Define(linked, '/Shot/Original')
+            linked.GetRootLayer().Save()
+
+            donor_path = pathlib.Path(folder) / 'donor.usda'
+            donor = Usd.Stage.CreateNew(str(donor_path))
+            donor.SetDefaultPrim(UsdGeom.Xform.Define(donor, '/Library').GetPrim())
+            mesh = UsdGeom.Sphere.Define(donor, '/Library/Prop')
+            UsdGeom.Cube.Define(donor, '/Library/Other')
+            material = UsdShade.Material.Define(donor, '/Library/Look')
+            shader = UsdShade.Shader.Define(donor, '/Library/Shader')
+            shader.CreateIdAttr('UsdPreviewSurface')
+            shader.CreateOutput('surface', Sdf.ValueTypeNames.Token)
+            material.CreateSurfaceOutput().ConnectToSource(shader.ConnectableAPI(), 'surface')
+            UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim()).Bind(material)
+            donor.GetRootLayer().Save()
+
+            def branch(edge):
+                return '/Scene/Branch_' + hashlib.sha256(edge.encode()).hexdigest()[:16]
+
+            target_path = branch('own-source') + '/Shot/Original'
+            library_path = branch('connected') + '/Library'
+            source = {'id': 'source', 'operation': 'source', 'inputDependencyId': 'linked', 'instanced': True,
+                      'sourceReplacements': [{'id': 'swap', 'source': {'mode': 'prim', 'value': library_path + '/Prop'},
+                                             'target': {'mode': 'prim', 'value': target_path}}]}
+            graph = {'targetNodeId': 'source', 'nodes': [source, {'id': 'donor', 'operation': 'source', 'inputDependencyId': 'donor'}],
+                     'edges': [{'id': 'connected', 'source': 'donor', 'target': 'source'}],
+                     'dependencies': [{'id': 'linked', 'path': str(linked_path)}, {'id': 'donor', 'path': str(donor_path)}]}
+            combined, combined_alive, _ = compile_graph(graph)
+            self.assertTrue(combined.GetPrimAtPath(library_path + '/Prop').IsActive())
+            source['sourcePassThrough'] = False
+            output, alive, _ = compile_graph(graph)
+            self.assertFalse(output.GetPrimAtPath(library_path + '/Prop').IsActive())
+            self.assertFalse(output.GetPrimAtPath(library_path + '/Other').IsActive())
+            replacement = output.GetPrimAtPath(target_path + '/Replacement')
+            self.assertTrue(replacement.IsA(UsdGeom.Sphere))
+            bound, _ = UsdShade.MaterialBindingAPI(replacement).ComputeBoundMaterial()
+            self.assertEqual(str(bound.GetPath()), library_path + '/Look')
+            self.assertEqual(str(bound.GetSurfaceOutput().GetConnectedSource()[0].GetPrim().GetPath()), library_path + '/Shader')
+            self.assertTrue(donor.GetPrimAtPath('/Library/Prop').IsActive())
+
+            source.pop('sourceReplacements')
+            source.pop('inputDependencyId')
+            empty, empty_alive, _ = compile_graph(graph)
+            self.assertTrue(empty.GetDefaultPrim())
+            self.assertEqual(empty.GetDefaultPrim().GetChildren(), [])
+
 
 class DeleteNodeTests(unittest.TestCase):
     def test_delete_accepts_material_bind_style_queries(self):

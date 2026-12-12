@@ -54,6 +54,7 @@ try:
     import ovrtx_material_delta
     from viewport_framer import ViewportFramer
     from viewport_bounds import compute_selection_bounds, isolate_prim_in_stage, apply_viewport_visibility, raycast_prim_hit, raycast_stage_mesh_hit, is_excluded_mesh_pick, transform_gizmo_translation
+    from viewport_bounds import is_volume_pick, raycast_through_volume
 except ImportError as exc:
     sys.stderr.write(f"Ovrtx worker import error: {exc}\n")
 
@@ -345,7 +346,7 @@ def request_watchdog(done):
     while not done.wait(1):
         name, started, timeout = _phase
         if time.monotonic() - started > timeout:
-            message = f"NVIDIA RTX stalled during {name} for {timeout}s. Its isolated worker was stopped; switch renderer or retry."
+            message = f"NVIDIA RTX timed out after {timeout}s while {name}. The next preview request will start a new render worker."
             print(message, file=sys.stderr, flush=True)
             faulthandler.dump_traceback(file=sys.stderr, all_threads=True)
             _write_stdout_bytes((_PROTOCOL + json.dumps({"error": message}) + "\n").encode("utf-8"))
@@ -561,10 +562,16 @@ class OvrtxViewport:
         self._live_ovstage_xforms = {}
         self.pending_groom_graph = None
         self.pending_groom_frame = None
+        self.pending_cache_commit = None
         self.last_brush_upload = None
         self.last_brush_frame = None
         self.prepared_hair_node_id = None
         self.live_groom_modified = False
+        from ovstage_sync import OvstageSyncEngine
+        self._sync_engine = OvstageSyncEngine()
+        self._full_rtx_count = 0
+        self._last_full_rtx_reason = None
+        self._last_sync_fallback_reason = None
         self.overlay_handle = None
         self._pose_overlay_handle = None
         self._pose_overlay_seq = 0
@@ -904,10 +911,14 @@ class OvrtxViewport:
         self._flush_stage_pool()
         self.pending_groom_graph = None
         self.pending_groom_frame = None
+        self.pending_cache_commit = None
         self.last_brush_upload = None
         self.last_brush_frame = None
         self.prepared_hair_node_id = None
         self.live_groom_modified = False
+        if getattr(self, "_sync_engine", None) is not None:
+            self._sync_engine.reset()
+        self._last_sync_fallback_reason = None
         if self.renderer is not None:
             try:
                 self.renderer.detach_ovstage()
@@ -1413,7 +1424,9 @@ class OvrtxViewport:
                 self._last_orbit_pivot_seq = orbit_seq
                 orbit_target = request.get("orbitPivotTarget")
                 orbit_point = request.get("orbitPivotPoint")
-                if (
+                if is_volume_pick(self.current_usd_stage, orbit_target):
+                    pass
+                elif (
                     isinstance(orbit_point, (list, tuple))
                     and len(orbit_point) == 3
                     and all(isinstance(v, (int, float)) and math.isfinite(v) for v in orbit_point)
@@ -2213,6 +2226,53 @@ class OvrtxViewport:
         except Exception:
             return pixels
 
+    def _matches_pending_cache_commit(self, prev_graph, next_graph, scene_suffix):
+        pending = getattr(self, "pending_cache_commit", None)
+        if not pending or not isinstance(prev_graph, dict) or not isinstance(next_graph, dict):
+            return False
+        ctid, exp_deltas, exp_masks, exp_suffix = pending
+        if exp_suffix != scene_suffix:
+            return False
+        if {k: v for k, v in prev_graph.items() if k != "nodes"} != {
+            k: v for k, v in next_graph.items() if k != "nodes"
+        }:
+            return False
+        prev_nodes = prev_graph.get("nodes") or []
+        next_nodes = next_graph.get("nodes") or []
+        if len(prev_nodes) != len(next_nodes):
+            return False
+        diff_pair = None
+        for pn, nn in zip(prev_nodes, next_nodes):
+            if pn == nn:
+                continue
+            if diff_pair is not None:
+                return False
+            diff_pair = (pn, nn)
+        if diff_pair is None:
+            return False
+        pn, nn = diff_pair
+        if nn.get("id") != ctid or nn.get("operation") != "cache_edit":
+            return False
+        pn_copy = dict(pn)
+        nn_copy = dict(nn)
+        prev_ce = pn_copy.pop("cacheEdit", None) or {}
+        next_ce = nn_copy.pop("cacheEdit", None) or {}
+        if pn_copy != nn_copy:
+            return False
+        for k in ("targetQuery", "simEnabled", "simCacheVersion", "temporalSmoothFrames", "temporalSmoothStrength"):
+            if prev_ce.get(k) != next_ce.get(k):
+                return False
+        next_masks = next_ce.get("maskWeights") or {}
+        if next_masks != (exp_masks or {}):
+            return False
+        next_layers = next_ce.get("layers") or []
+        active_id = next_ce.get("activeLayerId") or ""
+        active_layer = next((l for l in next_layers if isinstance(l, dict) and l.get("id") == active_id), None)
+        if active_layer is None and next_layers:
+            active_layer = next_layers[0]
+        actual_deltas = (active_layer.get("deltas") if isinstance(active_layer, dict) else None) or {}
+        return actual_deltas == (exp_deltas or {})
+
     def _try_fast_cache_edit_delta(self, prev_graph, next_graph, sample_frame):
         """Update Mesh.points in-place on live ovstage when only Cache Sculptor settings change.
 
@@ -2273,7 +2333,7 @@ class OvrtxViewport:
             if not cache_ver_changed and all(prev_ce.get(k) == next_ce.get(k) for k in non_sim_keys):
                 return True
 
-            stage, graph_stages, graph_stats = usd_graph.compile_graph(next_graph)
+            stage, graph_stages, graph_stats = usd_graph.compile_graph(next_graph, frame=sample_frame)
 
             target_q = str(next_ce.get("targetQuery") or "")
             tc = Usd.TimeCode(sample_frame)
@@ -2427,23 +2487,59 @@ class OvrtxViewport:
         tc = Usd.TimeCode(sample_frame)
         sc = UsdSkel.Cache()
         bindings_by_skel = {}
+
+        def _collect_root(root_prim):
+            sr = UsdSkel.Root(root_prim)
+            sc.Populate(sr, Usd.PrimDefaultPredicate)
+            for b in sc.ComputeSkelBindings(sr, Usd.PrimDefaultPredicate):
+                skel = b.GetSkeleton()
+                sq = sc.GetSkelQuery(skel)
+                meshes = []
+                for skq in b.GetSkinningTargets():
+                    mp = skq.GetPrim()
+                    if mp and mp.IsValid() and mp.IsA(UsdGeom.Mesh):
+                        rest_pts = UsdGeom.Mesh(mp).GetPointsAttr().Get(tc)
+                        if rest_pts is not None and len(rest_pts) > 0:
+                            topo = self._extract_mesh_tris(mp, tc)
+                            meshes.append((str(mp.GetPath()), skq, rest_pts, topo))
+                if sq:
+                    bindings_by_skel[str(skel.GetPath())] = (sq, meshes)
+
+        orphan_skels = []
         for p in stage.Traverse():
             if p.IsA(UsdSkel.Root):
-                sr = UsdSkel.Root(p)
-                sc.Populate(sr, Usd.PrimDefaultPredicate)
-                for b in sc.ComputeSkelBindings(sr, Usd.PrimDefaultPredicate):
-                    skel = b.GetSkeleton()
-                    sq = sc.GetSkelQuery(skel)
-                    meshes = []
-                    for skq in b.GetSkinningTargets():
-                        mp = skq.GetPrim()
-                        if mp and mp.IsValid() and mp.IsA(UsdGeom.Mesh):
-                            rest_pts = UsdGeom.Mesh(mp).GetPointsAttr().Get(tc)
-                            if rest_pts is not None and len(rest_pts) > 0:
-                                topo = self._extract_mesh_tris(mp, tc)
-                                meshes.append((str(mp.GetPath()), skq, rest_pts, topo))
-                    if sq:
-                        bindings_by_skel[str(skel.GetPath())] = (sq, meshes)
+                _collect_root(p)
+            elif p.IsA(UsdSkel.Skeleton):
+                orphan_skels.append(p)
+
+        # Fallback for imported/nested skeletons (e.g. MetaHuman rigs inside imported .sublayer
+        # projects) whose parent container is an Xform/Scope rather than a UsdSkel.Root:
+        # promote the parent container to UsdSkel.Root on an anonymous session layer so
+        # UsdSkel.Cache discovers all bound meshes for live posing & playback.
+        uncovered_parents = []
+        seen_parents = set()
+        for skel_p in orphan_skels:
+            if str(skel_p.GetPath()) in bindings_by_skel:
+                continue
+            parent = skel_p.GetParent()
+            if parent and parent.IsValid() and not parent.IsPseudoRoot():
+                p_str = str(parent.GetPath())
+                if p_str not in seen_parents:
+                    seen_parents.add(p_str)
+                    uncovered_parents.append(parent)
+        if uncovered_parents:
+            fix_layer = Sdf.Layer.CreateAnonymous("ovrtx_orphan_skelroot.usda")
+            stage.GetSessionLayer().subLayerPaths.insert(0, fix_layer.identifier)
+            if isinstance(getattr(self, "graph_stages", None), list):
+                self.graph_stages.append(fix_layer)
+            with Usd.EditContext(stage, fix_layer):
+                for parent in uncovered_parents:
+                    UsdSkel.Root.Define(stage, parent.GetPath())
+            for parent in uncovered_parents:
+                rp = stage.GetPrimAtPath(parent.GetPath())
+                if rp and rp.IsValid() and rp.IsA(UsdSkel.Root):
+                    _collect_root(rp)
+
         self._ovrtx_skel_cache = sc
         self._ovrtx_skel_bindings = bindings_by_skel
         return bindings_by_skel
@@ -2572,10 +2668,9 @@ class OvrtxViewport:
                     nrm = self._compute_smooth_vertex_normals(pts, topo)
                     updates.append((mpath_str, pts, nrm))
         if updates:
-            if getattr(self, "_pose_overlay_handle", None) is not None:
-                self._write_mesh_points_and_normals_to_ovstage(updates)
-            else:
-                self._swap_pose_overlay(updates, apply_changes=True)
+            # Write skinned mesh points & normals directly in-memory to ovstage via write_attribute.
+            # Avoids _swap_pose_overlay / apply_usd_changes which triggers a 15-40s RTX shader recompile.
+            self._write_mesh_points_and_normals_to_ovstage(updates)
         # The pose fast path bypasses graph evaluation; update attached curves
         # from their saved bind frames alongside the skinned meshes.
         hair_updates = usd_graph.update_surface_bound_hair(self.current_usd_stage, sample_frame)
@@ -2615,6 +2710,272 @@ class OvrtxViewport:
             model=ovstage.HierarchyComputationModel.CPU_INCREMENTAL,
         )
         self.stage.advance_write_floor(self.ordinal).wait()
+
+    def _compute_skinned_points_map(self, stage, sample_frame, bindings=None):
+        """Return `{mesh_path: (pts_vt, nrm_vt)}` for all skinned meshes on `stage` at `sample_frame`."""
+        from pxr import Vt
+        if stage is None:
+            return {}
+        if bindings is None:
+            bindings = self._cache_stage_skel_bindings(stage, sample_frame)
+        if not bindings:
+            return {}
+        tc = Usd.TimeCode(float(sample_frame))
+        out = {}
+        for _sp, (sq, meshes) in bindings.items():
+            if not meshes:
+                continue
+            skin_xforms = sq.ComputeSkinningTransforms(tc)
+            for mpath_str, skq, rest_pts, topo in meshes:
+                pts = Vt.Vec3fArray(rest_pts)
+                if skq.ComputeSkinnedPoints(skin_xforms, pts, tc):
+                    nrm = self._compute_smooth_vertex_normals(pts, topo)
+                    out[mpath_str] = (pts, nrm)
+        return out
+
+    def _capture_sync_baseline(self, sample_frame, stage_override=None):
+        """Record the per-prim baseline of what is currently resident in `self.stage`."""
+        target_stage = stage_override if stage_override is not None else self.current_usd_stage
+        if target_stage is None or getattr(self, "_sync_engine", None) is None:
+            return
+        try:
+            skinned_full = self._compute_skinned_points_map(
+                target_stage, sample_frame, getattr(self, "_ovrtx_skel_bindings", None)
+            )
+            skinned_pts_only = {k: v[0] for k, v in skinned_full.items()}
+            self._sync_engine.capture_baseline(
+                target_stage, sample_frame, skinned_points_map=skinned_pts_only
+            )
+        except Exception as err:
+            sys.stderr.write(f"OvstageSyncEngine capture_baseline failed: {err}\n")
+
+    def _write_light_scalars_to_ovstage(self, light_updates):
+        """Write scalar light intensity/exposure/color directly in-memory to ovstage."""
+        if not light_updates or self.stage is None:
+            return
+        self.ordinal += 1
+        with ovstage.PathDictionary(self.stage) as paths:
+            for p_str, scalars in light_updates:
+                pl = paths.create_path_list_from_strings([p_str])
+                try:
+                    q = self.stage.query_from_path_list(pl)
+                    for attr_name, val in scalars.items():
+                        if isinstance(val, tuple) and len(val) == 3:
+                            arr = np.asarray([[val[0], val[1], val[2]]], dtype=np.float32)
+                            sem = ovstage.AttributeSemantic.COLOR
+                        else:
+                            arr = np.asarray([float(val)], dtype=np.float32)
+                            sem = 0
+                        try:
+                            self.stage.write_attribute(q, attr_name, self.ordinal, arr, is_array=False, semantic=sem).wait()
+                        except Exception:
+                            pass
+                finally:
+                    paths.destroy_path_list(pl)
+        self.stage.advance_write_floor(self.ordinal).wait()
+
+    def _try_unified_stage_diff_sync(
+        self,
+        next_stage,
+        graph,
+        request,
+        compiled_mx_selections,
+        outline_key,
+        graph_hash,
+        static_scene_key,
+        scene_suffix,
+        editable_hair_id,
+        size_changed,
+    ):
+        """Apply only the prim-level diff between `next_stage` and the live `ovstage`.
+
+        Returns True when the diff was applied in-place (zero USD flatten, zero RTX
+        teardown/repopulation, zero shader compilation). Returns False if structural
+        changes (brand-new prims, topology changes, shader network changes) require
+        repopulation.
+        """
+        sync_eng = getattr(self, "_sync_engine", None)
+        if (
+            sync_eng is None
+            or not sync_eng.has_baseline()
+            or self.stage is None
+            or not self.temp_usd_path
+            or request.get("reload")
+            or request.get("clearScene")
+            or size_changed
+            or editable_hair_id is not None
+            or self._transform_overlay_layer is not None
+        ):
+            return False
+        try:
+            sample = float(request.get("frame", 0))
+            next_bindings = self._cache_stage_skel_bindings(next_stage, sample)
+            skinned_full = self._compute_skinned_points_map(next_stage, sample, next_bindings)
+            skinned_pts_only = {k: v[0] for k, v in skinned_full.items()}
+            diff = sync_eng.compute_diff(next_stage, sample, skinned_points_map=skinned_pts_only)
+            if diff.requires_full_repopulate:
+                self._last_sync_fallback_reason = f"stage diff requires full rebuild ({diff.reason})"
+                return False
+            # Separate light-only structural changes (e.g. newly added HDRI DomeLight, Light node,
+            # or its parent Xform/Scope container) so they mount incrementally via a tiny delta layer.
+            light_structural_paths = []
+            container_candidates = []
+            non_light_structural = []
+            for p_str in diff.structural_paths:
+                snap = diff.next_snapshots.get(p_str)
+                tname = snap.type_name if snap is not None else ""
+                if tname.endswith("Light"):
+                    light_structural_paths.append(p_str)
+                elif tname in ("Xform", "Scope", ""):
+                    container_candidates.append(p_str)
+                else:
+                    non_light_structural.append(p_str)
+            # Container Xform/Scope prims are incremental if they are pure parents of lights (or empty)
+            for c_str in container_candidates:
+                prefix = c_str.rstrip("/") + "/"
+                if any(nl.startswith(prefix) for nl in non_light_structural):
+                    non_light_structural.append(c_str)
+                else:
+                    light_structural_paths.append(c_str)
+            if non_light_structural:
+                sample_paths = ", ".join(non_light_structural[:3])
+                more = f" (+{len(non_light_structural) - 3} more)" if len(non_light_structural) > 3 else ""
+                self._last_sync_fallback_reason = f"{len(non_light_structural)} structural prim(s): {sample_paths}{more}"
+                return False
+            self._last_sync_fallback_reason = None
+
+            if light_structural_paths:
+                light_delta = Sdf.Layer.CreateAnonymous("stage_diff_lights.usda")
+                light_stage = Usd.Stage.Open(light_delta)
+                up_axis_tok = str(UsdGeom.GetStageUpAxis(next_stage) or "Y")
+                for p_str in sorted(light_structural_paths):
+                    src_p = next_stage.GetPrimAtPath(p_str)
+                    if not src_p or not src_p.IsValid():
+                        continue
+                    tname = src_p.GetTypeName()
+                    dst_p = light_stage.DefinePrim(p_str, tname if tname else "Xform")
+                    for attr in src_p.GetAuthoredAttributes():
+                        val = attr.Get(Usd.TimeCode(sample))
+                        if val is not None:
+                            da = dst_p.CreateAttribute(attr.GetName(), attr.GetTypeName())
+                            da.Set(val)
+                    if src_p.IsA(UsdLux.DomeLight) and not p_str.startswith("/Render/"):
+                        xf = UsdGeom.Xformable(dst_p)
+                        ops = xf.GetOrderedXformOps()
+                        if not any(op.GetOpName().endswith(":ovrtxUp") for op in ops):
+                            spin = 0.0
+                            for op in ops:
+                                if op.GetOpType() == UsdGeom.XformOp.TypeRotateY:
+                                    v = op.Get()
+                                    if v is not None:
+                                        spin = float(v)
+                            xf.ClearXformOpOrder()
+                            if up_axis_tok == "Y":
+                                xf.AddRotateXOp(opSuffix="ovrtxUp").Set(-90.0)
+                                xf.AddRotateZOp(opSuffix="ovrtxSpin").Set(spin)
+                            else:
+                                xf.AddRotateZOp(opSuffix="ovrtxSpin").Set(spin)
+                self._apply_material_delta(light_delta)
+
+            # Apply incremental Material/Shader and material:binding diffs without full rebuild
+            if diff.material_paths or diff.binding_changed:
+                from pxr import UsdShade
+                mat_delta = Sdf.Layer.CreateAnonymous("stage_diff_materials.usda")
+                mat_stage = Usd.Stage.Open(mat_delta)
+                for p_str in sorted(set(diff.material_paths)):
+                    src_p = next_stage.GetPrimAtPath(p_str)
+                    if not src_p or not src_p.IsValid():
+                        continue
+                    dst_p = mat_stage.DefinePrim(p_str, src_p.GetTypeName())
+                    for attr in src_p.GetAuthoredAttributes():
+                        da = dst_p.CreateAttribute(attr.GetName(), attr.GetTypeName())
+                        conns = attr.GetConnections()
+                        if conns:
+                            da.SetConnections(conns)
+                        else:
+                            val = attr.Get(Usd.TimeCode(sample))
+                            if val is not None:
+                                da.Set(val)
+                for p_str, target_mat in diff.binding_changed:
+                    over_p = mat_stage.OverridePrim(p_str)
+                    rel = UsdShade.MaterialBindingAPI.Apply(over_p).CreateDirectBindingRel()
+                    if target_mat:
+                        rel.SetTargets([Sdf.Path(target_mat)])
+                    else:
+                        rel.SetTargets([])
+                self._apply_material_delta(mat_delta)
+
+            # Apply PostFX delta if needed
+            target_postfx = resolve_graph_postfx(graph)
+            prev_postfx = getattr(self, "_last_postfx_cfg", None)
+            if prev_postfx != target_postfx:
+                if not self._write_postfx_to_ovstage(prev_postfx, target_postfx):
+                    return False
+                self._last_postfx_cfg = target_postfx
+
+            # A visibility delta also reopens the snapshot. Apply it before
+            # writing the points that belong to the current pose.
+            if diff.hide_paths or diff.show_paths:
+                vis_delta = Sdf.Layer.CreateAnonymous("stage_diff_vis.usda")
+                vis_stage = Usd.Stage.Open(vis_delta)
+                for p_str in sorted(set(diff.hide_paths)):
+                    UsdGeom.Imageable(vis_stage.OverridePrim(p_str)).GetVisibilityAttr().Set(UsdGeom.Tokens.invisible)
+                for p_str in sorted(set(diff.show_paths)):
+                    UsdGeom.Imageable(vis_stage.OverridePrim(p_str)).GetVisibilityAttr().Set(UsdGeom.Tokens.inherited)
+                self._apply_material_delta(vis_delta)
+
+            if diff.xform_changed:
+                xform_map = {p: (mat, resets) for p, mat, resets in diff.xform_changed}
+                self._write_ovstage_xforms(xform_map)
+
+            point_paths = set(diff.points_changed)
+            if light_structural_paths or diff.material_paths or diff.binding_changed or diff.hide_paths or diff.show_paths:
+                # Reopening replays the old snapshot and can replace points
+                # uploaded directly to RTX, even if their USD values match.
+                point_paths.update(skinned_full)
+                point_paths.update(
+                    str(prim.GetPath()) for prim in next_stage.Traverse()
+                    if prim.IsA(UsdGeom.BasisCurves) and prim.HasRelationship("sublayer:surfaceBinding:mesh")
+                )
+            if point_paths:
+                tc = Usd.TimeCode(sample)
+                mesh_updates = []
+                curve_updates = []
+                for p_str in sorted(point_paths):
+                    if p_str in skinned_full:
+                        pts_vt, nrm_vt = skinned_full[p_str]
+                        mesh_updates.append((p_str, pts_vt, nrm_vt))
+                    else:
+                        prim = next_stage.GetPrimAtPath(p_str)
+                        if prim and prim.IsValid() and prim.IsA(UsdGeom.PointBased):
+                            pa = UsdGeom.PointBased(prim).GetPointsAttr()
+                            pts_val = pa.Get(tc) if pa else None
+                            if pts_val is not None and len(pts_val) > 0:
+                                curve_updates.append((p_str, np.ascontiguousarray(pts_val, dtype=np.float32)))
+                if mesh_updates:
+                    self._write_mesh_points_and_normals_to_ovstage(mesh_updates)
+                if curve_updates:
+                    self._write_hair_points_to_ovstage(curve_updates)
+
+            # Apply scalar light changes directly in-memory
+            if diff.light_scalar_changed:
+                self._write_light_scalars_to_ovstage(diff.light_scalar_changed)
+
+            self.current_usd_stage = next_stage
+            self._ovrtx_skel_bindings = next_bindings
+            self.mx_rule_selections = compiled_mx_selections
+            self.last_outline_key = outline_key
+            self.last_graph_hash = graph_hash
+            self.last_static_scene_key = static_scene_key
+            self.last_suffix = scene_suffix
+            self.last_graph = graph
+            self._frame_anim_inventory = None
+            sync_eng.commit_diff(diff)
+            self.last_update_kind = "stage-diff-noop" if diff.is_noop else "stage-diff-sync"
+            return True
+        except Exception as err:
+            sys.stderr.write(f"OvstageSyncEngine incremental sync failed; falling back: {err}\n")
+            return False
 
     def _can_reuse_procedural_frame(self, raw_graph, graph, scene_suffix):
         """Cross-frame value deltas are safe only when the scene has no other time samples."""
@@ -2677,6 +3038,7 @@ class OvrtxViewport:
         return True
 
     def _try_fast_pose_delta(self, prev_graph, new_graph, sample_frame):
+        """Ultra-fast in-place joint slider update when an already-live Pose node changes joints."""
         try:
             live_poses = getattr(self, "live_poses", None)
             if not live_poses or self.current_usd_stage is None or self.stage is None:
@@ -2689,8 +3051,13 @@ class OvrtxViewport:
             with Usd.EditContext(self.current_usd_stage, self.current_usd_stage.GetRootLayer()):
                 if not pose_node.update_live_pose(changed, targets):
                     return False
+                groom_prims = usd_graph.update_rigid_head_grooms(self.current_usd_stage)
             skel_paths = [t_skel_path for _r, _e, t_skel_path, _out in targets]
             self._apply_live_pose_to_ovstage(skel_paths, sample_frame)
+            xforms = UsdGeom.XformCache(Usd.TimeCode(float(sample_frame)))
+            self._write_ovstage_xforms({
+                str(prim.GetPath()): xforms.GetLocalTransformation(prim) for prim in groom_prims
+            })
             return True
         except Exception as error:
             sys.stderr.write(f"Ovrtx incremental pose update failed; rebuilding scene: {error}\n")
@@ -3337,6 +3704,8 @@ class OvrtxViewport:
     def render(self, request):
         self._ensure_initialized()
         t_total_start = time.time()
+        full_rtx_this_frame = False
+        self._last_sync_fallback_reason = None
 
         width = max(16, int(request.get("width", 800)))
         height = max(16, int(request.get("height", 600)))
@@ -3375,6 +3744,12 @@ class OvrtxViewport:
                 popup_status = request.get("popupStatus")
                 if isinstance(popup_status, str) and popup_status:
                     self.native_popup.set_status(popup_status)
+                popup_toggles = request.get("popupToggles")
+                if isinstance(popup_toggles, dict):
+                    self.native_popup.set_toggles(popup_toggles)
+                popup_tool = request.get("popupTool")
+                if isinstance(popup_tool, str) and popup_tool:
+                    self.native_popup.set_active_tool(popup_tool)
                 popup_draw_curve = request.get("popupDrawCurve")
                 if isinstance(popup_draw_curve, list) and len(popup_draw_curve) >= 2:
                     draw_polyline_cuda(self._popup_draw_u8, ah, aw, popup_draw_curve)
@@ -3475,6 +3850,19 @@ class OvrtxViewport:
         if size_changed:
             self._discard_retained_population()
         prepared_key = self._prepared_preview_key(graph, graph_hash, request, width, height) if scene_changed else None
+        rebuild_reason = "rebuild reason unavailable"
+        if request.get("reload"):
+            rebuild_reason = "preview reload requested"
+        elif self.temp_usd_path is None:
+            rebuild_reason = "no prepared preview"
+        elif needs_hair_session:
+            rebuild_reason = "hair editing session requested"
+        elif (graph or {}).get("targetNodeId") != (self.last_graph or {}).get("targetNodeId"):
+            rebuild_reason = "preview target changed"
+        elif scene_suffix != self.last_suffix:
+            rebuild_reason = "frame or render settings changed"
+        elif graph != self.last_graph:
+            rebuild_reason = "scene inputs changed"
         flatten_diagnostics = []
         requires_flatten_approval = (
             request.get("confirmPreviewFlatten") and not request.get("previewFlattenApproved")
@@ -3498,8 +3886,24 @@ class OvrtxViewport:
             self.pending_groom_graph = None
             self.pending_groom_frame = None
         if request.get("reload") or request.get("clearScene"):
+            self.pending_cache_commit = None
             if not requires_flatten_approval:
                 self._flush_stage_pool()
+        elif (
+            scene_changed
+            and self.stage is not None
+            and self.current_usd_stage is not None
+            and self.last_graph is not None
+            and graph is not None
+            and self._matches_pending_cache_commit(self.last_graph, graph, scene_suffix)
+        ):
+            self.pending_cache_commit = None
+            self.last_outline_key = outline_key
+            self.last_graph_hash = graph_hash
+            self.last_static_scene_key = static_scene_key
+            self.last_graph = graph
+            self.last_update_kind = "cache-commit-fast"
+            scene_changed = False
         elif scene_changed and not needs_hair_session and (
             saved := self._lookup_prepared_preview(prepared_key, diagnostics=flatten_diagnostics)
         ) is not None:
@@ -3532,6 +3936,7 @@ class OvrtxViewport:
             self._last_projection = None
             self.last_width, self.last_height = width, height
             self.last_update_kind = "retained-scene" if retained else "cache-hit"
+            self._capture_sync_baseline(float(request.get("frame", 0)))
             scene_changed = size_changed = False
             camera_changed = True
         elif groom_committed:
@@ -3658,13 +4063,12 @@ class OvrtxViewport:
                 # directly in ovstage without tearing down or reloading the RTX scene.
                 if anim_info["anim_xform_paths"]:
                     xform_map = {}
+                    xf_cache = UsdGeom.XformCache(tc)
                     for xp_str in anim_info["anim_xform_paths"]:
                         xp = self.current_usd_stage.GetPrimAtPath(xp_str)
-                        if xp and xp.IsValid():
-                            xf = UsdGeom.Xformable(xp)
-                            if xf:
-                                mat, resets = xf.GetLocalTransformation(tc)
-                                xform_map[xp_str] = (mat, resets)
+                        if xp and xp.IsValid() and xp.IsA(UsdGeom.Xformable):
+                            mat, resets = xf_cache.GetLocalTransformation(xp)
+                            xform_map[xp_str] = (mat, resets)
                     if xform_map:
                         self._write_ovstage_xforms(xform_map)
                 if point_updates:
@@ -3923,6 +4327,76 @@ class OvrtxViewport:
             for path in obsolete_paths | {previous_delta_path}:
                 if path and path not in (self.overlay_path, self.temp_usd_path):
                     self._delete_snapshot(path)
+        precompiled_stage_bundle = None
+        if (
+            scene_changed
+            and graph
+            and self.stage is not None
+            and self.temp_usd_path
+            and getattr(self, "_sync_engine", None) is not None
+            and self._sync_engine.has_baseline()
+            and not request.get("reload")
+            and not request.get("clearScene")
+            and not size_changed
+            and not requires_flatten_approval
+            and editable_hair_id is None
+            and self._transform_overlay_layer is None
+        ):
+            target_label = _graph_target_label(graph)
+            phase(f"compiling USD graph ({target_label})" if target_label else "compiling USD graph", timeout=300)
+            _sync_mx = {}
+            _sync_live_poses = {}
+            _sync_live_grooms = {}
+            _sync_live_xforms = {}
+            _sync_stage, _sync_stages, _sync_stats = usd_graph.compile_graph(
+                graph,
+                False,
+                live_poses=_sync_live_poses,
+                live_grooms=_sync_live_grooms,
+                live_transforms=_sync_live_xforms,
+                mx_selections_out=_sync_mx,
+                interactive_hair=False,
+                reload_node_id=request.get("reloadNodeId"),
+            )
+            _sync_preview = usd_graph.open_hair_preview_stage(_sync_stage, graph)
+            if _sync_preview != _sync_stage:
+                _sync_stages.append(_sync_stage)
+                _sync_stage = _sync_preview
+            _sync_sample = float(request.get("frame", 0))
+            _sync_mdl_library = Path(ovrtx.__file__).resolve().parent / "bin" / "library" / "mdl"
+            _sync_stage, _sync_fog_keep = fog.prepare_rtx_preview(_sync_stage, _sync_mdl_library, _sync_sample)
+            _sync_stages.extend(_sync_fog_keep)
+            if self._try_unified_stage_diff_sync(
+                _sync_stage,
+                graph,
+                request,
+                _sync_mx,
+                outline_key,
+                graph_hash,
+                static_scene_key,
+                scene_suffix,
+                editable_hair_id,
+                size_changed,
+            ):
+                self.graph_stages = _sync_stages
+                self.graph_stats = _sync_stats
+                self.live_poses = _sync_live_poses
+                self.live_grooms = _sync_live_grooms
+                self.live_transforms = _sync_live_xforms
+                scene_changed = False
+                if self.last_update_kind != "stage-diff-noop":
+                    camera_changed = True
+            else:
+                precompiled_stage_bundle = (
+                    _sync_stage,
+                    _sync_stages,
+                    _sync_stats,
+                    _sync_mx,
+                    _sync_live_poses,
+                    _sync_live_grooms,
+                    _sync_live_xforms,
+                )
+
         if scene_changed or not self.temp_usd_path:
             if requires_flatten_approval:
                 if request.get("reload") or request.get("clearScene"):
@@ -3955,7 +4429,17 @@ class OvrtxViewport:
             self._transform_overlay_layer = None
             self._live_ovstage_xforms = {}
             self._ovrtx_skel_bindings = None
-            if graph:
+            if precompiled_stage_bundle is not None:
+                (
+                    stage,
+                    self.graph_stages,
+                    self.graph_stats,
+                    compiled_mx_selections,
+                    self.live_poses,
+                    self.live_grooms,
+                    self.live_transforms,
+                ) = precompiled_stage_bundle
+            elif graph:
                 stage, self.graph_stages, self.graph_stats = usd_graph.compile_graph(
                     graph, request.get("reload", False), live_poses=self.live_poses, live_grooms=self.live_grooms,
                     live_transforms=self.live_transforms,
@@ -4035,6 +4519,7 @@ class OvrtxViewport:
                 referenced_files=shader_files,
             )
             self.material_fallbacks = []
+            _pre_fallback_stage = stage
             mode = request.get("materials", "auto")
             if mode == "auto" and (self.material_diagnostics or issues):
                 phase("applying selective material fallback", timeout=180)
@@ -4343,6 +4828,28 @@ class OvrtxViewport:
                 new_usd_path = export_preview_snapshot(flat)
                 self._populate_prepared_preview(
                     new_usd_path, stage, request, size_changed, retain=prepared_key is not None)
+                self.current_usd_stage = stage
+                self._capture_sync_baseline(sample, stage_override=_pre_fallback_stage)
+                full_rtx_this_frame = True
+                self._full_rtx_count = getattr(self, "_full_rtx_count", 0) + 1
+                if request.get("clearScene"):
+                    _rtx_reason = "Clear scene"
+                elif request.get("reload"):
+                    _rnode = request.get("reloadNodeId")
+                    _rtx_reason = f"Explicit reload ({_rnode})" if _rnode else "Explicit reload"
+                elif not previous_path:
+                    _rtx_reason = "Initial RTX scene load"
+                elif size_changed:
+                    _rtx_reason = f"Viewport resized ({width}x{height})"
+                elif editable_hair_id is not None:
+                    _rtx_reason = "Interactive hair editing session"
+                elif getattr(self, "_last_sync_fallback_reason", None):
+                    _rtx_reason = self._last_sync_fallback_reason
+                elif self._transform_overlay_layer is not None:
+                    _rtx_reason = "Transform overlay flushed"
+                else:
+                    _rtx_reason = f"Graph rebuild ({_graph_target_label(graph) or 'target'})"
+                self._last_full_rtx_reason = _rtx_reason
                 self.base_layer = flat
                 self._last_postfx_cfg = postfx_cfg
                 self.mx_rule_selections = compiled_mx_selections
@@ -4378,38 +4885,83 @@ class OvrtxViewport:
             lp_node = live_pose.get("nodeId")
             lp_entry = live_pose.get("entryId")
             lp_skel = live_pose.get("skeletonPath")
-            lp_idx = live_pose.get("jointIndex")
-            lp_base = live_pose.get("baseRotation")
-            lp_off = live_pose.get("rotationOffset")
+            lp_joints = live_pose.get("joints")
+            if not isinstance(lp_joints, list):
+                lp_idx = live_pose.get("jointIndex")
+                lp_base = live_pose.get("baseRotation")
+                lp_off = live_pose.get("rotationOffset")
+                if (
+                    isinstance(lp_idx, int)
+                    and isinstance(lp_base, list) and len(lp_base) == 4
+                    and isinstance(lp_off, list) and len(lp_off) == 3
+                ):
+                    lp_joints = [{
+                        "jointIndex": lp_idx,
+                        "baseRotation": lp_base,
+                        "rotationOffset": lp_off,
+                        "baseTranslation": live_pose.get("baseTranslation"),
+                        "translationOffset": live_pose.get("translationOffset"),
+                    }]
+                else:
+                    lp_joints = []
             targets = getattr(self, "live_poses", {}).get(lp_node) if lp_node else None
             req_frame = float(request.get("frame", 0))
-            if (
-                targets
-                and isinstance(lp_idx, int)
-                and isinstance(lp_base, list) and len(lp_base) == 4
-                and isinstance(lp_off, list) and len(lp_off) == 3
-            ):
+            if targets and lp_joints:
                 for _row_id, t_entry_id, t_skel_path, output in targets:
                     if t_entry_id == lp_entry and t_skel_path == lp_skel:
                         rot_attr = output.GetRotationsAttr()
+                        trans_attr = output.GetTranslationsAttr()
                         rots = list(rot_attr.Get() or [])
-                        if 0 <= lp_idx < len(rots):
-                            base = Gf.Rotation(Gf.Quatd(float(lp_base[0]), Gf.Vec3d(float(lp_base[1]), float(lp_base[2]), float(lp_base[3]))))
-                            offset = (
-                                Gf.Rotation(Gf.Vec3d(1, 0, 0), float(lp_off[0]))
-                                * Gf.Rotation(Gf.Vec3d(0, 1, 0), float(lp_off[1]))
-                                * Gf.Rotation(Gf.Vec3d(0, 0, 1), float(lp_off[2]))
-                            )
-                            qd = (offset * base).GetQuat()
-                            im = qd.GetImaginary()
-                            rots[lp_idx] = Gf.Quatf(float(qd.GetReal()), float(im[0]), float(im[1]), float(im[2]))
-                            rot_arr = Vt.QuatfArray(rots)
+                        trans = list(trans_attr.Get() or [])
+                        changed_rot = False
+                        changed_trans = False
+                        for item in lp_joints:
+                            if not isinstance(item, dict):
+                                continue
+                            j_idx = item.get("jointIndex")
+                            if not isinstance(j_idx, int):
+                                continue
+                            j_base = item.get("baseRotation")
+                            j_off = item.get("rotationOffset")
+                            if (
+                                0 <= j_idx < len(rots)
+                                and isinstance(j_base, list) and len(j_base) == 4
+                                and isinstance(j_off, list) and len(j_off) == 3
+                            ):
+                                base = Gf.Rotation(Gf.Quatd(float(j_base[0]), Gf.Vec3d(float(j_base[1]), float(j_base[2]), float(j_base[3]))))
+                                offset = (
+                                    Gf.Rotation(Gf.Vec3d(1, 0, 0), float(j_off[0]))
+                                    * Gf.Rotation(Gf.Vec3d(0, 1, 0), float(j_off[1]))
+                                    * Gf.Rotation(Gf.Vec3d(0, 0, 1), float(j_off[2]))
+                                )
+                                qd = (offset * base).GetQuat()
+                                im = qd.GetImaginary()
+                                rots[j_idx] = Gf.Quatf(float(qd.GetReal()), float(im[0]), float(im[1]), float(im[2]))
+                                changed_rot = True
+                            t_base = item.get("baseTranslation")
+                            t_off = item.get("translationOffset")
+                            if (
+                                0 <= j_idx < len(trans)
+                                and isinstance(t_base, list) and len(t_base) == 3
+                                and isinstance(t_off, list) and len(t_off) == 3
+                            ):
+                                trans[j_idx] = Gf.Vec3f(
+                                    float(t_base[0]) + float(t_off[0]),
+                                    float(t_base[1]) + float(t_off[1]),
+                                    float(t_base[2]) + float(t_off[2]),
+                                )
+                                changed_trans = True
+                        if changed_rot or changed_trans:
                             out_stage = output.GetPrim().GetStage()
                             with Usd.EditContext(out_stage, out_stage.GetRootLayer()):
-                                rot_attr.Clear()
-                                rot_attr.Set(rot_arr)
-                                rot_attr.Set(rot_arr, Usd.TimeCode(req_frame))
-                                rot_attr.Set(rot_arr, Usd.TimeCode(req_frame + 1e-4))
+                                if changed_trans:
+                                    trans_attr.Set(Vt.Vec3fArray(trans))
+                                if changed_rot:
+                                    rot_arr = Vt.QuatfArray(rots)
+                                    rot_attr.Clear()
+                                    rot_attr.Set(rot_arr)
+                                    rot_attr.Set(rot_arr, Usd.TimeCode(req_frame))
+                                    rot_attr.Set(rot_arr, Usd.TimeCode(req_frame + 1e-4))
                                 import pose_node as _pn
                                 _pn.apply_body_riglogic_to_anim(output, self.current_usd_stage.GetPrimAtPath(lp_skel), req_frame)
                             self._apply_live_pose_to_ovstage([lp_skel], req_frame)
@@ -4469,6 +5021,45 @@ class OvrtxViewport:
                     self._write_hair_points_to_ovstage(all_sim_updates)
                     self._invalidate_stage_pool_entries()
                     self.last_update_kind = "cloth-sim-step"
+                    camera_changed = True
+
+        # Live MD-style fixed-frame cloth physics (runs continuously without advancing timeline + supports mouse pull)
+        cloth_live_step = request.get("clothLiveStep")
+        if (
+            isinstance(cloth_live_step, dict)
+            and cloth_live_step.get("active")
+            and self.current_usd_stage is not None
+            and self.stage is not None
+        ):
+            active_graph = graph or self.last_graph
+            if isinstance(active_graph, dict):
+                import cache_edit as _ce
+
+                live_frame = int(round(float(request.get("frame", 0))))
+                live_reset = bool(cloth_live_step.get("reset", False))
+                live_commit = bool(cloth_live_step.get("commit", False))
+                mouse_pull = cloth_live_step.get("mousePull")
+                cam_b = getattr(self, "last_camera_basis", None)
+                all_live_updates = []
+                for n in active_graph.get("nodes") or []:
+                    if n.get("operation") == "cache_edit":
+                        ce_cfg = n.get("cacheEdit")
+                        if isinstance(ce_cfg, dict):
+                            ups = _ce.step_cloth_live_physics(
+                                self.current_usd_stage,
+                                ce_cfg,
+                                live_frame,
+                                mouse_pull=mouse_pull,
+                                cam_basis=cam_b,
+                                reset=live_reset,
+                                commit=live_commit,
+                            )
+                            if ups:
+                                all_live_updates.extend(ups)
+                if all_live_updates:
+                    self._write_hair_points_to_ovstage(all_live_updates)
+                    self._invalidate_stage_pool_entries()
+                    self.last_update_kind = "cloth-live-step"
                     camera_changed = True
 
         release_brush = request.get("hairBrush")
@@ -4603,26 +5194,17 @@ class OvrtxViewport:
             except Exception as e:
                 sys.stderr.write(f"Ovrtx enqueue pick query error: {e}\n")
 
-        has_procedural = bool(
-            graph
-            and any(
-                (n.get("data") or {}).get("kind") == "output"
-                and (n.get("data") or {}).get("enabled", True) is not False
-                for n in ((graph.get("proceduralGraph") or {}).get("nodes") or [])
-            )
-        )
-        compiling_label = (
-            "compiling procedural shaders & rendering frame"
-            if has_procedural
-            else "compiling shaders & rendering frame"
-        )
         step_timeout = 180 if (scene_changed or getattr(self, "_first_refinement_pending", False)) else 60
         if scene_changed:
             self._first_refinement_pending = True
-            if self.last_update_kind == "material-delta-fast":
-                phase_name = "updating procedural shaders & rendering frame" if has_procedural else "rendering NVIDIA frame"
-            else:
-                phase_name = compiling_label
+        if full_rtx_this_frame:
+            phase_name = f"rendering first frame after scene rebuild · {rebuild_reason}"
+            should_report = True
+        elif self.last_update_kind == "cache-hit":
+            phase_name = "rendering from prepared preview"
+            should_report = bool(switched_scene)
+        elif scene_changed and self.last_update_kind in ("material-delta", "material-delta-fast"):
+            phase_name = "rendering updated materials"
             should_report = True
         elif fast_texture_update:
             phase_name = "rendering updated MaterialX shaders"
@@ -4631,16 +5213,11 @@ class OvrtxViewport:
             phase_name = "rendering NVIDIA frame"
             should_report = False
         elif getattr(self, "_first_refinement_pending", False):
-            phase_name = compiling_label
+            phase_name = "refining preview"
             should_report = True
         else:
             phase_name = "rendering NVIDIA frame"
             should_report = bool(switched_scene)
-        phase(
-            phase_name,
-            timeout=step_timeout,
-            report=should_report,
-        )
         need_pt_spp_raise = (
             render_mode == "pathTracing"
             and bool(getattr(self, "_pt_spp_at_one", False))
@@ -5084,6 +5661,12 @@ class OvrtxViewport:
                         _cache_edit.export_session_cache_deltas(self.current_usd_stage, cache_cfg, frame=c_frame)
                     )
                     committed_cache_node_id = ctid
+                    self.pending_cache_commit = (
+                        ctid,
+                        committed_cache_deltas,
+                        committed_cache_masks,
+                        scene_suffix,
+                    )
         fur_brush = request.get("furMaskBrush")
         if (
             isinstance(fur_brush, dict)
@@ -5216,8 +5799,6 @@ class OvrtxViewport:
 
         if facial_draw_result is not None:
             response["facialDrawResult"] = facial_draw_result
-        if committed_groom_deltas is not None:
-            phase("rendering NVIDIA frame", timeout=step_timeout)
         first_frame = switched_scene or scene_changed or camera_changed or size_changed or hair_brushed
         # Keep at least 2 bounces during interaction: maxBounces=1 in ovrtx PathTracing drops direct lighting.
         desired_bounces = 2 if (interactive or hair_brushed) else 4
@@ -5257,22 +5838,29 @@ class OvrtxViewport:
         picked_material = None
         picked_point = None
         picked_distance = None
+        picked_orbit = None
         pick_pending = bool(pick_coord)
         render_started = time.perf_counter()
+        phase(phase_name, timeout=step_timeout, report=should_report or committed_groom_deltas is not None)
         for step_idx in range(step_count):
             if step_idx > 0:
-                phase("rendering NVIDIA frame", timeout=step_timeout, report=False)
+                phase(phase_name, timeout=step_timeout, report=False)
             result = self.renderer.step(render_products=products, delta_time=1 / 60, ordinal=self.ordinal)
             if pick_pending:
                 # Pick hits are attached only to the step immediately after the
                 # query was enqueued; read them before further steps replace it.
                 prim_path, surface_point = self._read_pick_hit(result[active_product].frames[0], pick_surface)
                 picked_prim = fog.source_pick(self.current_usd_stage, prim_path)
+                skip_volume = bool(request.get("pickSkipVolumes")) and (
+                    is_volume_pick(self.current_usd_stage, prim_path) or is_volume_pick(self.current_usd_stage, picked_prim)
+                )
+                if skip_volume:
+                    picked_prim = None
                 hit_mesh_path = None
                 hit_face_index = None
-                if pick_surface:
+                if pick_surface and not skip_volume:
                     picked_point = surface_point if prim_path == picked_prim else None
-                elif (picked_prim or pick_mesh_only) and self.current_usd_stage and hasattr(self, "last_camera_basis") and isinstance(pick_coord, (list, tuple)) and len(pick_coord) == 2:
+                elif (picked_prim or pick_mesh_only or skip_volume) and self.current_usd_stage and hasattr(self, "last_camera_basis") and isinstance(pick_coord, (list, tuple)) and len(pick_coord) == 2:
                     cb = self.last_camera_basis
                     u_p = float(pick_coord[0])
                     v_p = float(pick_coord[1])
@@ -5292,7 +5880,10 @@ class OvrtxViewport:
                         rorig = cb["origin"]
                         rdir = (fwd[0] + rgt[0] * sx + upv[0] * sy, fwd[1] + rgt[1] * sx + upv[1] * sy, fwd[2] + rgt[2] * sx + upv[2] * sy)
                     hit = None
-                    if picked_prim and (not pick_mesh_only or not is_excluded_mesh_pick(self.current_usd_stage, picked_prim)):
+                    if skip_volume:
+                        hit = raycast_through_volume(self.current_usd_stage, rorig, rdir, Usd.TimeCode(float(request.get("frame", 0))))
+                        picked_prim = hit["prim"] if hit else None
+                    elif picked_prim and (not pick_mesh_only or not is_excluded_mesh_pick(self.current_usd_stage, picked_prim)):
                         hit = raycast_prim_hit(
                             self.current_usd_stage,
                             picked_prim,
@@ -5331,6 +5922,13 @@ class OvrtxViewport:
                                 plane_dist = dx * float(fwd[0]) + dy * float(fwd[1]) + dz * float(fwd[2])
                                 euclid_dist = math.sqrt(dx * dx + dy * dy + dz * dz)
                                 picked_distance = float(plane_dist if plane_dist > 1e-4 else euclid_dist)
+                    if request.get('pickOrbit') and picked_prim:
+                        if is_volume_pick(self.current_usd_stage, prim_path) or is_volume_pick(self.current_usd_stage, picked_prim):
+                            picked_orbit = raycast_through_volume(
+                                self.current_usd_stage, rorig, rdir, Usd.TimeCode(float(request.get("frame", 0))),
+                            )
+                        else:
+                            picked_orbit = {'prim': picked_prim, 'point': picked_point}
                 if picked_prim and self.current_usd_stage and not pick_surface:
                     picked_material = usd_graph.resolve_prim_material(
                         self._material_inspection_stage(),
@@ -5444,7 +6042,7 @@ class OvrtxViewport:
                     self._native_popup_active = False
                 if self.native_popup is None:
                     popup_title = (
-                        "Sublayer Cloth Simulation"
+                        "Sublayer Cloth Sculpt & Simulation"
                         if popup_mode == "cloth"
                         else "Sublayer Hair Grooming & Live Physics"
                     )
@@ -5462,10 +6060,21 @@ class OvrtxViewport:
                 if self.native_popup is not None and self.native_popup.is_open():
                     popup_status = request.get("popupStatus")
                     if isinstance(popup_status, str) and popup_status:
+                        if popup_mode == "cloth":
+                            try:
+                                import cache_edit as _ce_info
+                                _sinfo = _ce_info.get_last_cloth_solver_info()
+                                if _sinfo:
+                                    popup_status = f"{popup_status} | {_sinfo}"
+                            except Exception:
+                                pass
                         self.native_popup.set_status(popup_status)
                     popup_toggles = request.get("popupToggles")
                     if isinstance(popup_toggles, dict):
                         self.native_popup.set_toggles(popup_toggles)
+                    popup_tool = request.get("popupTool")
+                    if isinstance(popup_tool, str) and popup_tool:
+                        self.native_popup.set_active_tool(popup_tool)
                     cuda_res = render_var_to_cuda_u8(render_var, ovrtx, self._cuda_readback_cache)
                     if cuda_res is not None:
                         dev_u8, actual_height, actual_width, stream_ptr = cuda_res
@@ -5581,6 +6190,9 @@ class OvrtxViewport:
             "encoding": encoding,
             "nativePopupOpen": native_popup_open,
             "updateKind": self.last_update_kind,
+            "rtxFullCompile": full_rtx_this_frame,
+            "rtxFullCompileReason": getattr(self, "_last_full_rtx_reason", None),
+            "rtxFullCompileCount": getattr(self, "_full_rtx_count", 0),
             "gpu": "NVIDIA RTX",
             "converged": converged,
             "instancerHandles": usd_graph.instancer_handles(self.current_usd_stage, request.get("frame", 0)) if graph and any(n.get('operation') == 'instancer' for n in graph.get('nodes', [])) else [],
@@ -5588,6 +6200,7 @@ class OvrtxViewport:
             "pickedPrim": picked_prim,
             "pickedMaterial": picked_material,
             "pickedPoint": picked_point,
+            "pickedOrbit": picked_orbit,
             "pickedDistance": picked_distance,
             "gizmoStrokeResult": self._eval_gizmo_stroke(request),
             "cameraAnchor": {

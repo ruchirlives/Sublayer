@@ -1,5 +1,5 @@
 import { useFloatingWindow } from "./useFloatingWindow";
-import { CanvasReferenceContext, useCanvasReferencePicker } from "./CanvasReferencePicker";
+import { CanvasReferenceContext, PrimBrowserGraphContext, useCanvasReferencePicker } from "./CanvasReferencePicker";
 import { MarvelousDesignerInspector } from "./MarvelousDesignerInspector";
 import { SubstancePainterInspector } from "./SubstancePainterInspector";
 import { FogInspector } from "./FogInspector";
@@ -8,7 +8,7 @@ import { MagiInspector, DEFAULT_MAGI_SETTINGS, type MagiJob, type MagiRun } from
 import { ComfyOutputPreview, ComfyUIInspector, DEFAULT_COMFY_API_URL, isComfyJobActive, type ComfyJob, type ComfyRun } from "./ComfyUIInspector";
 import { FramingGateOverlay, findDownstreamOutputs } from "./FramingGateOverlay";
 import { SceneCameraOverrides } from "./SceneCameraOverrides";
-import type { PoseEditing } from "./PoseViewportEditor";
+import { defaultPoseRigUiState, type PoseEditing, type PoseRigUiState } from "./PoseViewportEditor";
 import {InspectorHint} from "./InspectorHint";
 import {HdriInspector} from "./HdriInspector";
 import {PostFxInspector} from "./PostFxInspector";
@@ -29,6 +29,7 @@ import {
 import {ProjectHistory,historyShortcut} from "./projectHistory";
 import {SceneOverview} from "./SceneOverview";
 import { ProjectVariablesPanel, SourceVariablesPanel, useLinkedProjectVariables } from "./ProjectVariables";
+import { SourceReplaceInspector } from "./SourceReplaceInspector";
 const DependencyTable = lazy(() => import("./DependencyTable").then((m) => ({ default: m.DependencyTable })));
 import {
   recordHandoff,
@@ -618,6 +619,10 @@ function Workspace() {
     centre: [number, number, number]; size: [number, number, number];
   }) => setAnimationSelection({ id, region }), []);
   const [poseEditing,setPoseEditing] = useState<PoseEditing|null>(null);
+  const [poseRigState, setPoseRigState] = useState<PoseRigUiState>(defaultPoseRigUiState);
+  const updatePoseRigState = useCallback((patch: Partial<PoseRigUiState>) => {
+    setPoseRigState((prev) => ({ ...prev, ...patch }));
+  }, []);
   const [seekFrameRequest, setSeekFrameRequest] = useState<{ frame: number; seq: number } | null>(null);
   const [furPaint, setFurPaint] = useState<FurPaintState | null>(null);
   const [hairSplineTool, setHairSplineTool] = useState<HairSplineTool>(null);
@@ -896,7 +901,6 @@ function Workspace() {
   const [primSelection,setPrimSelection]=useState({key:"",path:""});
   const [isolatedPrim, setIsolatedPrim] = useState<string | null>(null);
   const [hiddenPrims, setHiddenPrims] = useState<string[]>([]);
-  const [activeGroomGizmo, setActiveGroomGizmo] = useState<{ nodeId: string; groomId: string } | null>(null);
   const [activeJointGizmo, setActiveJointGizmo] = useState<{ nodeId: string; ruleId: string } | null>(null);
   const pendingJointPivotSnapRef = useRef<{ nodeId: string; ruleId: string } | null>(null);
   const applyJointPivotSnapToOrbit = useCallback((nodeId: string, ruleId: string, anchor: unknown): boolean => {
@@ -2461,6 +2465,8 @@ function Workspace() {
               poseEditor={poseEditing && node?.id===poseEditing.nodeId && node.data.pose?.entries.find(e=>e.id===poseEditing.entryId)?.joints ? {
                 ...poseEditing,
                 joints:node.data.pose.entries.find(e=>e.id===poseEditing.entryId)!.joints!,
+                rigState: poseRigState,
+                onChangeRigState: updatePoseRigState,
                 onSelectJoint:jointIndex=>setPoseEditing({...poseEditing,jointIndex}),
                 onRotateJoint:(jointIndex,axis,value)=>{
                   const current=projectRef.current.nodes.find(n=>n.id===poseEditing.nodeId)?.data.pose;
@@ -2469,6 +2475,12 @@ function Workspace() {
                     if(index!==jointIndex)return joint;const rotationOffset=[...joint.rotationOffset] as [number,number,number];rotationOffset[axis]=value;return {...joint,rotationOffset};
                   })}:entry)};
                   applyProject(editNodeData(projectRef.current,poseEditing.nodeId,{pose}),"Rotate pose joint",`pose-drag:${poseEditing.nodeId}:${poseEditing.entryId}:${jointIndex}`);
+                },
+                onUpdateJoints:(nextJoints, label)=>{
+                  const current=projectRef.current.nodes.find(n=>n.id===poseEditing.nodeId)?.data.pose;
+                  if(!current)return;
+                  const pose={...current,entries:current.entries.map(entry=>entry.id===poseEditing.entryId?{...entry,joints:nextJoints}:entry)};
+                  applyProject(editNodeData(projectRef.current,poseEditing.nodeId,{pose}),label || "Update pose rig",`pose-rig:${poseEditing.nodeId}:${poseEditing.entryId}`);
                 },
                 onCommit:()=>history.current.endGroup(),
               }:null}
@@ -2560,60 +2572,6 @@ function Workspace() {
                       ),
                     onCommit: () => history.current.endGroup(),
                   };
-                }
-                if (activeGroomGizmo) {
-                  const charNode = projectModel.nodes.find(
-                    (n) => n.id === activeGroomGizmo.nodeId && n.data.operation === "character",
-                  );
-                  const groomRule = charNode?.data.character?.headGrooms?.find(
-                    (hg) => hg.id === activeGroomGizmo.groomId && hg.enabled && hg.attachMode === "joint",
-                  );
-                  if (charNode && groomRule) {
-                    return {
-                      nodeId: `groom:${charNode.id}:${groomRule.id}`,
-                      transform: {
-                        translation: groomRule.offsetTranslation,
-                        rotation: groomRule.offsetRotation,
-                        scale: groomRule.offsetScale,
-                      },
-                      onChange: (nextTransform) => {
-                        const curChar = projectRef.current.nodes.find((n) => n.id === charNode.id)?.data.character;
-                        if (!curChar) return;
-                        const prevScale = groomRule.offsetScale;
-                        const sChanged =
-                          Math.abs(nextTransform.scale[0] - prevScale[0]) > 1e-6
-                            ? nextTransform.scale[0]
-                            : Math.abs(nextTransform.scale[1] - prevScale[1]) > 1e-6
-                              ? nextTransform.scale[1]
-                              : Math.abs(nextTransform.scale[2] - prevScale[2]) > 1e-6
-                                ? nextTransform.scale[2]
-                                : nextTransform.scale[0];
-                        const uniformScale: [number, number, number] = [
-                          Math.max(0.0001, sChanged),
-                          Math.max(0.0001, sChanged),
-                          Math.max(0.0001, sChanged),
-                        ];
-                        const nextHeadGrooms = (curChar.headGrooms || []).map((hg) =>
-                          hg.id === groomRule.id
-                            ? {
-                                ...hg,
-                                offsetTranslation: nextTransform.translation,
-                                offsetRotation: nextTransform.rotation,
-                                offsetScale: uniformScale,
-                              }
-                            : hg,
-                        );
-                        applyProject(
-                          editNodeData(projectRef.current, charNode.id, {
-                            character: { ...curChar, headGrooms: nextHeadGrooms },
-                          }),
-                          "Move head groom",
-                          `groom-gizmo:${charNode.id}:${groomRule.id}`,
-                        );
-                      },
-                      onCommit: () => history.current.endGroup(),
-                    };
-                  }
                 }
                 if (activeJointGizmo) {
                   const charNode = projectModel.nodes.find(
@@ -3048,6 +3006,7 @@ function Workspace() {
             onMouseDown={startInspectorResize}
           />
           <CanvasReferenceContext.Provider key={node?.id} value={referencePicker}>
+          <PrimBrowserGraphContext.Provider value={node ? () => graphPreview(projectRef.current, node.id) : null}>
           <aside className="node-inspector" style={{ width: inspectorWidth }}>
             <small className="eyebrow">NODE INSPECTOR</small>
             {activeReference && <p className="hint" role="status">
@@ -3461,6 +3420,10 @@ function Workspace() {
                       onChange={patch => applyProject(editNodeData(projectRef.current, node.id, patch),"Edit node",`field:${node.id}:${Object.keys(patch).join()}`)} onLive={(edited,result)=>{applyProject(recordLiveAdjustment(projectRef.current,node.id,edited,result));setApplicationPreviews(p=>({...p,[node.id]:"published"}));}} onPublished={(edited,result)=>{applyProject(recordPublication(projectRef.current,node.id,edited,result));setApplicationPreviews(p=>({...p,[node.id]:"published"}));}} onBaseline={result=>applyProject(recordManualBaseline(projectRef.current,node.id,result))} onQuickstartCreated={(original,prepared)=>commitQuickstart(node.id,original,prepared)} onNativeCreated={created=>{const next=recordNativeCreation(projectRef.current,node.id,created);applyProject(next);return next;}} onHandoff={created=>{const next=recordHandoff(projectRef.current,node.id,created);applyProject(next);setApplicationPreviews(p=>({...p,[node.id]:"handoff"}));return next;}} onStatus={reportStatus}/>}
 
                     {node.data.operation === "source" && <>
+                    <SourceReplaceInspector key={node.id + ":replacements"} project={projectModel} nodeId={node.id}
+                      rules={node.data.sourceReplacements ?? []} onChange={sourceReplacements => update({ sourceReplacements })}
+                      passThrough={node.data.sourcePassThrough !== false}
+                      onPassThroughChange={enabled => update({ sourcePassThrough: enabled ? undefined : false })} />
                     {isProjectSource(node.data.path) && <SourceVariablesPanel key={node.id}
                       loaded={linkedVariables[node.data.path]} overrides={node.data.sourceVariableOverrides ?? {}}
                       driven={new Set([...drivenParameters].filter((parameter) => parameter.startsWith("global:"))
@@ -3987,6 +3950,7 @@ function Workspace() {
                   <Suspense fallback={<p>Loading Pose...</p>}>
                     <PoseInspector key={node.id} value={node.data.pose} graph={graphPreview(projectModel,node.id)} dependencies={dependencies}
                       currentFrame={viewportFrame} editing={poseEditing?.nodeId===node.id?poseEditing:null}
+                      rigState={poseRigState} onChangeRigState={updatePoseRigState}
                       onEdit={edit=>{setPoseEditing(edit?{...edit,nodeId:node.id}:null);if(edit)pin(node.id);}}
                       onStatus={reportStatus} onChange={(pose,nextDeps) => applyProject({...projectModel, dependencies:nextDeps || dependencies,
                         nodes:projectModel.nodes.map(n => n.id===node.id?{...n,data:{...n.data,pose}}:n)}, "Update Pose",document.activeElement?.tagName==="INPUT"?`pose-field:${node.id}`:null)} />
@@ -3995,7 +3959,9 @@ function Workspace() {
                 {node.data.operation === "character" && (
                   <Suspense fallback={<p className="hint">Loading character inspector...</p>}>
                     <CharacterInspector
+                      key={node.id}
                       value={node.data.character}
+                      currentFrame={viewportFrame}
                       graph={edges.some((e) => e.target === node.id) ? graphPreview(projectModel, node.id) : null}
                       dependencies={dependencies}
                       onChange={(character, nextDeps) => {
@@ -4015,19 +3981,6 @@ function Workspace() {
                         }
                       }}
                       onStatus={reportStatus}
-                      activeGroomGizmoId={
-                        activeGroomGizmo?.nodeId === node.id ? activeGroomGizmo.groomId : null
-                      }
-                      onToggleGroomGizmo={(groomId) => {
-                        setActiveGroomGizmo((cur) => {
-                          const turningOn = !(cur?.nodeId === node.id && cur.groomId === groomId);
-                          if (turningOn) {
-                            setActiveJointGizmo(null);
-                            setSceneMode(true);
-                          }
-                          return turningOn ? { nodeId: node.id, groomId } : null;
-                        });
-                      }}
                       activeJointGizmoId={
                         activeJointGizmo?.nodeId === node.id ? activeJointGizmo.ruleId : null
                       }
@@ -4035,7 +3988,6 @@ function Workspace() {
                         setActiveJointGizmo((cur) => {
                           const turningOn = !(cur?.nodeId === node.id && cur.ruleId === ruleId);
                           if (turningOn) {
-                            setActiveGroomGizmo(null);
                             setSceneMode(true);
                           }
                           return turningOn ? { nodeId: node.id, ruleId } : null;
@@ -4044,7 +3996,6 @@ function Workspace() {
                       onSnapJointPivotToOrbit={(ruleId) => {
                         const liveAnchor = (renderCameraRef.current as { cameraAnchor?: unknown } | null)?.cameraAnchor;
                         if (!applyJointPivotSnapToOrbit(node.id, ruleId, liveAnchor)) {
-                          setActiveGroomGizmo(null);
                           setActiveJointGizmo({ nodeId: node.id, ruleId });
                           setSceneMode(true);
                           pendingJointPivotSnapRef.current = { nodeId: node.id, ruleId };
@@ -4093,6 +4044,7 @@ function Workspace() {
               <p className="hint">Select or add a node to begin.</p>
             )}
           </aside>
+          </PrimBrowserGraphContext.Provider>
           </CanvasReferenceContext.Provider>
         </section>
       <footer className="status">

@@ -19,6 +19,53 @@ PROXY_VERTEX_THRESHOLD = 8000
 TARGET_PROXY_NODES = 4000
 
 
+def _proxy_edges(triangles: np.ndarray) -> np.ndarray:
+    starts = triangles.reshape(-1)
+    ends = triangles[:, [1, 2, 0]].reshape(-1)
+    lo = np.minimum(starts, ends).astype(np.int64)
+    hi = np.maximum(starts, ends).astype(np.int64)
+    return (lo << 32) | hi
+
+
+def _refine_proxy_surface(pos: np.ndarray, tris: np.ndarray, roots: np.ndarray):
+    """Keep source vertices where voxel collapse would leave an unsupported edge."""
+    vertex_ids = np.arange(len(pos), dtype=np.int32)
+    while True:
+        _, mapping, counts = np.unique(roots, return_inverse=True, return_counts=True)
+        proxy_pos = np.zeros((len(counts), 3), dtype=np.float32)
+        np.add.at(proxy_pos, mapping, pos)
+        proxy_pos /= counts[:, None].astype(np.float32)
+
+        mapped = mapping[tris]
+        corners = proxy_pos[mapped]
+        areas = 0.5 * np.linalg.norm(
+            np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]), axis=1
+        )
+        nonzero = areas[areas > 1.0e-12]
+        min_area = max(1.0e-12, float(np.median(nonzero)) * 1.0e-6) if len(nonzero) else 1.0e-12
+        valid = areas > min_area
+        faces = mapped[valid]
+
+        # A collapsed face may disappear only when its remaining edges still have
+        # a triangle. Newton derives particle mass and elasticity from those faces.
+        edges = _proxy_edges(mapped)
+        surface_edges = np.unique(_proxy_edges(faces))
+        has_edge = (edges >> 32) != (edges & 0xFFFFFFFF)
+        missing_edge = has_edge & ~np.isin(edges, surface_edges)
+        covered = np.zeros(len(counts), dtype=bool)
+        covered[faces] = True
+        needs_detail = missing_edge.reshape(-1, 3).any(axis=1) | ~covered[mapped].all(axis=1)
+        if not np.any(needs_detail):
+            return mapping, counts, proxy_pos, faces
+
+        split = np.zeros(len(counts), dtype=bool)
+        split[mapped[needs_detail]] = True
+        restore = split[mapping] & (counts[mapping] > 1)
+        if not np.any(restore):
+            return mapping, counts, proxy_pos, faces
+        roots[restore] = vertex_ids[restore]
+
+
 def build_cloth_proxy(
     verts_world: np.ndarray,
     tris: np.ndarray,
@@ -58,22 +105,35 @@ def build_cloth_proxy(
         cell = max(1.0e-4, bbox_diag / 64.0)
     cell = max(cell, bbox_diag * 1.0e-4, 1.0e-5)
 
-    # 2. Vectorized 3D voxel clustering
+    # 2. Cluster only vertices connected by mesh edges within the same voxel.
+    # Nearby folds and layers must remain independent when they come into contact.
     ijk = np.floor((pos - bbox_min[None, :]) / cell).astype(np.int64)
     # Pack (ix, iy, iz) into a single int64 key (20 bits each -> up to 1M voxels/axis)
     keys = (ijk[:, 0] << 40) | ((ijk[:, 1] & 0xFFFFF) << 20) | (ijk[:, 2] & 0xFFFFF)
-    _uniq, vert_to_cluster, cluster_counts = np.unique(
-        keys, return_inverse=True, return_counts=True
+    edge_starts = t2d.reshape(-1)
+    edge_ends = t2d[:, [1, 2, 0]].reshape(-1)
+    same_voxel = keys[edge_starts] == keys[edge_ends]
+    parents = list(range(n_verts))
+
+    def find(vertex: int) -> int:
+        while parents[vertex] != vertex:
+            parents[vertex] = parents[parents[vertex]]
+            vertex = parents[vertex]
+        return vertex
+
+    for start, end in zip(edge_starts[same_voxel].tolist(), edge_ends[same_voxel].tolist()):
+        parents[find(end)] = find(start)
+    roots = np.fromiter((find(vertex) for vertex in range(n_verts)), dtype=np.int32, count=n_verts)
+    # Degenerate source faces cannot support an elastic constraint at any resolution.
+    min_area = max(1.0e-12, float(np.median(face_areas)) * 1.0e-6) if len(face_areas) else 1.0e-12
+    vert_to_cluster, cluster_counts, proxy_pos, ptris = _refine_proxy_surface(
+        pos, t2d[face_areas > min_area], roots
     )
     vert_to_cluster = vert_to_cluster.astype(np.int32)
     cluster_counts = cluster_counts.astype(np.int32)
     n_proxy = int(cluster_counts.size)
 
-    # 3. Proxy node positions & normals (vectorized centroid + averaged normals)
-    proxy_pos = np.zeros((n_proxy, 3), dtype=np.float32)
-    np.add.at(proxy_pos, vert_to_cluster, pos)
-    proxy_pos /= np.maximum(1, cluster_counts)[:, None].astype(np.float32)
-
+    # 3. Average the original surface normals over each proxy cluster.
     fine_normals = np.zeros_like(pos, dtype=np.float32)
     np.add.at(fine_normals, t2d[:, 0], face_cross)
     np.add.at(fine_normals, t2d[:, 1], face_cross)
@@ -85,17 +145,8 @@ def build_cloth_proxy(
     proxy_normals[valid_n] /= pn_len[valid_n]
     proxy_normals[~valid_n] = np.array([0.0, 1.0, 0.0], dtype=np.float32)
 
-    # 4. Vectorized structural proxy edges from fine triangles
-    ct = vert_to_cluster[t2d]  # (F, 3)
-    e_a = np.concatenate([ct[:, 0], ct[:, 1], ct[:, 2]])
-    e_b = np.concatenate([ct[:, 1], ct[:, 2], ct[:, 0]])
-    diff_mask = e_a != e_b
-    e_a = e_a[diff_mask]
-    e_b = e_b[diff_mask]
-    lo = np.minimum(e_a, e_b).astype(np.int64)
-    hi = np.maximum(e_a, e_b).astype(np.int64)
-    edge_keys = (lo << 32) | hi
-    uniq_edges = np.unique(edge_keys)
+    # 4. Keep structural edges and reconstruction adjacency on the solved surface.
+    uniq_edges = np.unique(_proxy_edges(ptris))
     edge_v0 = (uniq_edges >> 32).astype(np.int32)
     edge_v1 = (uniq_edges & 0xFFFFFFFF).astype(np.int32)
     if edge_v0.size > 0:
@@ -105,8 +156,6 @@ def build_cloth_proxy(
         edge_rest = np.zeros((0,), dtype=np.float32)
 
     # 5. Proxy bending pairs from non-degenerate proxy triangles
-    valid_tri = (ct[:, 0] != ct[:, 1]) & (ct[:, 1] != ct[:, 2]) & (ct[:, 2] != ct[:, 0])
-    ptris = ct[valid_tri]
     bend_v0_list = []
     bend_v1_list = []
     if ptris.shape[0] > 0:

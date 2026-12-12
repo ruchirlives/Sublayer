@@ -308,11 +308,17 @@ def apply_hair_simulation(stage, hair_cfg, query_matcher):
             stage.SetEndTimeCode(float(end_frame))
 
     collider_paths = [str(p.GetPath()) for p in collider_prims]
-    rest_tc = Usd.TimeCode.Default() if sim_mode == "static" else Usd.TimeCode(start_frame)
     skel_ctx = _build_skel_context(stage) if collider_prims else {}
 
     for curve_prim in curve_prims:
         curves = UsdGeom.BasisCurves(curve_prim)
+        rest_tc = Usd.TimeCode.Default() if sim_mode == "static" else Usd.TimeCode(start_frame)
+        if sim_mode == "static" and curve_prim.HasRelationship("sublayer:surfaceBinding:mesh"):
+            # A downstream Pose can author the attached groom at numeric times
+            # while its inherited default still holds the unposed input.
+            point_samples = curves.GetPointsAttr().GetTimeSamples()
+            if point_samples:
+                rest_tc = Usd.TimeCode(point_samples[0])
         groom_deltas = cfg.get("groomDeltas") if isinstance(cfg.get("groomDeltas"), dict) else {}
         p_str = str(curve_prim.GetPath())
         raw_prim_delta = groom_deltas.get(p_str)
@@ -746,6 +752,22 @@ def apply_hair_simulation(stage, hair_cfg, query_matcher):
                         step_sim_guides(wp, device, sim_guides, _step_frame, strand_ids_wp, sim_starts_wp, pos_wp)
                     else:
                         _step_frame()
+                if sim_guides is not None and wp_collider is not None and settle_steps:
+                    # The guide solve checks contacts on guides. Reconstructed
+                    # follower strands can still cross the collider.
+                    from hair_draw_kernels import _build_brush_collider_kernel
+
+                    wp.launch(
+                        _build_brush_collider_kernel(wp),
+                        dim=len(counts_np),
+                        inputs=[
+                            anim_rest_wp, pos_wp, inv_mass_wp, sim_starts_wp,
+                            sim_guides["full_counts_wp"], cum_len_wp, wp_collider.id,
+                            scaled_margin, min(max_query_dist, max(0.025 * unit_scale, scaled_margin * 10.0)),
+                        ],
+                        device=device,
+                    )
+                    sim_guides["sync_from_full"] = True
                 sim_world_np = pos_wp.numpy()
                 vt_local = _world_np_to_local_vt(sim_world_np, world_to_local, Vt, np)
                 base_settled_local_np = np.asarray(vt_local, dtype=np.float32).copy()
@@ -1010,7 +1032,12 @@ def step_hair_brush(
             return [(new_path, local_np)]
 
     if any(path not in _ACTIVE_SIM_SESSIONS for path in matching_paths):
-        apply_hair_simulation(stage, cfg, query_matcher)
+        # A cold brush session starts from the displayed curves. Settling here
+        # would move strands outside the brush before it even picks a target.
+        session_cfg = cfg
+        if cfg.get("simMode", "static") == "static" and not cfg.get("groomDeltas"):
+            session_cfg = {**cfg, "settleSteps": 0}
+        apply_hair_simulation(stage, session_cfg, query_matcher)
 
     guarded_shape_tool = tool in ("comb", "surfacecomb", "smooth", "clump")
     # This release contains no pending pointer sample. Save the shape already shown.
@@ -1201,6 +1228,7 @@ def step_hair_brush(
 
         if brush.get("clearPins"):
             sess["pinned_strand_wp"].zero_()
+            sess["has_pins"] = False
             continue
         if brush.get("undoStroke"):
             undo_stack = sess.get("undo_stack") or []
@@ -1212,6 +1240,8 @@ def step_hair_brush(
                 wp.copy(sess["anim_rest_wp"], pos_wp)
                 sess["vel_wp"].zero_()
                 sess["dirty_groom"] = True
+                if sess.get("sim_guide_cache") is not None:
+                    sess["sim_guide_cache"]["sync_from_full"] = True
             sess["grab_ready"] = False
             sess["grab_center"] = None
             sess["prev_cursor_target"] = None
@@ -1322,14 +1352,37 @@ def step_hair_brush(
                     inputs=[inv_mass_wp, sess["strand_ids_wp"], sess["active_strand_wp"], sess["pinned_strand_wp"], sess["brush_inv_mass_wp"]],
                     device=device,
                 )
-                sess["step_fn"](
-                    None, use_volume=False, self_collision=False, rest_shape_pull=False,
-                    inv_mass_override=sess["brush_inv_mass_wp"],
-                    max_stretch=1.02, collider_override=brush_collider,
-                )
+                counts = sess["counts_np"]
+                sim_guides = None
+                if num_strands >= 1024 and int(counts.min()) >= 2 and not sess.get("has_pins"):
+                    from hair_guides import init_sim_guide_cache, step_sim_guides
+                    sim_guides = sess.get("sim_guide_cache")
+                    if sim_guides is None:
+                        sim_guides = init_sim_guide_cache(
+                            wp, device, pos_wp.numpy(), counts, sess.get("widths_np"),
+                            unit_scale, sess["local_to_world"], sess["friction"], sess["bend_stiffness"],
+                            sess["strand_ids_wp"], sess["brush_inv_mass_wp"], sess["cum_len_wp"], pos_wp,
+                        )
+                        sess["sim_guide_cache"] = sim_guides
+                    step_sim_guides(
+                        wp, device, sim_guides, sess["step_fn"],
+                        sess["strand_ids_wp"], sess["vert_starts_wp"], pos_wp,
+                        collider_override=brush_collider,
+                    )
+                else:
+                    sess["sim_guide_cache"] = None
+                    sess["step_fn"](
+                        None, use_volume=False, self_collision=False, rest_shape_pull=False,
+                        inv_mass_override=sess["brush_inv_mass_wp"],
+                        max_stretch=1.02, collider_override=brush_collider,
+                    )
+                _enforce_brush_collider(pre_coll_buf, sess["brush_inv_mass_wp"], brush_collider)
                 if diagnostics is not None:
-                    diagnostics["totalStrands"] += len(sess["counts_np"])
-                    diagnostics["fullSolveStrands"] += len(sess["counts_np"])
+                    diagnostics["totalStrands"] += num_strands
+                    if sim_guides is not None:
+                        diagnostics["guideStrands"] += sim_guides["num_strands"]
+                    else:
+                        diagnostics["fullSolveStrands"] += num_strands
                 sess["dirty_groom"] = True
                 direct_edit_done = True
             elif not settle_only and (not sess.get("grab_ready") or direct_sweep_tool):
@@ -1561,6 +1614,7 @@ def step_hair_brush(
                             ],
                             device=device,
                         )
+                        sess["has_pins"] = bool(sess["pinned_strand_wp"].numpy().any())
                     else:
                         wp.launch(
                             mark_active_brush_strands_kernel,

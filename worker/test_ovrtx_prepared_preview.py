@@ -8,6 +8,43 @@ from unittest.mock import Mock, call
 
 @unittest.skipUnless(importlib.util.find_spec("ovrtx"), "Requires the isolated RTX Python runtime")
 class PreparedPreviewTests(unittest.TestCase):
+    def test_material_replay_reuploads_unchanged_pose_and_attached_hair(self):
+        from pxr import Sdf, Usd, UsdGeom, UsdShade, Vt
+        from ovrtx_worker import OvrtxViewport
+        from ovstage_sync import OvstageSyncEngine
+
+        stage = Usd.Stage.CreateInMemory()
+        mesh = UsdGeom.Mesh.Define(stage, "/Head")
+        points = Vt.Vec3fArray([(0, 1, 0), (1, 1, 0), (0, 1, 1)])
+        mesh.CreatePointsAttr().Set(points)
+        hair = UsdGeom.BasisCurves.Define(stage, "/Hair")
+        hair.CreatePointsAttr().Set(Vt.Vec3fArray([(0, 1, 0), (0, 2, 0)]))
+        hair.GetPrim().CreateRelationship("sublayer:surfaceBinding:mesh").SetTargets([Sdf.Path("/Head")])
+        shader = UsdShade.Shader.Define(stage, "/Skin")
+        weight = shader.CreateInput("roughness", Sdf.ValueTypeNames.Float)
+        weight.Set(0.3)
+
+        viewport = object.__new__(OvrtxViewport)
+        viewport._sync_engine = OvstageSyncEngine()
+        viewport._sync_engine.capture_baseline(stage, 0, skinned_points_map={"/Head": points})
+        weight.Set(0.5)
+        viewport.stage = object()
+        viewport.temp_usd_path = "prepared.usdc"
+        viewport._transform_overlay_layer = None
+        viewport._cache_stage_skel_bindings = Mock(return_value={})
+        viewport._compute_skinned_points_map = Mock(return_value={"/Head": (points, None)})
+        events = Mock()
+        viewport._apply_material_delta = events.reopen
+        viewport._write_mesh_points_and_normals_to_ovstage = events.mesh_points
+        viewport._write_hair_points_to_ovstage = events.hair_points
+
+        self.assertTrue(viewport._try_unified_stage_diff_sync(
+            stage, {}, {}, {}, "outline", "graph", "static", "suffix", None, False,
+        ))
+        self.assertEqual([event[0] for event in events.mock_calls], ["reopen", "mesh_points", "hair_points"])
+        self.assertEqual(events.mesh_points.call_args.args[0], [("/Head", points, None)])
+        self.assertEqual(events.hair_points.call_args.args[0][0][0], "/Hair")
+
     def test_closed_blender_mesh_uses_generated_normals_only_in_rtx_snapshot(self):
         from ovrtx_worker import _use_generated_normals_for_closed_blender_meshes
         from pxr import Sdf, Usd, UsdGeom, UsdShade

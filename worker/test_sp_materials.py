@@ -5,6 +5,32 @@ from sp_materials import build_sp_material_layer
 
 
 class SubstancePainterMaterialsTest(unittest.TestCase):
+    def test_extract_pbr_maps_from_usdz_for_painter(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from pxr import UsdUtils
+        from sp_materials import _write_grayscale_png, extract_stage_pbr_maps
+
+        with tempfile.TemporaryDirectory() as folder, patch("tempfile.gettempdir", return_value=folder):
+            root = Path(folder)
+            texture = root / "albedo.png"
+            _write_grayscale_png(texture, 2, 2, bytes([187, 85, 23, 0]))
+            stage = self.make_textured_stage(["Body"])
+            image = UsdShade.Shader.Get(stage, "/Scene/Looks/Armor/PreviewImage")
+            image.CreateInput("file", Sdf.ValueTypeNames.Asset).Set(Sdf.AssetPath("./albedo.png"))
+            source = root / "source.usda"
+            stage.GetRootLayer().Export(source.as_posix())
+            package = root / "source.usdz"
+            self.assertTrue(UsdUtils.CreateNewUsdzPackage(Sdf.AssetPath(source.as_posix()), package.as_posix()))
+            packaged_stage = Usd.Stage.Open(package.as_posix())
+            before = package.read_bytes()
+            maps = extract_stage_pbr_maps(packaged_stage)
+            exported = Path(maps["Armor"]["baseColor"])
+            self.assertEqual(exported.read_bytes(), texture.read_bytes())
+            self.assertEqual(extract_stage_pbr_maps(packaged_stage), maps)
+            self.assertEqual(package.read_bytes(), before)
+
     def compose_layer(self, upstream, result):
         edit_layer = Sdf.Layer.CreateAnonymous("sp_edit.usda")
         self.assertTrue(edit_layer.ImportFromString(result["layer"]))

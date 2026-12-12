@@ -2,7 +2,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { confirm, open } from "@tauri-apps/plugin-dialog";
 import type { AnimationObject, AnimationSettings, AnimationValue } from "./fileRegistry";
-import { CanvasPickButton } from "./CanvasReferencePicker";
+import { CanvasPickButton, CanvasReferenceInput, PrimBrowseButton } from "./CanvasReferencePicker";
 import { NumberInput } from "./NumberInput";
 import { InspectorHint } from "./InspectorHint";
 import builtins from "../worker/motion_algorithms.json";
@@ -48,10 +48,7 @@ function Parameter({ field, value, change, guideStarter }: { field: Field; value
       </select>;
       break;
     case "prim":
-      control = <span className="animation-inline">
-        <input value={String(value)} placeholder="/Scene/…" onChange={e => change(e.target.value)} />
-        <CanvasPickButton onPick={change} />
-      </span>;
+      control = <CanvasReferenceInput value={String(value)} placeholder="/Scene/…" onValueChange={change} />;
       break;
     case "vector":
       control = <VectorInput label={field.label} value={value as Vector} onChange={change} />;
@@ -195,6 +192,8 @@ export function AnimationInspector({ value = empty, graph, range, onChange, onSe
                 : "Use a USD prim path or a name pattern such as bats*. Separate multiple patterns with commas.")} placeholder="bats*" value={row.query}
                 onChange={e => patchRow(row.id, { query: e.target.value })} />
               <CanvasPickButton onPick={path => patchRow(row.id, { query: path, searchType: "simple" })} />
+              <PrimBrowseButton value={row.searchType === "simple" ? row.query : ""} multiple
+                onApply={query => patchRow(row.id, { query, searchType: "simple" })} />
             </div></td>
             <td><select aria-label="Animation object" value={row.objectId} onChange={e => patchRow(row.id, { objectId: e.target.value })}>
               {value.objects.map(o => <option key={o.id} value={o.id}>{o.name}</option>)}

@@ -1,9 +1,14 @@
-import { useState } from "react";
-import { CanvasPickButton, ReferenceChoice } from "./CanvasReferencePicker";
+import { useContext, useState } from "react";
+import { isTauri } from "@tauri-apps/api/core";
+import { CanvasPickButton, PrimBrowserGraphContext, ReferenceChoice } from "./CanvasReferencePicker";
+import { PrimSelectionPicker } from "./PrimSelectionPicker";
+import { PrimSelectionTable } from "./PrimSelectionTable";
 import { defaultFog, type FogSettings } from "./fileRegistry";
 
 export function FogInspector({ value, onChange }: { value?: FogSettings; onChange: (value: FogSettings) => void }) {
   const [pickedVolume, setPickedVolume] = useState("");
+  const getGraph = useContext(PrimBrowserGraphContext);
+  const [browseGraph, setBrowseGraph] = useState("");
   const fog = { ...defaultFog, ...value };
   const update = (patch: Partial<FogSettings>) => onChange({ ...fog, ...patch });
   const number = (key: keyof FogSettings, label: string, min?: number, max?: number) => (
@@ -34,7 +39,13 @@ export function FogInspector({ value, onChange }: { value?: FogSettings; onChang
     <details className="inspector-section" open><summary>Imported VDB shading</summary>
       <p>Connect an existing VDB Source or USD Volume. Overrides density-volume materials only; surface materials pass through. Use RTX Path Tracing. Animated fields and volume instance proxies require a separate editable input.</p>
       <label><input type="checkbox" checked={fog.volumesEnabled} onChange={e => update({ volumesEnabled: e.target.checked })} />Apply volume shading</label>
-      <label>Volume prim paths (one per line; empty means all editable volumes)<textarea title={fog.volumePaths.join("\n")} value={fog.volumePaths.join("\n")} onChange={e => update({ volumePaths: e.target.value.split(/\r?\n/).map(s => s.trim()).filter(Boolean) })} /></label>
+      <p>Volume prim paths. An empty selection applies to all editable volumes.</p>
+      <PrimSelectionTable values={fog.volumePaths} onChange={volumePaths => update({ volumePaths })}
+        validate={path => !/^\/(?:[^/\s.*?{}\[\]]+\/)*[^/\s.*?{}\[\]]+$/.test(path) ? "Enter an absolute USD prim path." : undefined} />
+      {getGraph && isTauri() && <button type="button" onClick={() => setBrowseGraph(getGraph())}>Browse volumes…</button>}
+      {browseGraph && <PrimSelectionPicker graph={browseGraph} selection={fog.volumePaths} open selectType="Volume"
+        onChange={volumePaths => update({ volumePaths })} onClose={() => setBrowseGraph("")}
+        title="Choose volume prims" description="Select volume prims from the connected stage." />}
       <CanvasPickButton onPick={path => {
         if (fog.volumePaths.length) setPickedVolume(path);
         else update({ volumePaths: [path] });

@@ -333,6 +333,23 @@ pub struct RestructureRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_name: Option<String>,
 }
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SourceReplacementSelector {
+    pub mode: String,
+    pub value: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SourceReplacementRule {
+    pub id: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub source: SourceReplacementSelector,
+    pub target: SourceReplacementSelector,
+}
 fn default_restructure_container() -> String {
     "Scope".into()
 }
@@ -723,6 +740,10 @@ pub struct NodeData {
     pub group_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restructure_rules: Option<Vec<RestructureRule>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_replacements: Option<Vec<SourceReplacementRule>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_pass_through: Option<bool>,
     #[serde(default)]
     pub publication_policy: Option<crate::application_profiles::PolicySnapshot>,
     #[serde(default)]
@@ -1069,6 +1090,7 @@ pub struct CharacterHeadGroom {
     pub skeleton_path: String,
     #[serde(default)]
     pub head_joint_name: String,
+    // Legacy placement settings are retained when opening and saving old rules.
     #[serde(default = "default_true")]
     pub preserve_rest_position: bool,
     #[serde(default)]
@@ -1092,8 +1114,28 @@ pub struct CharacterHeadGroom {
 pub struct CharacterClothing {
     pub id: String,
     pub prim_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_pattern: Option<String>,
     #[serde(default)]
     pub transfer_weights: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer_frame: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer_mode: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CharacterSkeletonMerge {
+    pub id: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub base_skeleton_path: String,
+    #[serde(default)]
+    pub attached_skeleton_path: String,
+    #[serde(default = "default_true")]
+    pub align_to_anchor: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
@@ -1105,6 +1147,8 @@ pub struct CharacterSettings {
     pub skinned_clothing: Vec<CharacterClothing>,
     #[serde(default)]
     pub base_skeleton_path: String,
+    #[serde(default)]
+    pub skeleton_merges: Vec<CharacterSkeletonMerge>,
     #[serde(default)]
     pub animation_overrides: Vec<CharacterAnimationOverride>,
     #[serde(default)]
@@ -2012,6 +2056,8 @@ pub struct CacheEditSettings {
     pub cloth_sim_scale: f64,
     #[serde(default = "default_cache_cloth_solver")]
     pub cloth_solver: String,
+    #[serde(default = "default_cache_cloth_proxy_target")]
+    pub cloth_proxy_target: u32,
     #[serde(default)]
     pub sim_enabled: bool,
     #[serde(default = "default_cache_sim_mode")]
@@ -2063,7 +2109,10 @@ fn default_cache_cloth_substeps() -> u32 {
     4
 }
 fn default_cache_cloth_solver() -> String {
-    "newton".into()
+    "style3d".into()
+}
+fn default_cache_cloth_proxy_target() -> u32 {
+    4000
 }
 fn default_cache_cloth_iterations() -> u32 {
     8
@@ -2723,6 +2772,8 @@ pub struct Publication {
 pub struct Handoff {
     #[serde(default)]
     pub selection: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection_rules: Option<Vec<String>>,
     #[serde(default)]
     pub input_edges: std::collections::BTreeMap<String, String>,
     pub policy: crate::application_profiles::PolicySnapshot,
@@ -3517,19 +3568,33 @@ impl Project {
             if let Some(draft) = &n.data.coordinate_draft {
                 validate_draft(draft)?;
             }
+            let exact_handoff_path = |p: &str| {
+                p.starts_with('/') && p != "/" && p.len() <= 4096 && !p.contains(['*', '?'])
+            };
             for selection in [
                 n.data.handoff_selection.as_ref(),
-                n.data.handoff.as_ref().and_then(|h| h.selection.as_ref()),
+                n.data
+                    .handoff
+                    .as_ref()
+                    .and_then(|h| h.selection_rules.as_ref()),
             ]
             .into_iter()
             .flatten()
             {
                 if selection.len() > 1000
-                    || selection
-                        .iter()
-                        .any(|p| !p.starts_with('/') || p == "/" || p.len() > 4096)
+                    || selection.iter().any(|p| {
+                        !exact_handoff_path(p)
+                            && !(p.contains(['*', '?'])
+                                && p.len() <= 512
+                                && !p.chars().any(char::is_whitespace))
+                    })
                 {
                     return Err("Invalid handoff object selection".into());
+                }
+            }
+            if let Some(selection) = n.data.handoff.as_ref().and_then(|h| h.selection.as_ref()) {
+                if selection.len() > 1000 || selection.iter().any(|p| !exact_handoff_path(p)) {
+                    return Err("Invalid resolved handoff object selection".into());
                 }
             }
             if n.data.delete_paths.len() > 1000
@@ -3571,6 +3636,39 @@ impl Project {
                             "Restructure targetParent must be an absolute USD prim path".into()
                         );
                     }
+                }
+            }
+            if n.data.source_pass_through.is_some() && n.data.operation != "source" {
+                return Err("Input pass-through is a Source node setting".into());
+            }
+            if let Some(rules) = &n.data.source_replacements {
+                let mut ids = HashSet::new();
+                if n.data.operation != "source"
+                    || rules.len() > 256
+                    || rules.iter().any(|rule| {
+                        rule.id.is_empty()
+                            || rule.id.len() > 128
+                            || !ids.insert(&rule.id)
+                            || [&rule.source, &rule.target].iter().any(|selector| {
+                                let value = selector.value.trim();
+                                match selector.mode.as_str() {
+                                    "pattern" => value.len() > 512,
+                                    "prim" => {
+                                        value.len() > 4096
+                                            || (!value.is_empty()
+                                                && (!value.starts_with('/')
+                                                    || value.ends_with('/')
+                                                    || value.contains("//")
+                                                    || value
+                                                        .contains(['.', '{', '}', '[', ']', '*'])
+                                                    || value.chars().any(char::is_whitespace)))
+                                    }
+                                    _ => true,
+                                }
+                            })
+                    })
+                {
+                    return Err("Invalid Source replacement rule".into());
                 }
             }
             if let Some(pose) = &n.data.pose {
@@ -3692,6 +3790,7 @@ impl Project {
                     }
                     let mut clothing_ids = HashSet::new();
                     let mut clothing_paths = HashSet::new();
+                    let mut clothing_patterns = HashSet::new();
                     let prim_path = |path: &str| {
                         path.len() <= 4096
                             && path.starts_with('/')
@@ -3708,8 +3807,23 @@ impl Project {
                                 || (!row.prim_path.is_empty()
                                     && (!prim_path(&row.prim_path)
                                         || !clothing_paths.insert(&row.prim_path)))
+                                || row.mesh_pattern.as_ref().is_some_and(|pattern| {
+                                    !row.prim_path.is_empty()
+                                        || pattern.len() > 512
+                                        || (!pattern.trim().is_empty()
+                                            && !clothing_patterns.insert(pattern.trim()))
+                                })
+                                || !row.transfer_frame.map_or(true, f64::is_finite)
+                                || !row
+                                    .transfer_mode
+                                    .as_deref()
+                                    .map_or(true, |m| matches!(m, "voxelHeat" | "surface"))
                                 || (row.transfer_weights
-                                    && (row.prim_path.is_empty()
+                                    && ((row.prim_path.is_empty()
+                                        && row
+                                            .mesh_pattern
+                                            .as_ref()
+                                            .is_none_or(|p| p.trim().is_empty()))
                                         || ch.clothing_body_path.is_empty()
                                         || row.prim_path == ch.clothing_body_path))
                         })
@@ -3717,6 +3831,20 @@ impl Project {
                         return Err(
                             "Invalid Character clothing assignment or body mesh path".into()
                         );
+                    }
+                    let mut sm_ids = HashSet::new();
+                    if ch.skeleton_merges.len() > 256
+                        || ch.skeleton_merges.iter().any(|r| {
+                            r.id.is_empty()
+                                || !sm_ids.insert(&r.id)
+                                || r.base_skeleton_path.len() > 512
+                                || r.attached_skeleton_path.len() > 512
+                                || (!r.base_skeleton_path.trim().is_empty()
+                                    && r.base_skeleton_path.trim()
+                                        == r.attached_skeleton_path.trim())
+                        })
+                    {
+                        return Err("Invalid character skeleton merge rules".into());
                     }
                     let mut sb_ids = HashSet::new();
                     if ch.skeleton_bindings.len() > 256
@@ -3985,7 +4113,8 @@ impl Project {
                         || !ce.cloth_sim_scale.is_finite()
                         || ce.cloth_sim_scale <= 0.0
                         || ce.cloth_sim_scale > 10000.0
-                        || !["newton", "xpbd"].contains(&ce.cloth_solver.as_str())
+                        || !["style3d", "newton", "xpbd"].contains(&ce.cloth_solver.as_str())
+                        || !matches!(ce.cloth_proxy_target, 4000 | 8000 | 16000)
                         || !["animated", "static"].contains(&ce.sim_mode.as_str())
                         || !ce.sim_start_frame.is_finite()
                         || !ce.sim_end_frame.is_finite()
@@ -4593,6 +4722,43 @@ pub fn load(path: &str) -> Result<Project, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cloth_proxy_target_defaults_validates_and_reaches_evaluation() {
+        let mut p = project();
+        p.nodes[0].data.operation = "cache_edit".into();
+        p.nodes[0].data.cache_edit = Some(serde_json::from_value(serde_json::json!({})).unwrap());
+        assert_eq!(
+            p.nodes[0]
+                .data
+                .cache_edit
+                .as_ref()
+                .unwrap()
+                .cloth_proxy_target,
+            4000
+        );
+
+        for target in [4000, 8000, 16000] {
+            p.nodes[0]
+                .data
+                .cache_edit
+                .as_mut()
+                .unwrap()
+                .cloth_proxy_target = target;
+            let restored = Project::from_value(serde_json::to_value(&p).unwrap()).unwrap();
+            let graph =
+                crate::application::evaluation_graph(&restored, &p.nodes[0].id, false).unwrap();
+            assert_eq!(graph["nodes"][0]["cacheEdit"]["clothProxyTarget"], target);
+        }
+        p.nodes[0]
+            .data
+            .cache_edit
+            .as_mut()
+            .unwrap()
+            .cloth_proxy_target = 20000;
+        assert!(p.validate().is_err());
+    }
+
     #[test]
     fn transform_pivot_round_trips_to_evaluation() {
         let mut p = project();
@@ -4939,6 +5105,7 @@ mod tests {
         .unwrap();
         p.nodes[0].data.handoff = Some(Handoff {
             selection: None,
+            selection_rules: None,
             input_edges: std::collections::BTreeMap::new(),
             policy: crate::application_profiles::PolicySnapshot {
                 profile: crate::application_profiles::Catalog::defaults()
@@ -4989,6 +5156,29 @@ mod tests {
         let mut v = legacy();
         v["version"] = 99.into();
         assert!(Project::from_value(v).is_err());
+    }
+    #[test]
+    fn source_replacements_validate_and_round_trip() {
+        let mut p = project();
+        let node_id = p.nodes[0].id.clone();
+        let rules = serde_json::json!([{
+            "id": "row",
+            "enabled": true,
+            "source": {"mode": "prim", "value": "/Scene/Library/Chair"},
+            "target": {"mode": "pattern", "value": "Seat*"}
+        }]);
+        p.nodes[0].data.operation = "source".into();
+        p.nodes[0].data.source_replacements = serde_json::from_value(rules.clone()).unwrap();
+        p.nodes[0].data.source_pass_through = Some(false);
+        let saved = serde_json::to_value(p).unwrap();
+        let restored = Project::from_value(saved.clone()).unwrap();
+        let graph = crate::application::evaluation_graph(&restored, &node_id, false).unwrap();
+        assert_eq!(graph["nodes"][0]["sourceReplacements"], rules);
+        assert_eq!(graph["nodes"][0]["sourcePassThrough"], false);
+        let mut invalid = saved;
+        invalid["nodes"][0]["data"]["sourceReplacements"][0]["source"]["value"] =
+            serde_json::json!("/Scene/Library/*");
+        assert!(Project::from_value(invalid).is_err());
     }
     #[test]
     fn project_variables_and_source_drivers_round_trip_into_evaluation() {
@@ -5230,6 +5420,7 @@ mod tests {
         p.nodes[0].data.operation = "character".into();
         p.nodes[0].data.character = Some(CharacterSettings {
             base_skeleton_path: "/Scene/Char/Skeleton".into(),
+            skeleton_merges: vec![],
             animation_overrides: vec![],
             joint_attachments: vec![],
             skeleton_bindings: vec![],
@@ -5391,6 +5582,32 @@ mod tests {
 
         // Reject unknown projection
         p.viewport.camera.as_mut().unwrap().projection = Some("fisheye".into());
+        assert!(p.validate().is_err());
+    }
+
+    #[test]
+    fn character_skeleton_merges_validate_and_round_trip() {
+        let mut p = project();
+        p.nodes[0].data.operation = "character".into();
+        p.nodes[0].data.character = Some(CharacterSettings {
+            base_skeleton_path: "/Scene/Body/Skeleton".into(),
+            skeleton_merges: vec![CharacterSkeletonMerge {
+                id: "merge-1".into(),
+                enabled: true,
+                base_skeleton_path: "/Scene/Body/Skeleton".into(),
+                attached_skeleton_path: "/Scene/Head/Skeleton".into(),
+                align_to_anchor: true,
+            }],
+            ..CharacterSettings::default()
+        });
+        p.validate().unwrap();
+        let saved = serde_json::to_value(&p).unwrap();
+        let restored = Project::from_value(saved).unwrap();
+        assert_eq!(restored.nodes[0].data.character, p.nodes[0].data.character);
+
+        // Reject merging a skeleton into itself
+        p.nodes[0].data.character.as_mut().unwrap().skeleton_merges[0].attached_skeleton_path =
+            "/Scene/Body/Skeleton".into();
         assert!(p.validate().is_err());
     }
 }

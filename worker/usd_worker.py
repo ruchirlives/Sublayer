@@ -119,6 +119,7 @@ configure_runtime()
 
 if 'compute_visible_geometry_bounds' not in globals():
     from viewport_bounds import compute_visible_geometry_bounds, compute_selection_bounds, isolate_prim_in_stage, apply_viewport_visibility, raycast_prim_hit, raycast_stage_mesh_hit, is_excluded_mesh_pick, transform_gizmo_translation
+from viewport_bounds import is_volume_pick, raycast_through_volume
 
 
 @functools.lru_cache(maxsize=1)
@@ -818,6 +819,7 @@ class Viewport:
             self.current_graph = copy.deepcopy(graph)
             self.outline_key = json.dumps(graph, sort_keys=True)
         elif pose_only is not None and __import__('pose_node').update_live_pose(pose_only, self.live_poses[pose_only['id']]):
+            __import__('usd_graph').update_rigid_head_grooms(self.stage)
             __import__('usd_graph').update_surface_bound_hair(self.stage, request.get('frame', 0.0))
             self.stage_cache.pop(self.path, None)
             self._pose_time_bump = 1e-4 if not getattr(self, '_pose_time_bump', 0.0) else 0.0
@@ -1218,7 +1220,9 @@ class Viewport:
             self._last_orbit_pivot_seq = orbit_seq
             orbit_target = request.get('orbitPivotTarget')
             orbit_point = request.get('orbitPivotPoint')
-            if (
+            if is_volume_pick(stage, orbit_target):
+                pass
+            elif (
                 isinstance(orbit_point, (list, tuple))
                 and len(orbit_point) == 3
                 and all(isinstance(v, (int, float)) and math.isfinite(v) for v in orbit_point)
@@ -1712,13 +1716,15 @@ class Viewport:
                 gizmo_stroke_result = None
         picked_point = None
         picked_distance = None
+        picked_orbit = None
         pick = request.get('pick')
         pick_surface = bool(request.get('pickSurface'))
         pick_mesh_only = bool(request.get('pickMeshOnly'))
         pick_target_prim = str(request.get('pickTargetPrim') or '').strip() or None
         if isinstance(pick, (list, tuple)) and len(pick) == 2:
             picked_prim, surface_point = self._pick(engine, stage, view, frustum, params, pick, width, height)
-            if pick_surface:
+            skip_volume = bool(request.get('pickSkipVolumes')) and is_volume_pick(stage, picked_prim)
+            if pick_surface and not skip_volume:
                 if surface_point is not None and all(math.isfinite(v) for v in surface_point):
                     picked_point = list(view_conversion.Transform(Gf.Vec3d(*surface_point)))
             elif picked_prim or pick_mesh_only:
@@ -1739,7 +1745,10 @@ class Viewport:
                     ro_s = vc_inv.Transform(eye)
                 rd_s = vc_inv.TransformDir(rdir_v)
                 hit = None
-                if picked_prim and (not pick_mesh_only or not is_excluded_mesh_pick(stage, picked_prim)):
+                if skip_volume:
+                    hit = raycast_through_volume(stage, ro_s, rd_s, Usd.TimeCode(frame))
+                    picked_prim = hit['prim'] if hit else None
+                elif picked_prim and (not pick_mesh_only or not is_excluded_mesh_pick(stage, picked_prim)):
                     hit = raycast_prim_hit(
                         stage,
                         picked_prim,
@@ -1780,13 +1789,20 @@ class Viewport:
                             plane_dist = float(Gf.Dot(delta_v, fwd_v))
                             euclid_dist = float(delta_v.GetLength())
                             picked_distance = float(plane_dist if plane_dist > 1e-4 else euclid_dist)
-                if picked_prim:
+                if picked_prim and not pick_surface:
                     picked_material = resolve_prim_material(
                         stage,
                         picked_prim,
                         hit_mesh_path=hit_mesh_path,
                         face_index=hit_face_index,
                     )
+                    if request.get('pickOrbit'):
+                        if is_volume_pick(stage, picked_prim):
+                            picked_orbit = raycast_through_volume(stage, ro_s, rd_s, Usd.TimeCode(frame))
+                            if picked_orbit:
+                                picked_orbit['point'] = list(view_conversion.Transform(Gf.Vec3d(*picked_orbit['point'])))
+                        else:
+                            picked_orbit = {'prim': picked_prim, 'point': picked_point}
         self.fbo.release()
         capture_ms = (time.perf_counter() - capture_start) * 1000
         binary_frame = bool(request.get('binaryFrame'))
@@ -1808,6 +1824,7 @@ class Viewport:
                 'pickedPrim': picked_prim,
                 'pickedMaterial': picked_material,
                 'pickedPoint': picked_point,
+                'pickedOrbit': picked_orbit,
                 'pickedDistance': picked_distance,
                 'cameraSync': camera_sync,
                 'cameraTransform': camera_transform,
@@ -2154,7 +2171,7 @@ def dispatch(request):
         selection = request.get('selection')
         with usd_graph._skip_non_mesh_simulation(skip_hair=True):
             stage, _keepalive, _ = compile_graph(json.loads(graph) if isinstance(graph, str) else graph)
-        return {'pbrMaps': extract_stage_pbr_maps(stage, selection=selection)}
+        return {'pbrMaps': extract_stage_pbr_maps(stage, selection=usd_graph.resolve_handoff_selection(stage, selection))}
     if operation != 'inspect':
         raise ValueError('Unsupported USD worker operation')
     path = request.get('path')

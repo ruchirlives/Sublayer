@@ -363,6 +363,10 @@ class CharacterNodeTests(unittest.TestCase):
             ext_groom_usd = os.path.join(tmp, "ext_hair.usda")
             up_groom_usd = os.path.join(tmp, "up_eyebrows.usda")
             self._create_head_character(char_usd)
+            source = Usd.Stage.Open(char_usd)
+            UsdGeom.Mesh.Define(source, "/CharRoot/head_lod0_mesh_copy")
+            source.GetDefaultPrim().SetChildrenReorder(["head_lod0_mesh_copy", "head_lod0_mesh"])
+            source.GetRootLayer().Save()
             self._create_groom(ext_groom_usd, "/ExtGroom", "HairCurves")
             self._create_groom(up_groom_usd, "/UpGroom", "EyebrowCurves")
 
@@ -487,14 +491,13 @@ class CharacterNodeTests(unittest.TestCase):
             exp_stage = Usd.Stage.Open(exported_body)
             self.assertFalse(any(p.IsA(UsdGeom.BasisCurves) for p in exp_stage.Traverse()))
 
-    def test_upstream_groom_unbranched_path_isolation_and_scale(self):
+    def test_upstream_groom_keeps_input_placement_and_isolates_selected_curves(self):
         with tempfile.TemporaryDirectory() as tmp:
             char_usd = os.path.join(tmp, "head_char.usda")
             multi_groom_usd = os.path.join(tmp, "multi_root_groom.usda")
             self._create_head_character(char_usd)
 
-            # Multi-root groom file (like an Alembic with dummy head sphere + hair curves,
-            # defaulting to metersPerUnit=0.01 cm while points are in meters)
+            # Multi-root file with an already placed groom authored in centimetres.
             gs = Usd.Stage.CreateNew(multi_groom_usd)
             UsdGeom.SetStageUpAxis(gs, UsdGeom.Tokens.y)
             UsdGeom.SetStageMetersPerUnit(gs, 0.01)
@@ -511,7 +514,7 @@ class CharacterNodeTests(unittest.TestCase):
             hair = UsdGeom.BasisCurves.Define(gs, "/Hair_Line__Hair_01")
             hair.CreateTypeAttr(UsdGeom.Tokens.linear)
             hair.CreateCurveVertexCountsAttr([2])
-            hair.CreatePointsAttr([Gf.Vec3f(0.0, 0.0, 0.0), Gf.Vec3f(0.0, 0.2, 0.0)])
+            hair.CreatePointsAttr([Gf.Vec3f(0.0, 175.0, 5.0), Gf.Vec3f(0.0, 195.0, 5.0)])
             hair.CreateWidthsAttr([0.002, 0.001])
             gs.GetRootLayer().Save()
 
@@ -544,12 +547,12 @@ class CharacterNodeTests(unittest.TestCase):
                                     "headJointName": "",
                                     "preserveRestPosition": False,
                                     "headMeshPath": "",
-                                    "axis": "preserve",
-                                    "frontAxis": "preserve",
+                                    "axis": "Z",
+                                    "frontAxis": "X",
                                     "scale": 100.0,
-                                    "offsetTranslation": [0.0, 0.0, 0.0],
-                                    "offsetRotation": [0.0, 0.0, 0.0],
-                                    "offsetScale": [1.0, 1.0, 1.0],
+                                    "offsetTranslation": [1.0, 2.0, 3.0],
+                                    "offsetRotation": [10.0, 20.0, 30.0],
+                                    "offsetScale": [2.0, 2.0, 2.0],
                                 },
                             ],
                         },
@@ -574,16 +577,16 @@ class CharacterNodeTests(unittest.TestCase):
             self.assertEqual(len(head_meshes), 1)
             self.assertTrue(head_meshes[0].IsActive())
 
-            # Hair prim must match, snap to head joint at (0, 1.6, 0), and have scale 0.01 * 100 = 1.0
+            # Use the input's authored position and units even with old placement settings saved.
             hair_prim = next(p for p in stage.Traverse() if p.GetName() == "Hair_Line__Hair_01")
             pts = UsdGeom.BasisCurves(hair_prim).GetPointsAttr().Get()
             xc1 = UsdGeom.XformCache(1.0)
             p0 = xc1.GetLocalToWorldTransform(hair_prim).Transform(Gf.Vec3d(pts[0]))
             p1 = xc1.GetLocalToWorldTransform(hair_prim).Transform(Gf.Vec3d(pts[1]))
             self.assertAlmostEqual(p0[0], 0.0, places=4)
-            self.assertAlmostEqual(p0[1], 1.6, places=4)
-            self.assertAlmostEqual(p0[2], 0.0, places=4)
-            self.assertAlmostEqual(p1[1], 1.8, places=4)
+            self.assertAlmostEqual(p0[1], 1.75, places=4)
+            self.assertAlmostEqual(p0[2], 0.05, places=4)
+            self.assertAlmostEqual(p1[1], 1.95, places=4)
 
             # With no rules targeting the connected groom input, pass-through is disabled
             # (base character stays active, unreferenced groom branch is inactive),
@@ -601,28 +604,6 @@ class CharacterNodeTests(unittest.TestCase):
             self.assertTrue(any(p.GetName() == "head_lod0_mesh" for p in stage_no_rules.Traverse()))
             insp = inspect_stage_skeletons({"graph": graph_no_rules})
             self.assertTrue(any("Hair_Line__Hair_01" in p["path"] for p in insp["prims"] if p.get("isCurves")))
-
-            # Fast delta groom transform update + gizmo translation resolution
-            from usd_graph import apply_live_groom_xforms, groom_xform_only_changes
-            from viewport_bounds import transform_gizmo_translation
-            import copy
-
-            live_grooms = {}
-            stage_live, _, _ = compile_graph(graph, live_grooms=live_grooms)
-            self.assertIn(("n-assemble", "hg-iso"), live_grooms)
-            next_graph = copy.deepcopy(graph)
-            next_graph["nodes"][2]["character"]["headGrooms"][0]["offsetTranslation"] = [0.0, 0.25, 0.0]
-            changed = groom_xform_only_changes(graph, next_graph, live_grooms)
-            self.assertIsNotNone(changed)
-            updates = apply_live_groom_xforms(changed, live_grooms)
-            self.assertEqual(len(updates), 1)
-            hair_live = next(p for p in stage_live.Traverse() if p.GetName() == "Hair_Line__Hair_01")
-            pts_live = UsdGeom.BasisCurves(hair_live).GetPointsAttr().Get()
-            p0_moved = UsdGeom.XformCache(1.0).GetLocalToWorldTransform(hair_live).Transform(Gf.Vec3d(pts_live[0]))
-            self.assertAlmostEqual(p0_moved[1], 1.85, places=4)
-            gt, gv = transform_gizmo_translation(next_graph, "groom:n-assemble:hg-iso")
-            self.assertEqual(gt, "groom:n-assemble:hg-iso")
-            self.assertEqual(gv, [0.0, 0.25, 0.0])
 
     def test_joint_attachment_live_gizmo(self):
         import copy
@@ -930,21 +911,116 @@ class CharacterNodeTests(unittest.TestCase):
                 self.assertAlmostEqual(root_w[1], 1.75, places=3)
                 self.assertAlmostEqual(root_w[2], 0.05, places=3)
 
+    def test_rigid_head_groom_follows_downstream_pose_and_live_edits(self):
+        from pose_node import update_live_pose
+        from usd_graph import update_rigid_head_grooms
+
+        with tempfile.TemporaryDirectory() as folder:
+            source_path = os.path.join(folder, "character.usda")
+            self._create_head_character(source_path)
+            source = Usd.Stage.Open(source_path)
+            curve = UsdGeom.BasisCurves.Define(source, "/CharRoot/head_lod0_mesh/Hair")
+            curve.CreateTypeAttr(UsdGeom.Tokens.linear)
+            curve.CreateCurveVertexCountsAttr([2])
+            curve.CreatePointsAttr([(0, 1.75, 0.05), (0.1, 1.75, 0.05)])
+            source.GetRootLayer().Save()
+            source_node = {"id": "src", "operation": "source", "inputDependencyId": "asset"}
+            graph = {
+                "dependencies": [{"id": "asset", "kind": "usd", "path": source_path}],
+                "nodes": [source_node], "edges": [], "targetNodeId": "src",
+            }
+            upstream, alive, _ = compile_graph(graph)
+            skeleton = next(prim for prim in upstream.Traverse() if prim.IsA(UsdSkel.Skeleton))
+            groom_path = str(next(prim for prim in upstream.Traverse() if prim.IsA(UsdGeom.BasisCurves)).GetPath())
+            skeleton_path = str(skeleton.GetPath())
+            rule = {
+                "id": "hair", "sourceMode": "upstream", "attachMode": "joint",
+                "targetQuery": groom_path, "skeletonPath": skeleton_path, "preserveRestPosition": True,
+            }
+            graph["nodes"].append({"id": "char", "operation": "character", "character": {"headGrooms": [rule]}})
+            graph["edges"].append({"id": "e1", "source": "src", "target": "char"})
+            graph["targetNodeId"] = "char"
+            character, char_alive, _ = compile_graph(graph)
+            anim_path = str(next(prim for prim in character.Traverse() if prim.IsA(UsdSkel.Animation)).GetPath())
+
+            def root_point(stage, frame):
+                prim = stage.GetPrimAtPath(groom_path)
+                point = UsdGeom.BasisCurves(prim).GetPointsAttr().Get()[0]
+                return UsdGeom.XformCache(frame).GetLocalToWorldTransform(prim).Transform(Gf.Vec3d(point))
+
+            self.assertTrue(Gf.IsClose(root_point(character, 1), Gf.Vec3d(0, 1.75, 0.05), 1e-5))
+            entry = {"id": "entry", "animationPath": anim_path, "mode": "pose", "poseTime": 2.0}
+            pose = {"id": "pose", "operation": "pose", "pose": {
+                "entries": [entry], "mappings": [{"id": "row", "entryId": "entry", "skeletonPath": skeleton_path}],
+            }}
+            graph["nodes"].append(pose)
+            graph["edges"].append({"id": "e2", "source": "char", "target": "pose"})
+            graph["targetNodeId"] = "pose"
+            posed, posed_alive, _ = compile_graph(graph)
+            self.assertTrue(Gf.IsClose(root_point(posed, 1), Gf.Vec3d(0.15, 1.75, 0), 1e-5))
+            self.assertTrue(Gf.IsClose(root_point(posed, 2), root_point(posed, 1), 1e-5))
+            self.assertTrue(Gf.IsClose(root_point(character, 1), Gf.Vec3d(0, 1.75, 0.05), 1e-5))
+
+            entry["joints"] = [
+                {"name": token, "translation": translation, "rotation": [1, 0, 0, 0],
+                 "scale": [1, 1, 1], "rotationOffset": [0, 0, 0], "translationOffset": [0, 0, 0]}
+                for token, translation in (("root", [0, 0, 0]), ("root/neck_01", [0, 1.4, 0]),
+                                           ("root/neck_01/head", [0.2, 0.2, 0]))
+            ]
+            targets = {}
+            edited, edited_alive, _ = compile_graph(graph, live_poses=targets)
+            self.assertTrue(Gf.IsClose(root_point(edited, 1), Gf.Vec3d(0.2, 1.75, 0.05), 1e-5))
+            entry["joints"][-1]["translationOffset"] = [0.2, 0, 0]
+            self.assertTrue(update_live_pose(pose, targets["pose"]))
+            self.assertEqual([str(p.GetPath()) for p in update_rigid_head_grooms(edited)], [groom_path])
+            self.assertTrue(Gf.IsClose(root_point(edited, 1), Gf.Vec3d(0.4, 1.75, 0.05), 1e-5))
+            self.assertFalse(curve.GetPrim().HasRelationship("sublayer:headGroom:skeleton"))
+
+    def test_head_grooms_use_an_already_posed_input_as_the_attachment_reference(self):
+        from pxr import Vt
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "posed_character.usda")
+            self._create_head_character(path)
+            source = Usd.Stage.Open(path)
+            animation = UsdSkel.Animation.Get(source, "/CharRoot/HeadTurnAnim")
+            animation.GetTranslationsAttr().Set(Vt.Vec3fArray([(0, 0, 0), (0, 1.4, 0), (0.35, 0.2, 0)]))
+            animation.GetRotationsAttr().Set(animation.GetRotationsAttr().Get(1))
+            animation.GetScalesAttr().Set(animation.GetScalesAttr().Get(1))
+            rules = []
+            for mode in ("joint", "surface"):
+                groom_path = "/CharRoot/" + mode
+                groom = UsdGeom.BasisCurves.Define(source, groom_path)
+                groom.CreateTypeAttr(UsdGeom.Tokens.linear)
+                groom.CreateCurveVertexCountsAttr([2])
+                groom.CreatePointsAttr([(0.35, 1.75, 0.05), (0.45, 1.75, 0.05)])
+                rules.append({"id": mode, "sourceMode": "upstream", "attachMode": mode, "targetQuery": groom_path})
+            composed, keepalive = compose_character_node(
+                [("character", source)], {"character": {"headGrooms": rules}},
+            )
+            for mode in ("joint", "surface"):
+                with self.subTest(mode=mode):
+                    groom = UsdGeom.BasisCurves.Get(composed, "/CharRoot/" + mode)
+                    for tc, x in ((Usd.TimeCode.Default(), 0.35), (Usd.TimeCode(1), 0.0)):
+                        xform = UsdGeom.XformCache(tc).GetLocalToWorldTransform(groom.GetPrim())
+                        root = xform.Transform(Gf.Vec3d(groom.GetPointsAttr().Get(tc)[0]))
+                        self.assertTrue(Gf.IsClose(root, Gf.Vec3d(x, 1.75, 0.05), 1e-5), root)
+
     def test_disk_cache_versions_bump_for_anim_align_surface_hair_and_fbx(self):
         from usd_graph import _generated_stage_cache_versions, _compiled_graph_cache_paths
 
         self.assertEqual(_generated_stage_cache_versions([{"operation": "source"}]), {})
         self.assertEqual(
             _generated_stage_cache_versions([{"operation": "character"}]),
-            {"animAlignSurfaceHairVersion": 2},
+            {"animAlignSurfaceHairVersion": 2, "rigidHeadGroomVersion": 2},
         )
         self.assertEqual(
             _generated_stage_cache_versions([{"operation": "pose"}]),
-            {"animAlignSurfaceHairVersion": 2},
+            {"animAlignSurfaceHairVersion": 2, "rigidHeadGroomVersion": 2},
         )
         self.assertEqual(
             _generated_stage_cache_versions([{"operation": "hair"}]),
-            {"surfaceBindingPersistVersion": 4},
+            {"surfaceBindingPersistVersion": 4, "staticBoundHairSampleVersion": 2},
         )
         self.assertEqual(
             _generated_stage_cache_versions([{"operation": "fur"}]),
@@ -1136,6 +1212,461 @@ class CharacterNodeTests(unittest.TestCase):
         self.assertAlmostEqual(root0_w[1], 0.0, places=4)
         self.assertAlmostEqual(root2_w[0], 0.5, places=4)
         self.assertAlmostEqual(root2_w[1], 2.0, places=4)
+
+    def test_clothing_weight_transfer_uses_current_pose_as_rest_pose(self):
+        import hashlib
+        import numpy as np
+        from pxr import Vt
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "body.usda")
+            self._create_base_character(path)
+            source = Usd.Stage.Open(path)
+
+            # At frame 2, arm joint at (0, 1, 0) is rotated +90 deg around Z:
+            # Body triangle [(0,1,0), (1,1,0), (1,2,0)] rotates to [(0,1,0), (0,2,0), (-1,2,0)].
+            # Drape clothing directly over the POSED frame-2 arm (not the frame-1 T-pose!).
+            posed_cloth_pts = [
+                Gf.Vec3f(-0.1, 1.4, 0.05),
+                Gf.Vec3f(-0.2, 1.8, 0.05),
+                Gf.Vec3f(-0.6, 1.8, 0.05),
+            ]
+            garment_stage = Usd.Stage.CreateInMemory()
+            garment = UsdGeom.Mesh.Define(garment_stage, "/Garment")
+            garment_stage.SetDefaultPrim(garment.GetPrim())
+            garment.CreatePointsAttr(posed_cloth_pts)
+            garment.CreateFaceVertexCountsAttr([3])
+            garment.CreateFaceVertexIndicesAttr([0, 1, 2])
+
+            branch = lambda edge: "/Scene/Branch_" + hashlib.sha256(edge.encode()).hexdigest()[:16]
+            stage, alive = compose_character_node(
+                [("body", source), ("cloth", garment_stage)],
+                {
+                    "character": {
+                        "clothingBodyPath": branch("body") + "/BodyMesh",
+                        "skinnedClothing": [
+                            {
+                                "primPath": branch("cloth"),
+                                "transferWeights": True,
+                                "transferFrame": 2.0,
+                            }
+                        ],
+                    },
+                },
+                frame=2.0,
+            )
+
+            cloth_prim = stage.GetPrimAtPath(branch("cloth"))
+            skel_prim = stage.GetPrimAtPath(branch("body") + "/Skeleton")
+            cache = UsdSkel.Cache()
+            cache.Populate(UsdSkel.Root(stage.GetDefaultPrim()), Usd.TraverseInstanceProxies())
+            skel_q = cache.GetSkelQuery(UsdSkel.Skeleton(skel_prim))
+            skin_q = cache.GetSkinningQuery(cloth_prim)
+            self.assertTrue(skin_q.HasJointInfluences())
+
+            # 1. Skinning the clothing at frame 2 (the transfer pose) must land EXACTLY on posed_cloth_pts
+            pts_f2 = Vt.Vec3fArray(UsdGeom.Mesh(cloth_prim).GetPointsAttr().Get())
+            xf_f2 = skel_q.ComputeSkinningTransforms(2.0)
+            mapper = skin_q.GetJointMapper()
+            if mapper and not mapper.IsIdentity():
+                remapped = Vt.Matrix4dArray(len(skin_q.GetJointOrder()))
+                mapper.RemapTransforms(xf_f2, remapped)
+                xf_f2 = remapped
+            skin_q.ComputeSkinnedPoints(xf_f2, pts_f2, 2.0)
+            np.testing.assert_allclose(
+                np.asarray(pts_f2, dtype=np.float64),
+                np.asarray(posed_cloth_pts, dtype=np.float64),
+                atol=1e-4,
+            )
+
+            # 2. Skinning the clothing at frame 1 (unrotated arm) must rotate it -90 deg around (0,1,0)
+            pts_f1 = Vt.Vec3fArray(UsdGeom.Mesh(cloth_prim).GetPointsAttr().Get())
+            xf_f1 = skel_q.ComputeSkinningTransforms(1.0)
+            if mapper and not mapper.IsIdentity():
+                remapped = Vt.Matrix4dArray(len(skin_q.GetJointOrder()))
+                mapper.RemapTransforms(xf_f1, remapped)
+                xf_f1 = remapped
+            skin_q.ComputeSkinnedPoints(xf_f1, pts_f1, 1.0)
+            # (-0.1, 1.4, 0.05) relative to (0,1,0) is (-0.1, 0.4, 0.05); rotated -90 deg Z -> (0.4, 0.1, 0.05) -> (0.4, 1.1, 0.05)
+            expected_f1_0 = np.array([0.4, 1.1, 0.05], dtype=np.float64)
+            np.testing.assert_allclose(
+                np.asarray(pts_f1[0], dtype=np.float64),
+                expected_f1_0,
+                atol=1e-4,
+            )
+
+    def test_clothing_patterns_transfer_only_matching_meshes(self):
+        import hashlib
+        from usd_graph import query_scene_children
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "body.usda")
+            self._create_base_character(path)
+            source = Usd.Stage.Open(path)
+            garments = Usd.Stage.CreateInMemory()
+            garments.SetDefaultPrim(UsdGeom.Xform.Define(garments, "/Garments").GetPrim())
+            for name in ("CoatOuter", "CoatLining", "Belt"):
+                mesh = UsdGeom.Mesh.Define(garments, f"/Garments/{name}")
+                mesh.CreatePointsAttr([(0, 1, 0.1), (1, 1, 0.1), (1, 2, 0.1)])
+                mesh.CreateFaceVertexCountsAttr([3])
+                mesh.CreateFaceVertexIndicesAttr([0, 1, 2])
+            UsdGeom.Xform.Define(garments, "/Garments/CoatGroup")
+
+            def branch(edge):
+                return "/Scene/Branch_" + hashlib.sha256(edge.encode()).hexdigest()[:16]
+
+            inputs = [("body", source), ("garments", garments)]
+            clothing_path = branch("garments")
+            body_path = branch("body") + "/BodyMesh"
+            pattern = {"meshPattern": "^Coat.*$", "transferWeights": True, "transferFrame": 1.0}
+            rows = [pattern, {"primPath": clothing_path + "/CoatLining", "transferWeights": True, "transferFrame": 1.0}]
+            node = {"character": {"clothingBodyPath": body_path, "skinnedClothing": rows}}
+            stage, alive = compose_character_node(inputs, node)
+            for name in ("CoatOuter", "CoatLining"):
+                prim = stage.GetPrimAtPath(clothing_path + "/" + name)
+                self.assertEqual(
+                    str(UsdSkel.BindingAPI(prim).GetInheritedSkeleton().GetPath()),
+                    branch("body") + "/Skeleton",
+                )
+            self.assertFalse(stage.GetPrimAtPath(clothing_path + "/Belt").IsActive())
+            self.assertFalse(stage.GetPrimAtPath(clothing_path + "/CoatGroup").IsActive())
+            self.assertFalse(garments.GetPrimAtPath("/Garments/CoatOuter").HasAPI(UsdSkel.BindingAPI))
+
+            inspected, inspected_alive = compose_character_node(inputs, {**node, "_inspectCharacterSkinningInputs": True})
+            children = query_scene_children(inspected, {"parent": clothing_path})["children"]
+            self.assertIn(("Belt", "Mesh"), [(child["name"], child["type"]) for child in children])
+
+            # A path wildcard can also match the body. Only the garment targets receive new weights.
+            rows[:] = [{**pattern, "meshPattern": "/Scene/*/*"}]
+            stage, alive = compose_character_node(inputs, node)
+            self.assertTrue(UsdSkel.BindingAPI(stage.GetPrimAtPath(clothing_path + "/Belt")).GetInheritedSkeleton())
+            self.assertTrue(stage.GetPrimAtPath(body_path).IsActive())
+
+            rows.append({"primPath": clothing_path + "/Belt", "transferWeights": True, "transferFrame": 2.0})
+            with self.assertRaisesRegex(ValueError, "conflicting weight transfers"):
+                compose_character_node(inputs, node)
+
+    def test_single_input_empty_character_node_preserves_paths_and_is_noop_diff(self):
+        from ovstage_sync import OvstageSyncEngine
+
+        with tempfile.TemporaryDirectory() as folder:
+            body_path = os.path.join(folder, "body.usda")
+            self._create_base_character(body_path)
+
+            base_graph = {
+                "dependencies": [{"id": "d-body", "kind": "usd", "path": body_path}],
+                "nodes": [
+                    {"id": "n-src", "operation": "source", "inputDependencyId": "d-body"},
+                    {"id": "n-char", "operation": "character", "character": {}},
+                ],
+                "edges": [{"id": "e1", "source": "n-src", "target": "n-char"}],
+                "targetNodeId": "n-src",
+            }
+            src_stage, src_alive, _ = compile_graph(base_graph)
+            char_graph = dict(base_graph, targetNodeId="n-char")
+            char_stage, char_alive, _ = compile_graph(char_graph)
+
+            # Must NOT wrap single-input empty Character node in /Scene/Branch_*
+            self.assertFalse(any("Branch_" in str(p.GetPath()) for p in char_stage.Traverse()))
+            engine = OvstageSyncEngine()
+            engine.capture_baseline(src_stage, 1.0)
+            diff = engine.compute_diff(char_stage, 1.0)
+            self.assertTrue(diff.is_noop, f"Expected noop diff, got full={diff.requires_full_repopulate}: {diff.structural_paths}")
+            self.assertFalse(diff.requires_full_repopulate)
+            self.assertEqual(diff.structural_paths, [])
+
+    def test_clothing_weight_transfer_voxel_heat_posed_rest(self):
+        import hashlib
+        import numpy as np
+        from pxr import Vt
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "body.usda")
+            self._create_base_character(path)
+            source = Usd.Stage.Open(path)
+
+            posed_cloth_pts = [
+                Gf.Vec3f(-0.1, 1.4, 0.05),
+                Gf.Vec3f(-0.2, 1.8, 0.05),
+                Gf.Vec3f(-0.6, 1.8, 0.05),
+            ]
+            garment_stage = Usd.Stage.CreateInMemory()
+            garment = UsdGeom.Mesh.Define(garment_stage, "/Garment")
+            garment_stage.SetDefaultPrim(garment.GetPrim())
+            garment.CreatePointsAttr(posed_cloth_pts)
+            garment.CreateFaceVertexCountsAttr([3])
+            garment.CreateFaceVertexIndicesAttr([0, 1, 2])
+
+            branch = lambda edge: "/Scene/Branch_" + hashlib.sha256(edge.encode()).hexdigest()[:16]
+            stage, alive = compose_character_node(
+                [("body", source), ("cloth", garment_stage)],
+                {
+                    "character": {
+                        "clothingBodyPath": branch("body") + "/BodyMesh",
+                        "skinnedClothing": [
+                            {
+                                "primPath": branch("cloth"),
+                                "transferWeights": True,
+                                "transferFrame": 2.0,
+                                "transferMode": "voxelHeat",
+                            }
+                        ],
+                    },
+                },
+                frame=2.0,
+            )
+
+            cloth_prim = stage.GetPrimAtPath(branch("cloth"))
+            skel_prim = stage.GetPrimAtPath(branch("body") + "/Skeleton")
+            cache = UsdSkel.Cache()
+            cache.Populate(UsdSkel.Root(stage.GetDefaultPrim()), Usd.TraverseInstanceProxies())
+            skel_q = cache.GetSkelQuery(UsdSkel.Skeleton(skel_prim))
+            skin_q = cache.GetSkinningQuery(cloth_prim)
+            self.assertTrue(skin_q.HasJointInfluences())
+
+            # Skinning at frame 2 (transfer pose) must match posed_cloth_pts with zero pop
+            pts_f2 = Vt.Vec3fArray(UsdGeom.Mesh(cloth_prim).GetPointsAttr().Get())
+            xf_f2 = skel_q.ComputeSkinningTransforms(2.0)
+            skin_q.ComputeSkinnedPoints(xf_f2, pts_f2, 2.0)
+            np.testing.assert_allclose(
+                np.asarray(pts_f2, dtype=np.float64),
+                np.asarray(posed_cloth_pts, dtype=np.float64),
+                atol=1e-4,
+            )
+
+    def test_merge_skeletons_single_stage_blender_style_per_mesh_joints(self):
+        import numpy as np
+        from pxr import Vt
+
+        # Single USD/Blender-style stage with two separate skeletons (Body + Head)
+        # where HeadMesh uses per-mesh skel:joints and has a unique facial joint (jaw).
+        src = Usd.Stage.CreateInMemory()
+        UsdGeom.SetStageUpAxis(src, UsdGeom.Tokens.y)
+        UsdGeom.SetStageMetersPerUnit(src, 1.0)
+        root = UsdGeom.Xform.Define(src, "/BlenderScene")
+        src.SetDefaultPrim(root.GetPrim())
+
+        body_skel = UsdSkel.Skeleton.Define(src, "/BlenderScene/BodyArmature")
+        body_skel.CreateJointsAttr(["root", "root/neck_01", "root/neck_01/head"])
+        body_skel.CreateRestTransformsAttr([
+            Gf.Matrix4d(1.0),
+            Gf.Matrix4d(1.0).SetTranslate(Gf.Vec3d(0.0, 1.5, 0.0)),
+            Gf.Matrix4d(1.0).SetTranslate(Gf.Vec3d(0.0, 0.1, 0.0)),
+        ])
+        body_skel.CreateBindTransformsAttr([
+            Gf.Matrix4d(1.0),
+            Gf.Matrix4d(1.0).SetTranslate(Gf.Vec3d(0.0, 1.5, 0.0)),
+            Gf.Matrix4d(1.0).SetTranslate(Gf.Vec3d(0.0, 1.6, 0.0)),
+        ])
+        anim = UsdSkel.Animation.Define(src, "/BlenderScene/BodyAnim")
+        anim.CreateJointsAttr(["root", "root/neck_01", "root/neck_01/head"])
+        # Frame 1: rest; Frame 2: rotate neck_01 +90 deg around Z
+        anim.CreateTranslationsAttr().Set([Gf.Vec3f(0, 0, 0), Gf.Vec3f(0, 1.5, 0), Gf.Vec3f(0, 0.1, 0)], 1.0)
+        anim.CreateRotationsAttr().Set([Gf.Quatf(1, 0, 0, 0), Gf.Quatf(1, 0, 0, 0), Gf.Quatf(1, 0, 0, 0)], 1.0)
+        anim.CreateScalesAttr().Set([Gf.Vec3h(1, 1, 1)] * 3, 1.0)
+        anim.CreateTranslationsAttr().Set([Gf.Vec3f(0, 0, 0), Gf.Vec3f(0, 1.5, 0), Gf.Vec3f(0, 0.1, 0)], 2.0)
+        anim.CreateRotationsAttr().Set(
+            [Gf.Quatf(1, 0, 0, 0), Gf.Quatf(0.70710677, 0.0, 0.0, 0.70710677), Gf.Quatf(1, 0, 0, 0)], 2.0
+        )
+        anim.CreateScalesAttr().Set([Gf.Vec3h(1, 1, 1)] * 3, 2.0)
+        UsdSkel.BindingAPI.Apply(body_skel.GetPrim()).CreateAnimationSourceRel().SetTargets([anim.GetPath()])
+        src.SetStartTimeCode(1.0)
+        src.SetEndTimeCode(2.0)
+
+        head_skel = UsdSkel.Skeleton.Define(src, "/BlenderScene/HeadArmature")
+        head_skel.CreateJointsAttr(["neck_01", "neck_01/head", "neck_01/head/jaw"])
+        head_skel.CreateRestTransformsAttr([
+            Gf.Matrix4d(1.0).SetTranslate(Gf.Vec3d(0.0, 1.5, 0.0)),
+            Gf.Matrix4d(1.0).SetTranslate(Gf.Vec3d(0.0, 0.1, 0.0)),
+            Gf.Matrix4d(1.0).SetTranslate(Gf.Vec3d(0.0, 0.05, 0.05)),
+        ])
+        head_skel.CreateBindTransformsAttr([
+            Gf.Matrix4d(1.0).SetTranslate(Gf.Vec3d(0.0, 1.5, 0.0)),
+            Gf.Matrix4d(1.0).SetTranslate(Gf.Vec3d(0.0, 1.6, 0.0)),
+            Gf.Matrix4d(1.0).SetTranslate(Gf.Vec3d(0.0, 1.65, 0.05)),
+        ])
+
+        head_mesh = UsdGeom.Mesh.Define(src, "/BlenderScene/HeadMesh")
+        head_mesh.CreatePointsAttr([Gf.Vec3f(0.0, 1.7, 0.0), Gf.Vec3f(0.1, 1.7, 0.0), Gf.Vec3f(0.0, 1.8, 0.0)])
+        head_mesh.CreateFaceVertexCountsAttr([3])
+        head_mesh.CreateFaceVertexIndicesAttr([0, 1, 2])
+        hb = UsdSkel.BindingAPI.Apply(head_mesh.GetPrim())
+        hb.CreateSkeletonRel().SetTargets([head_skel.GetPath()])
+        # Per-mesh skel:joints referencing only jaw (like Blender USD exporter)
+        hb.CreateJointsAttr(["neck_01/head/jaw"])
+        hb.CreateJointIndicesPrimvar(False, 1).Set([0, 0, 0])
+        hb.CreateJointWeightsPrimvar(False, 1).Set([1.0, 1.0, 1.0])
+
+        stage, alive = compose_character_node(
+            [("single", src)],
+            {
+                "character": {
+                    "baseSkeletonPath": "/BlenderScene/BodyArmature",
+                    "skeletonMerges": [
+                        {
+                            "id": "m1",
+                            "enabled": True,
+                            "baseSkeletonPath": "/BlenderScene/BodyArmature",
+                            "attachedSkeletonPath": "/BlenderScene/HeadArmature",
+                            "alignToAnchor": True,
+                        }
+                    ],
+                }
+            },
+        )
+
+        merged_skel = UsdSkel.Skeleton(stage.GetPrimAtPath("/BlenderScene/BodyArmature"))
+        joints = list(merged_skel.GetJointsAttr().Get())
+        self.assertEqual(joints, ["root", "root/neck_01", "root/neck_01/head", "root/neck_01/head/jaw"])
+        self.assertFalse(stage.GetPrimAtPath("/BlenderScene/HeadArmature").IsActive())
+
+        rebound_mesh = stage.GetPrimAtPath("/BlenderScene/HeadMesh")
+        rebound_b = UsdSkel.BindingAPI(rebound_mesh)
+        self.assertEqual(rebound_b.GetInheritedSkeleton().GetPath().pathString, "/BlenderScene/BodyArmature")
+        self.assertEqual(list(rebound_b.GetJointsAttr().Get()), ["root/neck_01/head/jaw"])
+
+        cache = UsdSkel.Cache()
+        cache.Populate(UsdSkel.Root(stage.GetDefaultPrim()), Usd.TraverseInstanceProxies())
+        skel_q = cache.GetSkelQuery(merged_skel)
+        skin_q = cache.GetSkinningQuery(rebound_mesh)
+
+        # At frame 2, neck_01 (at y=1.5) rotates +90 deg around Z:
+        # point (0, 1.7, 0) is +0.2 in Y above neck_01 -> rotates to (-0.2, 1.5, 0)
+        pts = Vt.Vec3fArray(UsdGeom.Mesh(rebound_mesh).GetPointsAttr().Get())
+        skin_q.ComputeSkinnedPoints(skel_q.ComputeSkinningTransforms(2.0), pts, 2.0)
+        np.testing.assert_allclose(np.asarray(pts[0], dtype=np.float64), [-0.2, 1.5, 0.0], atol=1e-4)
+
+    def test_merge_skeletons_two_branches_with_scale_and_anchor_alignment(self):
+        import hashlib
+        import numpy as np
+        from pxr import Vt
+
+        # Body stage in meters; Head stage in cm (via 0.01 scale Xform) and offset at origin.
+        body_stage = Usd.Stage.CreateInMemory()
+        UsdGeom.SetStageUpAxis(body_stage, UsdGeom.Tokens.y)
+        UsdGeom.SetStageMetersPerUnit(body_stage, 1.0)
+        b_root = UsdSkel.Root.Define(body_stage, "/Body")
+        body_stage.SetDefaultPrim(b_root.GetPrim())
+        b_skel = UsdSkel.Skeleton.Define(body_stage, "/Body/Skeleton")
+        b_skel.CreateJointsAttr(["root", "root/neck_01", "root/neck_01/head"])
+        b_skel.CreateRestTransformsAttr([
+            Gf.Matrix4d(1.0),
+            Gf.Matrix4d(1.0).SetTranslate(Gf.Vec3d(0.0, 1.5, 0.0)),
+            Gf.Matrix4d(1.0).SetTranslate(Gf.Vec3d(0.0, 0.1, 0.0)),
+        ])
+        b_skel.CreateBindTransformsAttr([
+            Gf.Matrix4d(1.0),
+            Gf.Matrix4d(1.0).SetTranslate(Gf.Vec3d(0.0, 1.5, 0.0)),
+            Gf.Matrix4d(1.0).SetTranslate(Gf.Vec3d(0.0, 1.6, 0.0)),
+        ])
+        b_anim = UsdSkel.Animation.Define(body_stage, "/Body/Anim")
+        b_anim.CreateBlendShapesAttr(["body_breath"])
+        b_anim.CreateBlendShapeWeightsAttr([0.0])
+        UsdSkel.BindingAPI.Apply(b_skel.GetPrim()).CreateAnimationSourceRel().SetTargets([b_anim.GetPath()])
+
+        head_stage = Usd.Stage.CreateInMemory()
+        UsdGeom.SetStageUpAxis(head_stage, UsdGeom.Tokens.y)
+        UsdGeom.SetStageMetersPerUnit(head_stage, 1.0)
+        h_root = UsdGeom.Xform.Define(head_stage, "/Head")
+        h_root.AddScaleOp().Set(Gf.Vec3f(0.01, 0.01, 0.01))
+        head_stage.SetDefaultPrim(h_root.GetPrim())
+        h_skel = UsdSkel.Skeleton.Define(head_stage, "/Head/HeadSkel")
+        h_skel.CreateJointsAttr(["neck_01", "neck_01/head", "neck_01/head/eye_l"])
+        # Head rig centered near origin (neck_01 at y=0 cm, head at y=10 cm, eye at y=20 cm)
+        h_skel.CreateRestTransformsAttr([
+            Gf.Matrix4d(1.0),
+            Gf.Matrix4d(1.0).SetTranslate(Gf.Vec3d(0.0, 10.0, 0.0)),
+            Gf.Matrix4d(1.0).SetTranslate(Gf.Vec3d(3.0, 10.0, 5.0)),
+        ])
+        h_skel.CreateBindTransformsAttr([
+            Gf.Matrix4d(1.0),
+            Gf.Matrix4d(1.0).SetTranslate(Gf.Vec3d(0.0, 10.0, 0.0)),
+            Gf.Matrix4d(1.0).SetTranslate(Gf.Vec3d(3.0, 20.0, 5.0)),
+        ])
+        h_anim = UsdSkel.Animation.Define(head_stage, "/Head/HeadAnim")
+        h_anim.CreateBlendShapesAttr(["jawOpen", "eyeBlinkL"])
+        h_anim.CreateBlendShapeWeightsAttr([0.0, 0.0])
+        UsdSkel.BindingAPI.Apply(h_skel.GetPrim()).CreateAnimationSourceRel().SetTargets([h_anim.GetPath()])
+
+        h_mesh = UsdGeom.Mesh.Define(head_stage, "/Head/FaceMesh")
+        h_mesh.CreatePointsAttr([Gf.Vec3f(3.0, 20.0, 5.0), Gf.Vec3f(4.0, 20.0, 5.0), Gf.Vec3f(3.0, 21.0, 5.0)])
+        h_mesh.CreateFaceVertexCountsAttr([3])
+        h_mesh.CreateFaceVertexIndicesAttr([0, 1, 2])
+        hb = UsdSkel.BindingAPI.Apply(h_mesh.GetPrim())
+        hb.CreateSkeletonRel().SetTargets([h_skel.GetPath()])
+        # Direct jointIndices (no per-mesh skel:joints): index 2 is eye_l
+        hb.CreateJointIndicesPrimvar(False, 1).Set([2, 2, 2])
+        hb.CreateJointWeightsPrimvar(False, 1).Set([1.0, 1.0, 1.0])
+
+        branch = lambda edge: "/Scene/Branch_" + hashlib.sha256(edge.encode()).hexdigest()[:16]
+        stage, alive = compose_character_node(
+            [("body", body_stage), ("head", head_stage)],
+            {
+                "character": {
+                    "baseSkeletonPath": branch("body") + "/Skeleton",
+                    "skeletonMerges": [
+                        {
+                            "id": "m-pair",
+                            "enabled": True,
+                            "baseSkeletonPath": branch("body") + "/Skeleton",
+                            "attachedSkeletonPath": branch("head") + "/HeadSkel",
+                            "alignToAnchor": True,
+                        }
+                    ],
+                }
+            },
+        )
+
+        # Head mesh branch stays active (not pruned) and is rebound to body skeleton
+        face_prim = stage.GetPrimAtPath(branch("head") + "/FaceMesh")
+        self.assertTrue(face_prim.IsActive())
+        fb = UsdSkel.BindingAPI(face_prim)
+        self.assertEqual(fb.GetInheritedSkeleton().GetPath().pathString, branch("body") + "/Skeleton")
+        # Direct joint index 2 (eye_l) remapped to unified index 3
+        self.assertEqual(list(fb.GetJointIndicesPrimvar().Get()), [3, 3, 3])
+        # Blend shape channels merged onto body animation
+        merged_bs = list(UsdSkel.Animation(stage.GetPrimAtPath(branch("body") + "/Anim")).GetBlendShapesAttr().Get())
+        self.assertEqual(merged_bs, ["body_breath", "jawOpen", "eyeBlinkL"])
+
+        # Rest-pose skinned position: (3, 20, 5) cm scaled by 0.01 and aligned onto body neck_01 (0, 1.5, 0) -> (0.03, 1.70, 0.05) m
+        cache = UsdSkel.Cache()
+        cache.Populate(UsdSkel.Root(stage.GetDefaultPrim()), Usd.TraverseInstanceProxies())
+        skel_q = cache.GetSkelQuery(UsdSkel.Skeleton(stage.GetPrimAtPath(branch("body") + "/Skeleton")))
+        skin_q = cache.GetSkinningQuery(face_prim)
+        pts = Vt.Vec3fArray(UsdGeom.Mesh(face_prim).GetPointsAttr().Get())
+        skin_q.ComputeSkinnedPoints(skel_q.ComputeSkinningTransforms(Usd.TimeCode.Default()), pts)
+        np.testing.assert_allclose(np.asarray(pts[0], dtype=np.float64), [0.03, 1.70, 0.05], atol=1e-4)
+
+    def test_merge_skeletons_rejects_disjoint_skeletons(self):
+        src = Usd.Stage.CreateInMemory()
+        root = UsdGeom.Xform.Define(src, "/SceneRoot")
+        src.SetDefaultPrim(root.GetPrim())
+        s1 = UsdSkel.Skeleton.Define(src, "/SceneRoot/SkelA")
+        s1.CreateJointsAttr(["pelvis", "pelvis/spine"])
+        s1.CreateRestTransformsAttr([Gf.Matrix4d(1.0), Gf.Matrix4d(1.0)])
+        s1.CreateBindTransformsAttr([Gf.Matrix4d(1.0), Gf.Matrix4d(1.0)])
+        s2 = UsdSkel.Skeleton.Define(src, "/SceneRoot/SkelB")
+        s2.CreateJointsAttr(["tentacle_0", "tentacle_0/tentacle_1"])
+        s2.CreateRestTransformsAttr([Gf.Matrix4d(1.0), Gf.Matrix4d(1.0)])
+        s2.CreateBindTransformsAttr([Gf.Matrix4d(1.0), Gf.Matrix4d(1.0)])
+
+        with self.assertRaisesRegex(ValueError, "no shared joint names"):
+            compose_character_node(
+                [("single", src)],
+                {
+                    "character": {
+                        "skeletonMerges": [
+                            {
+                                "id": "m-bad",
+                                "enabled": True,
+                                "baseSkeletonPath": "/SceneRoot/SkelA",
+                                "attachedSkeletonPath": "/SceneRoot/SkelB",
+                                "alignToAnchor": True,
+                            }
+                        ]
+                    }
+                },
+            )
 
 
 if __name__ == "__main__":

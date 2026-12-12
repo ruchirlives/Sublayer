@@ -2,6 +2,7 @@ import { CanvasReferenceInput, CanvasReferenceSelect } from "./CanvasReferencePi
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
+  type CacheEditClothProxyTarget,
   type CacheEditClothSolver,
   type CacheEditFabricPreset,
   type CacheEditFalloff,
@@ -522,34 +523,32 @@ export function CacheEditInspector({
         </summary>
         <div className="inspector-section-body">
           <div className="field-row" style={{ alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-            <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer", fontSize: 12 }}>
+            <label
+              style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer", fontSize: 12 }}
+              title="When checked, cached simulation frames are included in graph evaluation and USD export (and auto-simulated in headless export). Uncheck to bypass simulation and keep only Sculpt Layers."
+            >
               <input
                 type="checkbox"
                 checked={Boolean(settings.simEnabled)}
                 onChange={(e) => patch({ simEnabled: e.target.checked })}
               />
-              <span>Enable GPU Cloth Simulation</span>
+              <span>Include Simulation in Output</span>
             </label>
-            {settings.simEnabled && (
-              <button
-                type="button"
-                className="mini-btn"
-                onClick={() => patch({ simCacheVersion: (settings.simCacheVersion ?? 0) + 1 })}
-                title="Clear cached simulation frames and restore base mesh"
-              >
-                Clear Cache
-              </button>
-            )}
+            <button
+              type="button"
+              className="mini-btn"
+              onClick={() => patch({ simCacheVersion: (settings.simCacheVersion ?? 0) + 1 })}
+              title="Clear cached simulation frames and restore base mesh"
+            >
+              Clear Cache
+            </button>
           </div>
-          {settings.simEnabled && (
-            <p className="hint" style={{ margin: 0, lineHeight: 1.4 }}>
-              Use <strong>Sim</strong> in the viewport timeline to advance cloth simulation from the current frame, and{" "}
-              <strong>Play (▶)</strong> to play cached frames without re-simulating.
-            </p>
-          )}
+          <p className="hint" style={{ margin: 0, lineHeight: 1.4 }}>
+            Use <strong>Sim</strong> on the timeline to simulate frames, <strong>Play (▶)</strong> to play cached frames, or{" "}
+            <strong>Sculpt / Cloth → LivePhys</strong> for live interactive drape &amp; pull.
+          </p>
 
-          {settings.simEnabled && (
-            <>
+          <>
               {(!settings.targetQuery.trim() || settings.targetQuery.trim() === "*") && (
                 <p
                   className="hint"
@@ -777,8 +776,7 @@ export function CacheEditInspector({
               <p className="hint" style={{ margin: 0, lineHeight: 1.4 }}>
                 Paint with the <strong>Mask</strong> brush to pin waistbands, collars, or straps. Sculpt Layers stack non-destructively on top of the simulation.
               </p>
-            </>
-          )}
+          </>
         </div>
       </details>
 
@@ -792,17 +790,40 @@ export function CacheEditInspector({
         }}
       >
         <summary style={{ cursor: "pointer", fontWeight: 600, fontSize: 12 }}>
-          Cloth Physics &amp; Collider ({(settings.clothSolver ?? "newton") === "newton" ? "NVIDIA Newton VBD" : "GPU XPBD"})
+          Cloth Physics &amp; Collider ({
+            (settings.clothSolver ?? "style3d") === "style3d"
+              ? "Newton Style3D · UV Patterns"
+              : (settings.clothSolver ?? "style3d") === "newton"
+                ? "Newton VBD"
+                : "GPU XPBD"
+          })
         </summary>
         <div className="inspector-section-body">
           <label className="field">
             <span>Physics Solver</span>
             <select
-              value={settings.clothSolver ?? "newton"}
+              value={settings.clothSolver ?? "style3d"}
               onChange={(e) => patch({ clothSolver: e.target.value as CacheEditClothSolver })}
             >
-              <option value="newton">NVIDIA Newton (VBD)</option>
+              <option value="style3d">Newton Style3D (MD-class UV Pattern, Global PCG)</option>
+              <option value="newton">Newton VBD (Local Gauss-Seidel + Strain Limit)</option>
               <option value="xpbd">Legacy Warp (XPBD)</option>
+            </select>
+          </label>
+
+          <label className="field">
+            <span>Proxy resolution</span>
+            <select
+              value={settings.clothProxyTarget ?? 4000}
+              onChange={(e) => patch({
+                clothProxyTarget: Number(e.target.value) as CacheEditClothProxyTarget,
+                simCacheVersion: (settings.simCacheVersion ?? 0) + 1,
+              })}
+              title="Targets for dense meshes. The actual vertex count depends on the garment topology."
+            >
+              <option value={4000}>Standard · 4,000 target</option>
+              <option value={8000}>High · 8,000 target</option>
+              <option value={16000}>Very high · 16,000 target</option>
             </select>
           </label>
 

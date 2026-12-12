@@ -28,6 +28,22 @@ test("Marvelous Designer unifies the linked OBJ material only on output", () => 
   assert.equal(graphPreview(disabled, "md"), graphPreview(project, "md"));
 });
 
+test("Source prim replacements survive saving and reach the preview graph", () => {
+  const source = node("source", "I:/scene.usda");
+  const rules = [{ id: "row", enabled: true,
+    source: { mode: "prim", value: "/Scene/Asset/Donor" },
+    target: { mode: "pattern", value: "Old*" } }];
+  const project = storeProject([source], [], [], () => "scene");
+  const edited = editNodeData(project, "source", { sourceReplacements: rules, sourcePassThrough: false });
+  const restored = JSON.parse(JSON.stringify(edited));
+  assert.deepEqual(expandProject(restored).nodes[0].data.sourceReplacements, rules);
+  assert.deepEqual(JSON.parse(graphPreview(restored, "source")).nodes[0].sourceReplacements, rules);
+  assert.equal(expandProject(restored).nodes[0].data.sourcePassThrough, false);
+  assert.equal(JSON.parse(graphPreview(restored, "source")).nodes[0].sourcePassThrough, false);
+  assert.equal(JSON.parse(graphPreview(project, "source")).nodes[0].sourcePassThrough, undefined);
+  assert.equal(project.nodes[0].data.sourceReplacements, undefined);
+});
+
 test("Marvelous Designer solidify settings affect the garment output only", () => {
   const entry = node("md");
   entry.data.operation = "marvelous_designer";
@@ -493,13 +509,17 @@ test("handoff registration preserves file roles, conversion and links across sav
   const p=storeProject([app],[],[],id);
   const draft={version:1,upAxis:"Z",metersPerUnit:0.01,scale:2};
   const policy={profile:{id:"blender",revision:1},editScope:[]};
-  const recorded=recordHandoff(p,"app",{path:"I:/handoff.usda",layerPaths:["I:/handoff.layers/layer-0000.usda"],draft,policy});
+  const selectionRules = ["*Coat*", "/Scene/Boots"];
+  const selection = ["/Scene/CoatA", "/Scene/Boots"];
+  const recorded=recordHandoff(p,"app",{path:"I:/handoff.usda",layerPaths:["I:/handoff.layers/layer-0000.usda"],draft,policy,selectionRules,selection});
   assert.equal(expandProject(recorded).nodes[0].data.publishedPath,"I:/published.usd");
   assert.equal(expandProject(recorded).nodes[0].data.nativeProject,"I:/native.blend");
   assert.deepEqual(recorded.nodes[0].data.handoff.conversion,draft);
   assert.deepEqual(recorded.nodes[0].data.handoff.policy,policy);
   const restored=storeProject(expandProject(recorded).nodes,recorded.edges,recorded.dependencies);
   assert.deepEqual(restored.nodes[0].data.handoff,recorded.nodes[0].data.handoff);
+  assert.deepEqual(restored.nodes[0].data.handoffSelection,selectionRules);
+  assert.deepEqual(restored.nodes[0].data.handoff.selection,selection);
   assert.ok(referencedBy(restored,recorded.nodes[0].data.handoff.dependencyId).some(n=>n.id==="app"));
 });
 
