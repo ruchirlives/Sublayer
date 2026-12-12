@@ -719,6 +719,18 @@ class CharacterNodeTests(unittest.TestCase):
             for i in range(3):
                 self.assertAlmostEqual(pivot_world[i], joint_origin[i], places=4)
 
+            axis_graph = copy.deepcopy(graph)
+            axis_rule = axis_graph["nodes"][2]["character"]["jointAttachments"][0]
+            axis_rule.update(forwardAxis="-X", upAxis="Z", offsetScale=[100, 100, 100])
+            changed_axes = groom_xform_only_changes(pivoted_graph, axis_graph, live_grooms)
+            self.assertIsNotNone(changed_axes)
+            apply_live_groom_xforms(changed_axes, live_grooms)
+            world_mat3 = UsdGeom.XformCache(1.0).GetLocalToWorldTransform(helmet)
+            self.assertTrue(Gf.IsClose(world_mat3.TransformDir(Gf.Vec3d(-1, 0, 0)),
+                                       jw.TransformDir(Gf.Vec3d(0, 0, 100)), 1e-5))
+            self.assertTrue(Gf.IsClose(world_mat3.TransformDir(Gf.Vec3d(0, 0, 1)),
+                                       jw.TransformDir(Gf.Vec3d(0, 100, 0)), 1e-5))
+
     def test_character_surface_bound_groom_persists_and_follows_downstream_zup_clip_and_pose(self):
         with tempfile.TemporaryDirectory() as tmp:
             char_usd = os.path.join(tmp, "head_char.usda")
@@ -911,9 +923,9 @@ class CharacterNodeTests(unittest.TestCase):
                 self.assertAlmostEqual(root_w[1], 1.75, places=3)
                 self.assertAlmostEqual(root_w[2], 0.05, places=3)
 
-    def test_rigid_head_groom_follows_downstream_pose_and_live_edits(self):
+    def test_nested_rigid_attachments_follow_downstream_pose_and_live_edits(self):
         from pose_node import update_live_pose
-        from usd_graph import update_rigid_head_grooms
+        from usd_graph import update_rigid_character_attachments
 
         with tempfile.TemporaryDirectory() as folder:
             source_path = os.path.join(folder, "character.usda")
@@ -923,7 +935,14 @@ class CharacterNodeTests(unittest.TestCase):
             curve.CreateTypeAttr(UsdGeom.Tokens.linear)
             curve.CreateCurveVertexCountsAttr([2])
             curve.CreatePointsAttr([(0, 1.75, 0.05), (0.1, 1.75, 0.05)])
+            UsdGeom.Cube.Define(source, "/CharRoot/FirstProp")
             source.GetRootLayer().Save()
+            accessory_path = os.path.join(folder, "accessory.usda")
+            accessory = Usd.Stage.CreateNew(accessory_path)
+            UsdGeom.SetStageUpAxis(accessory, "Y")
+            UsdGeom.SetStageMetersPerUnit(accessory, 1.0)
+            accessory.SetDefaultPrim(UsdGeom.Cube.Define(accessory, "/SecondProp").GetPrim())
+            accessory.GetRootLayer().Save()
             source_node = {"id": "src", "operation": "source", "inputDependencyId": "asset"}
             graph = {
                 "dependencies": [{"id": "asset", "kind": "usd", "path": source_path}],
@@ -937,29 +956,64 @@ class CharacterNodeTests(unittest.TestCase):
                 "id": "hair", "sourceMode": "upstream", "attachMode": "joint",
                 "targetQuery": groom_path, "skeletonPath": skeleton_path, "preserveRestPosition": True,
             }
-            graph["nodes"].append({"id": "char", "operation": "character", "character": {"headGrooms": [rule]}})
+            graph["nodes"].append({"id": "char", "operation": "character", "character": {
+                "headGrooms": [rule],
+                "jointAttachments": [{"id": "first", "targetQuery": "FirstProp", "jointName": "head",
+                                      "offsetTranslation": [0, 0, 0.05]}],
+            }})
             graph["edges"].append({"id": "e1", "source": "src", "target": "char"})
             graph["targetNodeId"] = "char"
             character, char_alive, _ = compile_graph(graph)
-            anim_path = str(next(prim for prim in character.Traverse() if prim.IsA(UsdSkel.Animation)).GetPath())
+            original_groom_path = groom_path
+            graph["dependencies"].append({"id": "prop", "kind": "usd", "path": accessory_path})
+            graph["nodes"].extend([
+                {"id": "prop-source", "operation": "source", "inputDependencyId": "prop"},
+                {"id": "nested", "operation": "character", "character": {
+                    "jointAttachments": [{"id": "second", "targetQuery": "SecondProp", "jointName": "head",
+                                          "offsetTranslation": [0.2, 0, 0], "forwardAxis": "X", "upAxis": "Z",
+                                          "offsetScale": [0.01, 0.01, 0.01]}],
+                }},
+            ])
+            graph["edges"].extend([
+                {"id": "e2", "source": "char", "target": "nested"},
+                {"id": "e3", "source": "prop-source", "target": "nested"},
+            ])
+            graph["targetNodeId"] = "nested"
+            nested, nested_alive, _ = compile_graph(graph)
+            anim_path = str(next(prim.GetPath() for prim in nested.Traverse() if prim.IsA(UsdSkel.Animation)))
+            skeleton_path = str(next(prim.GetPath() for prim in nested.Traverse() if prim.IsA(UsdSkel.Skeleton)))
+            groom_path = str(next(prim.GetPath() for prim in nested.Traverse() if prim.IsA(UsdGeom.BasisCurves)))
+            prop_paths = {
+                prim.GetName(): str(prim.GetPath()) for prim in nested.Traverse()
+                if prim.GetName() in ("FirstProp", "SecondProp")
+            }
+            self.assertEqual(len(prop_paths), 2)
 
-            def root_point(stage, frame):
-                prim = stage.GetPrimAtPath(groom_path)
+            def root_point(stage, frame, path=groom_path):
+                prim = stage.GetPrimAtPath(path)
                 point = UsdGeom.BasisCurves(prim).GetPointsAttr().Get()[0]
                 return UsdGeom.XformCache(frame).GetLocalToWorldTransform(prim).Transform(Gf.Vec3d(point))
 
-            self.assertTrue(Gf.IsClose(root_point(character, 1), Gf.Vec3d(0, 1.75, 0.05), 1e-5))
+            def prop_origin(stage, name, frame=1):
+                prim = stage.GetPrimAtPath(prop_paths[name])
+                return UsdGeom.XformCache(frame).GetLocalToWorldTransform(prim).ExtractTranslation()
+
+            self.assertTrue(Gf.IsClose(root_point(nested, 1), Gf.Vec3d(0, 1.75, 0.05), 1e-5))
             entry = {"id": "entry", "animationPath": anim_path, "mode": "pose", "poseTime": 2.0}
             pose = {"id": "pose", "operation": "pose", "pose": {
                 "entries": [entry], "mappings": [{"id": "row", "entryId": "entry", "skeletonPath": skeleton_path}],
             }}
             graph["nodes"].append(pose)
-            graph["edges"].append({"id": "e2", "source": "char", "target": "pose"})
+            graph["edges"].append({"id": "e4", "source": "nested", "target": "pose"})
             graph["targetNodeId"] = "pose"
             posed, posed_alive, _ = compile_graph(graph)
             self.assertTrue(Gf.IsClose(root_point(posed, 1), Gf.Vec3d(0.15, 1.75, 0), 1e-5))
             self.assertTrue(Gf.IsClose(root_point(posed, 2), root_point(posed, 1), 1e-5))
-            self.assertTrue(Gf.IsClose(root_point(character, 1), Gf.Vec3d(0, 1.75, 0.05), 1e-5))
+            self.assertTrue(Gf.IsClose(root_point(character, 1, original_groom_path), Gf.Vec3d(0, 1.75, 0.05), 1e-5))
+            self.assertTrue(Gf.IsClose(prop_origin(posed, "FirstProp"), Gf.Vec3d(0.15, 1.6, 0), 1e-5))
+            self.assertTrue(Gf.IsClose(prop_origin(posed, "SecondProp"), Gf.Vec3d(0.1, 1.6, -0.2), 1e-5))
+            second_world = UsdGeom.XformCache(1).GetLocalToWorldTransform(posed.GetPrimAtPath(prop_paths["SecondProp"]))
+            self.assertTrue(Gf.IsClose(second_world.TransformDir(Gf.Vec3d(1, 0, 0)), Gf.Vec3d(0.01, 0, 0), 1e-5))
 
             entry["joints"] = [
                 {"name": token, "translation": translation, "rotation": [1, 0, 0, 0],
@@ -972,9 +1026,12 @@ class CharacterNodeTests(unittest.TestCase):
             self.assertTrue(Gf.IsClose(root_point(edited, 1), Gf.Vec3d(0.2, 1.75, 0.05), 1e-5))
             entry["joints"][-1]["translationOffset"] = [0.2, 0, 0]
             self.assertTrue(update_live_pose(pose, targets["pose"]))
-            self.assertEqual([str(p.GetPath()) for p in update_rigid_head_grooms(edited)], [groom_path])
+            self.assertEqual({str(p.GetPath()) for p in update_rigid_character_attachments(edited)},
+                             {groom_path, *prop_paths.values()})
             self.assertTrue(Gf.IsClose(root_point(edited, 1), Gf.Vec3d(0.4, 1.75, 0.05), 1e-5))
-            self.assertFalse(curve.GetPrim().HasRelationship("sublayer:headGroom:skeleton"))
+            self.assertTrue(Gf.IsClose(prop_origin(edited, "FirstProp"), Gf.Vec3d(0.4, 1.6, 0.05), 1e-5))
+            self.assertTrue(Gf.IsClose(prop_origin(edited, "SecondProp"), Gf.Vec3d(0.6, 1.6, 0), 1e-5))
+            self.assertFalse(curve.GetPrim().HasRelationship("sublayer:rigidAttachment:skeleton"))
 
     def test_head_grooms_use_an_already_posed_input_as_the_attachment_reference(self):
         from pxr import Vt
@@ -1012,7 +1069,7 @@ class CharacterNodeTests(unittest.TestCase):
         self.assertEqual(_generated_stage_cache_versions([{"operation": "source"}]), {})
         self.assertEqual(
             _generated_stage_cache_versions([{"operation": "character"}]),
-            {"animAlignSurfaceHairVersion": 2, "rigidHeadGroomVersion": 2},
+            {"animAlignSurfaceHairVersion": 2, "rigidHeadGroomVersion": 2, "characterInheritanceVersion": 2},
         )
         self.assertEqual(
             _generated_stage_cache_versions([{"operation": "pose"}]),
@@ -1332,7 +1389,7 @@ class CharacterNodeTests(unittest.TestCase):
             self.assertFalse(stage.GetPrimAtPath(clothing_path + "/CoatGroup").IsActive())
             self.assertFalse(garments.GetPrimAtPath("/Garments/CoatOuter").HasAPI(UsdSkel.BindingAPI))
 
-            inspected, inspected_alive = compose_character_node(inputs, {**node, "_inspectCharacterSkinningInputs": True})
+            inspected, inspected_alive = compose_character_node(inputs, {**node, "_inspectCharacterInputs": True})
             children = query_scene_children(inspected, {"parent": clothing_path})["children"]
             self.assertIn(("Belt", "Mesh"), [(child["name"], child["type"]) for child in children])
 
@@ -1345,6 +1402,63 @@ class CharacterNodeTests(unittest.TestCase):
             rows.append({"primPath": clothing_path + "/Belt", "transferWeights": True, "transferFrame": 2.0})
             with self.assertRaisesRegex(ValueError, "conflicting weight transfers"):
                 compose_character_node(inputs, node)
+
+    def test_nested_characters_keep_upstream_attachments_and_generate_separate_grooms(self):
+        import hashlib
+
+        def branch(edge):
+            return "/Scene/Branch_" + hashlib.sha256(edge.encode()).hexdigest()[:16]
+
+        with tempfile.TemporaryDirectory() as folder:
+            rig_path = os.path.join(folder, "rig.usda")
+            first_groom_path = os.path.join(folder, "first.usda")
+            second_groom_path = os.path.join(folder, "second.usda")
+            self._create_head_character(rig_path)
+            self._create_groom(first_groom_path, curve_name="FirstHair")
+            self._create_groom(second_groom_path, curve_name="SecondHair")
+            rig = Usd.Stage.Open(rig_path)
+            prop = Usd.Stage.CreateInMemory()
+            prop.SetDefaultPrim(UsdGeom.Xform.Define(prop, "/Prop").GetPrim())
+            UsdGeom.Cube.Define(prop, "/Prop/Crown")
+            files = {"first": first_groom_path, "second": second_groom_path}
+            joint = "root/neck_01/head"
+            first, first_alive = compose_character_node([("rig", rig), ("prop", prop)], {"character": {
+                "jointAttachments": [{"targetQuery": "Crown", "jointName": joint}],
+                "headGrooms": [{"dependencyId": "first"}],
+            }}, files=files)
+            prop_path = branch("prop") + "/Crown"
+            skeleton_path = branch("rig") + "/Skeleton"
+            first_groom = "/Scene/HeadGroom_0/FirstHair"
+            self.assertTrue(first.GetPrimAtPath(prop_path).IsActive())
+            self.assertTrue(first.GetPrimAtPath(first_groom))
+
+            second, second_alive = compose_character_node([("previous", first)], {"character": {
+                "headGrooms": [{"dependencyId": "second", "skeletonPath": skeleton_path}],
+            }}, files=files)
+            second_groom = "/Scene/HeadGroom_1/SecondHair"
+            self.assertTrue(second.GetPrimAtPath(prop_path).IsActive())
+            self.assertTrue(second.GetPrimAtPath(first_groom))
+            self.assertTrue(second.GetPrimAtPath(second_groom))
+            self.assertFalse(first.GetPrimAtPath(second_groom))
+            self.assertEqual(
+                UsdGeom.XformCache(2.0).GetLocalToWorldTransform(second.GetPrimAtPath(prop_path)),
+                UsdGeom.XformCache(2.0).GetLocalToWorldTransform(first.GetPrimAtPath(prop_path)),
+            )
+
+            # Choose a different base skeleton at the next merge. The connected
+            # Character must still keep its previous props and generated grooms.
+            third, third_alive = compose_character_node([("assembled", second), ("new_rig", rig)], {"character": {
+                "baseSkeletonPath": branch("new_rig") + "/Skeleton",
+            }})
+            for inherited_path in (prop_path, first_groom, second_groom, skeleton_path):
+                prim = third.GetPrimAtPath(branch("assembled") + inherited_path.removeprefix("/Scene"))
+                self.assertTrue(prim and prim.IsActive(), inherited_path)
+
+            inherited, inherited_alive = compose_character_node([("new_rig", rig), ("assembled", second)], {
+                "character": {"headGrooms": [{"dependencyId": "second"}]},
+            }, files=files)
+            bound_skeleton = inherited.GetPrimAtPath("/Scene/HeadGroom_0").GetRelationship("sublayer:rigidAttachment:skeleton")
+            self.assertEqual(str(bound_skeleton.GetTargets()[0]), branch("assembled") + skeleton_path.removeprefix("/Scene"))
 
     def test_single_input_empty_character_node_preserves_paths_and_is_noop_diff(self):
         from ovstage_sync import OvstageSyncEngine

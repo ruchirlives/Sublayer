@@ -1000,6 +1000,10 @@ pub struct CharacterJointAttachment {
     pub skeleton_path: String,
     #[serde(default)]
     pub joint_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward_axis: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub up_axis: Option<String>,
     #[serde(default)]
     pub offset_translation: [f64; 3],
     #[serde(default)]
@@ -3775,9 +3779,15 @@ impl Project {
                     let mut ja_ids = HashSet::new();
                     if ch.joint_attachments.len() > 256
                         || ch.joint_attachments.iter().any(|r| {
+                            let forward = r.forward_axis.as_deref().unwrap_or("Z");
+                            let up = r.up_axis.as_deref().unwrap_or("Y");
+                            let axes = ["X", "-X", "Y", "-Y", "Z", "-Z"];
                             r.id.is_empty()
                                 || !ja_ids.insert(&r.id)
                                 || r.target_query.len() > 512
+                                || !axes.contains(&forward)
+                                || !axes.contains(&up)
+                                || forward.trim_start_matches('-') == up.trim_start_matches('-')
                                 || r.offset_translation.iter().any(|v| !v.is_finite())
                                 || r.offset_rotation.iter().any(|v| !v.is_finite())
                                 || r.offset_scale.iter().any(|v| !v.is_finite() || *v == 0.0)
@@ -5582,6 +5592,33 @@ mod tests {
 
         // Reject unknown projection
         p.viewport.camera.as_mut().unwrap().projection = Some("fisheye".into());
+        assert!(p.validate().is_err());
+    }
+
+    #[test]
+    fn character_joint_attachment_axes_validate_and_round_trip() {
+        let mut p = project();
+        p.nodes[0].data.operation = "character".into();
+        p.nodes[0].data.character = Some(
+            serde_json::from_value(serde_json::json!({
+                "jointAttachments": [
+                    {"id": "legacy"},
+                    {"id": "prop", "forwardAxis": "-X", "upAxis": "Z", "offsetScale": [100, 100, 100]}
+                ]
+            }))
+            .unwrap(),
+        );
+        p.validate().unwrap();
+        let restored = Project::from_value(serde_json::to_value(&p).unwrap()).unwrap();
+        assert_eq!(restored.nodes[0].data.character, p.nodes[0].data.character);
+
+        let attachment = &mut p.nodes[0]
+            .data
+            .character
+            .as_mut()
+            .unwrap()
+            .joint_attachments[1];
+        attachment.up_axis = Some("X".into());
         assert!(p.validate().is_err());
     }
 

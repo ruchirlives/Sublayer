@@ -8,6 +8,60 @@ from unittest.mock import Mock, call
 
 @unittest.skipUnless(importlib.util.find_spec("ovrtx"), "Requires the isolated RTX Python runtime")
 class PreparedPreviewTests(unittest.TestCase):
+    def test_pose_bake_and_live_upload_keep_mesh_local_units(self):
+        import numpy as np
+        from pxr import Gf, Usd, UsdGeom, UsdSkel
+        from ovrtx_worker import OvrtxViewport
+
+        stage = Usd.Stage.CreateInMemory()
+        UsdSkel.Root.Define(stage, "/Scene")
+        rig = UsdGeom.Xform.Define(stage, "/Scene/Rig")
+        rig.AddScaleOp().Set(Gf.Vec3f(0.01))
+        skeleton = UsdSkel.Skeleton.Define(stage, "/Scene/Rig/Skeleton")
+        skeleton.CreateJointsAttr(["root"])
+        skeleton.CreateBindTransformsAttr([Gf.Matrix4d(1)])
+        skeleton.CreateRestTransformsAttr([Gf.Matrix4d(1)])
+        animation = UsdSkel.Animation.Define(stage, "/Scene/Rig/Animation")
+        animation.CreateJointsAttr(["root"])
+        animation.CreateTranslationsAttr().Set([Gf.Vec3f(0)], 1)
+        animation.GetTranslationsAttr().Set([Gf.Vec3f(20, 0, 0)], 2)
+        animation.CreateRotationsAttr([Gf.Quatf(1)])
+        animation.CreateScalesAttr([Gf.Vec3h(1)])
+        UsdSkel.BindingAPI.Apply(skeleton.GetPrim()).CreateAnimationSourceRel().SetTargets([animation.GetPath()])
+
+        mesh = UsdGeom.Mesh.Define(stage, "/Scene/Clothing")
+        mesh.AddTranslateOp().Set(Gf.Vec3d(0.5, 0, 0))
+        mesh.AddScaleOp().Set(Gf.Vec3f(0.001))
+        points = [(0, 0, 0), (1000, 0, 0), (0, 1000, 0)]
+        mesh.CreatePointsAttr(points)
+        mesh.CreateFaceVertexCountsAttr([3])
+        mesh.CreateFaceVertexIndicesAttr([0, 1, 2])
+        xforms = UsdGeom.XformCache()
+        mesh_world = xforms.GetLocalToWorldTransform(mesh.GetPrim())
+        rig_world = xforms.GetLocalToWorldTransform(skeleton.GetPrim())
+        binding = UsdSkel.BindingAPI.Apply(mesh.GetPrim())
+        binding.CreateSkeletonRel().SetTargets([skeleton.GetPath()])
+        binding.CreateGeomBindTransformAttr().Set(mesh_world * rig_world.GetInverse())
+        binding.CreateJointIndicesPrimvar(False, 1).Set([0, 0, 0])
+        binding.CreateJointWeightsPrimvar(False, 1).Set([1, 1, 1])
+
+        viewport = object.__new__(OvrtxViewport)
+        viewport.current_usd_stage = stage
+        viewport.stage = object()
+        viewport._write_mesh_points_and_normals_to_ovstage = Mock()
+        viewport._write_hair_points_to_ovstage = Mock()
+        bake = viewport._bake_stage_skel_for_ovstage(stage, 1)
+        self.assertIsNotNone(bake)
+        np.testing.assert_allclose(np.asarray(mesh.GetPointsAttr().Get(1)), points, atol=1e-4)
+        stage.GetSessionLayer().subLayerPaths.remove(bake.identifier)
+
+        expected = np.asarray(points) + [200, 0, 0]
+        captured, _ = viewport._compute_skinned_points_map(stage, 2, viewport._ovrtx_skel_bindings)[str(mesh.GetPath())]
+        np.testing.assert_allclose(np.asarray(captured), expected, atol=1e-4)
+        self.assertTrue(viewport._apply_live_pose_to_ovstage([str(skeleton.GetPath())], 2))
+        uploaded = viewport._write_mesh_points_and_normals_to_ovstage.call_args.args[0][0][1]
+        np.testing.assert_allclose(np.asarray(uploaded), expected, atol=1e-4)
+
     def test_material_replay_reuploads_unchanged_pose_and_attached_hair(self):
         from pxr import Sdf, Usd, UsdGeom, UsdShade, Vt
         from ovrtx_worker import OvrtxViewport

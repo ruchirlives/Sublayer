@@ -1348,7 +1348,7 @@ function Workspace() {
       const label=operation === "magi2"?"MAGI-2":operation === "comfyui"?"ComfyUI":operation === "materialx"?"MaterialX":operation === "material_bind"?"Material Bind":operation === "light"?"Light":operation === "hdri"?"HDRI":operation === "postfx"?"PostFX":operation === "hair"?"Hair":operation === "fur"?"Fur":operation === "cache_edit"?"Cache Sculptor":operation === "character"?"Character":operation === "camera"?"Camera":operation === "metahuman"?"MetaHuman":operation === "blender"?"Blender":operation === "substance_painter"?"Substance Painter":operation === "marvelous_designer"?"Marvelous Designer":operation === "assetOverride"?"Asset Override":operation === "source"?"Source stage":operation[0].toUpperCase()+operation.slice(1);
       const defaultCamera = { yaw: 35, pitch: 20, zoom: 1, panX: 0, panY: 0, fov: 45, dofEnabled: false, focusDistance: 5, fStop: 5.6 };
       const initialCamera = { ...defaultCamera, ...(projectRef.current.viewport?.camera ?? {}) };
-      const added=storeProject([{...seed[0],id,position,data:{...seed[0].data,label,operation,transform:structuredClone(identityTransform),...(operation === "application" ? defaultApplicationFields() : {}),...(operation === "blender" ? { scale: 100 } : {}),...(operation === "substance_painter" ? { app: "Substance Painter", applicationProfileId: "substance-painter" } : {}),...(operation === "marvelous_designer" ? { app: "Marvelous Designer", applicationProfileId: "marvelous-designer" } : {}),...(operation === "fog" ? { fog: structuredClone(defaultFog) } : {}),...(operation === "postfx" ? { postFx: structuredClone(defaultPostFx) } : {}),...(operation === "fur" ? { fur: structuredClone(defaultFurSettings) } : {}),...(operation === "cache_edit" ? { cacheEdit: structuredClone(defaultCacheEditSettings) } : {}),...(operation === "character" ? { character: structuredClone(defaultCharacterSettings) } : {}),...(operation === "camera" ? { cameraViews: [{ id: crypto.randomUUID(), name: "Camera 1", camera: initialCamera }] } : {})}}],[],[]).nodes[0];
+      const added=storeProject([{...seed[0],id,position,data:{...seed[0].data,label,operation,transform:structuredClone(identityTransform),...(operation === "application" ? defaultApplicationFields() : {}),...(operation === "substance_painter" ? { app: "Substance Painter", applicationProfileId: "substance-painter" } : {}),...(operation === "marvelous_designer" ? { app: "Marvelous Designer", applicationProfileId: "marvelous-designer" } : {}),...(operation === "fog" ? { fog: structuredClone(defaultFog) } : {}),...(operation === "postfx" ? { postFx: structuredClone(defaultPostFx) } : {}),...(operation === "fur" ? { fur: structuredClone(defaultFurSettings) } : {}),...(operation === "cache_edit" ? { cacheEdit: structuredClone(defaultCacheEditSettings) } : {}),...(operation === "character" ? { character: structuredClone(defaultCharacterSettings) } : {}),...(operation === "camera" ? { cameraViews: [{ id: crypto.randomUUID(), name: "Camera 1", camera: initialCamera }] } : {})}}],[],[]).nodes[0];
       try {
         const target=isMediaNode(operation) ? null : targetAt(event.target);
         applyProject(insertToolbarNode(projectRef.current,added,target),"Insert node");select(id);
@@ -1484,7 +1484,7 @@ function Workspace() {
                   : "Application",
           operation,
           transform: structuredClone(identityTransform),
-          ...(operation === "application" ? defaultApplicationFields() : {}),...(operation === "blender" ? { scale: 100 } : {}),...(operation === "substance_painter" ? { app: "Substance Painter", applicationProfileId: "substance-painter" } : {}),...(operation === "marvelous_designer" ? { app: "Marvelous Designer", applicationProfileId: "marvelous-designer" } : {}),
+          ...(operation === "application" ? defaultApplicationFields() : {}),...(operation === "substance_painter" ? { app: "Substance Painter", applicationProfileId: "substance-painter" } : {}),...(operation === "marvelous_designer" ? { app: "Marvelous Designer", applicationProfileId: "marvelous-designer" } : {}),
           ...(operation === "fog" ? { fog: structuredClone(defaultFog) } : {}),...(operation === "postfx" ? { postFx: structuredClone(defaultPostFx) } : {}),
           ...(operation === "fur" ? { fur: structuredClone(defaultFurSettings) } : {}),
           ...(operation === "cache_edit" ? { cacheEdit: structuredClone(defaultCacheEditSettings) } : {}),
@@ -1572,7 +1572,6 @@ function Workspace() {
     if (!targetNode || targetNode.data.operation === operation) return;
     const patch: Partial<Data> = {
       operation,
-      ...(operation === "blender" && targetNode.data.scale === 1 ? { scale: 100 } : {}),
       ...(operation === "application" && !targetNode.data.applicationProfileId
         ? defaultApplicationFields()
         : {}),
@@ -3961,6 +3960,7 @@ function Workspace() {
                     <CharacterInspector
                       key={node.id}
                       value={node.data.character}
+                      inputLabels={new Map(projectModel.nodes.map(input => [input.id, input.data.label]))}
                       currentFrame={viewportFrame}
                       graph={edges.some((e) => e.target === node.id) ? graphPreview(projectModel, node.id) : null}
                       dependencies={dependencies}

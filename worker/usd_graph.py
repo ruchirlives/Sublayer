@@ -311,9 +311,11 @@ def query_scene_children(stage, request):
             if count >= 100000:
                 raise ValueError('Object search exceeds the 100,000-prim budget; narrow the scene')
             prim_path = str(prim.GetPath()).casefold()
-            if pattern and not (pattern.fullmatch(prim_path) or pattern.fullmatch(prim.GetName().casefold())):
+            label = str(prim.GetCustomDataByKey('sublayer:characterInputLabel') or '').casefold()
+            if pattern and not (pattern.fullmatch(prim_path) or pattern.fullmatch(prim.GetName().casefold())
+                                or (label and pattern.fullmatch(label))):
                 continue
-            if not pattern and needle not in prim_path:
+            if not pattern and needle not in prim_path and needle not in label:
                 continue
             if replacement_choices and (prim == stage.GetDefaultPrim() or not selectable_prim(prim)):
                 continue
@@ -326,7 +328,7 @@ def query_scene_children(stage, request):
     for prim in children[offset:offset + 500]:
         rows.append({
             'path': str(prim.GetPath()),
-            'name': prim.GetName(),
+            'name': prim.GetCustomDataByKey('sublayer:characterInputLabel') or prim.GetName(),
             'type': prim.GetTypeName() or 'Scope',
             'instance': prim.IsInstance(),
             'instanceProxy': prim.IsInstanceProxy(),
@@ -3745,6 +3747,10 @@ def _generated_stage_cache_versions(nodes):
         if op in ('character', 'pose'):
             versions['animAlignSurfaceHairVersion'] = 2
             versions['rigidHeadGroomVersion'] = 2
+        if op == 'character':
+            versions['characterInheritanceVersion'] = 2
+            if (node.get('character') or {}).get('jointAttachments'):
+                versions['jointAttachmentAxesVersion'] = 1
         if op in ('hair', 'fur'):
             versions['surfaceBindingPersistVersion'] = 4
         if op == 'hair':
@@ -3796,7 +3802,7 @@ def _compiled_graph_cache_paths(graph, needed, lookup, files, target):
     if procedural:
         payload['procedural'] = procedural
     if any(entry[1].lower().endswith(('.sublayer', '.orchflow')) for entry in dep_stamps):
-        payload['nestedProjectVersion'] = 6
+        payload['nestedProjectVersion'] = 8
     if any(entry[1].lower().endswith('.fbx') for entry in dep_stamps):
         payload['fbxImportVersion'] = 2
     if any(entry[1].lower().endswith('.obj') for entry in dep_stamps):
@@ -4503,7 +4509,7 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
         if any(len(entry) > 1 and str(entry[1]).lower().endswith('.fbx') for entry in dep_stamps):
             cache_versions['fbxImportVersion'] = 2
         if any(len(entry) > 1 and str(entry[1]).lower().endswith(('.sublayer', '.orchflow')) for entry in dep_stamps):
-            cache_versions['nestedProjectVersion'] = 6
+            cache_versions['nestedProjectVersion'] = 8
         return hashlib.sha256(_json.dumps({'n': cache_node, 'in': in_sigs, 'deps': dep_stamps, 'pg': extra, 'furBounds': nid in fur_bounds_nodes, **cache_versions}, sort_keys=True).encode('utf-8')).hexdigest()
 
     def author_node_materials(stage, node, inputs):
@@ -4882,7 +4888,7 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
             keepalive.extend([upstream, overlay, stage])
             from pose_node import apply_pose
             apply_pose(stage, node, files, keepalive, reload, live_poses=live_poses)
-            update_rigid_head_grooms(stage)
+            update_rigid_character_attachments(stage)
             update_surface_bound_hair(stage, frame, all_timecodes=True)
             results[id] = stage
             return
@@ -4891,6 +4897,12 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
                 inputs, node, files=files, reload=reload,
                 wrap_fn=wrap_source_stage, live_grooms=live_grooms, frame=frame,
             )
+            if node.get('_inspectCharacterInputs'):
+                for edge in incoming[id]:
+                    branch = stage.GetPrimAtPath('/Scene/Branch_' + hashlib.sha256(edge['id'].encode()).hexdigest()[:16])
+                    label = lookup[edge['source']].get('label')
+                    if branch and label:
+                        branch.SetCustomDataByKey('sublayer:characterInputLabel', str(label))
             keepalive.extend(alive_char)
             results[id] = stage
             return
@@ -5235,7 +5247,7 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
         if operation == 'pose':
             from pose_node import apply_pose
             apply_pose(stage, node, files, keepalive, reload, live_poses=live_poses)
-            update_rigid_head_grooms(stage)
+            update_rigid_character_attachments(stage)
             update_surface_bound_hair(stage, frame, all_timecodes=True)
         if operation == 'source' and (node.get('sourceReplacements') or node.get('sourcePassThrough') is False):
             from source_replacements import replace_source_prims
@@ -8756,7 +8768,7 @@ def inspect_stage_skeletons(request):
                 if changed is not None:
                     from pose_node import update_live_pose
                     if update_live_pose(changed, c_poses[changed['id']]):
-                        update_rigid_head_grooms(c_stage)
+                        update_rigid_character_attachments(c_stage)
                         _SKELETON_INSPECT_CACHE = (graph, c_stage, c_alive, c_poses)
                         stage, alive = c_stage, c_alive
         if stage is None:
@@ -8883,6 +8895,31 @@ def _build_offset_matrix(translation, rotation_deg, scale, pivot=None):
     return mat
 
 
+def _joint_attachment_offset(rule):
+    from pxr import Gf
+
+    axes = {
+        'X': Gf.Vec3d(1, 0, 0), '-X': Gf.Vec3d(-1, 0, 0),
+        'Y': Gf.Vec3d(0, 1, 0), '-Y': Gf.Vec3d(0, -1, 0),
+        'Z': Gf.Vec3d(0, 0, 1), '-Z': Gf.Vec3d(0, 0, -1),
+    }
+    forward = axes.get(rule.get('forwardAxis') or 'Z')
+    up = axes.get(rule.get('upAxis') or 'Y')
+    if forward is None or up is None or Gf.Dot(forward, up) != 0:
+        raise ValueError('Joint attachment Forward and Up must be perpendicular signed axes')
+    right = Gf.Cross(up, forward)
+    alignment = Gf.Matrix4d(
+        right[0], up[0], forward[0], 0,
+        right[1], up[1], forward[1], 0,
+        right[2], up[2], forward[2], 0,
+        0, 0, 0, 1,
+    )
+    return alignment * _build_offset_matrix(
+        rule.get('offsetTranslation'), rule.get('offsetRotation'),
+        rule.get('offsetScale'), rule.get('offsetPivot'),
+    )
+
+
 def _character_query_matches(raw_query, prim_path_str):
     if _hair_query_matches(raw_query, prim_path_str):
         return True
@@ -8895,7 +8932,7 @@ def _character_query_matches(raw_query, prim_path_str):
     return False
 
 
-def _prune_unreferenced_character_branches(stage, base_branch_path, referenced_prims):
+def _prune_unreferenced_character_branches(stage, retained_branches, referenced_prims):
     from pxr import Usd, UsdShade
 
     root = stage.GetPrimAtPath('/Scene')
@@ -8918,7 +8955,7 @@ def _prune_unreferenced_character_branches(stage, base_branch_path, referenced_p
     ]
 
     for branch_path in branch_paths:
-        if branch_path == base_branch_path:
+        if branch_path in retained_branches:
             continue
         branch_prim = stage.GetPrimAtPath(branch_path)
         if not branch_prim or not branch_prim.IsValid():
@@ -9701,7 +9738,7 @@ def groom_xform_only_changes(prev_graph, next_graph, live_grooms):
                 return None
             if pj.get('id') != nj.get('id') or not nj.get('enabled', True):
                 return None
-            allowed = {'offsetTranslation', 'offsetRotation', 'offsetScale', 'offsetPivot'}
+            allowed = {'offsetTranslation', 'offsetRotation', 'offsetScale', 'offsetPivot', 'forwardAxis', 'upAxis'}
             for k in set(pj.keys()) | set(nj.keys()):
                 if k not in allowed and pj.get(k) != nj.get(k):
                     return None
@@ -9709,6 +9746,19 @@ def groom_xform_only_changes(prev_graph, next_graph, live_grooms):
                 return None
             changed_grooms.append(('joint', node_id, nj.get('id'), nj))
 
+    # A later Pose or Character can author stronger attachment transforms
+    # using another joint pose. Recompose those opinions after an offset edit.
+    downstream = set()
+    pending = {node_id for _, node_id, _, _ in changed_grooms}
+    while pending:
+        pending = {edge['target'] for edge in next_graph.get('edges', [])
+                   if edge['source'] in pending and edge['target'] not in downstream}
+        downstream.update(pending)
+    if any(n.get('id') in downstream and (
+        n.get('operation') == 'pose' or (n.get('character') or {}).get('animationOverrides')
+        or (n.get('character') or {}).get('skeletonMerges')
+    ) for n in next_nodes):
+        return None
     return changed_grooms or None
 
 
@@ -9720,14 +9770,10 @@ def apply_live_groom_xforms(changed_grooms, live_grooms):
         entry = live_grooms.get(('joint', node_id, rule_id))
         if not entry:
             continue
-        offset_mat = _build_offset_matrix(
-            nj.get('offsetTranslation'),
-            nj.get('offsetRotation'),
-            nj.get('offsetScale'),
-            nj.get('offsetPivot'),
-        )
+        offset_mat = _joint_attachment_offset(nj)
         for pe in entry.get('prim_entries') or []:
             mat_op = pe['mat_op']
+            pe['joint_space_attr'].Set(offset_mat)
             tc_mats = []
             for tc, post_mat in pe['samples']:
                 local_mat = offset_mat * post_mat
@@ -10394,30 +10440,38 @@ def _character_cfg_has_active_rules(cfg):
     return False
 
 
-def _character_cfg_references_branch(cfg):
-    if not isinstance(cfg, dict):
-        return False
-    for key in ('baseSkeletonPath', 'clothingBodyPath'):
-        if '/Scene/Branch_' in str(cfg.get(key) or ''):
-            return True
-    for list_key in ('skeletonMerges', 'animationOverrides', 'skeletonBindings', 'skinnedClothing', 'jointAttachments', 'headGrooms'):
-        for row in (cfg.get(list_key) or []):
-            if not isinstance(row, dict):
-                continue
-            for key, value in row.items():
-                if key != 'meshPattern' and isinstance(value, str) and '/Scene/Branch_' in value:
-                    return True
-    return False
+def _character_generated_path(stage, parent, prefix, index):
+    path = parent.AppendChild(f'{prefix}_{index}')
+    while stage.GetPrimAtPath(path):
+        index += 1
+        path = parent.AppendChild(f'{prefix}_{index}')
+    return path
 
 
-def update_rigid_head_grooms(stage, grooms=None):
-    """Recompose rigid groom xforms from the skeleton visible on this stage."""
+def _author_rigid_attachment(prim, skeleton, joint, joint_space):
+    from pxr import Sdf, UsdGeom
+
+    prefix = 'sublayer:rigidAttachment'
+    prim.CreateRelationship(prefix + ':skeleton').SetTargets([skeleton.GetPath()])
+    prim.CreateAttribute(prefix + ':joint', Sdf.ValueTypeNames.Token).Set(joint)
+    anchor = prim.CreateAttribute(prefix + ':jointSpace', Sdf.ValueTypeNames.Matrix4d)
+    anchor.Set(joint_space)
+    xf = UsdGeom.Xformable(prim)
+    xf.ClearXformOpOrder()
+    return xf.AddTransformOp(opSuffix='rigidAttachment'), anchor
+
+
+def update_rigid_character_attachments(stage, attachments=None):
+    """Recompose rigid prop and groom xforms against the current skeletal pose."""
     from pxr import Usd, UsdGeom, UsdSkel
 
-    skeleton_rel = 'sublayer:headGroom:skeleton'
-    if grooms is None:
-        grooms = [prim for prim in stage.Traverse() if prim.HasRelationship(skeleton_rel)]
-    if not grooms:
+    prefixes = ('sublayer:rigidAttachment', 'sublayer:headGroom')
+    if attachments is None:
+        attachments = [
+            prim for prim in stage.Traverse()
+            if any(prim.HasRelationship(prefix + ':skeleton') for prefix in prefixes)
+        ]
+    if not attachments:
         return []
     cache = UsdSkel.Cache()
     for prim in stage.Traverse():
@@ -10426,31 +10480,35 @@ def update_rigid_head_grooms(stage, grooms=None):
 
     xforms = UsdGeom.XformCache()
     updates = []
-    for groom in grooms:
-        targets = groom.GetRelationship(skeleton_rel).GetTargets()
+    for prim in attachments:
+        prefix = next((p for p in prefixes if prim.HasRelationship(p + ':skeleton')), None)
+        if prefix is None:
+            continue
+        targets = prim.GetRelationship(prefix + ':skeleton').GetTargets()
         skeleton = stage.GetPrimAtPath(targets[0]) if targets else None
         if not skeleton or not skeleton.IsA(UsdSkel.Skeleton):
             continue
         query = cache.GetSkelQuery(UsdSkel.Skeleton(skeleton))
-        joint = groom.GetAttribute('sublayer:headGroom:joint').Get()
+        joint = prim.GetAttribute(prefix + ':joint').Get()
         if not query or not joint:
             continue
         joint_index = _find_joint_index(query.GetJointOrder(), joint)
-        anchor = groom.GetAttribute('sublayer:headGroom:jointSpace').Get()
-        transform = UsdGeom.XformOp(groom.GetAttribute('xformOp:transform'))
+        anchor = prim.GetAttribute(prefix + ':jointSpace').Get()
+        op_name = 'xformOp:transform:rigidAttachment' if prefix == prefixes[0] else 'xformOp:transform'
+        transform = next((op for op in UsdGeom.Xformable(prim).GetOrderedXformOps() if op.GetOpName() == op_name), None)
         if joint_index is None or anchor is None or not transform:
             continue
-        parent = groom.GetParent()
+        parent = prim.GetParent()
         animation = query.GetAnimQuery()
         samples = set(animation.GetJointTransformTimeSamples()) if animation else set()
-        for prim in (skeleton, parent):
-            while prim and not prim.IsPseudoRoot():
-                xf = UsdGeom.Xformable(prim)
+        for ancestor in (skeleton, parent):
+            while ancestor and not ancestor.IsPseudoRoot():
+                xf = UsdGeom.Xformable(ancestor)
                 if xf:
                     samples.update(xf.GetTimeSamples())
                     if xf.GetResetXformStack():
                         break
-                prim = prim.GetParent()
+                ancestor = ancestor.GetParent()
         start, end = stage.GetStartTimeCode(), stage.GetEndTimeCode()
         if len(samples) > 1 and 0 < end - start <= 1000:
             samples.update(float(frame) for frame in range(int(round(start)), int(round(end)) + 1))
@@ -10464,7 +10522,7 @@ def update_rigid_head_grooms(stage, grooms=None):
             joint_world = joints[joint_index] * xforms.GetLocalToWorldTransform(skeleton)
             parent_world = xforms.GetLocalToWorldTransform(parent)
             transform.Set(anchor * joint_world * parent_world.GetInverse(), timecode)
-        updates.append(groom)
+        updates.append(prim)
     return updates
 
 
@@ -10473,7 +10531,12 @@ def compose_character_node(inputs, node, files=None, reload=False, wrap_fn=None,
 
     cfg = node.get('character') or {}
     has_rules = _character_cfg_has_active_rules(cfg)
-    single_sublayer = len(inputs) == 1 and not _character_cfg_references_branch(cfg)
+    single_sublayer = len(inputs) == 1
+    inspect_inputs = bool(node.get('_inspectCharacterInputs'))
+    inherited_branches = set()
+    inherited_roots = []
+    assembly_key = 'sublayer:characterAssembly'
+    base_skeleton_rel = 'sublayer:character:baseSkeleton'
 
     if single_sublayer:
         upstream = inputs[0][1]
@@ -10485,7 +10548,10 @@ def compose_character_node(inputs, node, files=None, reload=False, wrap_fn=None,
         stage.SetDefaultPrim(default_prim)
         root = default_prim
         keepalive = [upstream, overlay, stage]
-        if not has_rules:
+        inherited_roots.append(root)
+        if not has_rules and not cfg.get('baseSkeletonPath'):
+            if not inspect_inputs:
+                root.SetCustomDataByKey(assembly_key, True)
             # No active character rules: preserve upstream prim paths, SkelRoots, and
             # instancing identically so adding a Character node is a 0 ms stage-diff no-op.
             return stage, keepalive
@@ -10507,10 +10573,17 @@ def compose_character_node(inputs, node, files=None, reload=False, wrap_fn=None,
                 upstream.GetDefaultPrim().GetPath(),
             )
             mark_reference_instanceable(prim, upstream, enable=False)
+            if not inspect_inputs:
+                for assembled in Usd.PrimRange(prim, Usd.TraverseInstanceProxies()):
+                    if assembled.GetCustomDataByKey(assembly_key):
+                        inherited_branches.add(str(prim.GetPath()))
+                        inherited_roots.append(assembled)
+                        break
             keepalive.append(upstream)
 
-    if node.get('_inspectCharacterSkinningInputs'):
+    if inspect_inputs:
         return stage, keepalive
+    root.SetCustomDataByKey(assembly_key, True)
 
     # Consolidate everything under one UsdSkel.Root at /Scene so UsdSkel.Cache
     # and Hydra skinning evaluate bound clothing and accessories uniformly.
@@ -10528,8 +10601,18 @@ def compose_character_node(inputs, node, files=None, reload=False, wrap_fn=None,
             prim.SetTypeName('Xform')
 
     base_skel_path = str(cfg.get('baseSkeletonPath') or '').strip()
+    if not base_skel_path:
+        if single_sublayer and not root.HasRelationship(base_skeleton_rel):
+            inherited_roots.extend(p for p in stage.Traverse() if p.HasRelationship(base_skeleton_rel))
+        for inherited_root in inherited_roots:
+            relation = inherited_root.GetRelationship(base_skeleton_rel)
+            inherited = relation.GetTargets() if relation else []
+            if inherited:
+                base_skel_path = str(inherited[0])
+                break
     referenced_prims = []
     deformed_surfaces = False
+    skel_pose_changed = False
 
     def _resolve_skeleton(path_str):
         cand = str(path_str or '').strip() or base_skel_path
@@ -10574,6 +10657,7 @@ def compose_character_node(inputs, node, files=None, reload=False, wrap_fn=None,
             referenced_prims.append(base_target)
             referenced_prims.extend(rebound_meshes)
             deformed_surfaces = True
+            skel_pose_changed = True
 
     # 0. Animation / Pose overrides (applied before skeleton bindings and joint attachments)
     anim_overrides = [
@@ -10603,12 +10687,13 @@ def compose_character_node(inputs, node, files=None, reload=False, wrap_fn=None,
                 stage,
                 anim_prim,
                 target_skel,
-                f'/Scene/_OrchFlowCharAnim_{idx}',
+                _character_generated_path(stage, root.GetPath(), '_OrchFlowCharAnim', idx),
                 mode=mode,
                 pose_time=float(rule.get('poseTime', 0.0)),
             )
             skel_binding.CreateAnimationSourceRel().SetTargets([bound_anim_prim.GetPath()])
             deformed_surfaces = True
+            skel_pose_changed = True
             if not created_new:
                 referenced_prims.append(anim_prim)
 
@@ -10731,12 +10816,14 @@ def compose_character_node(inputs, node, files=None, reload=False, wrap_fn=None,
                 and p.IsA(UsdGeom.Xformable)
                 and not p.IsA(UsdSkel.Skeleton)
                 and not p.IsA(UsdSkel.Animation)
+                and not target_skel.GetPath().HasPrefix(p.GetPath())
                 and _hair_query_matches(query, str(p.GetPath()))
             ]
             outermost = _filter_outermost_prims(matched)
             if not outermost:
                 continue
             referenced_prims.extend(outermost)
+            referenced_prims.append(target_skel)
 
             anim_query = skel_query.GetAnimQuery()
             anim_samples = anim_query.GetJointTransformTimeSamples() if anim_query else []
@@ -10751,12 +10838,7 @@ def compose_character_node(inputs, node, files=None, reload=False, wrap_fn=None,
             else:
                 timecodes = [Usd.TimeCode.Default()]
 
-            offset_mat = _build_offset_matrix(
-                rule.get('offsetTranslation'),
-                rule.get('offsetRotation'),
-                rule.get('offsetScale'),
-                rule.get('offsetPivot'),
-            )
+            offset_mat = _joint_attachment_offset(rule)
 
             live_prim_entries = []
             joint_world_samples = []
@@ -10766,9 +10848,9 @@ def compose_character_node(inputs, node, files=None, reload=False, wrap_fn=None,
                     rel = prim.GetRelationship('skel:skeleton')
                     if rel and rel.HasAuthoredTargets():
                         rel.ClearTargets(True)
-                xf = UsdGeom.Xformable(prim)
-                xf.ClearXformOpOrder()
-                mat_op = xf.AddTransformOp()
+                mat_op, joint_space_attr = _author_rigid_attachment(
+                    prim, target_skel, skel_query.GetJointOrder()[joint_idx], offset_mat,
+                )
                 sample_records = []
                 for tc in timecodes:
                     xform_cache.SetTime(tc)
@@ -10793,6 +10875,7 @@ def compose_character_node(inputs, node, files=None, reload=False, wrap_fn=None,
                     live_prim_entries.append({
                         'prim_path': str(prim.GetPath()),
                         'mat_op': mat_op,
+                        'joint_space_attr': joint_space_attr,
                         'samples': sample_records,
                     })
             if live_grooms is not None and live_prim_entries:
@@ -10842,7 +10925,7 @@ def compose_character_node(inputs, node, files=None, reload=False, wrap_fn=None,
             keepalive.append(wrapped)
 
             attach_parent = char_root if cc.get('attachToRoot', True) else root
-            cache_prim_path = attach_parent.GetPath().AppendChild(f'ClothCache_{idx}')
+            cache_prim_path = _character_generated_path(stage, attach_parent.GetPath(), 'ClothCache', idx)
             cache_prim = stage.OverridePrim(cache_prim_path)
             default_prim = wrapped.GetDefaultPrim()
             target_prim_path = default_prim.GetPath() if default_prim and default_prim.IsValid() else wrapped.GetPseudoRoot().GetChildren()[0].GetPath()
@@ -10929,7 +11012,7 @@ def compose_character_node(inputs, node, files=None, reload=False, wrap_fn=None,
                     wrapped = src_stage
                 keepalive.append(wrapped)
 
-                groom_prim_path = root.GetPath().AppendChild(f'HeadGroom_{idx}')
+                groom_prim_path = _character_generated_path(stage, root.GetPath(), 'HeadGroom', idx)
                 groom_prim = UsdGeom.Xform.Define(stage, groom_prim_path).GetPrim()
                 default_prim = wrapped.GetDefaultPrim()
                 target_prim_path = (
@@ -11018,23 +11101,19 @@ def compose_character_node(inputs, node, files=None, reload=False, wrap_fn=None,
                         if rel and rel.HasAuthoredTargets():
                             rel.ClearTargets(True)
                     input_world = xform_cache.GetLocalToWorldTransform(prim)
-                    prim.CreateRelationship('sublayer:headGroom:skeleton').SetTargets([target_skel.GetPath()])
-                    prim.CreateAttribute('sublayer:headGroom:joint', Sdf.ValueTypeNames.Token).Set(
-                        skel_query.GetJointOrder()[joint_idx],
+                    _author_rigid_attachment(
+                        prim, target_skel, skel_query.GetJointOrder()[joint_idx], input_world * world_to_head,
                     )
-                    prim.CreateAttribute('sublayer:headGroom:jointSpace', Sdf.ValueTypeNames.Matrix4d).Set(
-                        input_world * world_to_head,
-                    )
-                    xf = UsdGeom.Xformable(prim)
-                    xf.ClearXformOpOrder()
-                    xf.AddTransformOp()
                     rigid_grooms[prim.GetPath()] = prim
-        update_rigid_head_grooms(stage, rigid_grooms.values())
+        if not skel_pose_changed:
+            update_rigid_character_attachments(stage, rigid_grooms.values())
 
-    # Disable pass-through for non-base connected inputs: only keep the base character
-    # branch (owning the base skeleton) and prims explicitly referenced by active rules.
-    if not node.get('_includeAllCharacterInputs'):
-        base_skel = _resolve_skeleton('')
+    # Filter new accessory inputs at a merge. A single input and any composed
+    # upstream Character already carry the complete set of retained prims.
+    base_skel = _resolve_skeleton('')
+    if base_skel:
+        root.CreateRelationship(base_skeleton_rel).SetTargets([base_skel.GetPath()])
+    if not single_sublayer and not node.get('_includeAllCharacterInputs'):
         base_branch_path = None
         if base_skel and base_skel.IsValid():
             parts = str(base_skel.GetPath()).split('/')
@@ -11045,8 +11124,10 @@ def compose_character_node(inputs, node, files=None, reload=False, wrap_fn=None,
                 if child.GetName().startswith('Branch_'):
                     base_branch_path = str(child.GetPath())
                     break
-        _prune_unreferenced_character_branches(stage, base_branch_path, referenced_prims)
+        _prune_unreferenced_character_branches(stage, inherited_branches | {base_branch_path}, referenced_prims)
 
+    if skel_pose_changed:
+        update_rigid_character_attachments(stage)
     if deformed_surfaces:
         update_surface_bound_hair(stage, frame=0.0, all_timecodes=True, skip_paths=bound_in_this_node)
     return stage, keepalive

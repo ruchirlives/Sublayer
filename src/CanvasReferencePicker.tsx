@@ -139,9 +139,10 @@ export function appendPrimReference(current: string, path: string) {
   return terms.includes(path) ? current : [...terms, path].join(", ");
 }
 
-export function CanvasReferenceInput({ pickMaterial, multiplePrims, onValueChange, ...input }: Omit<ComponentPropsWithoutRef<"input">, "onChange"> & {
+export function CanvasReferenceInput({ pickMaterial, multiplePrims, getBrowseGraph, onValueChange, ...input }: Omit<ComponentPropsWithoutRef<"input">, "onChange"> & {
   pickMaterial?: boolean;
   multiplePrims?: boolean;
+  getBrowseGraph?: () => string;
   onValueChange: (value: string) => void;
 }) {
   const [picked, setPicked] = useState("");
@@ -153,7 +154,7 @@ export function CanvasReferenceInput({ pickMaterial, multiplePrims, onValueChang
   return <span className="canvas-reference-field">
     <input {...input} title={current || input.title} onChange={event => onValueChange(event.target.value)} />
     {!input.disabled && !input.readOnly && <PrimBrowseButton value={current} multiple={multiplePrims}
-      material={pickMaterial} onApply={choose} />}
+      material={pickMaterial} getBrowseGraph={getBrowseGraph} onApply={choose} />}
     {!input.disabled && !input.readOnly && <CanvasPickButton kind={pickMaterial ? "material" : "prim"} onPick={path => {
       if (multiplePrims && current && current !== "*") setPicked(path);
       else choose(path);

@@ -951,12 +951,16 @@ export const defaultCacheEditSettings: CacheEditSettings = {
   ],
 };
 
+export type AttachmentAxis = "X" | "-X" | "Y" | "-Y" | "Z" | "-Z";
+
 export type CharacterJointAttachment = {
   id: string;
   enabled: boolean;
   targetQuery: string;
   skeletonPath: string;
   jointName: string;
+  forwardAxis?: AttachmentAxis;
+  upAxis?: AttachmentAxis;
   offsetTranslation: [number, number, number];
   offsetRotation: [number, number, number];
   offsetScale: [number, number, number];

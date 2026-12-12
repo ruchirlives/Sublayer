@@ -819,7 +819,7 @@ class Viewport:
             self.current_graph = copy.deepcopy(graph)
             self.outline_key = json.dumps(graph, sort_keys=True)
         elif pose_only is not None and __import__('pose_node').update_live_pose(pose_only, self.live_poses[pose_only['id']]):
-            __import__('usd_graph').update_rigid_head_grooms(self.stage)
+            __import__('usd_graph').update_rigid_character_attachments(self.stage)
             __import__('usd_graph').update_surface_bound_hair(self.stage, request.get('frame', 0.0))
             self.stage_cache.pop(self.path, None)
             self._pose_time_bump = 1e-4 if not getattr(self, '_pose_time_bump', 0.0) else 0.0

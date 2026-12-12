@@ -2545,50 +2545,41 @@ class OvrtxViewport:
         return bindings_by_skel
 
     def _bake_stage_skel_for_ovstage(self, stage, sample_frame):
-        from pxr import UsdSkel, Vt
+        from pxr import UsdSkel
         bindings_by_skel = self._cache_stage_skel_bindings(stage, sample_frame)
         if not bindings_by_skel:
             return None
-        tc = Usd.TimeCode(sample_frame)
+        skinned = self._compute_skinned_points_map(stage, sample_frame, bindings_by_skel)
         bake_layer = Sdf.Layer.CreateAnonymous("ovrtx_pose_flatten_bake.usda")
         sess = stage.GetSessionLayer()
         sess.subLayerPaths.insert(0, bake_layer.identifier)
         self._initial_pose_points = []
         with Usd.EditContext(stage, bake_layer):
-            for _skel_path, (sq, meshes) in bindings_by_skel.items():
-                if not meshes:
-                    continue
-                skin_xforms = sq.ComputeSkinningTransforms(tc)
-                for mpath_str, skq, rest_pts, topo in meshes:
-                    pts = Vt.Vec3fArray(rest_pts)
-                    if skq.ComputeSkinnedPoints(skin_xforms, pts, tc):
-                        nrm = self._compute_smooth_vertex_normals(pts, topo)
-                        self._initial_pose_points.append((mpath_str, pts, nrm))
-                        over_m = stage.OverridePrim(Sdf.Path(mpath_str))
-                        mesh_api = UsdGeom.Mesh(over_m)
-                        mesh_api.CreatePointsAttr().Set(pts)
-                        if nrm is not None:
-                            mesh_api.CreateNormalsAttr().Set(nrm)
-                            mesh_api.SetNormalsInterpolation(UsdGeom.Tokens.vertex)
-                        UsdSkel.BindingAPI(over_m).CreateSkeletonRel().SetTargets([])
+            for mpath_str, (pts, nrm) in skinned.items():
+                self._initial_pose_points.append((mpath_str, pts, nrm))
+                over_m = stage.OverridePrim(Sdf.Path(mpath_str))
+                mesh_api = UsdGeom.Mesh(over_m)
+                mesh_api.CreatePointsAttr().Set(pts)
+                if nrm is not None:
+                    mesh_api.CreateNormalsAttr().Set(nrm)
+                    mesh_api.SetNormalsInterpolation(UsdGeom.Tokens.vertex)
+                UsdSkel.BindingAPI(over_m).CreateSkeletonRel().SetTargets([])
         return bake_layer
 
     def _strip_skel_from_flat(self, flat):
-        bindings = getattr(self, "_ovrtx_skel_bindings", None) or {}
-        for _skel_path, (_sq, meshes) in bindings.items():
-            for mpath_str, _skq, _rest_pts, _topo in meshes:
-                ps = flat.GetPrimAtPath(mpath_str)
-                if not ps:
-                    continue
-                for prop_name in list(ps.properties.keys()):
-                    if prop_name in ("points", "normals", "primvars:normals") or prop_name.startswith("skel:") or prop_name.startswith("primvars:skel:"):
-                        del ps.properties[prop_name]
-                api = ps.GetInfo("apiSchemas")
-                if api:
-                    items = [t for t in api.GetAddedOrExplicitItems() if t != "SkelBindingAPI"]
-                    new_op = Sdf.TokenListOp()
-                    new_op.explicitItems = items
-                    ps.SetInfo("apiSchemas", new_op)
+        for mpath_str, _pts, _normals in self._initial_pose_points:
+            ps = flat.GetPrimAtPath(mpath_str)
+            if not ps:
+                continue
+            for prop_name in list(ps.properties.keys()):
+                if prop_name in ("points", "normals", "primvars:normals") or prop_name.startswith("skel:") or prop_name.startswith("primvars:skel:"):
+                    del ps.properties[prop_name]
+            api = ps.GetInfo("apiSchemas")
+            if api:
+                items = [t for t in api.GetAddedOrExplicitItems() if t != "SkelBindingAPI"]
+                new_op = Sdf.TokenListOp()
+                new_op.explicitItems = items
+                ps.SetInfo("apiSchemas", new_op)
         def _clear_skel_roots(prim_spec):
             if prim_spec.typeName == "SkelRoot":
                 prim_spec.typeName = "Xform"
@@ -2646,27 +2637,15 @@ class OvrtxViewport:
             self._pt_stall_count = 0
 
     def _apply_live_pose_to_ovstage(self, skel_paths, sample_frame):
-        from pxr import Vt
         bindings = getattr(self, "_ovrtx_skel_bindings", None)
         if not bindings and self.current_usd_stage is not None:
             bindings = self._cache_stage_skel_bindings(self.current_usd_stage, sample_frame)
         if not bindings or self.stage is None:
             return False
-        tc = Usd.TimeCode(sample_frame)
-        updates = []
-        for sp in skel_paths:
-            entry = bindings.get(sp)
-            if not entry:
-                continue
-            sq, meshes = entry
-            if not meshes:
-                continue
-            skin_xforms = sq.ComputeSkinningTransforms(tc)
-            for mpath_str, skq, rest_pts, topo in meshes:
-                pts = Vt.Vec3fArray(rest_pts)
-                if skq.ComputeSkinnedPoints(skin_xforms, pts, tc):
-                    nrm = self._compute_smooth_vertex_normals(pts, topo)
-                    updates.append((mpath_str, pts, nrm))
+        selected = {path: bindings[path] for path in skel_paths if path in bindings}
+        updates = [(path, pts, normals) for path, (pts, normals) in self._compute_skinned_points_map(
+            self.current_usd_stage, sample_frame, selected,
+        ).items()]
         if updates:
             # Write skinned mesh points & normals directly in-memory to ovstage via write_attribute.
             # Avoids _swap_pose_overlay / apply_usd_changes which triggers a 15-40s RTX shader recompile.
@@ -2712,7 +2691,7 @@ class OvrtxViewport:
         self.stage.advance_write_floor(self.ordinal).wait()
 
     def _compute_skinned_points_map(self, stage, sample_frame, bindings=None):
-        """Return `{mesh_path: (pts_vt, nrm_vt)}` for all skinned meshes on `stage` at `sample_frame`."""
+        """Bake skinned meshes into the local space of the RTX mesh prims."""
         from pxr import Vt
         if stage is None:
             return {}
@@ -2721,14 +2700,27 @@ class OvrtxViewport:
         if not bindings:
             return {}
         tc = Usd.TimeCode(float(sample_frame))
+        xforms = UsdGeom.XformCache(tc)
         out = {}
-        for _sp, (sq, meshes) in bindings.items():
+        for sq, meshes in bindings.values():
             if not meshes:
                 continue
             skin_xforms = sq.ComputeSkinningTransforms(tc)
+            if not skin_xforms:
+                continue
+            skeleton_world = xforms.GetLocalToWorldTransform(sq.GetPrim())
             for mpath_str, skq, rest_pts, topo in meshes:
+                mesh_world = xforms.GetLocalToWorldTransform(skq.GetPrim())
+                if abs(mesh_world.GetDeterminant()) < 1e-18:
+                    continue
                 pts = Vt.Vec3fArray(rest_pts)
                 if skq.ComputeSkinnedPoints(skin_xforms, pts, tc):
+                    if skeleton_world != mesh_world:
+                        # OpenUSD returns skeleton-space points, while ovstage
+                        # retains the mesh's original local-to-world transform.
+                        to_mesh = np.asarray(skeleton_world * mesh_world.GetInverse(), dtype=np.float64)
+                        local_pts = np.asarray(pts) @ to_mesh[:3, :3] + to_mesh[3, :3]
+                        pts = Vt.Vec3fArray.FromNumpy(np.ascontiguousarray(local_pts, dtype=np.float32))
                     nrm = self._compute_smooth_vertex_normals(pts, topo)
                     out[mpath_str] = (pts, nrm)
         return out
@@ -3051,12 +3043,12 @@ class OvrtxViewport:
             with Usd.EditContext(self.current_usd_stage, self.current_usd_stage.GetRootLayer()):
                 if not pose_node.update_live_pose(changed, targets):
                     return False
-                groom_prims = usd_graph.update_rigid_head_grooms(self.current_usd_stage)
+                attachments = usd_graph.update_rigid_character_attachments(self.current_usd_stage)
             skel_paths = [t_skel_path for _r, _e, t_skel_path, _out in targets]
             self._apply_live_pose_to_ovstage(skel_paths, sample_frame)
             xforms = UsdGeom.XformCache(Usd.TimeCode(float(sample_frame)))
             self._write_ovstage_xforms({
-                str(prim.GetPath()): xforms.GetLocalTransformation(prim) for prim in groom_prims
+                str(prim.GetPath()): xforms.GetLocalTransformation(prim) for prim in attachments
             })
             return True
         except Exception as error:
@@ -3131,7 +3123,7 @@ class OvrtxViewport:
             return False
 
     def _try_fast_groom_delta(self, prev_graph, new_graph, sample_frame):
-        """Apply rigid Head Groom transform-only updates via a tiny USD overlay without recompiling."""
+        """Apply joint attachment transform-only updates via a tiny USD overlay without recompiling."""
         if not prev_graph or not new_graph or self.stage is None:
             return None
         live_grooms = getattr(self, "live_grooms", None)
@@ -3149,8 +3141,8 @@ class OvrtxViewport:
             spec = Sdf.CreatePrimInLayer(delta, Sdf.Path(prim_path))
             spec.specifier = Sdf.SpecifierOver
             order_attr = Sdf.AttributeSpec(spec, "xformOpOrder", Sdf.ValueTypeNames.TokenArray, Sdf.VariabilityUniform)
-            order_attr.default = Vt.TokenArray(["xformOp:transform"])
-            mat_attr = Sdf.AttributeSpec(spec, "xformOp:transform", Sdf.ValueTypeNames.Matrix4d)
+            order_attr.default = Vt.TokenArray(["xformOp:transform:rigidAttachment"])
+            mat_attr = Sdf.AttributeSpec(spec, "xformOp:transform:rigidAttachment", Sdf.ValueTypeNames.Matrix4d)
             if len(tc_mats) == 1 and tc_mats[0][0] == Usd.TimeCode.Default():
                 mat_attr.default = tc_mats[0][1]
             else:

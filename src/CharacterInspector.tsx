@@ -4,6 +4,7 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import {
   defaultCharacterSettings,
   registerFiles,
+  type AttachmentAxis,
   type CharacterAnimationOverride,
   type CharacterClothCache,
   type CharacterHeadGroom,
@@ -24,6 +25,9 @@ type SkeletonInfo = {
   joints: string[];
   instanceProxy: boolean;
 };
+
+const attachmentAxes: AttachmentAxis[] = ["X", "-X", "Y", "-Y", "Z", "-Z"];
+const attachmentScalePresets = [0.01, 1, 100];
 
 type AnimationInfo = {
   path: string;
@@ -175,6 +179,7 @@ function CharacterOptions({ title, count, active, children }: {
 export function CharacterInspector({
   value,
   graph,
+  inputLabels,
   dependencies,
   currentFrame,
   onChange,
@@ -185,6 +190,7 @@ export function CharacterInspector({
 }: {
   value: CharacterSettings | null | undefined;
   graph: string | null;
+  inputLabels: ReadonlyMap<string, string>;
   dependencies: Dependency[];
   currentFrame?: number;
   onChange: (next: CharacterSettings, nextDependencies?: Dependency[]) => void;
@@ -211,15 +217,19 @@ export function CharacterInspector({
   const [skinningPickerError, setSkinningPickerError] = useState("");
   const clothingRows = draft.skinnedClothing ?? [];
   const canPickSkinningMeshes = !!graph && isTauri();
-  let skinningPickerGraph = "";
-  if (skinningPicker && graph) {
+  function characterInputGraph() {
+    if (!graph) return "";
     const input = JSON.parse(graph);
-    skinningPickerGraph = JSON.stringify({
+    return JSON.stringify({
       ...input,
-      nodes: input.nodes.map((node: { id: string }) => node.id === input.targetNodeId
-        ? { ...node, _inspectCharacterSkinningInputs: true } : node),
+      nodes: input.nodes.map((node: { id: string }) => {
+        if (node.id === input.targetNodeId) return { ...node, _inspectCharacterInputs: true };
+        const label = inputLabels.get(node.id);
+        return label ? { ...node, label } : node;
+      }),
     });
   }
+  const skinningPickerGraph = skinningPicker ? characterInputGraph() : "";
   const debounceRef = useRef<number | null>(null);
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
@@ -921,6 +931,9 @@ export function CharacterInspector({
         )}
         {draft.jointAttachments.map((rule) => {
           const joints = resolveJointsForSkeleton(rule.skeletonPath);
+          const forward = rule.forwardAxis ?? "Z";
+          const up = rule.upAxis ?? "Y";
+          const parallel = (a: AttachmentAxis, b: AttachmentAxis) => a.slice(-1) === b.slice(-1);
           return (
             <div
               key={rule.id}
@@ -976,6 +989,7 @@ export function CharacterInspector({
               <label>
                 <span className="field-label">Prim / Xform Wildcard</span>
                 <CanvasReferenceInput multiplePrims
+                  getBrowseGraph={graph ? characterInputGraph : undefined}
                   type="text"
                   value={rule.targetQuery}
                   onValueChange={path => updateJointAttachment(rule.id, { targetQuery: path })}
@@ -1025,8 +1039,28 @@ export function CharacterInspector({
                   />
                 )}
               </label>
+              <div className="inspector-pair">
+                <label title="Attachment-local axis that points along the joint's +Z">
+                  Forward
+                  <select value={forward} onChange={event => {
+                    const axis = event.target.value as AttachmentAxis;
+                    updateJointAttachment(rule.id, { forwardAxis: axis, upAxis: parallel(axis, up) ? forward : up }, true);
+                  }}>
+                    {attachmentAxes.map(axis => <option key={axis} value={axis}>{axis.startsWith("-") ? axis : "+" + axis}</option>)}
+                  </select>
+                </label>
+                <label title="Attachment-local axis that points along the joint's +Y">
+                  Up
+                  <select value={up} onChange={event => {
+                    const axis = event.target.value as AttachmentAxis;
+                    updateJointAttachment(rule.id, { upAxis: axis, forwardAxis: parallel(axis, forward) ? up : forward }, true);
+                  }}>
+                    {attachmentAxes.map(axis => <option key={axis} value={axis}>{axis.startsWith("-") ? axis : "+" + axis}</option>)}
+                  </select>
+                </label>
+              </div>
               <div style={{ display: "flex", flexDirection: "column", gap: "3px" }}>
-                <span className="field-label">Offset Translate (m)</span>
+                <span className="field-label">Offset Translate (joint units)</span>
                 <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: "4px" }}>
                   {[0, 1, 2].map((idx) => (
                     <NumberInput
@@ -1061,6 +1095,16 @@ export function CharacterInspector({
                   ))}
                 </div>
                 <span className="field-label">Offset Scale</span>
+                <div className="inspector-section-toolbar">
+                  {attachmentScalePresets.map(scale => (
+                    <button key={scale} type="button"
+                      aria-pressed={rule.offsetScale.every(value => Math.abs(value - scale) < 1e-6)}
+                      className="nav-action"
+                      onClick={() => updateJointAttachment(rule.id, { offsetScale: [scale, scale, scale] }, true)}>
+                      ×{scale}
+                    </button>
+                  ))}
+                </div>
                 <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: "4px" }}>
                   {[0, 1, 2].map((idx) => (
                     <NumberInput
