@@ -4,6 +4,7 @@ mod application;
 mod application_profiles;
 mod dependency_search;
 mod desktop_bridge;
+mod desktop_character;
 mod megascans;
 mod project;
 mod runtime_setup;
@@ -17,6 +18,47 @@ fn string<'a>(a: &'a Value, key: &str) -> Result<&'a str, String> {
 }
 fn model(a: &Value) -> Result<project::Project, String> {
     project::Project::from_value(a.get("project").cloned().ok_or("Missing project")?)
+}
+fn desktop_source_request(args: &Value) -> Result<Value, String> {
+    let path = string(args, "path")?.trim();
+    let name = string(args, "name")?.trim();
+    let session = string(args, "projectSessionId")?.trim();
+    if name.is_empty() || session.is_empty() {
+        return Err("A Source name and active project session ID are required".into());
+    }
+    let source = std::path::Path::new(path);
+    if !source.is_absolute() || !source.is_file() {
+        return Err("Source path must be an absolute path to an existing file".into());
+    }
+    let extension = source
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default();
+    if !matches!(
+        extension.to_ascii_lowercase().as_str(),
+        "usd"
+            | "usda"
+            | "usdc"
+            | "usdz"
+            | "bvh"
+            | "abc"
+            | "fbx"
+            | "glb"
+            | "gltf"
+            | "json"
+            | "obj"
+            | "vdb"
+            | "goz"
+            | "sublayer"
+            | "orchflow"
+    ) {
+        return Err(format!("Unsupported Source file extension: {extension}"));
+    }
+    let preview = match args.get("preview") {
+        None => false,
+        Some(value) => value.as_bool().ok_or("preview must be a boolean")?,
+    };
+    Ok(json!({"path": path, "name": name, "projectSessionId": session, "preview": preview}))
 }
 fn revision(path: &str) -> Result<String, String> {
     use std::hash::{Hash, Hasher};
@@ -155,9 +197,45 @@ fn definitions() -> Vec<Value> {
         ),
         (
             "desktop_state",
-            "Inspect the open Sublayer desktop window state (project path, nodes, selected/pinned node, active tab, viewport settings).",
+            "Inspect the open Sublayer desktop window state, including the project session ID, project path, nodes, selection, pin, and viewport settings.",
             json!({}),
             vec![],
+        ),
+        (
+            "desktop_add_source",
+            "Add or reveal a named Source for an existing local file in the live Sublayer canvas. Pass the projectSessionId from desktop_state. Set preview to true to pin the asset in the viewport. Leaves the project unsaved.",
+            json!({"path":s,"name":s,"projectSessionId":s,"preview":{"type":"boolean"}}),
+            vec!["path", "name", "projectSessionId"],
+        ),
+        (
+            "desktop_add_character",
+            "Add a Character to the live Sublayer canvas. Supply upstream node IDs, optional settings, and rule edits. The change is undoable and remains unsaved.",
+            json!({"projectSessionId":s,"name":s,"inputNodeIds":{"type":"array","items":s},"settings":p,"rules":{"type":"array","items":p}}),
+            vec!["projectSessionId"],
+        ),
+        (
+            "desktop_character_state",
+            "Read the current Character settings, connected input IDs and dependency registry for the live project.",
+            json!({"projectSessionId":s,"nodeId":s}),
+            vec!["projectSessionId", "nodeId"],
+        ),
+        (
+            "desktop_character_inputs",
+            "Inspect live Character prim paths, skeleton joints and animations with OpenUSD. The default scope is the prepared input stage before Character rules. Select output to inspect the composed result.",
+            json!({"projectSessionId":s,"nodeId":s,"scope":{"enum":["input","output"]}}),
+            vec!["projectSessionId", "nodeId"],
+        ),
+        (
+            "desktop_update_character",
+            "Update live Character settings and rule rows in one undoable edit. settings merges top-level fields. rules contains {op:'upsert',collection,id,values,assetPath?} or {op:'remove',collection,id}. Collections are jointAttachments, skeletonMerges, skeletonBindings, skinnedClothing, animationOverrides, clothCaches and headGrooms. assetPath can link a cloth cache or groom file. Supply inputNodeIds only to replace incoming links.",
+            json!({"projectSessionId":s,"nodeId":s,"name":s,"inputNodeIds":{"type":"array","items":s},"settings":p,"rules":{"type":"array","items":p}}),
+            vec!["projectSessionId", "nodeId"],
+        ),
+        (
+            "desktop_export_character_body",
+            "Export a body USD from the live Character to an explicitly chosen destination.",
+            json!({"projectSessionId":s,"nodeId":s,"destination":s}),
+            vec!["projectSessionId", "nodeId", "destination"],
         ),
         (
             "desktop_open_project",
@@ -214,7 +292,7 @@ fn definitions() -> Vec<Value> {
             vec![],
         ),
     ];
-    entries.into_iter().map(|(name,description,properties,required)|{let write=["project_save","export_materialx","export_character_body","create_handoff","publish_reviewed","reconcile_upstream","desktop_open_project","desktop_select_node","desktop_pin_node","desktop_set_viewport","desktop_apply_project","desktop_tutorial_action"].contains(&name);json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false},"annotations":{"readOnlyHint":!write,"destructiveHint":name=="project_save","idempotentHint":!write,"openWorldHint":false}})}).collect()
+    entries.into_iter().map(|(name,description,properties,required)|{let write=["project_save","export_materialx","export_character_body","create_handoff","publish_reviewed","reconcile_upstream","desktop_open_project","desktop_select_node","desktop_pin_node","desktop_set_viewport","desktop_apply_project","desktop_add_source","desktop_add_character","desktop_update_character","desktop_export_character_body","desktop_tutorial_action"].contains(&name);json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false},"annotations":{"readOnlyHint":!write,"destructiveHint":name=="project_save","idempotentHint":!write || name=="desktop_add_source","openWorldHint":false}})}).collect()
 }
 fn call(name: &str, a: &Value, service: &usd::UsdService) -> Result<Value, String> {
     match name {
@@ -242,6 +320,7 @@ fn call(name: &str, a: &Value, service: &usd::UsdService) -> Result<Value, Strin
          {"operation": "light", "category": "lighting", "description": "Add/edit USD lights (Distant, Rect, Sphere, Disk, Dome).", "fields": ["lightType", "lightIntensity", "lightColor", "lightExposure"]},
          {"operation": "hdri", "category": "lighting", "description": "Configure DomeLight HDRI environment.", "fields": ["hdriDependencyId", "hdriIntensity", "hdriRotation"]},
          {"operation": "fog", "category": "atmosphere", "description": "Add OpenVDB / volumetric fog.", "fields": ["fogDensity", "fogColor", "fogDistance"]},
+         {"operation": "backgroundPlane", "category": "rendering", "description": "Generate a flat image plane or a projected parallax backdrop with a fixed reference camera. Combine with a scene using Group or another multi-input node.", "fields": ["inputDependencyId", "transform", "backgroundParallax"]},
          {"operation": "postfx", "category": "rendering", "description": "Viewport/render post-processing settings.", "fields": ["postFx"]},
          {"operation": "hair", "category": "character", "description": "Add/style hair/beard/eyebrow BasisCurves.", "fields": ["hairPresets", "hairSettings"]},
          {"operation": "fur", "category": "character", "description": "Generate fur/groom BasisCurves on target meshes.", "fields": ["furGroom"]},
@@ -286,6 +365,8 @@ fn call(name: &str, a: &Value, service: &usd::UsdService) -> Result<Value, Strin
      Ok(state)
  },
  "desktop_open_project"=>desktop_bridge::send_command("open_project", json!({"path": string(a,"path")?})),
+ "desktop_add_source"=>desktop_bridge::send_command("add_source", desktop_source_request(a)?),
+ "desktop_add_character"|"desktop_character_state"|"desktop_character_inputs"|"desktop_update_character"|"desktop_export_character_body"=>desktop_character::call(name, a, service),
  "desktop_select_node"=>desktop_bridge::send_command("select_node", json!({"nodeId": string(a,"nodeId")?})),
  "desktop_pin_node"=>desktop_bridge::send_command("pin_node", json!({"nodeId": a.get("nodeId").cloned().unwrap_or(Value::Null)})),
  "desktop_set_viewport"=>desktop_bridge::send_command("set_viewport", a.clone()),

@@ -146,6 +146,83 @@ class TestOvstageSyncEngine(unittest.TestCase):
         self.assertEqual(sorted(diff.material_paths), ["/Scene/NewMat", "/Scene/NewMat/Surface"])
         self.assertEqual(diff.binding_changed, [("/Scene/MeshA", "/Scene/NewMat")])
 
+    def test_point_instancer_scatter_edits_are_detected(self):
+        def _make_scatter(positions, scales):
+            s = _make_stage()
+            pi = UsdGeom.PointInstancer.Define(s, "/Scene/Scatter")
+            UsdGeom.Cube.Define(s, "/Scene/Scatter/Proto")
+            pi.CreatePrototypesRel().SetTargets(["/Scene/Scatter/Proto"])
+            pi.CreateProtoIndicesAttr([0] * len(positions))
+            pi.CreatePositionsAttr(positions)
+            pi.CreateScalesAttr(scales)
+            return s
+
+        eng = OvstageSyncEngine()
+        s1 = _make_scatter([(0, 0, 0), (1, 0, 0)], [(1, 1, 1), (1, 1, 1)])
+        eng.capture_baseline(s1, 0.0)
+
+        # Identical scatter is still a noop
+        s_same = _make_scatter([(0, 0, 0), (1, 0, 0)], [(1, 1, 1), (1, 1, 1)])
+        self.assertTrue(eng.compute_diff(s_same, 0.0).is_noop)
+
+        # Changing scatter positions/count/scales must NOT be a noop!
+        s2 = _make_scatter([(0, 0, 0), (2, 0, 1), (3, 0, 2)], [(1, 1, 1), (1.5, 1.5, 1.5), (0.8, 0.8, 0.8)])
+        diff = eng.compute_diff(s2, 0.0)
+        self.assertFalse(diff.is_noop)
+        self.assertIn("/Scene/Scatter", diff.structural_paths)
+
+        # Toggling primvars:displayColor without changing positions/scales must also be detected
+        # while keeping the prototype targets suffix unchanged for incremental PointInstancer sync.
+        s_col = _make_scatter([(0, 0, 0), (1, 0, 0)], [(1, 1, 1), (1, 1, 1)])
+        pi_col = s_col.GetPrimAtPath("/Scene/Scatter")
+        from pxr import Sdf
+        dc = pi_col.CreateAttribute("primvars:displayColor", Sdf.ValueTypeNames.Color3fArray)
+        dc.Set([(0.8, 0.5, 0.5), (0.7, 0.5, 0.5)])
+        diff_col = eng.compute_diff(s_col, 0.0)
+        self.assertFalse(diff_col.is_noop)
+        self.assertIn("/Scene/Scatter", diff_col.structural_paths)
+        prev_protos = eng.live_prims["/Scene/Scatter"].topo_sig.rsplit(":", 1)[-1]
+        next_protos = diff_col.next_snapshots["/Scene/Scatter"].topo_sig.rsplit(":", 1)[-1]
+        self.assertEqual(prev_protos, next_protos)
+
+    def test_instanceable_source_prototype_change_is_detected(self):
+        import tempfile, os
+
+        with tempfile.TemporaryDirectory() as tmp:
+            a_path = os.path.join(tmp, "a.usda")
+            b_path = os.path.join(tmp, "b.usda")
+            for path, radius in ((a_path, 1.0), (b_path, 2.5)):
+                s = Usd.Stage.CreateNew(path)
+                r = UsdGeom.Xform.Define(s, "/Asset")
+                m = UsdGeom.Mesh.Define(s, "/Asset/Body")
+                m.CreatePointsAttr([(0, 0, 0), (radius, 0, 0), (0, radius, 0)])
+                m.CreateFaceVertexCountsAttr([3])
+                m.CreateFaceVertexIndicesAttr([0, 1, 2])
+                s.SetDefaultPrim(r.GetPrim())
+                s.GetRootLayer().Save()
+
+            def _make_inst_stage(ref_path):
+                s = Usd.Stage.CreateInMemory()
+                UsdGeom.SetStageUpAxis(s, UsdGeom.Tokens.y)
+                UsdGeom.SetStageMetersPerUnit(s, 1.0)
+                UsdGeom.Xform.Define(s, "/Scene")
+                p = s.OverridePrim("/Scene/Asset")
+                p.GetReferences().AddReference(ref_path)
+                p.SetInstanceable(True)
+                return s
+
+            eng = OvstageSyncEngine()
+            s1 = _make_inst_stage(a_path)
+            eng.capture_baseline(s1, 0.0)
+
+            # Same instanceable asset is a noop
+            self.assertTrue(eng.compute_diff(_make_inst_stage(a_path), 0.0).is_noop)
+
+            # Swapping to a different asset under the same instanceable prim path must NOT be a noop!
+            diff = eng.compute_diff(_make_inst_stage(b_path), 0.0)
+            self.assertFalse(diff.is_noop)
+            self.assertIn("/Scene/Asset", diff.structural_paths)
+
 
 if __name__ == "__main__":
     unittest.main()

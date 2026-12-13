@@ -8,6 +8,52 @@ from unittest.mock import Mock, call
 
 @unittest.skipUnless(importlib.util.find_spec("ovrtx"), "Requires the isolated RTX Python runtime")
 class PreparedPreviewTests(unittest.TestCase):
+    def test_output_checks_dependencies_once_and_uses_output_render_settings(self):
+        from ovrtx_worker import OvrtxViewport
+
+        viewport = object.__new__(OvrtxViewport)
+        viewport.render = Mock(return_value={
+            "encoding": "rgba", "width": 16, "height": 16,
+            "_binary_bytes": bytes(16 * 16 * 4),
+        })
+        with tempfile.TemporaryDirectory() as folder:
+            viewport.render_output({
+                "preparedPreview": True,
+                "ovrtxMode": "realtime", "maxSamples": 2,
+                "outputSettings": {
+                    "directory": folder, "name": "output", "mode": "sequence",
+                    "frameStart": 3, "frameEnd": 4, "width": 16, "height": 16,
+                    "rtxMode": "pathTracing", "samples": 8,
+                },
+            })
+        first, second = [item.args[0] for item in viewport.render.call_args_list]
+        self.assertEqual((first["frame"], second["frame"]), (3, 4))
+        self.assertTrue(first["checkOutputDependencies"])
+        self.assertFalse(second["checkOutputDependencies"])
+        for request in (first, second):
+            self.assertFalse(request["preparedPreview"])
+            self.assertNotIn("reload", request)
+            self.assertEqual(request["ovrtxMode"], "pathTracing")
+            self.assertEqual(request["maxSamples"], 8)
+
+    def test_output_dependency_check_detects_nested_project_edits(self):
+        import json
+        from ovrtx_worker import OvrtxViewport
+
+        viewport = object.__new__(OvrtxViewport)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "source.sublayer"
+            nested = Path(folder) / "pose.sublayer"
+            nested.write_text("{}", encoding="utf-8")
+            root.write_text(json.dumps({"dependencies": [{"path": str(nested)}]}), encoding="utf-8")
+            graph = {"dependencies": [{"path": str(root)}]}
+            before = viewport._render_dependency_key(graph, None)
+            nested.write_text('{"pose": "changed"}', encoding="utf-8")
+            self.assertEqual(viewport._render_dependency_key(graph, None), before)
+            after = viewport._render_dependency_key(graph, None, check=True)
+            self.assertNotEqual(after, before)
+            self.assertEqual(viewport._render_dependency_key(graph, None, check=True), after)
+
     def test_pose_bake_and_live_upload_keep_mesh_local_units(self):
         import numpy as np
         from pxr import Gf, Usd, UsdGeom, UsdSkel
@@ -62,6 +108,95 @@ class PreparedPreviewTests(unittest.TestCase):
         uploaded = viewport._write_mesh_points_and_normals_to_ovstage.call_args.args[0][0][1]
         np.testing.assert_allclose(np.asarray(uploaded), expected, atol=1e-4)
 
+        from cache_edit import _set_cloth_skin_baked
+
+        cached_cloth = [(240, 0, 0), (1240, 0, 0), (240, 1000, 0)]
+        with Usd.EditContext(stage, stage.GetSessionLayer()):
+            mesh.GetPointsAttr().Set(cached_cloth, 2)
+            _set_cloth_skin_baked(mesh.GetPrim())
+        # The renderer still holds the previous skinning queries during live playback.
+        self.assertTrue(viewport._apply_live_pose_to_ovstage([str(skeleton.GetPath())], 2))
+        uploaded = viewport._write_mesh_points_and_normals_to_ovstage.call_args.args[0][0][1]
+        np.testing.assert_allclose(np.asarray(uploaded), cached_cloth, atol=1e-4)
+
+    def test_fast_cache_edit_delta_skins_sculpted_garment_before_ovstage_upload(self):
+        import numpy as np
+        from pxr import Gf, Usd, UsdGeom, UsdSkel
+        import cache_edit as ce
+        from ovrtx_worker import OvrtxViewport
+
+        with tempfile.TemporaryDirectory() as td:
+            src_path = os.path.join(td, "garment.usda")
+            stage = Usd.Stage.CreateNew(src_path)
+            root = UsdSkel.Root.Define(stage, "/Rig")
+            stage.SetDefaultPrim(root.GetPrim())
+            skel = UsdSkel.Skeleton.Define(stage, "/Rig/Skeleton")
+            skel.CreateJointsAttr(["root"])
+            skel.CreateBindTransformsAttr([Gf.Matrix4d(1)])
+            skel.CreateRestTransformsAttr([Gf.Matrix4d(1)])
+            anim = UsdSkel.Animation.Define(stage, "/Rig/Pose")
+            anim.CreateJointsAttr(["root"])
+            anim.CreateTranslationsAttr([Gf.Vec3f(5, 0, 0)])
+            anim.CreateRotationsAttr([Gf.Quatf(1)])
+            anim.CreateScalesAttr([Gf.Vec3h(1)])
+            UsdSkel.BindingAPI.Apply(skel.GetPrim()).CreateAnimationSourceRel().SetTargets([anim.GetPath()])
+            UsdSkel.BindingAPI.Apply(root.GetPrim()).CreateSkeletonRel().SetTargets([skel.GetPath()])
+
+            cloth = UsdGeom.Mesh.Define(stage, "/Rig/Cloth")
+            rest_pts = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+            cloth.CreatePointsAttr(rest_pts)
+            cloth.CreateFaceVertexCountsAttr([3])
+            cloth.CreateFaceVertexIndicesAttr([0, 1, 2])
+            binding = UsdSkel.BindingAPI.Apply(cloth.GetPrim())
+            binding.CreateGeomBindTransformAttr(Gf.Matrix4d(1))
+            binding.SetRigidJointInfluence(0, 1.0)
+            stage.GetRootLayer().Save()
+
+            cloth_path = "/Scene/Rig/Cloth"
+            delta_raw = np.array([[0.0, 0.25, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]], dtype=np.float32)
+            encoded = ce.encode_mesh_delta(delta_raw)
+            prev_graph = {
+                "dependencies": [{"id": "d1", "path": src_path}],
+                "nodes": [
+                    {"id": "n1", "operation": "source", "inputDependencyId": "d1"},
+                    {"id": "n2", "operation": "cache_edit", "cacheEdit": {
+                        "targetQuery": cloth_path, "simEnabled": False, "layers": [],
+                    }},
+                ],
+                "edges": [{"id": "e1", "source": "n1", "target": "n2"}],
+                "targetNodeId": "n2",
+            }
+            next_graph = {
+                **prev_graph,
+                "nodes": [
+                    prev_graph["nodes"][0],
+                    {"id": "n2", "operation": "cache_edit", "cacheEdit": {
+                        "targetQuery": cloth_path, "simEnabled": False,
+                        "layers": [{"id": "drape-to-pose", "name": "Drape to Pose", "enabled": True,
+                                    "mode": "allFrames", "weight": 1.0, "deltas": {cloth_path: encoded}}],
+                    }},
+                ],
+            }
+
+            viewport = object.__new__(OvrtxViewport)
+            viewport.current_usd_stage = None
+            viewport.stage = object()
+            viewport._write_mesh_points_and_normals_to_ovstage = Mock()
+            viewport._write_hair_points_to_ovstage = Mock()
+            viewport._invalidate_stage_pool_entries = Mock()
+
+            self.assertTrue(viewport._try_fast_cache_edit_delta(prev_graph, next_graph, 0.0))
+            # Must NOT push raw unskinned rest points via _write_hair_points_to_ovstage for a skinned mesh.
+            for call_args in viewport._write_hair_points_to_ovstage.call_args_list:
+                for path, _pts in call_args.args[0]:
+                    self.assertNotEqual(path, cloth_path)
+            # Must upload skinned points (translated by +5 in X) plus the +0.25 Y sculpt delta.
+            viewport._write_mesh_points_and_normals_to_ovstage.assert_called_once()
+            mesh_updates = dict((p, pts) for p, pts, _nrm in viewport._write_mesh_points_and_normals_to_ovstage.call_args.args[0])
+            self.assertIn(cloth_path, mesh_updates)
+            expected = np.asarray(rest_pts, dtype=np.float32) + delta_raw + np.array([5.0, 0.0, 0.0], dtype=np.float32)
+            np.testing.assert_allclose(np.asarray(mesh_updates[cloth_path]), expected, atol=1e-4)
+
     def test_material_replay_reuploads_unchanged_pose_and_attached_hair(self):
         from pxr import Sdf, Usd, UsdGeom, UsdShade, Vt
         from ovrtx_worker import OvrtxViewport
@@ -83,8 +218,10 @@ class PreparedPreviewTests(unittest.TestCase):
         viewport._sync_engine.capture_baseline(stage, 0, skinned_points_map={"/Head": points})
         weight.Set(0.5)
         viewport.stage = object()
+        viewport.stage_pool = {}
         viewport.temp_usd_path = "prepared.usdc"
         viewport._transform_overlay_layer = None
+        viewport._last_fog_state = (None, "Y", False)
         viewport._cache_stage_skel_bindings = Mock(return_value={})
         viewport._compute_skinned_points_map = Mock(return_value={"/Head": (points, None)})
         events = Mock()
@@ -98,6 +235,48 @@ class PreparedPreviewTests(unittest.TestCase):
         self.assertEqual([event[0] for event in events.mock_calls], ["reopen", "mesh_points", "hair_points"])
         self.assertEqual(events.mesh_points.call_args.args[0], [("/Head", points, None)])
         self.assertEqual(events.hair_points.call_args.args[0][0][0], "/Hair")
+
+    def test_material_delta_keeps_visibility_from_earlier_stage_diff(self):
+        from pxr import Sdf, Usd, UsdGeom, UsdShade
+        from ovrtx_worker import OvrtxViewport
+        from ovstage_sync import OvstageSyncEngine
+
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        stage = Usd.Stage.CreateInMemory()
+        cube = UsdGeom.Cube.Define(stage, "/Cube")
+        visibility = cube.CreateVisibilityAttr(UsdGeom.Tokens.invisible)
+        roughness = UsdShade.Shader.Define(stage, "/Shader").CreateInput("roughness", Sdf.ValueTypeNames.Float)
+        roughness.Set(0.3)
+        viewport = object.__new__(OvrtxViewport)
+        viewport._sync_engine = OvstageSyncEngine()
+        viewport._sync_engine.capture_baseline(stage, 0)
+        viewport.stage = object()
+        viewport.stage_pool = {}
+        viewport.temp_usd_path = "prepared.usdc"
+        viewport._transform_overlay_layer = None
+        viewport._last_fog_state = (None, "Y", False)
+        viewport.overlay_path = None
+        viewport._cache_stage_skel_bindings = Mock(return_value={})
+        viewport._compute_skinned_points_map = Mock(return_value={})
+
+        def replay(layer):
+            path = str(directory / ("second.usda" if viewport.overlay_path else "first.usda"))
+            self.assertTrue(layer.Export(path))
+            viewport.overlay_path = path
+
+        viewport._apply_material_delta = Mock(side_effect=replay)
+        visibility.Set(UsdGeom.Tokens.inherited)
+        self.assertTrue(viewport._try_unified_stage_diff_sync(
+            stage, {}, {}, {}, "outline", "first", "static", "suffix", None, False,
+        ))
+        roughness.Set(0.5)
+        self.assertTrue(viewport._try_unified_stage_diff_sync(
+            stage, {}, {}, {}, "outline", "second", "static", "suffix", None, False,
+        ))
+        delta = Sdf.Layer.FindOrOpen(viewport.overlay_path)
+        self.assertEqual(delta.GetAttributeAtPath("/Cube.visibility").default, UsdGeom.Tokens.inherited)
+        self.assertEqual(delta.GetAttributeAtPath("/Shader.inputs:roughness").default, 0.5)
+        self.assertEqual(viewport._apply_material_delta.call_count, 2)
 
     def test_closed_blender_mesh_uses_generated_normals_only_in_rtx_snapshot(self):
         from ovrtx_worker import _use_generated_normals_for_closed_blender_meshes
@@ -306,11 +485,19 @@ class PreparedPreviewTests(unittest.TestCase):
         translate = cube.AddTranslateOp()
         translate.Set((0, 0, 0), 0)
         translate.Set((1, 0, 0), 1)
+        # Animated point instancers still exercise the population reopen path.
+        instances = UsdGeom.PointInstancer.Define(source_stage, "/Cube/Instances")
+        prototype = UsdGeom.Cube.Define(source_stage, "/Cube/Instances/Prototype")
+        instances.CreatePrototypesRel().SetTargets([prototype.GetPath()])
+        instances.CreateProtoIndicesAttr([0])
+        positions = instances.CreatePositionsAttr()
+        positions.Set([(0, 0, 0)], 0)
+        positions.Set([(0, 2, 0)], 1)
         source_stage.GetRootLayer().Save()
         hdri = {"id": "hdri", "operation": "hdri", "hdri": {"intensity": 1.0}}
         graph = {
             "targetNodeId": "hdri",
-            "nodes": [{"id": "source", "operation": "source", "inputDependencyId": "asset"}, hdri],
+            "nodes": [{"id": "source", "operation": "source", "inputDependencyId": "asset", "instanced": False}, hdri],
             "edges": [{"id": "scene", "source": "source", "target": "hdri"}],
             "dependencies": [{"id": "asset", "path": sample.as_posix()}],
         }
@@ -340,6 +527,42 @@ class PreparedPreviewTests(unittest.TestCase):
             self.assertIs(viewport.stage, recovered_stage)
             layer = Sdf.Layer.FindOrOpen(viewport.overlay_path)
             self.assertEqual(layer.GetAttributeAtPath("/Scene/OrchFlowHDRI.inputs:intensity").default, intensity)
+
+    @unittest.skipUnless(os.environ.get("ORCHFLOW_TEST_RTX_CAMERA") == "1", "Requires a working RTX renderer")
+    def test_upstream_edit_preserves_hdri_orientation(self):
+        from copy import deepcopy
+        from ovrtx_worker import OvrtxViewport
+        from pxr import UsdGeom
+
+        source = {"id": "source", "operation": "source", "inputDependencyId": "asset"}
+        dome_path = "/Scene/OrchFlowHDRI"
+        graph = {
+            "targetNodeId": "hdri",
+            "nodes": [source, {"id": "hdri", "operation": "hdri", "hdri": {"rotation": 37}}],
+            "edges": [{"id": "scene", "source": "source", "target": "hdri"}],
+            "dependencies": [{"id": "asset", "path": str(Path(__file__).resolve().parents[1] / "samples" / "layered.usda")}],
+        }
+        request = {
+            "graph": graph, "width": 160, "height": 120, "upAxis": "Y",
+            "ovrtxMode": "pathTracing", "maxSamples": 2, "materials": "scene",
+        }
+        viewport = OvrtxViewport()
+        self.addCleanup(viewport.close)
+        viewport.render(deepcopy(request))
+
+        def orientation():
+            dome = viewport.current_usd_stage.GetPrimAtPath(dome_path)
+            return UsdGeom.Xformable(dome).GetLocalTransformation()
+
+        initial = orientation()
+        viewport._write_ovstage_xforms = Mock(wraps=viewport._write_ovstage_xforms)
+        for scale in (1.5, 0.75):
+            source["scale"] = scale
+            self.assertEqual(viewport.render(deepcopy(request))["updateKind"], "stage-diff-sync")
+            self.assertEqual(orientation(), initial)
+        self.assertGreaterEqual(viewport._write_ovstage_xforms.call_count, 2)
+        for write in viewport._write_ovstage_xforms.call_args_list:
+            self.assertNotIn(dome_path, write.args[0])
 
     def test_light_preview_does_not_scale_inherited_values_again(self):
         from copy import deepcopy
@@ -414,6 +637,44 @@ class PreparedPreviewTests(unittest.TestCase):
         self.assertEqual(UsdGeom.GetStageUpAxis(replay), UsdGeom.Tokens.z)
         self.assertEqual(replay.GetTimeCodesPerSecond(), 48.0)
         self.assertEqual(replay.GetDefaultPrim().GetName(), "Scene")
+
+    def test_snapshot_replay_does_not_restore_disabled_fog(self):
+        from unittest.mock import patch
+        from ovrtx_worker import OvrtxViewport, _VIEWPORT_PRODUCTS
+        from pxr import Sdf, Usd, UsdRender
+        import fog
+
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        base = Usd.Stage.CreateNew(str(folder / "base.usda"))
+        for path in _VIEWPORT_PRODUCTS:
+            prim = UsdRender.Product.Define(base, path).GetPrim()
+            fog.apply_atmosphere(prim, {"enabled": True, "volumetricEnabled": True}, "Y", False)
+        base.GetRootLayer().Save()
+
+        viewport = object.__new__(OvrtxViewport)
+        viewport.base_layer = base.GetRootLayer()
+        viewport.current_usd_stage = base
+        viewport.temp_usd_path = base.GetRootLayer().realPath
+        viewport.stage = Mock()
+        viewport.ordinal = 0
+        viewport._last_fog_state = (None, "Y", False)
+        viewport._restore_population_overlays = Mock()
+        viewport._write_viewport_resolution = Mock()
+        viewport.renderer = Mock()
+        with (
+            patch("ovrtx_worker.ovstage.population.open_usd_from_string") as populate,
+            patch("ovrtx_worker.ovstage.Stage", return_value=Mock()),
+        ):
+            viewport._apply_material_delta_path(None)
+            self.assertTrue(viewport._recover_stalled_ovstage({"frame": 4}, "pathTracing", 512))
+        self.assertEqual(populate.call_count, 2)
+
+        wrapper = Sdf.Layer.CreateAnonymous()
+        self.assertTrue(wrapper.ImportFromString(populate.call_args.args[1]))
+        replay = Usd.Stage.Open(wrapper)
+        for path in _VIEWPORT_PRODUCTS:
+            self.assertFalse(replay.GetPrimAtPath(path).GetAttribute("omni:rtx:pt:ptvol:enabled").Get())
+            self.assertTrue(base.GetPrimAtPath(path).GetAttribute("omni:rtx:pt:ptvol:enabled").Get())
 
     def test_procedural_frame_reuse_requires_static_stage_and_matching_render_settings(self):
         from ovrtx_worker import OvrtxViewport

@@ -3,6 +3,45 @@ import usd_worker
 from usd_graph import compile_graph,materialx_document
 from pxr import Usd,UsdGeom,UsdShade,Sdf
 class MaterialXTests(unittest.TestCase):
+ def test_base_color_correction_preserves_texture_and_shared_sampler(self):
+  from usd_graph import author_materialx_rules
+  stage = Usd.Stage.CreateInMemory()
+  material = UsdShade.Material.Define(stage, '/Scene/Fabric')
+  mesh = UsdGeom.Mesh.Define(stage, '/Scene/Dress')
+  UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim()).Bind(material)
+  standard = UsdShade.Shader.Define(stage, '/Scene/Fabric/Standard')
+  standard.CreateIdAttr('ND_standard_surface_surfaceshader')
+  material.CreateSurfaceOutput('mtlx').ConnectToSource(standard.CreateOutput('out', Sdf.ValueTypeNames.Token))
+  image = UsdShade.Shader.Define(stage, '/Scene/Fabric/Image')
+  image.CreateIdAttr('ND_image_color3')
+  standard.CreateInput('base_color', Sdf.ValueTypeNames.Color3f).ConnectToSource(image.CreateOutput('out', Sdf.ValueTypeNames.Color3f))
+  preview = UsdShade.Shader.Define(stage, '/Scene/Fabric/Preview')
+  preview.CreateIdAttr('UsdPreviewSurface')
+  material.CreateSurfaceOutput().ConnectToSource(preview.CreateOutput('surface', Sdf.ValueTypeNames.Token))
+  texture = UsdShade.Shader.Define(stage, '/Scene/Fabric/Texture')
+  texture.CreateIdAttr('UsdUVTexture')
+  texture.CreateInput('file', Sdf.ValueTypeNames.Asset).Set(Sdf.AssetPath('fabric.png'))
+  reader = UsdShade.Shader.Define(stage, '/Scene/Fabric/UV')
+  texture.CreateInput('st', Sdf.ValueTypeNames.Float2).ConnectToSource(reader.CreateOutput('result', Sdf.ValueTypeNames.Float2))
+  preview.CreateInput('diffuseColor', Sdf.ValueTypeNames.Color3f).ConnectToSource(texture.CreateOutput('rgb', Sdf.ValueTypeNames.Float3))
+  preview.CreateInput('roughness', Sdf.ValueTypeNames.Float).ConnectToSource(texture.CreateOutput('r', Sdf.ValueTypeNames.Float))
+  rule = {'id': 'tint', 'mode': 'override', 'searchType': 'simple', 'query': '/Scene/Dress', 'material': {},
+          'baseColorCorrection': {'tint': [0.5, 1, 0.25], 'exposure': 1}}
+  author_materialx_rules(stage, {'id': 'mx', 'materialXRules': [rule]}, {})
+  corrected, _ = UsdShade.MaterialBindingAPI(mesh.GetPrim()).ComputeBoundMaterial()
+  corrected_standard = corrected.ComputeSurfaceSource('mtlx')[0]
+  gain = UsdShade.Shader(corrected_standard.GetInput('base_color').GetConnectedSource()[0].GetPrim())
+  self.assertEqual(gain.GetIdAttr().Get(), 'ND_multiply_color3')
+  self.assertEqual(tuple(gain.GetInput('in2').Get()), (1, 2, 0.5))
+  self.assertEqual(gain.GetInput('in1').GetConnectedSource()[0].GetPrim().GetName(), 'Image')
+  corrected_preview = corrected.ComputeSurfaceSource()[0]
+  sampler = UsdShade.Shader(corrected_preview.GetInput('diffuseColor').GetConnectedSource()[0].GetPrim())
+  self.assertEqual(tuple(sampler.GetInput('scale').Get()), (1, 2, 0.5, 1))
+  self.assertEqual(sampler.GetInput('file').Get().path, 'fabric.png')
+  self.assertEqual(sampler.GetInput('st').GetConnectedSource()[0].GetPrim().GetName(), 'UV')
+  self.assertNotEqual(corrected_preview.GetInput('roughness').GetConnectedSource()[0].GetPrim(), sampler.GetPrim())
+  self.assertEqual(preview.GetInput('diffuseColor').GetConnectedSource()[0].GetPrim(), texture.GetPrim())
+
  def test_sheen_override_is_local_and_preserves_shader_connections_and_subsets(self):
   from usd_graph import author_materialx_rules
   upstream=Usd.Stage.CreateInMemory()

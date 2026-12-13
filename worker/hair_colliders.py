@@ -32,7 +32,7 @@ def _transform_might_be_time_varying(prim):
 
 def _build_skel_context(stage):
     """Collect `{prim_path: (SkinningQuery, SkelQuery)}` for skinned meshes on `stage`."""
-    from pxr import Usd, UsdSkel
+    from pxr import Usd, UsdGeom, UsdSkel
 
     skel_cache = UsdSkel.Cache()
     bindings = {}
@@ -44,20 +44,28 @@ def _build_skel_context(stage):
     if not has_roots:
         return {}
     for prim in stage.Traverse(Usd.TraverseInstanceProxies()):
-        if prim.HasAPI(UsdSkel.BindingAPI):
+        if prim.IsA(UsdGeom.Mesh):
             skin_q = skel_cache.GetSkinningQuery(prim)
             if skin_q:
-                skel_prim = skin_q.GetSkeleton() if hasattr(skin_q, "GetSkeleton") else None
-                if not skel_prim:
-                    rel = UsdSkel.BindingAPI(prim).GetSkeletonRel()
-                    targets = rel.GetTargets() if rel else []
-                    if targets:
-                        skel_prim = stage.GetPrimAtPath(targets[0])
+                skel_prim = UsdSkel.BindingAPI(prim).GetInheritedSkeleton().GetPrim()
                 if skel_prim and skel_prim.IsValid() and skel_prim.IsA(UsdSkel.Skeleton):
                     skel_q = skel_cache.GetSkelQuery(UsdSkel.Skeleton(skel_prim))
                     if skel_q:
                         bindings[str(prim.GetPath())] = (skin_q, skel_q)
     return bindings
+
+
+def _compute_skinned_points(binding, points, time_code):
+    from pxr import Vt
+
+    skin_q, skel_q = binding
+    xforms = skel_q.ComputeSkinningTransforms(time_code)
+    if xforms:
+        # ComputeSkinnedPoints applies the skinning query's joint mapper itself.
+        points = Vt.Vec3fArray(points)
+        if skin_q.ComputeSkinnedPoints(xforms, points, time_code):
+            return points
+    return None
 
 
 def _triangulate_mesh(mesh, time_code, xform_cache, np, skel_ctx=None):
@@ -72,14 +80,10 @@ def _triangulate_mesh(mesh, time_code, xform_cache, np, skel_ctx=None):
     if skel_ctx:
         entry = skel_ctx.get(str(mesh.GetPrim().GetPath()))
         if entry is not None:
-            skin_q, skel_q = entry
-            xforms = skel_q.ComputeSkinningTransforms(time_code)
-            if xforms:
-                mapper = skin_q.GetJointMapper()
-                if mapper:
-                    xforms = mapper.RemapTransforms(xforms)
-                if skin_q.ComputeSkinnedPoints(xforms, pts, time_code):
-                    world_mat = xform_cache.GetLocalToWorldTransform(skel_q.GetPrim())
+            skinned = _compute_skinned_points(entry, pts, time_code)
+            if skinned is not None:
+                pts = skinned
+                world_mat = xform_cache.GetLocalToWorldTransform(entry[1].GetPrim())
 
     pts_np = _points_to_world_np(pts, world_mat, np)
     counts_np = np.asarray(counts, dtype=np.int32)

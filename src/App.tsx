@@ -1,6 +1,7 @@
 import { useFloatingWindow } from "./useFloatingWindow";
 import { CanvasReferenceContext, PrimBrowserGraphContext, useCanvasReferencePicker } from "./CanvasReferencePicker";
 import { MarvelousDesignerInspector } from "./MarvelousDesignerInspector";
+import { ZBrushInspector } from "./ZBrushInspector";
 import { SubstancePainterInspector } from "./SubstancePainterInspector";
 import { FogInspector } from "./FogInspector";
 import { OutputInspector, DEFAULT_OUTPUT_SETTINGS, type OutputSettings, type RenderOutputResult } from "./OutputInspector";
@@ -8,6 +9,8 @@ import { MagiInspector, DEFAULT_MAGI_SETTINGS, type MagiJob, type MagiRun } from
 import { ComfyOutputPreview, ComfyUIInspector, DEFAULT_COMFY_API_URL, isComfyJobActive, type ComfyJob, type ComfyRun } from "./ComfyUIInspector";
 import { FramingGateOverlay, findDownstreamOutputs } from "./FramingGateOverlay";
 import { SceneCameraOverrides } from "./SceneCameraOverrides";
+import { BackdropCameraAlignment, withBackdropGizmoPivot } from "./BackdropCameraAlignment";
+import { BackdropProjectionShapes } from "./BackdropProjectionShapes";
 import { defaultPoseRigUiState, type PoseEditing, type PoseRigUiState } from "./PoseViewportEditor";
 import {InspectorHint} from "./InspectorHint";
 import {HdriInspector} from "./HdriInspector";
@@ -54,6 +57,7 @@ import {
   expandProject,
   storeProject,
   type Data,
+  type CacheEditLayer,
   type StageNode,
   type Dependency,
   isProjectSource,
@@ -61,14 +65,15 @@ import {
   type ProceduralGraph,
   type ProjectVariable,
   type StoredProject,
+  type Transform,
   type ViewportCamera,
   type ViewportSettings,
 } from "./fileRegistry";
 import type { FabDropOutcome, MegascansAssetSummary } from "./MegascansPanel";
 const MegascansPanel = lazy(() => import("./MegascansPanel").then((m) => ({ default: m.MegascansPanel })));
-import { detachNodeFromEdges, groupOutputs, insertExistingNodeOnEdge, insertToolbarNode, isMediaNode, toolbarOperations, type DropTarget } from "./graphInsertion";
+import { appendLinkedSource, detachNodeFromEdges, extractBranch, groupOutputs, insertExistingNodeOnEdge, insertToolbarNode, isMediaNode, toolbarOperations, type DropTarget } from "./graphInsertion";
 import { comfyCanvasOutput, previewTarget, sceneHierarchyKey } from "./previewTarget";
-import { NativeViewport } from "./NativeViewport";
+import { NativeViewport, type TransformEditScope } from "./NativeViewport";
 import { snapJointAttachmentPivotToOrbit } from "./TransformGizmo";
 import { AnimationInspector, MotionPluginSettings } from "./AnimationInspector";
 import { ApplicationCatalogProvider, ApplicationSettings, useApplicationCatalog } from "./applicationProfiles";
@@ -407,12 +412,30 @@ function CameraNumberInput({
   );
 }
 
+type NodeCompileTiming = { ms: number; cached?: boolean; lastCompileMs?: number };
+
+function formatCompileDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return "";
+  if (ms < 1) return "<1ms";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const sec = ms / 1000;
+  if (sec < 10) return `${sec.toFixed(1)}s`;
+  const totalSec = Math.round(sec);
+  if (totalSec < 60) return `${totalSec}s`;
+  const mins = Math.floor(totalSec / 60);
+  const rem = totalSec % 60;
+  return rem > 0 ? `${mins}m ${rem}s` : `${mins}m`;
+}
+
+const NodeTimingsContext = createContext<Record<string, NodeCompileTiming>>({});
+
 const PinContext = createContext<{
   pinnedId: string | null;
   toggle: (id: string) => void;
 }>({ pinnedId: null, toggle: () => {} });
 const Card = memo(function Card({ id, data, selected }: NodeProps<StageNode>) {
   const pin = useContext(PinContext);
+  const timing = useContext(NodeTimingsContext)[id];
   const pinned = pin.pinnedId === id;
   return (
     <div
@@ -420,7 +443,7 @@ const Card = memo(function Card({ id, data, selected }: NodeProps<StageNode>) {
       data-pinned={pinned ? "true" : undefined}
       className={"card " + (selected ? "selected" : "")}
     >
-      {!isMediaNode(data.operation) && <Handle type="target" position={Position.Left} />}
+      {!isMediaNode(data.operation) && data.operation !== "backgroundPlane" && <Handle type="target" position={Position.Left} />}
       <div className="card-header">
         <span className="card-kind">
           <span className="card-dot" aria-hidden="true" />
@@ -456,10 +479,11 @@ const Card = memo(function Card({ id, data, selected }: NodeProps<StageNode>) {
               ? (data.nativeProject?.split(/[\\/]/).pop() || "No .zprj linked")
               : ["application", "substance_painter", "marvelous_designer"].includes(data.operation)
               ? data.nativeProject?.split(/[\\/]/).pop() || data.app || "No profile selected"
-              : data.path.split(/[\\/]/).pop() || "No stage assigned"}
+              : data.path.split(/[\\/]/).pop() || (data.operation === "backgroundPlane" ? "No image linked" : "No stage assigned")}
         </p>
       </div>
       <footer className="card-footer">
+        <span className="card-footer-text">
         {data.operation === "blender"
           ? (data.nativeProject
               ? (() => {
@@ -526,6 +550,21 @@ const Card = memo(function Card({ id, data, selected }: NodeProps<StageNode>) {
           : data.operation === "output"
             ? "In-memory USD output"
             : `${data.axis} up · scale ${data.scale}`}
+        </span>
+        {timing && (
+          <span
+            className={"card-compile-time" + (timing.cached ? " is-cached" : timing.ms >= 5000 ? " is-slow" : "")}
+            title={
+              timing.cached
+                ? timing.lastCompileMs !== undefined
+                  ? `Cached (${formatCompileDuration(timing.ms)}) · last compile: ${formatCompileDuration(timing.lastCompileMs)}`
+                  : `Cached (${formatCompileDuration(timing.ms)})`
+                : `Last compile: ${formatCompileDuration(timing.ms)}`
+            }
+          >
+            {timing.cached && timing.ms < 10 ? "cached" : formatCompileDuration(timing.ms)}
+          </span>
+        )}
       </footer>
       {!isMediaNode(data.operation) && <Handle type="source" position={Position.Right} />}
     </div>
@@ -540,6 +579,7 @@ function Workspace() {
   const [activeTab,setActiveTab]=useState<"canvas"|"applications">("canvas");
   const [nodes, setNodes] = useNodesState<StageNode>(seed);
   const [edges, setEdges] = useEdgesState<Edge>([]);
+  const [nodeTimings, setNodeTimings] = useState<Record<string, NodeCompileTiming>>({});
   const [selected, select] = useState("source"),
     [status, setStatus] = useState("Ready"),
     [runtime, setRuntime] = useState("Checking OpenUSD…"),
@@ -592,6 +632,8 @@ function Workspace() {
   const [operationProgress,setOperationProgress]=useState("");
   const [projectName,setProjectName]=useState("Untitled");
   const projectPathRef = useRef<string | null>(null);
+  const [initialDesktopProjectId] = useState(() => crypto.randomUUID());
+  const desktopProjectId = useRef(initialDesktopProjectId);
   const [dependencies, setDependencies] = useState<Dependency[]>([]);
   const [materialXEditorId,setMaterialXEditorId]=useState<string|null>(null);
   const proceduralWindow = useFloatingWindow(() => ({ x: 16, y: 62 }));
@@ -793,6 +835,7 @@ function Workspace() {
   function clearScene() {
     applyProject({...storeProject([],[],[]),viewport:{pinnedNodeId:null}},"New project",null,false);
     projectSession.current++;
+    desktopProjectId.current = crypto.randomUUID();
     mediaSession.current++;
     setComfyRuns({});
     setMagiRuns({});
@@ -902,6 +945,7 @@ function Workspace() {
   const [isolatedPrim, setIsolatedPrim] = useState<string | null>(null);
   const [hiddenPrims, setHiddenPrims] = useState<string[]>([]);
   const [activeJointGizmo, setActiveJointGizmo] = useState<{ nodeId: string; ruleId: string } | null>(null);
+  const [backdropGizmoId, setBackdropGizmoId] = useState<string | null>(null);
   const pendingJointPivotSnapRef = useRef<{ nodeId: string; ruleId: string } | null>(null);
   const applyJointPivotSnapToOrbit = useCallback((nodeId: string, ruleId: string, anchor: unknown): boolean => {
     const a = anchor as {
@@ -942,10 +986,6 @@ function Workspace() {
   const surfacePickActive = !activeReference && transformSurfacePick?.scope === surfaceScope;
   const activeSurfacePick = useRef<typeof transformSurfacePick>(null);
   activeSurfacePick.current = surfacePickActive ? transformSurfacePick : null;
-  const placementDisabled = !isTauri() ? "Open the desktop app to position a Transform"
-    : !edges.some(edge => edge.target === node?.id) ? "Connect geometry to the Transform node"
-      : ["translation", "rotation", "scale"].some(field => [0, 1, 2].some(axis => drivenParameters.has(`${field}.${axis}`)))
-        ? "Disconnect procedural Transform drivers to position this node" : undefined;
   const cancelSurfacePick = useCallback(() => {
     activeSurfacePick.current = null;
     setTransformSurfacePick(null);
@@ -968,14 +1008,17 @@ function Workspace() {
     const session = projectSession.current;
     setTransformPlacementBusy(true);
     try {
-      const placement = await invoke<{ pivot: [number, number, number]; translation: [number, number, number] }>(
-        "place_transform", { project: original, nodeId, frame, point: point ?? null },
+      const { paths, ...placement } = await invoke<{ pivot: [number, number, number]; translation: [number, number, number]; paths?: string[] }>(
+        "place_transform", { project: original, nodeId, frame, point: point ?? null, edit: transformEditScope ?? null },
       );
       const latest = projectRef.current;
-      if (projectSession.current !== session || graphPreview(latest, nodeId) !== graph) return;
-      const transform = latest.nodes.find(item => item.id === nodeId)?.data.transform ?? identityTransform;
-      applyProject(editNodeData(latest, nodeId, { transform: { ...transform, ...placement } }),
-        point ? "Place transform on surface" : "Snap transform origin to centre");
+      if (projectSession.current !== session || graphPreview(latest, nodeId) !== graph || activeTransformEditKey.current !== transformEditKey) return;
+      if (transformEditScope) updateTransformFromGizmo({ ...scopedTransform, ...placement }, paths);
+      else {
+        const transform = latest.nodes.find(item => item.id === nodeId)?.data.transform ?? identityTransform;
+        applyProject(editNodeData(latest, nodeId, { transform: { ...transform, ...placement } }),
+          point ? "Place transform on surface" : "Snap transform origin to centre");
+      }
       reportStatus(point ? "Moved Transform to the picked surface" : "Snapped Transform origin to the filtered input centre");
     } catch (error) {
       if (projectSession.current === session) reportStatus(String(error));
@@ -987,7 +1030,69 @@ function Workspace() {
   useEffect(() => {
     if (activeReference?.kind === "node") setGraphModeRequest(value => value + 1);
   }, [activeReference]);
-  const selectedPrim=primSelection.key===sceneKey?primSelection.path:"";
+  const transformSelectionKey = JSON.stringify([currentProjectSession, node?.id, target.path]);
+  const [transformSelection, setTransformSelection] = useState<{ key: string; prim?: string; rowIds?: string[] } | null>(null);
+  const editSelection = transformSelection?.key === transformSelectionKey ? transformSelection : null;
+  const transformRows = node?.data.transformTargets ?? [];
+  const transformRowIds = (editSelection?.rowIds ?? []).filter(id => transformRows.some(row => row.id === id && row.enabled));
+  const transformPrim = editSelection?.prim;
+  const exactTransformRow = transformPrim ? transformRows.find(row =>
+    row.paths ? row.paths.length === 1 && row.paths[0] === transformPrim : row.pattern.trim() === transformPrim) : undefined;
+  const selectedRowSelectors = [...transformRowIds].sort().map(id => {
+    const row = transformRows.find(item => item.id === id);
+    return [id, row?.paths ?? row?.pattern];
+  });
+  const scopedRowId = transformPrim ? exactTransformRow?.id ?? `prim:${transformPrim}`
+    : transformRowIds.length === 1 ? transformRowIds[0]
+      : transformRowIds.length > 1 ? `selection:${JSON.stringify(selectedRowSelectors)}` : undefined;
+  const transformRow = transformRows.find(row => row.id === scopedRowId);
+  const legacyTransformFilter = transformRows.some(row => !row.independent);
+  const sceneTransform = node?.data.sceneTransform ?? (legacyTransformFilter ? identityTransform : node?.data.transform ?? identityTransform);
+  const editingTransform = node?.data.operation === "transform" && previewId === node.id;
+  const scopedTransform = editingTransform && scopedRowId
+    ? (transformRow?.enabled ? transformRow.transform : undefined) ?? identityTransform : sceneTransform;
+  const drivenSceneTransform = !scopedRowId && !legacyTransformFilter && !node?.data.sceneTransform;
+  const placementDisabled = !isTauri() ? "Open the desktop app to position a Transform"
+    : !edges.some(edge => edge.target === node?.id) ? "Connect geometry to the Transform node"
+      : drivenSceneTransform && ["translation", "rotation", "scale"].some(field => [0, 1, 2].some(axis => drivenParameters.has(`${field}.${axis}`)))
+        ? "Disconnect procedural Transform drivers to position this node" : undefined;
+  const transformEditKey = JSON.stringify([transformSelectionKey, transformPrim || null, transformRowIds]);
+  const activeTransformEditKey = useRef(transformEditKey);
+  activeTransformEditKey.current = transformEditKey;
+  const transformEditScope = useMemo<TransformEditScope | undefined>(() => editingTransform ? {
+    key: transformEditKey, prim: transformPrim, rowIds: transformRowIds, editRowId: scopedRowId,
+  } : undefined, [editingTransform, transformEditKey, scopedRowId]);
+  const selectedPrim = editingTransform ? transformPrim ?? "" : primSelection.key === sceneKey ? primSelection.path : "";
+
+  function selectViewportPrim(path: string) {
+    if (editingTransform) setTransformSelection({ key: transformSelectionKey, prim: path || undefined });
+    else setPrimSelection({ key: sceneKey, path });
+  }
+
+  function updateTransformFromGizmo(next: Transform, paths?: string[], group?: string) {
+    if (node?.data.operation !== "transform") return;
+    const project = projectRef.current;
+    const current = project.nodes.find(item => item.id === node.id)?.data;
+    if (!current) return;
+    let patch: Partial<Data>;
+    if (editingTransform && scopedRowId) {
+      const rows = current.transformTargets ?? [];
+      const existing = rows.find(row => row.id === scopedRowId);
+      const selectedPaths = transformPrim ? [transformPrim] : paths;
+      if (!existing && !selectedPaths?.length) return;
+      if (!existing && group?.startsWith("transform-gizmo:") && !next.pivot &&
+        next.translation.every(value => value === 0) && next.rotation.every(value => value === 0) &&
+        next.scale.every(value => value === 1)) return;
+      patch = { transformTargets: existing
+        ? rows.map(row => row.id === scopedRowId ? { ...row, enabled: true, transform: next } : row)
+        : [...rows, { id: scopedRowId, enabled: true, independent: true, paths: selectedPaths,
+            pattern: selectedPaths!.join(", "), transform: next }] };
+    } else {
+      patch = current.sceneTransform || current.transformTargets?.some(row => !row.independent)
+        ? { sceneTransform: next } : { transform: next };
+    }
+    applyProject(editNodeData(project, node.id, patch), "Edit transform", group ?? null);
+  }
   const flowInstance=useRef<ReactFlowInstance<StageNode,Edge>|null>(null);
   const [dropTarget,setDropTarget]=useState<DropTarget>(null);
   const altDragRef = useRef<{ nodeId: string; detached: boolean } | null>(null);
@@ -1345,12 +1450,12 @@ function Workspace() {
       const position=flowInstance.current?.screenToFlowPosition({x:event.clientX,y:event.clientY});
       if(!position)return;
       const id=crypto.randomUUID();
-      const label=operation === "magi2"?"MAGI-2":operation === "comfyui"?"ComfyUI":operation === "materialx"?"MaterialX":operation === "material_bind"?"Material Bind":operation === "light"?"Light":operation === "hdri"?"HDRI":operation === "postfx"?"PostFX":operation === "hair"?"Hair":operation === "fur"?"Fur":operation === "cache_edit"?"Cache Sculptor":operation === "character"?"Character":operation === "camera"?"Camera":operation === "metahuman"?"MetaHuman":operation === "blender"?"Blender":operation === "substance_painter"?"Substance Painter":operation === "marvelous_designer"?"Marvelous Designer":operation === "assetOverride"?"Asset Override":operation === "source"?"Source stage":operation[0].toUpperCase()+operation.slice(1);
+      const label=operation === "backgroundPlane"?"Background Plane":operation === "magi2"?"MAGI-2":operation === "comfyui"?"ComfyUI":operation === "materialx"?"MaterialX":operation === "material_bind"?"Material Bind":operation === "light"?"Light":operation === "hdri"?"HDRI":operation === "postfx"?"PostFX":operation === "hair"?"Hair":operation === "fur"?"Fur":operation === "cache_edit"?"Cache Sculptor":operation === "character"?"Character":operation === "camera"?"Camera":operation === "metahuman"?"MetaHuman":operation === "blender"?"Blender":operation === "substance_painter"?"Substance Painter":operation === "marvelous_designer"?"Marvelous Designer":operation === "zbrush"?"ZBrush":operation === "assetOverride"?"Asset Override":operation === "source"?"Source stage":operation[0].toUpperCase()+operation.slice(1);
       const defaultCamera = { yaw: 35, pitch: 20, zoom: 1, panX: 0, panY: 0, fov: 45, dofEnabled: false, focusDistance: 5, fStop: 5.6 };
       const initialCamera = { ...defaultCamera, ...(projectRef.current.viewport?.camera ?? {}) };
       const added=storeProject([{...seed[0],id,position,data:{...seed[0].data,label,operation,transform:structuredClone(identityTransform),...(operation === "application" ? defaultApplicationFields() : {}),...(operation === "substance_painter" ? { app: "Substance Painter", applicationProfileId: "substance-painter" } : {}),...(operation === "marvelous_designer" ? { app: "Marvelous Designer", applicationProfileId: "marvelous-designer" } : {}),...(operation === "fog" ? { fog: structuredClone(defaultFog) } : {}),...(operation === "postfx" ? { postFx: structuredClone(defaultPostFx) } : {}),...(operation === "fur" ? { fur: structuredClone(defaultFurSettings) } : {}),...(operation === "cache_edit" ? { cacheEdit: structuredClone(defaultCacheEditSettings) } : {}),...(operation === "character" ? { character: structuredClone(defaultCharacterSettings) } : {}),...(operation === "camera" ? { cameraViews: [{ id: crypto.randomUUID(), name: "Camera 1", camera: initialCamera }] } : {})}}],[],[]).nodes[0];
       try {
-        const target=isMediaNode(operation) ? null : targetAt(event.target);
+        const target=isMediaNode(operation) || operation === "backgroundPlane" ? null : targetAt(event.target);
         applyProject(insertToolbarNode(projectRef.current,added,target),"Insert node");select(id);
         setStatus(target?.kind === "edge"?"Inserted node into edge and shifted downstream nodes.":target?"Connected node and made space for the new branch.":"Added node at drop location.");
       }catch(error){reportStatus(String(error));}
@@ -1473,7 +1578,7 @@ function Workspace() {
         data: {
           ...seed[0].data,
           label:
-            operation === "magi2" ? "MAGI-2" : operation === "comfyui" ? "ComfyUI" : operation === "materialx" ? "MaterialX" : operation === "material_bind" ? "Material Bind" : operation === "light" ? "Light" : operation === "hdri" ? "HDRI" : operation === "postfx" ? "PostFX" : operation === "hair" ? "Hair" : operation === "fur" ? "Fur" : operation === "cache_edit" ? "Cache Sculptor" : operation === "character" ? "Character" : operation === "camera" ? "Camera" : operation === "metahuman" ? "MetaHuman" : operation === "blender" ? "Blender" : operation === "substance_painter" ? "Substance Painter" : operation === "marvelous_designer" ? "Marvelous Designer" : operation === "source"
+            operation === "backgroundPlane" ? "Background Plane" : operation === "magi2" ? "MAGI-2" : operation === "comfyui" ? "ComfyUI" : operation === "materialx" ? "MaterialX" : operation === "material_bind" ? "Material Bind" : operation === "light" ? "Light" : operation === "hdri" ? "HDRI" : operation === "postfx" ? "PostFX" : operation === "hair" ? "Hair" : operation === "fur" ? "Fur" : operation === "cache_edit" ? "Cache Sculptor" : operation === "character" ? "Character" : operation === "camera" ? "Camera" : operation === "metahuman" ? "MetaHuman" : operation === "blender" ? "Blender" : operation === "substance_painter" ? "Substance Painter" : operation === "marvelous_designer" ? "Marvelous Designer" : operation === "zbrush" ? "ZBrush" : operation === "source"
               ? "Source stage"
               : operation === "transform"
                 ? "Transform"
@@ -1572,6 +1677,7 @@ function Workspace() {
     if (!targetNode || targetNode.data.operation === operation) return;
     const patch: Partial<Data> = {
       operation,
+      ...(operation !== "source" ? { sourceProjectFollowPin: undefined } : {}),
       ...(operation === "application" && !targetNode.data.applicationProfileId
         ? defaultApplicationFields()
         : {}),
@@ -1580,6 +1686,33 @@ function Workspace() {
   }
   function update(patch: Partial<Data>) {
     applyProject(editNodeData(projectRef.current, selected, patch),"Edit node",`field:${selected}:${Object.keys(patch).join()}`);
+  }
+  function drapeCacheToPose(nodeId: string, frame: number) {
+    void run(async () => {
+      const initial = projectRef.current;
+      const session = mediaSession.current;
+      const graph = graphPreview(initial, nodeId);
+      if (!graph) throw new Error("Connect the skinned garment before running Drape to Pose");
+      setOperationProgress("Draping cloth to the current pose…");
+      const result = await invoke<{ layer: CacheEditLayer; frames: number }>("usd_request", {
+        request: { operation: "cloth_drape_to_pose", graph: JSON.parse(graph), frame },
+      });
+      const current = projectRef.current;
+      const target = current.nodes.find((item) => item.id === nodeId);
+      if (session !== mediaSession.current || !target || graphPreview(current, nodeId) !== graph) {
+        throw new Error("The input graph changed during Drape to Pose. Run it again on the current graph.");
+      }
+      const settings = target.data.cacheEdit || defaultCacheEditSettings;
+      applyProject(editNodeData(current, nodeId, {
+        cacheEdit: {
+          ...settings,
+          layers: [...settings.layers.filter((layer) => layer.id !== result.layer.id), result.layer],
+          activeLayerId: result.layer.id,
+          simEnabled: false,
+        },
+      }), "Drape cloth to pose");
+      setStatus(`Drape to Pose completed ${result.frames} frames.`);
+    });
   }
   function linkMediaFrame(session: number, nodeId: string, frame: "first" | "last", path: string) {
     const current = projectRef.current;
@@ -1820,6 +1953,7 @@ function Workspace() {
   async function openProjectAtPath(path: string) {
     setOperationProgress("Loading project...");
     const p = await invoke<StoredProject>("load_project", { path });
+    desktopProjectId.current = crypto.randomUUID();
     mediaSession.current++;
     setComfyRuns({});
     setMagiRuns({});
@@ -1887,6 +2021,7 @@ function Workspace() {
             await reply(true, {
               projectName: ctx.projectName,
               projectPath: projectPathRef.current,
+              projectSessionId: desktopProjectId.current,
               activeTab: ctx.activeTab,
               selectedNodeId: ctx.selected,
               pinnedNodeId: current.viewport?.pinnedNodeId ?? null,
@@ -1903,7 +2038,7 @@ function Workspace() {
                 else if (op === "fog") settings = { fog: d.fog ?? defaultFog };
                 else if (op === "postfx") settings = { postFx: d.postFx ?? null };
                 else if (op === "materialx") settings = d.materialXRules ? { materialXRules: d.materialXRules } : { materialX: d.materialX ?? null };
-                else if (op === "transform") settings = { transform: d.transform ?? null, transformTargets: d.transformTargets ?? null };
+                else if (op === "transform") settings = { transform: d.transform ?? null, sceneTransform: d.sceneTransform ?? null, transformTargets: d.transformTargets ?? null };
                 else if (op === "pose") settings = { pose: d.pose ?? null };
                 else if (op === "animation") settings = { animation: d.animation ?? null };
                 else if (op === "instancer") settings = { instancer: d.instancer ?? defaultInstancer };
@@ -1958,7 +2093,45 @@ function Workspace() {
               ctx.setActiveTab(args.activeTab);
             }
             await reply(true, { viewport: nextViewport });
+          } else if (action === "get_project_snapshot") {
+            if (args.projectSessionId !== desktopProjectId.current) {
+              throw new Error("The active Sublayer project changed. Confirm the intended project and retry.");
+            }
+            await reply(true, { snapshot: JSON.stringify(current) });
+          } else if (action === "add_source") {
+            if (args.projectSessionId !== desktopProjectId.current) {
+              throw new Error("The active Sublayer project changed. Confirm the intended project before adding the Source.");
+            }
+            const path = typeof args.path === "string" ? args.path.trim() : "";
+            const name = typeof args.name === "string" ? args.name.trim() : "";
+            if (!path || !name) throw new Error("A Source path and name are required");
+            const added = appendLinkedSource(current, path, name);
+            const next = args.preview === true ? {
+              ...added.project,
+              viewport: { ...added.project.viewport, pinnedNodeId: added.node.id },
+            } : added.project;
+            if (added.project !== current || next.viewport?.pinnedNodeId !== current.viewport?.pinnedNodeId) {
+              ctx.applyProject(next, `Add Source ${added.node.data.label}`);
+            }
+            ctx.setActiveTab("canvas");
+            ctx.select(added.node.id);
+            setSceneMode(false);
+            setGraphModeRequest(value => value + 1);
+            requestAnimationFrame(() => {
+              if (desktopProjectId.current !== args.projectSessionId) return;
+              const { x, y } = added.node.position;
+              void flowInstance.current?.setCenter(x + 125, y + 75, { zoom: 0.9 });
+            });
+            await reply(true, {
+              nodeId: added.node.id, name: added.node.data.label, path,
+              created: added.project !== current, pinnedNodeId: next.viewport?.pinnedNodeId ?? null,
+            });
           } else if (action === "apply_project") {
+            if (args.expectedSnapshot !== undefined && (
+              args.projectSessionId !== desktopProjectId.current || args.expectedSnapshot !== JSON.stringify(current)
+            )) {
+              throw new Error("The live project changed during the edit. Read its current state and retry.");
+            }
             const nextProject = args.project as StoredProject | undefined;
             if (!nextProject || !Array.isArray(nextProject.nodes)) {
               throw new Error("Invalid project payload");
@@ -2024,6 +2197,42 @@ function Workspace() {
     } else {
       await openProjectAtPath(path);
     }
+  }
+  async function extractFromNode(nodeId: string) {
+    const original = projectRef.current;
+    const root = original.nodes.find(node => node.id === nodeId);
+    if (!root) return;
+    const needsParent = original.edges.some(edge => edge.target === nodeId);
+    const { save } = await import("@tauri-apps/plugin-dialog");
+    const filters = [{ name: "Sublayer project", extensions: ["sublayer"] }];
+    const destination = await save({
+      title: "Name the extracted project",
+      defaultPath: `${root.data.label.replace(/[<>:"/\\|?*]/g, "_") || "Extracted branch"}.sublayer`,
+      filters,
+    });
+    if (!destination) return;
+
+    const currentPath = projectPathRef.current;
+    const writableParentPath = currentPath && /\.(sublayer|json)$/i.test(currentPath) ? currentPath : null;
+    const parentPath = needsParent
+      ? writableParentPath || await save({ title: "Save the original project for the Source link", defaultPath: "Original.sublayer", filters })
+      : null;
+    if (needsParent && !parentPath) return;
+    if ([currentPath, parentPath].some(path => path && fileKey(path) === fileKey(destination))) {
+      throw new Error("Choose a different filename for the extracted project.");
+    }
+    if (projectRef.current !== original) throw new Error("The graph changed. Run Extract from here again.");
+    const branch = extractBranch(original, nodeId, parentPath);
+    if (branch.predecessor && parentPath) {
+      const upstream = { ...original, viewport: { ...original.viewport, pinnedNodeId: branch.predecessor } };
+      await invoke("save_project", { path: parentPath, project: upstream, createOnly: !writableParentPath });
+      projectPathRef.current = parentPath;
+      recordLastProject(parentPath);
+      setProjectName(parentPath.split(/[\\/]/).pop()?.replace(/\.(sublayer|orchflow|json)$/i, "") || "Untitled");
+      applyProject(upstream, "Pin extracted branch input");
+    }
+    await invoke("save_project", { path: destination, project: branch.project, createOnly: true });
+    setStatus(`Extracted branch to ${destination}`);
   }
   return (
     <main>
@@ -2152,7 +2361,7 @@ function Workspace() {
             onDragStart={e=>{setGraphModeRequest(n=>n+1);e.dataTransfer.setData("application/orchflow-node",operation);e.dataTransfer.effectAllowed="copy";}}
             onDragEnd={()=>setDropTarget(null)} onClick={()=>addNode(operation)}>
             <span className="drag-grip" aria-hidden="true" />
-            ＋ {operation === "magi2"?"MAGI-2":operation === "comfyui"?"ComfyUI":operation === "materialx"?"MaterialX":operation === "material_bind"?"Material Bind":operation === "light"?"Light":operation === "hdri"?"HDRI":operation === "postfx"?"PostFX":operation === "hair"?"Hair":operation === "fur"?"Fur":operation === "cache_edit"?"Cache Sculptor":operation === "character"?"Character":operation === "camera"?"Camera":operation === "metahuman"?"MetaHuman":operation === "blender"?"Blender":operation === "substance_painter"?"Substance Painter":operation === "marvelous_designer"?"Marvelous Designer":operation === "assetOverride"?"Asset Override":operation[0].toUpperCase()+operation.slice(1)}
+            ＋ {operation === "backgroundPlane"?"Background Plane":operation === "magi2"?"MAGI-2":operation === "comfyui"?"ComfyUI":operation === "materialx"?"MaterialX":operation === "material_bind"?"Material Bind":operation === "light"?"Light":operation === "hdri"?"HDRI":operation === "postfx"?"PostFX":operation === "hair"?"Hair":operation === "fur"?"Fur":operation === "cache_edit"?"Cache Sculptor":operation === "character"?"Character":operation === "camera"?"Camera":operation === "metahuman"?"MetaHuman":operation === "blender"?"Blender":operation === "substance_painter"?"Substance Painter":operation === "marvelous_designer"?"Marvelous Designer":operation === "zbrush"?"ZBrush":operation === "assetOverride"?"Asset Override":operation[0].toUpperCase()+operation.slice(1)}
           </button>)}
         </div>
       </header>
@@ -2224,7 +2433,7 @@ function Workspace() {
             onCommit={() => history.current.endGroup()} />}
             frame={viewportFrame} path={target.path} graph={target.graph} ready={hierarchyReady} selected={selectedPrim} onSelect={(path,type)=>{
             if (activeReference?.kind === "prim" || (activeReference?.kind === "material" && type === "Material")) referencePicker.complete(activeReference, path);
-            else setPrimSelection({key:sceneKey,path});
+            else selectViewportPrim(path);
           }} onAddToMaterialX={materialXEditorId && projectModel.nodes.some(n=>n.id===materialXEditorId && n.data.operation==="materialx") ? (primPath)=>setMaterialXPrimDrop(c=>({primPath,seq:(c?.seq ?? 0)+1})) : undefined} isolatedPrim={isolatedPrim} hiddenPrims={hiddenPrims} onHidePrim={p=>setHiddenPrims(prev=>prev.includes(p)?prev:[...prev,p])} onShowPrim={p=>setHiddenPrims(prev=>prev.filter(x=>x!==p))} onIsolatePrim={p=>setIsolatedPrim(cur=>cur===p?null:p)} onShowAll={()=>{setHiddenPrims([]);setIsolatedPrim(null);}} onStatus={reportStatus} width={outlinerWidth} resizing={resizingOutliner} onStartResize={startOutlinerResize}/>
           <div className={"canvas " + (sceneMode ? "scene-mode" : "")} data-reference-pick={surfacePickActive ? "surface" : activeReference?.kind} onDrop={dropNode} onDragOver={e=>{
             if(isExternalAssetDrag(e.dataTransfer)){e.preventDefault();e.dataTransfer.dropEffect="copy";const target=targetAt(e.target);setDropTarget(previous=>JSON.stringify(previous)===JSON.stringify(target)?previous:target);}
@@ -2233,6 +2442,22 @@ function Workspace() {
               confirmPreviewFlatten={confirmPreviewFlatten}
               onViewportError={(err) => { (bridgeStateRef.current as Record<string, unknown>).viewportError = err || null; }}
               onSceneReady={() => setReadyHierarchy(hierarchyRequest)}
+              onNodeTimings={(incoming) => {
+                setNodeTimings((prev) => {
+                  let changed = false;
+                  const next = { ...prev };
+                  for (const [nid, entry] of Object.entries(incoming)) {
+                    if (!entry || typeof entry.ms !== "number") continue;
+                    const old = prev[nid];
+                    const lastCompileMs = entry.cached ? old?.lastCompileMs : entry.ms;
+                    if (!old || old.ms !== entry.ms || Boolean(old.cached) !== Boolean(entry.cached) || old.lastCompileMs !== lastCompileMs) {
+                      next[nid] = { ms: entry.ms, cached: Boolean(entry.cached), lastCompileMs };
+                      changed = true;
+                    }
+                  }
+                  return changed ? next : prev;
+                });
+              }}
               cameraKey={comparison ? previewId : undefined}
               comparison={comparison}
               selectedPrim={selectedPrim}
@@ -2557,18 +2782,23 @@ function Workspace() {
                 };
               })()}
               transformGizmo={(() => {
+                if (node?.data.operation === "backgroundPlane" && node.id === backdropGizmoId) {
+                  return {
+                    nodeId: node.id,
+                    transform: node.data.transform ?? identityTransform,
+                    onChange: (transform) => applyProject(
+                      editNodeData(projectRef.current, node.id, { transform }),
+                      "Move backdrop", `backdrop-gizmo:${node.id}`,
+                    ),
+                    onCommit: () => history.current.endGroup(),
+                  };
+                }
                 if (node?.data.operation === "transform") {
                   return {
                     nodeId: node.id,
-                    transform: node.data.transform || identityTransform,
-                    onChange: (nextTransform) =>
-                      applyProject(
-                        editNodeData(projectRef.current, node.id, {
-                          transform: nextTransform,
-                        }),
-                        "Transform gizmo",
-                        "transform-gizmo",
-                      ),
+                    transform: scopedTransform,
+                    scope: transformEditScope,
+                    onChange: (nextTransform, paths) => updateTransformFromGizmo(nextTransform, paths, `transform-gizmo:${node.id}:${transformEditKey}`),
                     onCommit: () => history.current.endGroup(),
                   };
                 }
@@ -2653,7 +2883,7 @@ function Workspace() {
               onCanvasReferencePick={activeReference && activeReference.kind !== "node" ? (hit => {
                 referencePicker.complete(activeReference, activeReference.kind === "material" ? hit.material ?? "" : hit.prim);
               }) : undefined}
-              onSelectPrim={path=>setPrimSelection({key:sceneKey,path})}
+              onSelectPrim={selectViewportPrim}
               onAddToMaterialX={materialXEditorId && projectModel.nodes.some(n=>n.id===materialXEditorId && n.data.operation==="materialx") ? (primPath)=>setMaterialXPrimDrop(c=>({primPath,seq:(c?.seq ?? 0)+1})) : undefined}
             />
             {showComfyImage && comfyCanvasJob && comfyCanvasImage && (
@@ -2685,6 +2915,7 @@ function Workspace() {
                 <button onClick={() => pin(null)}>Unpin</button>
               </div>
             )}
+            <NodeTimingsContext.Provider value={nodeTimings}>
             <PinContext.Provider
               value={{
                 pinnedId: pinnedNode?.id || null,
@@ -2842,6 +3073,7 @@ function Workspace() {
                 <Controls />
               </ReactFlow>
             </PinContext.Provider>
+            </NodeTimingsContext.Provider>
             {edgeContextMenu && (() => {
               const targetEdge = edges.find((e) => e.id === edgeContextMenu.edgeId);
               if (!targetEdge) return null;
@@ -2899,6 +3131,7 @@ function Workspace() {
               if (!targetNode) return null;
               const functionOptions: [string, string][] = [
                 ["source", "Source stage"],
+                ["backgroundPlane", "Background Plane"],
                 ["blender", "Blender"],
                 ["application", "Application"],
                 ["transform", "Transform"],
@@ -2981,6 +3214,13 @@ function Workspace() {
                     >
                       Duplicate node
                     </button>
+                    {!isMediaNode(targetNode.data.operation) && <button
+                      type="button" className="node-context-item" role="menuitem" disabled={busy || !isTauri()}
+                      onClick={() => {
+                        setNodeContextMenu(null);
+                        void run(() => extractFromNode(targetNode.id));
+                      }}
+                    >Extract from here</button>}
                     <button
                       type="button"
                       className="node-context-item danger"
@@ -3059,13 +3299,120 @@ function Workspace() {
                     onChange={(scatter) => update({ scatter })}
                   />
                 )}
+                {node.data.operation === "backgroundPlane" && (
+                  <>
+                    <label>
+                      Background image
+                      <input value={node.data.path} readOnly placeholder="Link a PNG or JPEG image" />
+                    </label>
+                    <button onClick={() => void run(async () => {
+                      const { open } = await import("@tauri-apps/plugin-dialog");
+                      const path = await open({ filters: [{ name: "Background image", extensions: ["png", "jpg", "jpeg"] }] });
+                      if (path) update({ path });
+                    })}>Browse image…</button>
+                    <label>
+                      Mode
+                      <select value={node.data.backgroundParallax && node.data.backgroundParallax.enabled !== false ? "parallax" : "flat"}
+                        onChange={(event) => update({
+                          backgroundParallax: {
+                            ...(node.data.backgroundParallax ?? { verticalFov: 40, cameraHeight: 1.6, groundBreak: 0.38, depthSpacing: 20 }),
+                            enabled: event.target.value === "parallax",
+                          },
+                        })}>
+                        <option value="flat">Flat</option>
+                        <option value="parallax">Parallax</option>
+                      </select>
+                    </label>
+                    {node.data.backgroundParallax && node.data.backgroundParallax.enabled !== false && (
+                      <>
+                        <h3>Reference camera</h3>
+                        <small className="hint">The projection stays fixed to ReferenceCamera. Use Transform below to place the backdrop and its camera together.</small>
+                        <BackdropCameraAlignment
+                          key={node.id}
+                          project={projectModel}
+                          previewId={previewId}
+                          frame={viewportFrame}
+                          settings={node.data.backgroundParallax}
+                          onAlign={(transform, backgroundParallax) => {
+                            history.current.endGroup();
+                            applyProject(editNodeData(projectRef.current, node.id, {
+                              transform, backgroundParallax,
+                            }), "Align backdrop to camera");
+                          }}
+                        />
+                        {([
+                          ["verticalFov", "Vertical field of view · °", 15, 100, 1],
+                          ["cameraHeight", "Height above ground · m", 0.1, 100, 0.1],
+                          ["groundBreak", "Ground break · from bottom", 0.05, 0.45, 0.01],
+                          ["depthSpacing", "Skyline depth spacing · m", 0.1, 1000, 0.1],
+                        ] as const).map(([key, label, min, max, step]) => {
+                          const settings = node.data.backgroundParallax!;
+                          return (
+                            <label key={key}>
+                              {label}
+                              <NumberInput value={settings[key]} min={min} max={max} step={step}
+                                onChange={(event) => {
+                                  const value = event.currentTarget.valueAsNumber;
+                                  if (Number.isFinite(value) && value >= min && value <= max) {
+                                    update({ backgroundParallax: { ...settings, [key]: value } });
+                                  }
+                                }} />
+                            </label>
+                          );
+                        })}
+                        <BackdropProjectionShapes
+                          key={node.id}
+                          settings={node.data.backgroundParallax}
+                          onChange={(projectionShapes) => {
+                            const settings = projectRef.current.nodes.find((item) => item.id === node.id)?.data.backgroundParallax;
+                            if (settings) update({ backgroundParallax: { ...settings, projectionShapes } });
+                          }}
+                        />
+                      </>
+                    )}
+                    <button type="button" aria-pressed={backdropGizmoId === node.id}
+                      disabled={!node.data.path}
+                      onClick={() => {
+                        if (backdropGizmoId === node.id) {
+                          setBackdropGizmoId(null);
+                          return;
+                        }
+                        if (node.data.backgroundParallax && node.data.backgroundParallax.enabled !== false && !node.data.transform?.pivot) {
+                          const transform = withBackdropGizmoPivot(
+                            node.data.transform ?? identityTransform, node.data.backgroundParallax,
+                          );
+                          applyProject(editNodeData(projectRef.current, node.id, { transform }), "Set backdrop gizmo pivot");
+                        }
+                        setBackdropGizmoId(node.id);
+                        setCameraModeRequest(value => value + 1);
+                      }}>
+                      {backdropGizmoId === node.id ? "Hide transform gizmo" : "Show transform gizmo"}
+                    </button>
+                    <GroupInspector
+                      transform={node.data.transform}
+                      onTransformChange={(transform) => update({ transform })}
+                    />
+                  </>
+                )}
                 {node.data.operation === "transform" && (
                   <TransformInspector
-                    value={node.data.transform}
-                    drivenParameters={drivenParameters}
+                    value={scopedTransform}
+                    drivenParameters={drivenSceneTransform ? drivenParameters : undefined}
                     targets={node.data.transformTargets}
                     selectedPrim={selectedPrim}
-                    onTransformChange={(transform) => update({ transform })}
+                    selectedRows={transformPrim && exactTransformRow ? [exactTransformRow.id] : transformRowIds}
+                    multipleRows={transformRowIds.length > 1}
+                    rowSelectionEnabled={editingTransform}
+                    onPreviewNode={() => { pin(null); setCameraModeRequest(value => value + 1); }}
+                    sharedTransform={legacyTransformFilter ? node.data.transform ?? identityTransform : undefined}
+                    sharedDrivers={drivenParameters}
+                    onSharedTransformChange={transform => update({ transform })}
+                    onSelectRows={rowIds => {
+                      cancelSurfacePick();
+                      setTransformSelection({ key: transformSelectionKey, rowIds });
+                      if (rowIds.length) setCameraModeRequest(value => value + 1);
+                    }}
+                    onTransformChange={transform => updateTransformFromGizmo(transform, undefined, `field:${node.id}:${transformEditKey}`)}
                     onTargetsChange={(transformTargets) => update({ transformTargets })}
                     placementBusy={transformPlacementBusy}
                     placementDisabled={placementDisabled}
@@ -3211,7 +3558,7 @@ function Workspace() {
                     />
                   </>
                 )}
-                {["source", "application", "substance_painter", "marvelous_designer"].includes(node.data.operation) && (
+                {["source", "application", "substance_painter", "marvelous_designer", "zbrush"].includes(node.data.operation) && (
                   <>
                     {node.data.operation==="source"&&<>
                       {(() => {
@@ -3399,10 +3746,24 @@ function Workspace() {
                         </tbody>
                       </table>}
                     </>}
+                    {node.data.operation === "zbrush" && <ZBrushInspector
+                      key={node.id}
+                      project={projectModel}
+                      projectName={projectName}
+                      projectDir={projectPathRef.current ? projectPathRef.current.replace(/[\\/][^\\/]+$/, "") : ""}
+                      nodeId={node.id}
+                      data={node.data}
+                      onChange={patch => applyProject(editNodeData(projectRef.current, node.id, patch),"Edit node",`field:${node.id}:${Object.keys(patch).join()}`)}
+                      onSculptPreview={reload => {
+                        if (reload) setViewportReloadRequest((prev) => ({ seq: prev.seq + 1, nodeId: node.id }));
+                      }}
+                      onStatus={reportStatus}
+                    />}
                     {node.data.operation === "marvelous_designer" && <MarvelousDesignerInspector
                       key={node.id}
                       project={projectModel}
                       projectName={projectName}
+                      projectDir={projectPathRef.current ? projectPathRef.current.replace(/[\\/][^\\/]+$/, "") : ""}
                       nodeId={node.id}
                       data={node.data}
                       onConfigure={()=>{setSettingsTarget(v=>({id:node.data.applicationProfileId || "marvelous-designer",visit:v.visit+1}));setActiveTab("applications");}}
@@ -3934,6 +4295,8 @@ function Workspace() {
                       project={projectModel}
                       nodeId={node.id}
                       currentFrame={viewportFrame}
+                      drapeBusy={busy}
+                      onDrapeToPose={() => drapeCacheToPose(node.id, viewportFrame)}
                       onJumpToFrame={(f) => setSeekFrameRequest((prev) => ({ frame: f, seq: (prev?.seq ?? 0) + 1 }))}
                       onChange={(cacheEdit) => update({ cacheEdit })}
                     />

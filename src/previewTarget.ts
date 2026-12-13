@@ -1,4 +1,5 @@
 import { graphPreview, usedProceduralNodes, type ProceduralGraph, type StoredProject } from "./fileRegistry.ts";
+import { transformGraphContext } from "./viewportGraph.ts";
 
 import { isMediaNode } from "./graphInsertion.ts";
 import type { ComfyJob } from "./ComfyUIInspector.tsx";
@@ -15,7 +16,7 @@ export function sceneHierarchyKey(graph?: string): string {
     const parsed = JSON.parse(graph);
     if (Array.isArray(parsed?.nodes)) {
       parsed.nodes = parsed.nodes.map((node: Record<string, unknown>) => {
-        if (node?.operation === "transform") return { ...node, transform: null };
+        if (node?.operation === "transform") return transformGraphContext(node);
         if (node?.operation === "hair" && node.hair && typeof node.hair === "object") {
           const { groomDeltas: _points, ...hair } = node.hair as Record<string, unknown>;
           return { ...node, hair };
@@ -97,6 +98,10 @@ export function previewTarget(project: StoredProject, id: string, mode: "handoff
     path:"",graph:undefined,title:"No saved live adjustment",
     message:"This node has no live adjustment in the project JSON. Review edited USD, Apply reviewed edits, then save the project. Old published.usda links are not used.",label:`${node.data.label} · Published output`};
   const hasInputs = project.edges.some(e=>e.target===id) || !!node.data.inputDependencyId || !!node.data.metahumanBodyDependencyId;
+  if (node.data.operation === "backgroundPlane" && !node.data.inputDependencyId) return {
+    path: "", graph: undefined, title: "No background image linked",
+    message: "Browse for a PNG or JPEG in the Background Plane inspector.", label: node.data.label,
+  };
   if(node.data.operation === "metahuman" && !node.data.inputDependencyId && !node.data.metahumanBodyDependencyId) return {
     path:"",graph:undefined,title:"No MetaHuman DNA linked",message:"Browse a Head or Body .dna file in the MetaHuman inspector to begin.",label:node.data.label};
   if(app && input && !hasInputs) return {path:"",graph:undefined,title:"No incoming scene",message:"Connect a Source or link an input USD in the inspector.",label:`${node.data.label} · Incoming scene`};

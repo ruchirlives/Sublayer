@@ -34,6 +34,7 @@ interface MdBridgeStatus {
 export function MarvelousDesignerInspector({
   project,
   projectName,
+  projectDir,
   nodeId,
   data,
   onChange,
@@ -43,6 +44,7 @@ export function MarvelousDesignerInspector({
 }: {
   project: StoredProject;
   projectName: string;
+  projectDir?: string;
   nodeId: string;
   data: Data;
   onChange: (patch: Partial<Data>) => void;
@@ -377,6 +379,7 @@ export function MarvelousDesignerInspector({
                 baseName: `${projectName}_${data.label}`,
                 format: "abc",
                 rampFrames: 30,
+                projectDir: projectDir || null,
               });
               await refreshMdBridge();
               const msg = `Exported ${res.handoffAbcPath.split(/[\\/]/).pop()} (${res.meshCount} mesh(es), 0→${res.rampFrames}f pose ramp). Import via File → Import → Alembic in MD.`;
@@ -402,6 +405,7 @@ export function MarvelousDesignerInspector({
                 nodeId,
                 baseName: `${projectName}_${data.label}`,
                 format: "obj",
+                projectDir: projectDir || null,
               });
               await refreshMdBridge();
               const msg = `Sent ${res.handoffPath.split(/[\\/]/).pop()} (${res.meshCount} mesh(es)) to MD Bridge. Run sublayer_pull_avatar.py in MD to import it.`;

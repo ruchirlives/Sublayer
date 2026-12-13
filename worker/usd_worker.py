@@ -119,7 +119,7 @@ configure_runtime()
 
 if 'compute_visible_geometry_bounds' not in globals():
     from viewport_bounds import compute_visible_geometry_bounds, compute_selection_bounds, isolate_prim_in_stage, apply_viewport_visibility, raycast_prim_hit, raycast_stage_mesh_hit, is_excluded_mesh_pick, transform_gizmo_translation
-from viewport_bounds import is_volume_pick, raycast_through_volume
+from viewport_bounds import is_volume_pick, raycast_through_volume, transform_edit_view
 
 
 @functools.lru_cache(maxsize=1)
@@ -1156,7 +1156,7 @@ class Viewport:
             if not graph:view_conversion=Gf.Matrix4d().SetScale(UsdGeom.GetStageMetersPerUnit(stage))*rotation
         fit_key=(request.get('cameraSession'),request.get('frameFit',0))
         target_prim = request.get('frameTarget')
-        transform_target, cur_trans = transform_gizmo_translation(graph, request.get('transformGizmoNodeId'))
+        transform_target, cur_trans = transform_gizmo_translation(graph, request.get('transformGizmoNodeId'), request.get('transformEdit'))
         if not request.get('cameraSession') or getattr(self,'camera_fit_key',None)!=fit_key:
             reference=stage
             bounds_conversion=view_conversion
@@ -1622,7 +1622,9 @@ class Viewport:
         params.complexity = 1.0 if not scene_materials else complexity_map.get(complexity_name, 1.1)
         params.drawMode = draw_mode_map[draw_mode]
         params.enableSampleAlphaToCoverage = (draw_mode == 'shaded') and scene_materials
-        selection,selection_info=self.selection_resolver.resolve(request.get('selection',[]))
+        transform_edit = transform_edit_view(stage, graph, request.get('transformGizmoNodeId'),
+                                             request.get('transformEdit'), frame, view_conversion, self.camera_anchor[0])
+        selection,selection_info=self.selection_resolver.resolve(transform_edit['paths'] if transform_edit is not None else request.get('selection',[]))
         engine.SetSelected([Sdf.Path(p) for p in selection if stage.GetPrimAtPath(p)])
         engine.SetSelectionColor(Gf.Vec4f(1,.55,.05,1))
         params.highlight=bool(selection)
@@ -1819,6 +1821,7 @@ class Viewport:
                 'interactive': interactive, 'encoding': encoding, 'encodedBytes': len(encoded),
                 'graphStats': self.graph_stats,
                 'selectionInfo':selection_info,
+                'transformEdit': transform_edit,
                 'instancerHandles': usd_graph.instancer_handles(stage, frame) if graph and any(n.get('operation') == 'instancer' for n in graph.get('nodes', [])) else [],
                 'pickedObject': usd_graph.instancer_pick_target(stage, picked_prim, frame) if picked_prim and graph and any(n.get('operation') == 'instancer' for n in graph.get('nodes', [])) else None,
                 'pickedPrim': picked_prim,
@@ -1981,6 +1984,9 @@ def dispatch(request):
         except Exception:
             pass
         return {'cleared': True, 'cachedScenes': 0}
+    if operation == 'export_zbrush_goz':
+        from usd_graph import export_zbrush_goz
+        return export_zbrush_goz(request)
     if operation == 'fur_mask_save':
         import fur_node
         return fur_node.save_fur_mask_png(

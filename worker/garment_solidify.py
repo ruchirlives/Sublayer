@@ -291,6 +291,7 @@ def _solidify_mesh(mesh, output, thickness, offset, edge_mode, segments):
 
 
 def solidify_garment(garment, settings, *, root_path=None):
+    import time as _time
     from usd_graph import inherit_stage_metrics
 
     if not isinstance(settings, dict):
@@ -304,21 +305,72 @@ def solidify_garment(garment, settings, *, root_path=None):
     if not thickness_mm:
         return garment
 
-    thickness = thickness_mm * 0.001 / UsdGeom.GetStageMetersPerUnit(garment)
+    mpu = float(UsdGeom.GetStageMetersPerUnit(garment))
+    thickness = thickness_mm * 0.001 / mpu
+    prims = (garment.Traverse(Usd.TraverseInstanceProxies()) if root_path is None
+             else Usd.PrimRange(garment.GetPrimAtPath(root_path), Usd.TraverseInstanceProxies()))
+    mesh_prims = []
+    for prim in prims:
+        if prim.IsA(UsdGeom.Mesh):
+            if prim.IsInstanceProxy() or prim.IsInstance():
+                raise ValueError(f"Garment solidify requires editable mesh prims: {prim.GetPath()}.")
+            mesh_prims.append(prim)
+
+    t0 = _time.perf_counter()
+    cache_key = None
+    if mesh_prims:
+        try:
+            import prim_item_cache as _pic
+            mesh_paths = [str(p.GetPath()) for p in mesh_prims]
+            dep_fp = _pic.fingerprint_prims(garment, mesh_paths, include_skel=False)
+            time_sig = []
+            for p in mesh_prims:
+                pts_ts = UsdGeom.Mesh(p).GetPointsAttr().GetTimeSamples()
+                time_sig.append((len(pts_ts), pts_ts[0] if pts_ts else None, pts_ts[-1] if pts_ts else None))
+            cache_key = _pic.make_item_key(
+                "md_solidify",
+                ",".join(mesh_paths[:8]) + (f"+{len(mesh_paths)}" if len(mesh_paths) > 8 else ""),
+                {
+                    "root": str(root_path or ""),
+                    "mpu": round(mpu, 8),
+                    "thicknessMm": thickness_mm,
+                    "offset": offset,
+                    "edgeMode": edge_mode,
+                    "rimSegments": segments,
+                    "times": time_sig,
+                },
+                dep_fp,
+            )
+            cached_delta = _pic.get_cached_layer("md_solidify", cache_key)
+            if cached_delta is not None:
+                out_layer = Sdf.Layer.CreateAnonymous("garment-solidify.usda")
+                out_layer.subLayerPaths = [cached_delta.identifier, garment.GetRootLayer().identifier]
+                result = Usd.Stage.Open(out_layer)
+                inherit_stage_metrics(result, garment)
+                if garment.GetDefaultPrim():
+                    result.SetDefaultPrim(result.GetPrimAtPath(garment.GetDefaultPrim().GetPath()))
+                return result
+        except Exception:
+            cache_key = None
+
     layer = Sdf.Layer.CreateAnonymous("garment-solidify.usda")
     layer.subLayerPaths = [garment.GetRootLayer().identifier]
     result = Usd.Stage.Open(layer)
     inherit_stage_metrics(result, garment)
     if garment.GetDefaultPrim():
         result.SetDefaultPrim(result.GetPrimAtPath(garment.GetDefaultPrim().GetPath()))
-    prims = (garment.Traverse(Usd.TraverseInstanceProxies()) if root_path is None
-             else Usd.PrimRange(garment.GetPrimAtPath(root_path), Usd.TraverseInstanceProxies()))
-    for prim in prims:
-        if prim.IsA(UsdGeom.Mesh):
-            if prim.IsInstanceProxy() or prim.IsInstance():
-                raise ValueError(f"Garment solidify requires editable mesh prims: {prim.GetPath()}.")
-            _solidify_mesh(
-                UsdGeom.Mesh(prim), UsdGeom.Mesh.Get(result, prim.GetPath()), thickness,
-                offset, edge_mode, segments,
-            )
+    for prim in mesh_prims:
+        _solidify_mesh(
+            UsdGeom.Mesh(prim), UsdGeom.Mesh.Get(result, prim.GetPath()), thickness,
+            offset, edge_mode, segments,
+        )
+    if cache_key is not None:
+        try:
+            import prim_item_cache as _pic
+            delta = Sdf.Layer.CreateAnonymous("md_solidify_item.usdc")
+            delta.TransferContent(layer)
+            delta.subLayerPaths.clear()
+            _pic.put_cached_layer("md_solidify", cache_key, delta, elapsed_s=_time.perf_counter() - t0)
+        except Exception:
+            pass
     return result

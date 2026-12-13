@@ -195,6 +195,9 @@ export type TransformTargetRule = {
   id: string;
   enabled: boolean;
   pattern: string;
+  independent?: boolean;
+  paths?: string[];
+  transform?: Transform;
 };
 
 export type CameraWorldTransform = {
@@ -222,7 +225,7 @@ export type LightOverride = {
   angle?: number | null;
 };
 
-export type MaterialXRule={id:string;enabled:boolean;mode?:"replace"|"override";overrideParams?:string[];searchType:"simple"|"regex";query:string;material:MaterialXSettings};
+export type MaterialXRule={id:string;enabled:boolean;mode?:"replace"|"override";overrideParams?:string[];baseColorCorrection?:{tint:[number,number,number];exposure:number};searchType:"simple"|"regex";query:string;material:MaterialXSettings};
 export function materialTextures(m?: MaterialXSettings | null): string[] {
   if (!m) return [];
   return [
@@ -848,6 +851,7 @@ export type CacheEditLayer = {
   fadeIn: number;
   fadeOut: number;
   falloff: CacheEditFalloff;
+  bakeSkinning?: boolean;
   deltas?: Record<string, CacheEditDelta>;
 };
 
@@ -887,6 +891,7 @@ export type CacheEditSettings = {
   simSelfThickness?: number;
   simPinToCollider?: boolean;
   simCacheVersion?: number;
+  drapeTransitionFrames?: number;
   maskWeights?: Record<string, CacheEditMask>;
   layers: CacheEditLayer[];
 };
@@ -936,6 +941,7 @@ export const defaultCacheEditSettings: CacheEditSettings = {
   simSelfThickness: 0.004,
   simPinToCollider: true,
   simCacheVersion: 0,
+  drapeTransitionFrames: 30,
   layers: [
     {
       id: "layer-1",
@@ -959,6 +965,7 @@ export type CharacterJointAttachment = {
   targetQuery: string;
   skeletonPath: string;
   jointName: string;
+  mirror?: boolean;
   forwardAxis?: AttachmentAxis;
   upAxis?: AttachmentAxis;
   offsetTranslation: [number, number, number];
@@ -1286,12 +1293,22 @@ export type FogSettings = {
   color: [number, number, number]; intensity: number; distanceDensity: number;
   startDistance: number; endDistance: number; height: number; heightDensity: number; heightFalloff: number;
   volumePaths: string[]; volumeAutoBounds: boolean; volumeCenter: [number, number, number]; volumeSize: [number, number, number]; densityScale: number; volumeColor: [number, number, number]; anisotropy: number;
+  volumetricEnabled?: boolean; volumetricMode?: "uniform" | "perlin" | "worley"; volumetricDensity?: number;
+  volumetricColor?: [number, number, number]; volumetricAnisotropy?: number;
+  volumetricNoiseScale?: number; volumetricNoiseOctaves?: number; volumetricNoiseContrast?: number;
+  volumetricNoisePhase?: number; volumetricBillowing?: boolean;
+  volumetricAutoBounds?: boolean; volumetricCenter?: [number, number, number]; volumetricSize?: [number, number, number];
 };
 export const defaultFog: FogSettings = {
   enabled: true, atmosphereEnabled: true, volumesEnabled: true,
   color: [0.75, 0.75, 0.75], intensity: 1, distanceDensity: 0.1,
   startDistance: 0, endDistance: 100, height: 0, heightDensity: 0.1, heightFalloff: 1,
   volumePaths: [], volumeAutoBounds: true, volumeCenter: [0, 0, 0], volumeSize: [2, 2, 2], densityScale: 1, volumeColor: [0.9, 0.9, 0.9], anisotropy: 0,
+  volumetricEnabled: false, volumetricMode: "perlin", volumetricDensity: 0.25,
+  volumetricColor: [0.85, 0.88, 0.92], volumetricAnisotropy: 0.5,
+  volumetricNoiseScale: 4, volumetricNoiseOctaves: 3, volumetricNoiseContrast: 0.7,
+  volumetricNoisePhase: 0, volumetricBillowing: false,
+  volumetricAutoBounds: true, volumetricCenter: [0, 2, 0], volumetricSize: [20, 10, 20],
 };
 
 export type AnimationValue = number | boolean | string | [number, number, number] | [number, number, number][];
@@ -1316,7 +1333,25 @@ export type AnimationSettings = {
 export type MagiSettings = { prompt: string; duration: number; ratio: string; generateAudio: boolean };
 export type ComfyInputTarget = { nodeId: string; input: string };
 
+export type BackgroundParallax = {
+  verticalFov: number;
+  cameraHeight: number;
+  groundBreak: number;
+  depthSpacing: number;
+  enabled?: boolean;
+  projectionShapes?: BackgroundProjectionItem[];
+};
+
+export type BackgroundProjectionItem = {
+  id: string;
+  name: string;
+  enabled: boolean;
+  shape?: "box" | "card";
+  transform: Transform;
+};
+
 export type Data = {
+  backgroundParallax?: BackgroundParallax;
   magiSettings?: MagiSettings;
   magiFirstFramePath?: string;
   magiLastFramePath?: string;
@@ -1342,6 +1377,7 @@ export type Data = {
   materialXRules?:MaterialXRule[];
   materialBindings?: MaterialBindingRule[];
   transformTargets?: TransformTargetRule[];
+  sceneTransform?: Transform;
   lightOverrides?: LightOverride[];
   lightIntensityScale?: number;
   hdri?: HdriSettings;
@@ -1393,6 +1429,10 @@ export type Data = {
   appExecutable?: string;
   nativeProject: string;
   mdBridgePath?: string;
+  zbrushGozPath?: string;
+  zbrushPrimMap?: Record<string, string>;
+  zbrushImportUvs?: boolean;
+  zbrushImportMask?: boolean;
   mdGarmentCachePath?: string;
   mdGarmentCache?: GarmentCacheSettings;
   mdUnifyMaterial?: boolean;
@@ -1401,12 +1441,13 @@ export type Data = {
   assetDependencyIds?: string[];
   transform?: Transform;
   sourceVariableOverrides?: Record<string, number>;
+  sourceProjectFollowPin?: boolean;
   instanced?: boolean;
 };
 export type StageNode = Node<Data, "stage">;
 export type StoredData = Omit<
   Data,
-  "path" | "metahumanBodyPath" | "nativeProject" | "mdBridgePath" | "mdGarmentCachePath" | "publishedPath" | "appExecutable" | "comfyWorkflowPath" | "comfyFirstFramePath" | "comfyLastFramePath" | "magiFirstFramePath" | "magiLastFramePath" | "magiVideoPath"
+  "path" | "metahumanBodyPath" | "nativeProject" | "mdBridgePath" | "zbrushGozPath" | "mdGarmentCachePath" | "publishedPath" | "appExecutable" | "comfyWorkflowPath" | "comfyFirstFramePath" | "comfyLastFramePath" | "magiFirstFramePath" | "magiLastFramePath" | "magiVideoPath"
 > & {
   comfyWorkflowDependencyId?: string | null;
   comfyFirstFrameDependencyId?: string | null;
@@ -1419,6 +1460,7 @@ export type StoredData = Omit<
   metahumanBodyDependencyId?: string | null;
   nativeProjectDependencyId: string | null;
   mdBridgeDependencyId?: string | null;
+  zbrushGozDependencyId?: string | null;
   mdGarmentCacheDependencyId?: string | null;
   publishedDependencyId: string | null;
 };
@@ -1569,19 +1611,20 @@ export function storeProject(
     return result.ids[0] || null;
   }
   const stored = nodes.map((node) => {
-    const { path, metahumanBodyPath, nativeProject, mdBridgePath, mdGarmentCachePath, publishedPath, appExecutable, comfyWorkflowPath, comfyFirstFramePath, comfyLastFramePath, magiFirstFramePath, magiLastFramePath, magiVideoPath, ...data } = node.data;
+    const { path, metahumanBodyPath, nativeProject, mdBridgePath, zbrushGozPath, mdGarmentCachePath, publishedPath, appExecutable, comfyWorkflowPath, comfyFirstFramePath, comfyLastFramePath, magiFirstFramePath, magiLastFramePath, magiVideoPath, ...data } = node.data;
     return {
       ...node,
       data: {
         ...data,
         assetDependencyIds: data.assetDependencyIds || [],
-        inputDependencyId: register(path, data.operation === "metahuman" ? "asset" : "usd"),
+        inputDependencyId: register(path, ["metahuman", "backgroundPlane"].includes(data.operation) ? "asset" : "usd"),
         ...(data.operation === "metahuman" && metahumanBodyPath
           ? { metahumanBodyDependencyId: register(metahumanBodyPath, "asset") }
           : {}),
         appExecutableDependencyId: register(appExecutable || "", "executable"),
         nativeProjectDependencyId: register(nativeProject, "nativeProject"),
         mdBridgeDependencyId: register(mdBridgePath || "", "asset"),
+        zbrushGozDependencyId: register(zbrushGozPath || "", "asset"),
         ...(mdGarmentCachePath ? { mdGarmentCacheDependencyId: register(mdGarmentCachePath, "asset") } : {}),
         publishedDependencyId: register(publishedPath, "usd"),
         ...(comfyWorkflowPath ? { comfyWorkflowDependencyId: register(comfyWorkflowPath, "asset") } : {}),
@@ -1609,6 +1652,7 @@ export function expandProject(project: StoredProject): {
         appExecutableDependencyId,
         nativeProjectDependencyId,
         mdBridgeDependencyId,
+        zbrushGozDependencyId,
         mdGarmentCacheDependencyId,
         publishedDependencyId,
         comfyWorkflowDependencyId,
@@ -1628,6 +1672,7 @@ export function expandProject(project: StoredProject): {
           appExecutable: path(appExecutableDependencyId),
           nativeProject: path(nativeProjectDependencyId),
           mdBridgePath: path(mdBridgeDependencyId),
+          zbrushGozPath: path(zbrushGozDependencyId),
           mdGarmentCachePath: path(mdGarmentCacheDependencyId),
           publishedPath: path(publishedDependencyId),
           ...(comfyWorkflowDependencyId ? { comfyWorkflowPath: path(comfyWorkflowDependencyId) } : {}),
@@ -1660,6 +1705,7 @@ export function referencedBy(project: StoredProject, dependencyId: string) {
               n.data.inputDependencyId,
               n.data.metahumanBodyDependencyId,
           n.data.mdBridgeDependencyId,
+          n.data.zbrushGozDependencyId,
           n.data.mdGarmentCacheDependencyId,
           n.data.nativeProjectDependencyId,
           n.data.appExecutableDependencyId,
@@ -1804,6 +1850,7 @@ export function relinkDependency(
         ...(n.data.magiLastFrameDependencyId === id ? { magiLastFrameDependencyId: target } : {}),
         ...(n.data.magiVideoDependencyId === id ? { magiVideoDependencyId: target } : {}),
         ...(n.data.mdBridgeDependencyId === id ? { mdBridgeDependencyId: target } : {}),
+        ...(n.data.zbrushGozDependencyId === id ? { zbrushGozDependencyId: target } : {}),
         ...(n.data.mdGarmentCacheDependencyId === id ? { mdGarmentCacheDependencyId: target } : {}),
         ...(n.data.metahumanBodyDependencyId !== undefined
           ? {
@@ -1902,11 +1949,12 @@ export function editNodeData(
 ): StoredProject {
   let next = project;
   for (const [view, field, kind] of [
-    ["path", "inputDependencyId", (patch.operation ?? project.nodes.find(n => n.id === nodeId)?.data.operation) === "metahuman" ? "asset" : "usd"],
+    ["path", "inputDependencyId", ["metahuman", "backgroundPlane"].includes(patch.operation ?? project.nodes.find(n => n.id === nodeId)?.data.operation ?? "") ? "asset" : "usd"],
     ["metahumanBodyPath", "metahumanBodyDependencyId", "asset"],
     ["appExecutable", "appExecutableDependencyId", "executable"],
     ["nativeProject", "nativeProjectDependencyId", "nativeProject"],
     ["mdBridgePath", "mdBridgeDependencyId", "asset"],
+    ["zbrushGozPath", "zbrushGozDependencyId", "asset"],
     ["mdGarmentCachePath", "mdGarmentCacheDependencyId", "asset"],
     ["publishedPath", "publishedDependencyId", "usd"],
     ["comfyWorkflowPath", "comfyWorkflowDependencyId", "asset"],
@@ -1921,6 +1969,7 @@ export function editNodeData(
     const node = next.nodes.find((n) => n.id === nodeId);
     if (!node) continue;
     const oldId = node.data[field];
+    const oldPath = next.dependencies.find(d => d.id === oldId)?.path ?? "";
     let id: string | null = null;
     if (path.trim()) {
       const match = next.dependencies.find(
@@ -1939,6 +1988,7 @@ export function editNodeData(
               n.data.metahumanBodyDependencyId,
               n.data.nativeProjectDependencyId,
               n.data.mdBridgeDependencyId,
+          n.data.zbrushGozDependencyId,
               n.data.mdGarmentCacheDependencyId,
           n.data.appExecutableDependencyId,
               n.data.publishedDependencyId,
@@ -1976,7 +2026,10 @@ export function editNodeData(
     next = {
       ...next,
       nodes: next.nodes.map((n) =>
-        n.id === nodeId ? { ...n, data: { ...n.data, [field]: id } } : n,
+        n.id === nodeId ? { ...n, data: {
+          ...n.data, [field]: id,
+          ...(view === "path" && fileKey(oldPath) !== fileKey(path) ? { sourceProjectFollowPin: undefined } : {}),
+        } } : n,
       ),
     };
   }
@@ -1986,6 +2039,7 @@ export function editNodeData(
     metahumanBodyPath: _bodyPath,
     nativeProject: _native,
     mdBridgePath: _mdBridge,
+    zbrushGozPath: _zbrushGoz,
     mdGarmentCachePath: _mdGarmentCache,
     publishedPath: _published,
     comfyWorkflowPath: _comfyWorkflow,
@@ -2081,8 +2135,11 @@ export function graphPreview(
       id: n.id,
       operation: applicationInput && n.id === targetNodeId ? (n.data.inputDependencyId ? "source" : "output") : n.data.operation,
       inputDependencyId: n.data.inputDependencyId,
+      ...(n.data.backgroundParallax ? { backgroundParallax: n.data.backgroundParallax } : {}),
       ...(n.data.operation === "source" && Object.keys(n.data.sourceVariableOverrides ?? {}).length
         ? { sourceVariableOverrides: n.data.sourceVariableOverrides } : {}),
+      ...(n.data.operation === "source" && n.data.sourceProjectFollowPin
+        ? { sourceProjectFollowPin: n.data.sourceProjectFollowPin } : {}),
       ...(n.data.operation === "source"
         ? {
             ...(typeof n.data.megascansLod === "number" ? { megascansLod: n.data.megascansLod } : {}),
@@ -2104,6 +2161,13 @@ export function graphPreview(
       publishedDependencyId: applicationInput && n.id === targetNodeId ? null : n.data.publishedDependencyId,
       nativeProjectDependencyId: n.data.nativeProjectDependencyId,
       mdBridgeDependencyId: applicationInput && n.id === targetNodeId ? null : n.data.mdBridgeDependencyId,
+      ...(n.data.operation === "zbrush" && n.data.zbrushGozDependencyId && !(applicationInput && n.id === targetNodeId)
+        ? {
+            zbrushGozDependencyId: n.data.zbrushGozDependencyId,
+            ...(n.data.zbrushPrimMap ? { zbrushPrimMap: n.data.zbrushPrimMap } : {}),
+            ...(n.data.zbrushImportUvs ? { zbrushImportUvs: true } : {}),
+            ...(n.data.zbrushImportMask ? { zbrushImportMask: true } : {}),
+          } : {}),
       ...(n.data.operation === "marvelous_designer" && n.data.mdGarmentCacheDependencyId && !(applicationInput && n.id === targetNodeId)
         ? { mdGarmentCacheDependencyId: n.data.mdGarmentCacheDependencyId, mdGarmentCache: n.data.mdGarmentCache } : {}),
       ...(n.data.operation === "marvelous_designer" && n.data.mdBridgeDependencyId && n.data.mdUnifyMaterial === true && !(applicationInput && n.id === targetNodeId)
@@ -2128,6 +2192,7 @@ export function graphPreview(
       scale: typeof n.data.scale === "number" && n.data.scale > 0 ? n.data.scale : 1,
       transform: n.data.transform || identityTransform,
       ...(n.data.operation==="transform" && n.data.transformTargets?.length ? {transformTargets: n.data.transformTargets} : {}),
+      ...(n.data.operation==="transform" && n.data.sceneTransform ? {sceneTransform: n.data.sceneTransform} : {}),
       ...(n.data.operation==="delete" ? {deletePaths:n.data.deletePaths || []}:{}),
       ...(n.data.operation==="scatter" ? {scatter: n.data.scatter || defaultScatter}:{}),
       ...(n.data.operation==="instancer" ? {instancer: n.data.instancer || defaultInstancer}:{}),
@@ -2175,6 +2240,7 @@ export function graphPreview(
         n.publishedDependencyId,
         n.nativeProjectDependencyId,
         n.mdBridgeDependencyId,
+        n.zbrushGozDependencyId,
         n.mdGarmentCacheDependencyId,
         ...n.assetOverrides.map(o => o.replacementDependencyId),
         ...materialTextures(n.materialX),

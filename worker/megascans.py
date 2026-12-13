@@ -1440,6 +1440,11 @@ def _resolve_gltf_texture_path(doc, buffers, tex_info, base_dir, cache_dir):
         with open(tmp_fp, 'wb') as out_f:
             out_f.write(raw_bytes)
         os.replace(tmp_fp, out_fp)
+    else:
+        try:
+            os.utime(out_fp, None)
+        except OSError:
+            pass
     return out_fp
 
 

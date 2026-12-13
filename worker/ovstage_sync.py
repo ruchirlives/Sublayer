@@ -194,7 +194,31 @@ class OvstageSyncEngine:
 
             topo_sig = ""
             pts_sig = ""
-            if prim.IsA(UsdGeom.Mesh):
+            if is_inst:
+                # Instanceable Source prims hide their children from non-proxy Traverse().
+                # Fingerprint the prototype subtree so swapping/editing a Source file or
+                # toggling payloads is always detected instead of returning a false noop.
+                proto = prim.GetPrototype()
+                if proto and proto.IsValid():
+                    p_h = hashlib.sha256()
+                    for child in Usd.PrimRange(proto):
+                        rel_p = str(child.GetPath().MakeRelativePath(proto.GetPath()))
+                        p_h.update(rel_p.encode("utf-8"))
+                        p_h.update(str(child.GetTypeName() or "").encode("utf-8"))
+                        if child.IsA(UsdGeom.Mesh):
+                            cm = UsdGeom.Mesh(child)
+                            cpts = cm.GetPointsAttr().Get(tc)
+                            cfvc = cm.GetFaceVertexCountsAttr().Get(tc)
+                            p_h.update(_hash_array_fast(cpts).encode("ascii"))
+                            p_h.update(_hash_array_fast(cfvc).encode("ascii"))
+                        elif child.IsA(UsdGeom.BasisCurves):
+                            cb = UsdGeom.BasisCurves(child)
+                            p_h.update(_hash_array_fast(cb.GetPointsAttr().Get(tc)).encode("ascii"))
+                        elif child.IsA(UsdGeom.PointInstancer):
+                            cpi = UsdGeom.PointInstancer(child)
+                            p_h.update(_hash_array_fast(cpi.GetPositionsAttr().Get(tc)).encode("ascii"))
+                    topo_sig = f"INST:{p_h.hexdigest()[:20]}"
+            elif prim.IsA(UsdGeom.Mesh):
                 m = UsdGeom.Mesh(prim)
                 pts_val = skinned_map.get(p_str)
                 if pts_val is None:
@@ -216,6 +240,20 @@ class OvstageSyncEngine:
                 w_val = w_attr.Get(tc) if w_attr else None
                 n_pts = len(pts_val) if pts_val is not None else 0
                 topo_sig = f"C:{n_pts}:{_hash_array_fast(cvc)}:{_hash_array_fast(w_val)}"
+            elif prim.IsA(UsdGeom.PointInstancer):
+                pi = UsdGeom.PointInstancer(prim)
+                pos = pi.GetPositionsAttr().Get(tc)
+                ori = pi.GetOrientationsAttr().Get(tc)
+                scl = pi.GetScalesAttr().Get(tc)
+                pidx = pi.GetProtoIndicesAttr().Get(tc)
+                dc_attr = prim.GetAttribute("primvars:displayColor")
+                dc = dc_attr.Get(tc) if (dc_attr and dc_attr.HasAuthoredValue()) else None
+                protos = [str(t) for t in pi.GetPrototypesRel().GetTargets()]
+                n_inst = len(pos) if pos is not None else 0
+                topo_sig = (
+                    f"PI:{n_inst}:{_hash_array_fast(pos)}:{_hash_array_fast(ori)}:"
+                    f"{_hash_array_fast(scl)}:{_hash_array_fast(pidx)}:{_hash_array_fast(dc)}:{','.join(protos)}"
+                )
 
             mat_binding = ""
             if prim.IsA(UsdGeom.Imageable):

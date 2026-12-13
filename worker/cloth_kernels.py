@@ -77,6 +77,8 @@ cloth_self_collision_kernel = None
 cloth_bind_collider_pins_kernel = None
 cloth_eval_collider_pins_kernel = None
 cloth_lerp_collider_pts_kernel = None
+cloth_advect_skin_kernel = None
+cloth_apply_pose_residual_kernel = None
 
 
 def _build_kernels(wp):
@@ -91,6 +93,7 @@ def _build_kernels(wp):
     global cloth_sim_predict_kernel, cloth_sim_update_vel_kernel, cloth_lra_tether_kernel, cloth_self_collision_kernel
     global cloth_bind_collider_pins_kernel, cloth_eval_collider_pins_kernel
     global cloth_lerp_collider_pts_kernel
+    global cloth_advect_skin_kernel, cloth_apply_pose_residual_kernel
 
     if _KERNELS_BUILT:
         return
@@ -289,7 +292,7 @@ def _build_kernels(wp):
         if backface_mask != 0 and wp.dot(normals[i], cam_fwd) > 0.25:
             return
         cur = mask[i]
-        blend = wp.clamp(strength * w * 0.5, 0.0, 1.0)
+        blend = wp.clamp(strength * w, 0.0, 1.0)
         mask[i] = wp.clamp(cur + (target_val - cur) * blend, 0.0, 1.0)
 
     # ------------------------------------------------------------------
@@ -604,6 +607,35 @@ def _build_kernels(wp):
         fine_out_pos[i] = p_rest + (p_out - p_rest) * m
 
     @wp.kernel
+    def _cloth_advect_skin(
+        positions: wp.array(dtype=wp.vec3),
+        previous_skin: wp.array(dtype=wp.vec3),
+        next_skin: wp.array(dtype=wp.vec3),
+        current_skin: wp.array(dtype=wp.vec3),
+        inv_mass: wp.array(dtype=float),
+        step_fraction: float,
+        guide_radius: float,
+    ):
+        i = wp.tid()
+        if inv_mass[i] > 0.0:
+            motion = next_skin[i] - previous_skin[i]
+            moved = positions[i] + motion * step_fraction
+            offset = moved - current_skin[i]
+            distance = wp.length(offset)
+            if wp.length(motion) > 1.0e-6 and distance > guide_radius:
+                moved = current_skin[i] + offset * (guide_radius / distance)
+            positions[i] = moved
+
+    @wp.kernel
+    def _cloth_apply_pose_residual(
+        posed_fine: wp.array(dtype=wp.vec3),
+        posed_proxy_reconstruction: wp.array(dtype=wp.vec3),
+        simulated_fine: wp.array(dtype=wp.vec3),
+    ):
+        i = wp.tid()
+        simulated_fine[i] = posed_fine[i] + simulated_fine[i] - posed_proxy_reconstruction[i]
+
+    @wp.kernel
     def _world_to_local(
         world_pos: wp.array(dtype=wp.vec3),
         local_pos: wp.array(dtype=wp.vec3),
@@ -848,3 +880,5 @@ def _build_kernels(wp):
     cloth_bind_collider_pins_kernel = _cloth_bind_collider_pins
     cloth_eval_collider_pins_kernel = _cloth_eval_collider_pins
     cloth_lerp_collider_pts_kernel = _cloth_lerp_collider_pts
+    cloth_advect_skin_kernel = _cloth_advect_skin
+    cloth_apply_pose_residual_kernel = _cloth_apply_pose_residual

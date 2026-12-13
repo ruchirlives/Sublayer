@@ -143,36 +143,11 @@
 
 .inspector-table {
   width: 100%;
-  border-collapse: collapse;
-  font-size: 11px;
   white-space: nowrap;
 }
 
-.inspector-table th {
-  text-align: left;
-  padding: 4px 6px;
-  border-bottom: 1px solid #ffffff1f;
-  color: var(--text-muted,#9caeb7);
-}
-
-.inspector-table-panel {
-  border: 1px solid var(--border-subtle, #283a42);
-  border-radius: 6px;
-  background: var(--bg-control-muted, #0e181c);
-}
-
-.inspector-table-panel thead {
-  background: var(--bg-header, #162329);
-}
-
-.inspector-table-panel td {
-  padding: 5px 6px;
-  border-bottom: 1px solid var(--border-subtle, #283a42);
-  vertical-align: middle;
-}
-
-.inspector-table-panel tr:last-child td {
-  border-bottom: 0;
+.inspector-table-scroll, .inspector-table-panel {
+  background: #15262b;
 }
 
 .inspector-table-panel .inspector-table-empty {
@@ -213,12 +188,13 @@
   margin: 0;
 }
 
-.character-inspector :is(.character-animation-table, .character-binding-table, .character-clothing-table, .character-groom-table) {
+.character-inspector :is(.character-animation-table, .character-binding-table, .character-clothing-table) {
   table-layout: fixed;
 }
 
 .character-groom-table :is(td, td label) { white-space: normal; }
-.character-groom-table .groom-file-button {
+:is(.character-groom-table, .character-cache-table) .groom-file-button {
+  max-width: 11rem;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -259,25 +235,60 @@
   text-overflow: ellipsis;
 }
 
-.character-inspector .inspector-table .canvas-reference-field > :is(input, select) {
-  width: 0;
+.character-attachment-table :is(th, td):nth-child(2),
+.character-attachment-table :is(th, td):nth-child(3),
+.character-groom-table :is(th, td):nth-child(2),
+.character-groom-table :is(th, td):nth-child(4) {
+  min-width: 10rem;
 }
 
-.character-inspector .inspector-table-panel,
-.pose-node-inspector .inspector-table-panel {
-  container-type: inline-size;
+.character-attachment-table :is(th, td):nth-child(4),
+.character-cache-table :is(th, td):nth-child(2) {
+  min-width: 8rem;
 }
 
-@container (width < 350px) {
-  .node-inspector :is(.character-inspector, .pose-node-inspector) .inspector-table .canvas-reference-field {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr);
-    justify-items: start;
-  }
+.character-attachment-table :is(th, td):nth-child(8),
+.character-cache-table :is(th, td):nth-child(6),
+.character-cache-table :is(th, td):nth-child(7) {
+  min-width: 5.5rem;
+}
 
-  .node-inspector :is(.character-inspector, .pose-node-inspector) .inspector-table .canvas-reference-field > :is(input, select) {
-    width: 100%;
-  }
+.character-attachment-vector {
+  display: grid;
+  gap: 4px;
+  min-width: 6rem;
+}
+
+.node-inspector .character-attachment-vector > label {
+  display: grid;
+  grid-template-columns: 1em minmax(0, 1fr);
+  align-items: center;
+  gap: 4px;
+}
+
+.character-attachment-actions {
+  min-width: 10rem;
+}
+
+.character-attachment-actions button[aria-pressed="true"] {
+  background: rgba(99, 102, 241, 0.45);
+  border-color: rgba(129, 140, 248, 0.9);
+}
+
+.node-inspector table:has(.canvas-reference-field > button) {
+  table-layout: auto;
+}
+
+.node-inspector table .canvas-reference-field:has(> button) {
+  min-width: 15rem;
+}
+
+.node-inspector table .canvas-reference-field > :is(input, select) {
+  min-width: 8rem;
+}
+
+.node-inspector table .canvas-reference-field > button {
+  flex: none;
 }
 
 .character-body-picker {

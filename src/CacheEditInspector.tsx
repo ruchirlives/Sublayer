@@ -84,6 +84,8 @@ type CacheEditInspectorProps = {
   nodeId: string;
   currentFrame?: number;
   onJumpToFrame?: (frame: number) => void;
+  onDrapeToPose: () => void;
+  drapeBusy: boolean;
   onChange: (next: CacheEditSettings) => void;
 };
 
@@ -93,6 +95,8 @@ export function CacheEditInspector({
   nodeId,
   currentFrame = 0,
   onJumpToFrame,
+  onDrapeToPose,
+  drapeBusy,
   onChange,
 }: CacheEditInspectorProps) {
   const settings: CacheEditSettings = {
@@ -542,6 +546,32 @@ export function CacheEditInspector({
             >
               Clear Cache
             </button>
+          </div>
+          <div className="field-row" style={{ gap: 6, alignItems: "flex-end" }}>
+            <button
+              type="button"
+              style={{ flex: 1 }}
+              onClick={onDrapeToPose}
+              disabled={drapeBusy || !settings.targetQuery.trim() || settings.targetQuery.trim() === "*" ||
+                !settings.colliderQuery.trim() || settings.colliderQuery.trim() === "__none__"}
+              title={`Simulate ${settings.drapeTransitionFrames ?? 30} frames from the pose used to bind the garment to the current pose and save the final drape as a sculpt layer`}
+            >
+              Drape to Pose
+            </button>
+            <label className="field" style={{ width: 96 }} title="Number of frames used to transition the skeleton from the garment binding pose to the current pose during Drape to Pose">
+              <span>Transition Frames</span>
+              <input
+                type="number"
+                min={1}
+                max={300}
+                step={5}
+                value={settings.drapeTransitionFrames ?? 30}
+                onChange={(e) => {
+                  const v = Math.round(Number(e.target.value));
+                  if (Number.isFinite(v)) patch({ drapeTransitionFrames: Math.min(300, Math.max(1, v)) });
+                }}
+              />
+            </label>
           </div>
           <p className="hint" style={{ margin: 0, lineHeight: 1.4 }}>
             Use <strong>Sim</strong> on the timeline to simulate frames, <strong>Play (▶)</strong> to play cached frames, or{" "}

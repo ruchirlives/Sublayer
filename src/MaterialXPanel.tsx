@@ -1,3 +1,4 @@
+import { ColorPicker } from "./ColorPicker";
 import { CanvasPickButton, PrimBrowseButton, ReferenceChoice, appendPrimReference } from "./CanvasReferencePicker";
 import { OperationProgress } from "./OperationProgress";
 import { NumberInput } from "./NumberInput";
@@ -326,6 +327,7 @@ export function MaterialXPanel({
   }
 
   const activeRow = rows.find((r) => r.id === selectedId) || rows[0];
+  const showBaseColorCorrection = rows.some(row => row.mode === "override");
   void _defaultProceduralColor;
   void _defaultProceduralFloat;
   void _browse;
@@ -518,6 +520,7 @@ export function MaterialXPanel({
                 "Search",
                 "Prim query",
                 "Material name",
+                ...(showBaseColorCorrection ? ["Base colour correction"] : []),
                 ...(tableView === "levels"
                   ? ["Base color", "Metal", "Rough", "Spec", "Opacity", "Coat", "Coat Rough", "Sheen", "Trans", "Emis", "SSS"]
                   : tableView === "pbr"
@@ -649,15 +652,33 @@ export function MaterialXPanel({
                       onChange={(e) => material(row.id, { name: e.target.value })}
                     />
                   </td>
+                  {showBaseColorCorrection && <td>
+                    {row.mode === "override" && <div className="materialx-base-correction">
+                      <label><input type="checkbox" checked={!!row.baseColorCorrection} disabled={busy}
+                        onChange={e => patch(row.id, { baseColorCorrection: e.target.checked ? { tint: [1, 1, 1], exposure: 0 } : undefined })} />Enable</label>
+                      {row.baseColorCorrection && <>
+                        <ColorPicker label="Base colour tint" title="Multiply the existing base colour texture by this tint"
+                          value={rgbToHex(row.baseColorCorrection.tint)} disabled={busy}
+                          onChange={hex => patch(row.id, { baseColorCorrection: { ...row.baseColorCorrection!, tint: hexToRgb(hex) } })} />
+                        <NumberInput aria-label="Base colour exposure (EV)" title="Base colour exposure in stops" step={0.1}
+                          min={-10} max={10} value={row.baseColorCorrection.exposure} disabled={busy}
+                          onChange={e => {
+                            const exposure = e.target.valueAsNumber;
+                            if (Number.isFinite(exposure) && exposure >= -10 && exposure <= 10) {
+                              patch(row.id, { baseColorCorrection: { ...row.baseColorCorrection!, exposure } });
+                            }
+                          }} />
+                      </>}
+                    </div>}
+                  </td>}
                   {tableView === "levels" && (
                     <>
                   <td {...cellProcProps(row.id, "base_color", "materialx-color-cell")}>
-                    <input
-                      type="color"
-                      disabled={busy}
+                    <ColorPicker label="Base colour"
+                      disabled={busy || (row.mode === "override" && !!row.baseColorCorrection)}
                       title={`RGB: ${rowMat.baseColor.map((v) => v.toFixed(2)).join(", ")}`}
                       value={rgbToHex(rowMat.baseColor)}
-                      onChange={(e) => material(row.id, { baseColor: hexToRgb(e.target.value) })}
+                      onChange={hex => material(row.id, { baseColor: hexToRgb(hex) })}
                     />
                   </td>
                   <td {...cellProcProps(row.id, "metalness")}>
@@ -775,12 +796,12 @@ export function MaterialXPanel({
                   {tableView === "pbr" && (
                     <>
                       <td {...cellProcProps(row.id, "base_color", "materialx-color-cell")}>
-                        <input disabled={busy} type="color" value={rgbToHex(rowMat.baseColor)} onChange={(e) => material(row.id, { baseColor: hexToRgb(e.target.value) })} />
+                        <ColorPicker label="Base colour" disabled={busy || (row.mode === "override" && !!row.baseColorCorrection)} value={rgbToHex(rowMat.baseColor)} onChange={hex => material(row.id, { baseColor: hexToRgb(hex) })} />
                       </td>
                       <td {...cellProcProps(row.id, "metalness")}><NumberInput disabled={busy} min="0" max="1" step="0.05" value={rowMat.metalness} onChange={(e) => material(row.id, { metalness: Number(e.target.value) })} /></td>
                       <td {...cellProcProps(row.id, "specular")}><NumberInput disabled={busy} min="0" max="1" step="0.05" value={rowMat.specular} onChange={(e) => material(row.id, { specular: Number(e.target.value) })} /></td>
                       <td {...cellProcProps(row.id, "specular_color", "materialx-color-cell")}>
-                        <input disabled={busy} type="color" value={rgbToHex(rowMat.specularColor ?? [1, 1, 1])} onChange={(e) => material(row.id, { specularColor: hexToRgb(e.target.value) })} />
+                        <ColorPicker label="Specular colour" disabled={busy} value={rgbToHex(rowMat.specularColor ?? [1, 1, 1])} onChange={hex => material(row.id, { specularColor: hexToRgb(hex) })} />
                       </td>
                       <td {...cellProcProps(row.id, "specular_roughness")}><NumberInput disabled={busy} min="0" max="1" step="0.05" value={rowMat.roughness} onChange={(e) => material(row.id, { roughness: Number(e.target.value) })} /></td>
                       <td {...cellProcProps(row.id, "specular_IOR")}><NumberInput disabled={busy} min="1" max="5" step="0.05" value={rowMat.specularIor ?? 1.5} onChange={(e) => material(row.id, { specularIor: Number(e.target.value) })} /></td>
@@ -791,12 +812,12 @@ export function MaterialXPanel({
                     <>
                       <td {...cellProcProps(row.id, "coat")}><NumberInput disabled={busy} min="0" max="1" step="0.05" value={rowMat.coat ?? 0} onChange={(e) => material(row.id, { coat: Number(e.target.value) })} /></td>
                       <td {...cellProcProps(row.id, "coat_color", "materialx-color-cell")}>
-                        <input disabled={busy} type="color" value={rgbToHex(rowMat.coatColor ?? [1, 1, 1])} onChange={(e) => material(row.id, { coatColor: hexToRgb(e.target.value) })} />
+                        <ColorPicker label="Coat colour" disabled={busy} value={rgbToHex(rowMat.coatColor ?? [1, 1, 1])} onChange={hex => material(row.id, { coatColor: hexToRgb(hex) })} />
                       </td>
                       <td {...cellProcProps(row.id, "coat_roughness")}><NumberInput disabled={busy} min="0" max="1" step="0.05" value={rowMat.coatRoughness ?? 0.1} onChange={(e) => material(row.id, { coatRoughness: Number(e.target.value) })} /></td>
                       <td {...cellProcProps(row.id, "sheen")}><NumberInput disabled={busy} min="0" max="1" step="0.05" value={rowMat.sheen ?? 0} onChange={(e) => material(row.id, { sheen: Number(e.target.value) })} /></td>
                       <td {...cellProcProps(row.id, "sheen_color", "materialx-color-cell")}>
-                        <input disabled={busy} type="color" value={rgbToHex(rowMat.sheenColor ?? [1, 1, 1])} onChange={(e) => material(row.id, { sheenColor: hexToRgb(e.target.value) })} />
+                        <ColorPicker label="Sheen colour" disabled={busy} value={rgbToHex(rowMat.sheenColor ?? [1, 1, 1])} onChange={hex => material(row.id, { sheenColor: hexToRgb(hex) })} />
                       </td>
                       <td {...cellProcProps(row.id, "sheen_roughness")}><NumberInput disabled={busy} min="0" max="1" step="0.05" value={rowMat.sheenRoughness ?? 0.3} onChange={(e) => material(row.id, { sheenRoughness: Number(e.target.value) })} /></td>
                     </>
@@ -805,11 +826,11 @@ export function MaterialXPanel({
                     <>
                       <td {...cellProcProps(row.id, "transmission")}><NumberInput disabled={busy} min="0" max="1" step="0.05" value={rowMat.transmission ?? 0} onChange={(e) => material(row.id, { transmission: Number(e.target.value) })} /></td>
                       <td {...cellProcProps(row.id, "transmission_color", "materialx-color-cell")}>
-                        <input disabled={busy} type="color" value={rgbToHex(rowMat.transmissionColor ?? [1, 1, 1])} onChange={(e) => material(row.id, { transmissionColor: hexToRgb(e.target.value) })} />
+                        <ColorPicker label="Transmission colour" disabled={busy} value={rgbToHex(rowMat.transmissionColor ?? [1, 1, 1])} onChange={hex => material(row.id, { transmissionColor: hexToRgb(hex) })} />
                       </td>
                       <td {...cellProcProps(row.id, "emission")}><NumberInput disabled={busy} min="0" max="1000" step="0.1" value={rowMat.emission ?? 0} onChange={(e) => material(row.id, { emission: Number(e.target.value) })} /></td>
                       <td {...cellProcProps(row.id, "emission_color", "materialx-color-cell")}>
-                        <input disabled={busy} type="color" value={rgbToHex(rowMat.emissionColor ?? [1, 1, 1])} onChange={(e) => material(row.id, { emissionColor: hexToRgb(e.target.value) })} />
+                        <ColorPicker label="Emission colour" disabled={busy} value={rgbToHex(rowMat.emissionColor ?? [1, 1, 1])} onChange={hex => material(row.id, { emissionColor: hexToRgb(hex) })} />
                       </td>
                     </>
                   )}
@@ -817,7 +838,7 @@ export function MaterialXPanel({
                     <>
                       <td {...cellProcProps(row.id, "subsurface")}><NumberInput disabled={busy} min="0" max="1" step="0.05" value={rowMat.subsurface ?? 0} onChange={(e) => material(row.id, { subsurface: Number(e.target.value) })} /></td>
                       <td {...cellProcProps(row.id, "subsurface_color", "materialx-color-cell")}>
-                        <input disabled={busy} type="color" value={rgbToHex(rowMat.subsurfaceColor ?? rowMat.baseColor)} onChange={(e) => material(row.id, { subsurfaceColor: hexToRgb(e.target.value) })} />
+                        <ColorPicker label="Subsurface colour" disabled={busy} value={rgbToHex(rowMat.subsurfaceColor ?? rowMat.baseColor)} onChange={hex => material(row.id, { subsurfaceColor: hexToRgb(hex) })} />
                       </td>
                       <td {...cellProcProps(row.id, "subsurface_scale")}><NumberInput disabled={busy} min="0" max="100" step="0.05" value={rowMat.subsurfaceScale ?? 1.0} onChange={(e) => material(row.id, { subsurfaceScale: Number(e.target.value) })} /></td>
                       <td {...cellProcProps(row.id, "subsurface_radius")}>

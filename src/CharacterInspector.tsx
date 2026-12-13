@@ -922,401 +922,187 @@ export function CharacterInspector({
 
       <CharacterOptions title="Joint attachments" count={draft.jointAttachments.length} active={!!activeJointGizmoId}>
         <div className="inspector-section-toolbar">
-          <button type="button" onClick={addJointAttachment} style={{ padding: "2px 7px", fontSize: "11px" }}>
-            + Add Attachment
-          </button>
+          <button type="button" onClick={addJointAttachment}>Add attachment</button>
         </div>
-        {draft.jointAttachments.length === 0 && (
-          <p className="hint" style={{ margin: 0 }}>Attach rigid props, Xforms, lights, or grooms to skeleton joints.</p>
-        )}
-        {draft.jointAttachments.map((rule) => {
-          const joints = resolveJointsForSkeleton(rule.skeletonPath);
-          const forward = rule.forwardAxis ?? "Z";
-          const up = rule.upAxis ?? "Y";
-          const parallel = (a: AttachmentAxis, b: AttachmentAxis) => a.slice(-1) === b.slice(-1);
-          return (
-            <div
-              key={rule.id}
-              style={{
-                padding: "6px",
-                borderRadius: "4px",
-                border: "1px solid rgba(255,255,255,0.12)",
-                background: "rgba(0,0,0,0.16)",
-                display: "flex",
-                flexDirection: "column",
-                gap: "5px",
-              }}
-            >
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "6px" }}>
-                <label style={{ display: "flex", alignItems: "center", gap: "5px", fontSize: "11px", margin: 0 }}>
-                  <input
-                    type="checkbox"
-                    checked={rule.enabled}
-                    onChange={(e) => updateJointAttachment(rule.id, { enabled: e.target.checked }, true)}
-                  />
-                  Enabled
-                </label>
-                <div style={{ display: "flex", gap: "4px", alignItems: "center" }}>
-                  {onToggleJointGizmo && (
-                    <button
-                      type="button"
-                      disabled={!rule.enabled || !rule.targetQuery.trim() || !rule.jointName.trim()}
-                      onClick={() => onToggleJointGizmo(rule.id)}
-                      title="Toggle 3D viewport gizmo (Q/W/E/R, X for World/Local) to adjust attachment offset"
-                      style={{
-                        padding: "1px 6px",
-                        fontSize: "11px",
-                        ...(activeJointGizmoId === rule.id
-                          ? {
-                              background: "rgba(99, 102, 241, 0.45)",
-                              borderColor: "rgba(129, 140, 248, 0.9)",
-                            }
-                          : {}),
-                      }}
-                    >
-                      {activeJointGizmoId === rule.id ? "Gizmo On" : "Gizmo"}
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => removeJointAttachment(rule.id)}
-                    style={{ padding: "1px 6px", fontSize: "11px" }}
-                  >
-                    Remove
-                  </button>
-                </div>
-              </div>
-              <label>
-                <span className="field-label">Prim / Xform Wildcard</span>
-                <CanvasReferenceInput multiplePrims
-                  getBrowseGraph={graph ? characterInputGraph : undefined}
-                  type="text"
-                  value={rule.targetQuery}
-                  onValueChange={path => updateJointAttachment(rule.id, { targetQuery: path })}
-                  placeholder="*Helmet*, *Sword*, /Scene/Branch_.../Prop"
-                />
-              </label>
-              <label>
-                <span className="field-label">Skeleton</span>
-                {skeletons && skeletons.length > 0 ? (
-                  <CanvasReferenceSelect
-                    value={rule.skeletonPath}
-                    onValueChange={path => updateJointAttachment(rule.id, { skeletonPath: path }, true)}
-                  >
-                    <option value="">Default Base Skeleton</option>
-                    {skeletons.map((s) => (
-                      <option key={s.path} value={s.path}>{s.path}</option>
-                    ))}
-                  </CanvasReferenceSelect>
-                ) : (
-                  <input
-                    type="text"
-                    title={rule.skeletonPath}
-                    value={rule.skeletonPath}
-                    onChange={(e) => updateJointAttachment(rule.id, { skeletonPath: e.target.value })}
-                    placeholder="Default Base Skeleton"
-                  />
-                )}
-              </label>
-              <label>
-                <span className="field-label">Joint</span>
-                {joints.length > 0 ? (
-                  <select
-                    value={rule.jointName}
-                    onChange={(e) => updateJointAttachment(rule.id, { jointName: e.target.value }, true)}
-                  >
-                    <option value="">Select joint...</option>
-                    {joints.map((j) => (
-                      <option key={j} value={j}>{j}</option>
-                    ))}
-                  </select>
-                ) : (
-                  <input
-                    type="text"
-                    value={rule.jointName}
-                    onChange={(e) => updateJointAttachment(rule.id, { jointName: e.target.value })}
-                    placeholder="head, hand_r, spine_03..."
-                  />
-                )}
-              </label>
-              <div className="inspector-pair">
-                <label title="Attachment-local axis that points along the joint's +Z">
-                  Forward
-                  <select value={forward} onChange={event => {
-                    const axis = event.target.value as AttachmentAxis;
-                    updateJointAttachment(rule.id, { forwardAxis: axis, upAxis: parallel(axis, up) ? forward : up }, true);
-                  }}>
-                    {attachmentAxes.map(axis => <option key={axis} value={axis}>{axis.startsWith("-") ? axis : "+" + axis}</option>)}
-                  </select>
-                </label>
-                <label title="Attachment-local axis that points along the joint's +Y">
-                  Up
-                  <select value={up} onChange={event => {
-                    const axis = event.target.value as AttachmentAxis;
-                    updateJointAttachment(rule.id, { upAxis: axis, forwardAxis: parallel(axis, forward) ? up : forward }, true);
-                  }}>
-                    {attachmentAxes.map(axis => <option key={axis} value={axis}>{axis.startsWith("-") ? axis : "+" + axis}</option>)}
-                  </select>
-                </label>
-              </div>
-              <div style={{ display: "flex", flexDirection: "column", gap: "3px" }}>
-                <span className="field-label">Offset Translate (joint units)</span>
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: "4px" }}>
-                  {[0, 1, 2].map((idx) => (
-                    <NumberInput
-                      key={idx}
-                      value={rule.offsetTranslation[idx]}
-                      step={0.01}
-                      onChange={(e) => {
-                        const v = Number(e.target.value);
-                        if (!Number.isFinite(v)) return;
-                        const next: [number, number, number] = [...rule.offsetTranslation] as [number, number, number];
-                        next[idx] = v;
-                        updateJointAttachment(rule.id, { offsetTranslation: next });
-                      }}
-                    />
-                  ))}
-                </div>
-                <span className="field-label">Offset Rotate (deg)</span>
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: "4px" }}>
-                  {[0, 1, 2].map((idx) => (
-                    <NumberInput
-                      key={idx}
-                      value={rule.offsetRotation[idx]}
-                      step={1}
-                      onChange={(e) => {
-                        const v = Number(e.target.value);
-                        if (!Number.isFinite(v)) return;
-                        const next: [number, number, number] = [...rule.offsetRotation] as [number, number, number];
-                        next[idx] = v;
-                        updateJointAttachment(rule.id, { offsetRotation: next });
-                      }}
-                    />
-                  ))}
-                </div>
-                <span className="field-label">Offset Scale</span>
-                <div className="inspector-section-toolbar">
-                  {attachmentScalePresets.map(scale => (
-                    <button key={scale} type="button"
-                      aria-pressed={rule.offsetScale.every(value => Math.abs(value - scale) < 1e-6)}
-                      className="nav-action"
-                      onClick={() => updateJointAttachment(rule.id, { offsetScale: [scale, scale, scale] }, true)}>
-                      ×{scale}
-                    </button>
-                  ))}
-                </div>
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: "4px" }}>
-                  {[0, 1, 2].map((idx) => (
-                    <NumberInput
-                      key={idx}
-                      value={rule.offsetScale[idx]}
-                      step={0.05}
-                      onChange={(e) => {
-                        const v = Number(e.target.value);
-                        if (!Number.isFinite(v) || v === 0) return;
-                        const next: [number, number, number] = [...rule.offsetScale] as [number, number, number];
-                        next[idx] = v;
-                        updateJointAttachment(rule.id, { offsetScale: next });
-                      }}
-                    />
-                  ))}
-                </div>
-                <div style={{ display: "flex", gap: "4px", flexWrap: "wrap", marginTop: "3px" }}>
-                  {onSnapJointPivotToOrbit && (
-                    <button
-                      type="button"
-                      disabled={!rule.enabled || !rule.targetQuery.trim() || !rule.jointName.trim()}
-                      onClick={() => onSnapJointPivotToOrbit(rule.id)}
-                      title="Snap the gizmo rotation/scale pivot to the current viewport orbit pivot without moving the attachment"
-                      style={{ padding: "2px 6px", fontSize: "11px" }}
-                    >
-                      Pivot → Orbit
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    disabled={!rule.enabled || !rule.targetQuery.trim() || !rule.jointName.trim()}
-                    onClick={() => {
-                      const p = rule.offsetPivot ?? [0, 0, 0];
-                      const r5 = (n: number) => Math.round(n * 100000) / 100000;
-                      updateJointAttachment(
-                        rule.id,
-                        {
-                          offsetTranslation: [r5(-p[0]), r5(-p[1]), r5(-p[2])],
-                          offsetRotation: [0, 0, 0],
-                        },
-                        true,
-                      );
-                    }}
-                    title="Move the attachment so the gizmo snaps to the target joint's exact location and rotation"
-                    style={{ padding: "2px 6px", fontSize: "11px" }}
-                  >
-                    Snap → Joint
-                  </button>
-                  {rule.offsetPivot && rule.offsetPivot.some((v) => Math.abs(v) > 1e-6) && (
-                    <button
-                      type="button"
+        <div className="inspector-table-scroll inspector-table-panel">
+          <table className="inspector-table character-attachment-table" aria-label="Joint attachments">
+            <thead><tr>
+              <th scope="col">On</th><th scope="col">Prim or pattern</th><th scope="col">Skeleton</th>
+              <th scope="col">Joint</th><th scope="col">Axes</th><th scope="col">Translate (joint units)</th>
+              <th scope="col">Rotate (°)</th><th scope="col">Scale</th><th scope="col">Actions</th>
+            </tr></thead>
+            <tbody>
+              {!draft.jointAttachments.length && <tr><td colSpan={9} className="inspector-table-empty">
+                Attach rigid props, Xforms, lights, or grooms to skeleton joints.
+              </td></tr>}
+              {draft.jointAttachments.map(rule => {
+                const joints = resolveJointsForSkeleton(rule.skeletonPath);
+                const forward = rule.forwardAxis ?? "Z";
+                const up = rule.upAxis ?? "Y";
+                const parallel = (a: AttachmentAxis, b: AttachmentAxis) => a.slice(-1) === b.slice(-1);
+                const canSnap = rule.enabled && !!rule.targetQuery.trim() && !!rule.jointName.trim();
+                const hasPivot = rule.offsetPivot?.some(value => Math.abs(value) > 1e-6);
+                const uniformScale = rule.offsetScale.every(value => Math.abs(value - rule.offsetScale[0]) < 1e-6);
+                const gizmoActive = activeJointGizmoId === rule.id;
+                return <tr key={rule.id}>
+                  <td><input type="checkbox" aria-label="Enable joint attachment" checked={rule.enabled}
+                    onChange={event => updateJointAttachment(rule.id, { enabled: event.target.checked }, true)} /></td>
+                  <td><CanvasReferenceInput multiplePrims aria-label="Attachment prim or pattern"
+                    getBrowseGraph={graph ? characterInputGraph : undefined} value={rule.targetQuery}
+                    onValueChange={targetQuery => updateJointAttachment(rule.id, { targetQuery })}
+                    placeholder="*Helmet* or /Scene/…/Prop" /></td>
+                  <td>{skeletonField(rule.skeletonPath, "Attachment skeleton", (skeletonPath, immediate) =>
+                    updateJointAttachment(rule.id, { skeletonPath }, immediate))}</td>
+                  <td><div className="inspector-cell-fields">{joints.length ? <select aria-label="Attachment joint" value={rule.jointName} title={rule.jointName}
+                    onChange={event => updateJointAttachment(rule.id, { jointName: event.target.value }, true)}>
+                    <option value="">Select joint…</option>
+                    {rule.jointName && !joints.includes(rule.jointName) && <option>{rule.jointName}</option>}
+                    {joints.map(joint => <option key={joint} value={joint}>{joint}</option>)}
+                  </select> : <input aria-label="Attachment joint" value={rule.jointName} title={rule.jointName}
+                    onChange={event => updateJointAttachment(rule.id, { jointName: event.target.value })}
+                    placeholder="head, hand_r…" />}
+                    <label className="checkbox-row" title="Add a reflected copy on the opposite joint">
+                      <input type="checkbox" checked={rule.mirror ?? false} disabled={!rule.jointName && !rule.mirror}
+                        onChange={event => updateJointAttachment(rule.id, { mirror: event.target.checked }, true)} />
+                      Mirror
+                    </label>
+                  </div></td>
+                  <td><div className="inspector-cell-fields">
+                    <label title="Attachment-local axis that points along the joint’s +Z">Forward
+                      <select value={forward} onChange={event => {
+                        const axis = event.target.value as AttachmentAxis;
+                        updateJointAttachment(rule.id, { forwardAxis: axis, upAxis: parallel(axis, up) ? forward : up }, true);
+                      }}>
+                        {attachmentAxes.map(axis => <option key={axis} value={axis}>{axis.startsWith("-") ? axis : "+" + axis}</option>)}
+                      </select>
+                    </label>
+                    <label title="Attachment-local axis that points along the joint’s +Y">Up
+                      <select value={up} onChange={event => {
+                        const axis = event.target.value as AttachmentAxis;
+                        updateJointAttachment(rule.id, { upAxis: axis, forwardAxis: parallel(axis, forward) ? up : forward }, true);
+                      }}>
+                        {attachmentAxes.map(axis => <option key={axis} value={axis}>{axis.startsWith("-") ? axis : "+" + axis}</option>)}
+                      </select>
+                    </label>
+                  </div></td>
+                  {(["offsetTranslation", "offsetRotation"] as const).map(field => {
+                    const translate = field === "offsetTranslation";
+                    return <td key={field}><div className="character-attachment-vector">
+                      {["X", "Y", "Z"].map((axis, index) => <label key={axis}>{axis}
+                        <NumberInput aria-label={`${translate ? "Translation" : "Rotation"} ${axis}`}
+                          value={rule[field][index]} step={translate ? 0.01 : 1} onChange={event => {
+                            const value = Number(event.target.value);
+                            if (!Number.isFinite(value)) return;
+                            const next: [number, number, number] = [...rule[field]];
+                            next[index] = value;
+                            updateJointAttachment(rule.id, { [field]: next });
+                          }} />
+                      </label>)}
+                    </div></td>;
+                  })}
+                  <td><div className="inspector-cell-fields">
+                    <NumberInput aria-label="Uniform attachment scale" value={uniformScale ? rule.offsetScale[0] : ""}
+                      placeholder="Mixed" step={0.05}
+                      title={uniformScale ? "Scale all axes together" : `Current XYZ scale: ${rule.offsetScale.join(", ")}. Enter a uniform scale to replace it.`}
+                      onChange={event => {
+                        const scale = Number(event.target.value);
+                        if (Number.isFinite(scale) && scale !== 0) {
+                          updateJointAttachment(rule.id, { offsetScale: [scale, scale, scale] });
+                        }
+                      }} />
+                    <div className="inspector-section-toolbar">
+                      {attachmentScalePresets.map(scale => <button key={scale} type="button" className="nav-action"
+                        aria-pressed={uniformScale && Math.abs(rule.offsetScale[0] - scale) < 1e-6}
+                        onClick={() => updateJointAttachment(rule.id, { offsetScale: [scale, scale, scale] }, true)}>
+                        ×{scale}
+                      </button>)}
+                    </div>
+                  </div></td>
+                  <td><div className="inspector-section-toolbar character-attachment-actions">
+                    {onToggleJointGizmo && <button type="button" aria-pressed={gizmoActive} disabled={!canSnap}
+                      title="Toggle the viewport attachment gizmo (Q/W/E/R, X for World/Local)"
+                      onClick={() => onToggleJointGizmo(rule.id)}>{gizmoActive ? "Gizmo On" : "Gizmo"}</button>}
+                    {onSnapJointPivotToOrbit && <button type="button" disabled={!canSnap}
+                      title="Snap the gizmo pivot to the viewport orbit pivot without moving the attachment"
+                      onClick={() => onSnapJointPivotToOrbit(rule.id)}>Pivot → Orbit</button>}
+                    <button type="button" disabled={!canSnap} title="Snap the attachment to the joint’s location and rotation"
                       onClick={() => {
-                        updateJointAttachment(
-                          rule.id,
-                          {
-                            offsetPivot: undefined,
-                            offsetTranslation: resetJointAttachmentPivot(rule),
-                          },
-                          true,
-                        );
-                      }}
-                      title="Reset gizmo pivot back to the prim's origin without moving the attachment"
-                      style={{ padding: "2px 6px", fontSize: "11px" }}
-                    >
-                      Reset Pivot
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    disabled={
-                      rule.offsetTranslation.every((v) => Math.abs(v) < 1e-6) &&
-                      rule.offsetRotation.every((v) => Math.abs(v) < 1e-6) &&
-                      rule.offsetScale.every((v) => Math.abs(v - 1) < 1e-6) &&
-                      !(rule.offsetPivot && rule.offsetPivot.some((v) => Math.abs(v) > 1e-6))
-                    }
-                    onClick={() => {
-                      updateJointAttachment(
-                        rule.id,
-                        {
-                          offsetTranslation: [0, 0, 0],
-                          offsetRotation: [0, 0, 0],
-                          offsetScale: [1, 1, 1],
-                          offsetPivot: undefined,
-                        },
-                        true,
-                      );
-                    }}
-                    title="Reset translation, rotation, scale, and pivot offsets to default"
-                    style={{ padding: "2px 6px", fontSize: "11px" }}
-                  >
-                    Reset Offsets
-                  </button>
-                </div>
-              </div>
-            </div>
-          );
-        })}
+                        const [x, y, z] = rule.offsetPivot ?? [0, 0, 0];
+                        const round = (value: number) => Math.round(-value * 100000) / 100000;
+                        updateJointAttachment(rule.id, {
+                          offsetTranslation: [round(x), round(y), round(z)], offsetRotation: [0, 0, 0],
+                        }, true);
+                      }}>Snap → Joint</button>
+                    {hasPivot && <button type="button" title="Reset the gizmo pivot without moving the attachment"
+                      onClick={() => updateJointAttachment(rule.id, {
+                        offsetPivot: undefined, offsetTranslation: resetJointAttachmentPivot(rule),
+                      }, true)}>Reset Pivot</button>}
+                    <button type="button"
+                      disabled={!hasPivot && rule.offsetTranslation.every(value => Math.abs(value) < 1e-6)
+                        && rule.offsetRotation.every(value => Math.abs(value) < 1e-6)
+                        && rule.offsetScale.every(value => Math.abs(value - 1) < 1e-6)}
+                      onClick={() => updateJointAttachment(rule.id, {
+                        offsetTranslation: [0, 0, 0], offsetRotation: [0, 0, 0], offsetScale: [1, 1, 1], offsetPivot: undefined,
+                      }, true)}>Reset Offsets</button>
+                    <button type="button" className="inspector-remove-row" aria-label="Remove joint attachment"
+                      title="Remove joint attachment" onClick={() => removeJointAttachment(rule.id)}>×</button>
+                  </div></td>
+                </tr>;
+              })}
+            </tbody>
+          </table>
+        </div>
       </CharacterOptions>
 
       <CharacterOptions title="Animated cloth caches" count={draft.clothCaches.length}>
         <div className="inspector-section-toolbar">
-          <button type="button" onClick={addClothCache} style={{ padding: "2px 7px", fontSize: "11px" }}>
-            + Add Cloth Cache
-          </button>
+          <button type="button" onClick={addClothCache}>Add cloth cache</button>
         </div>
-        {draft.clothCaches.length === 0 && (
-          <p className="hint" style={{ margin: 0 }}>
-            Attach simulated .usd/.abc cloth caches to the character root with axis &amp; scale overrides.
-          </p>
-        )}
-        {draft.clothCaches.map((rule) => {
-          const dep = rule.dependencyId
-            ? dependencies.find((d) => d.id === rule.dependencyId)
-            : undefined;
-          return (
-            <div
-              key={rule.id}
-              style={{
-                padding: "6px",
-                borderRadius: "4px",
-                border: "1px solid rgba(255,255,255,0.12)",
-                background: "rgba(0,0,0,0.16)",
-                display: "flex",
-                flexDirection: "column",
-                gap: "5px",
-              }}
-            >
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "6px" }}>
-                <label style={{ display: "flex", alignItems: "center", gap: "5px", fontSize: "11px", margin: 0 }}>
-                  <input
-                    type="checkbox"
-                    checked={rule.enabled}
-                    onChange={(e) => updateClothCache(rule.id, { enabled: e.target.checked }, true)}
-                  />
-                  Enabled
-                </label>
-                <button
-                  type="button"
-                  onClick={() => removeClothCache(rule.id)}
-                  style={{ padding: "1px 6px", fontSize: "11px" }}
-                >
-                  Remove
-                </button>
-              </div>
-              <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-                <button type="button" onClick={() => browseClothCache(rule.id)} style={{ padding: "3px 8px", fontSize: "11px" }}>
-                  Browse Cache...
-                </button>
-                <span style={{ fontSize: "11px", opacity: 0.85, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: 1 }} title={dep?.path || ""}>
-                  {dep ? dep.path.split(/[\\/]/).pop() : "No cache file linked"}
-                </span>
-              </div>
-              <label style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "11px", margin: 0 }}>
-                <input
-                  type="checkbox"
-                  checked={rule.attachToRoot}
-                  onChange={(e) => updateClothCache(rule.id, { attachToRoot: e.target.checked }, true)}
-                />
-                Attach to character root
-              </label>
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "6px" }}>
-                <label>
-                  <span className="field-label">Up Axis</span>
-                  <select
-                    value={rule.axis}
-                    onChange={(e) => updateClothCache(rule.id, { axis: e.target.value }, true)}
-                  >
-                    {["preserve", "Y", "-Y", "Z", "-Z", "X", "-X"].map((ax) => (
-                      <option key={ax} value={ax}>{ax}</option>
-                    ))}
-                  </select>
-                </label>
-                <label>
-                  <span className="field-label">Front Axis</span>
-                  <select
-                    value={rule.frontAxis}
-                    onChange={(e) => updateClothCache(rule.id, { frontAxis: e.target.value }, true)}
-                  >
-                    {["preserve", "Y", "-Y", "Z", "-Z", "X", "-X"].map((ax) => (
-                      <option key={ax} value={ax}>{ax}</option>
-                    ))}
-                  </select>
-                </label>
-              </div>
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "6px" }}>
-                <label>
-                  <span className="field-label">Uniform Scale</span>
-                  <NumberInput
-                    value={rule.scale}
-                    min={0.0001}
-                    step={0.01}
-                    onChange={(e) => {
-                      const v = Number(e.target.value);
-                      if (Number.isFinite(v) && v > 0) updateClothCache(rule.id, { scale: v });
-                    }}
-                  />
-                </label>
-                <label>
-                  <span className="field-label">Time Offset</span>
-                  <NumberInput
-                    value={rule.timeOffset}
-                    step={1}
-                    onChange={(e) => {
-                      const v = Number(e.target.value);
-                      if (Number.isFinite(v)) updateClothCache(rule.id, { timeOffset: v });
-                    }}
-                  />
-                </label>
-              </div>
-            </div>
-          );
-        })}
+        <div className="inspector-table-scroll inspector-table-panel">
+          <table className="inspector-table character-cache-table" aria-label="Animated cloth caches">
+            <thead><tr>
+              <th scope="col">On</th><th scope="col">Cache file</th><th scope="col">Attach to root</th>
+              <th scope="col">Up</th><th scope="col">Front</th><th scope="col">Scale</th>
+              <th scope="col">Time offset</th><th scope="col" aria-label="Actions" />
+            </tr></thead>
+            <tbody>
+              {!draft.clothCaches.length && <tr><td colSpan={8} className="inspector-table-empty">
+                Attach simulated USD or Alembic cloth caches to the character.
+              </td></tr>}
+              {draft.clothCaches.map(rule => {
+                const file = dependencies.find(dep => dep.id === rule.dependencyId);
+                return <tr key={rule.id}>
+                  <td><input type="checkbox" aria-label="Enable cloth cache" checked={rule.enabled}
+                    onChange={event => updateClothCache(rule.id, { enabled: event.target.checked }, true)} /></td>
+                  <td><button type="button" className="groom-file-button" title={file?.path}
+                    onClick={() => void browseClothCache(rule.id)}>
+                    {file?.path.split(/[\\/]/).pop() ?? "Browse cache…"}
+                  </button></td>
+                  <td><input type="checkbox" aria-label="Attach cloth cache to character root" checked={rule.attachToRoot}
+                    onChange={event => updateClothCache(rule.id, { attachToRoot: event.target.checked }, true)} /></td>
+                  {(["axis", "frontAxis"] as const).map(field => <td key={field}>
+                    <select aria-label={field === "axis" ? "Cache up axis" : "Cache front axis"} value={rule[field]}
+                      onChange={event => updateClothCache(rule.id, { [field]: event.target.value }, true)}>
+                      {["preserve", "Y", "-Y", "Z", "-Z", "X", "-X"].map(axis => <option key={axis}>{axis}</option>)}
+                    </select>
+                  </td>)}
+                  <td><NumberInput aria-label="Cloth cache scale" value={rule.scale} min={0.0001} step={0.01}
+                    onChange={event => {
+                      const scale = Number(event.target.value);
+                      if (Number.isFinite(scale) && scale > 0) updateClothCache(rule.id, { scale });
+                    }} /></td>
+                  <td><NumberInput aria-label="Cloth cache time offset" value={rule.timeOffset} step={1}
+                    onChange={event => {
+                      const timeOffset = Number(event.target.value);
+                      if (Number.isFinite(timeOffset)) updateClothCache(rule.id, { timeOffset });
+                    }} /></td>
+                  <td><button type="button" className="inspector-remove-row" aria-label="Remove cloth cache"
+                    title="Remove cloth cache" onClick={() => removeClothCache(rule.id)}>×</button></td>
+                </tr>;
+              })}
+            </tbody>
+          </table>
+        </div>
       </CharacterOptions>
 
       <CharacterOptions title="Head grooms" count={draft.headGrooms.length}>
@@ -1326,10 +1112,12 @@ export function CharacterInspector({
         <p className="hint">Grooms keep their input alignment and follow the selected head joint or mesh.</p>
         <div className="inspector-table-scroll inspector-table-panel">
           <table className="inspector-table character-groom-table" aria-label="Head groom attachments">
-            <colgroup><col className="inspector-row-toggle" /><col /><col className="inspector-row-action" /></colgroup>
-            <thead><tr><th scope="col">On</th><th scope="col">Groom attachment</th><th scope="col" aria-label="Actions" /></tr></thead>
+            <thead><tr>
+              <th scope="col">On</th><th scope="col">Groom source</th><th scope="col">Follow</th>
+              <th scope="col">Attachment target</th><th scope="col" aria-label="Actions" />
+            </tr></thead>
             <tbody>
-              {!draft.headGrooms.length && <tr><td colSpan={3} className="inspector-table-empty">No groom attachments.</td></tr>}
+              {!draft.headGrooms.length && <tr><td colSpan={5} className="inspector-table-empty">No groom attachments.</td></tr>}
               {draft.headGrooms.map(rule => {
                 const file = dependencies.find(dep => dep.id === rule.dependencyId);
                 const joints = resolveJointsForSkeleton(rule.skeletonPath);
@@ -1344,24 +1132,14 @@ export function CharacterInspector({
                       onChange={event => updateHeadGroom(rule.id, { enabled: event.target.checked }, true)} /></td>
                     <td>
                       <div className="inspector-cell-fields">
-                        <div className="inspector-pair">
-                          <label>Source
+                        <label>Source type
                             <select value={rule.sourceMode} onChange={event => updateHeadGroom(rule.id, {
                               sourceMode: event.target.value as CharacterHeadGroom["sourceMode"],
                             }, true)}>
                               <option value="upstream">Connected input</option>
                               <option value="file">External file</option>
                             </select>
-                          </label>
-                          <label>Follow
-                            <select value={rule.attachMode} onChange={event => updateHeadGroom(rule.id, {
-                              attachMode: event.target.value as CharacterHeadGroom["attachMode"],
-                            }, true)}>
-                              <option value="joint">Head joint</option>
-                              <option value="surface">Head mesh surface</option>
-                            </select>
-                          </label>
-                        </div>
+                        </label>
                         {rule.sourceMode === "file" ? (
                           <button type="button" className="groom-file-button" title={file?.path} onClick={() => void browseHeadGroom(rule.id)}>
                             {file?.path.split(/[\\/]/).pop() ?? "Browse groom file…"}
@@ -1376,6 +1154,17 @@ export function CharacterInspector({
                             {matches && <span className="hint">{matches.length ? matches.length + " matching prims" : "No matching prims"}</span>}
                           </label>
                         )}
+                      </div>
+                    </td>
+                    <td>
+                      <select aria-label="Groom follow mode" value={rule.attachMode} onChange={event => updateHeadGroom(rule.id, {
+                        attachMode: event.target.value as CharacterHeadGroom["attachMode"],
+                      }, true)}>
+                        <option value="joint">Head joint</option>
+                        <option value="surface">Head mesh surface</option>
+                      </select>
+                    </td>
+                    <td>
                         {rule.attachMode === "joint" ? (
                           <div className="inspector-pair">
                             <label>Skeleton
@@ -1413,7 +1202,6 @@ export function CharacterInspector({
                             )}
                           </label>
                         )}
-                      </div>
                     </td>
                     <td><button type="button" className="inspector-remove-row" aria-label="Remove groom attachment"
                       title="Remove groom attachment" onClick={() => removeHeadGroom(rule.id)}>×</button></td>

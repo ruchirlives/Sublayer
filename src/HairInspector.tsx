@@ -459,7 +459,7 @@ export function HairInspector({ value, graph, onChange, activeSplineTool = null,
         <summary>Surface Binding (Deforming Mesh)</summary>
         <div className="inspector-section-body">
           <div style={{ overflowX: "auto" }}>
-            <table style={{ width: "100%", tableLayout: "fixed", borderCollapse: "collapse" }}>
+            <table className="inspector-table">
               <thead><tr><th scope="col">Groom</th><th scope="col">Target mesh</th><th style={{ width: 32 }} /></tr></thead>
               <tbody>{bindingRows.map((row) => (
                 <tr key={row.id}>

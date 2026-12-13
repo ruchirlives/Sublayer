@@ -1,5 +1,7 @@
 //! Serialized, persistent OpenUSD worker service shared by desktop and future MCP.
 use serde_json::Value;
+#[cfg(windows)]
+use std::collections::{HashMap, VecDeque};
 use std::{
     io::{BufRead, BufReader, Read, Write},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
@@ -10,6 +12,13 @@ use std::{
     },
     time::{Duration, Instant},
 };
+
+#[cfg(windows)]
+#[derive(Default)]
+struct ViewportJobs {
+    active: HashMap<String, Weak<WorkerJob>>,
+    cancelled: VecDeque<String>,
+}
 
 // A venv launcher can spawn a separate base-Python process on Windows.
 // Closing this job terminates descendants as well as the launcher.
@@ -365,6 +374,7 @@ impl Worker {
                             | "publish_reviewed"
                             | "reconcile_upstream"
                             | "validate_manual_baseline"
+                            | "cloth_drape_to_pose"
                     )
                 ) {
                     900
@@ -418,6 +428,8 @@ pub struct UsdService {
     status_listener: Mutex<Option<StatusListener>>,
     #[cfg(windows)]
     active_jobs: Mutex<Vec<Weak<WorkerJob>>>,
+    #[cfg(windows)]
+    viewport_jobs: Mutex<ViewportJobs>,
     cancel_epoch: AtomicU64,
 }
 impl UsdService {
@@ -451,6 +463,46 @@ impl UsdService {
             }
         }
         terminated
+    }
+
+    pub fn cancel_viewport_request(&self, id: &str) {
+        #[cfg(windows)]
+        if let Ok(mut jobs) = self.viewport_jobs.lock() {
+            if let Some(job) = jobs.active.get(id).and_then(Weak::upgrade) {
+                job.terminate();
+            }
+            // Remember the cancellation if the request has yet to acquire its worker.
+            jobs.cancelled.push_back(id.to_owned());
+            if jobs.cancelled.len() > 64 {
+                jobs.cancelled.pop_front();
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = id;
+    }
+
+    fn request_viewport_worker(&self, worker: &mut Worker, request: &Value) -> WorkerResponse {
+        #[cfg(windows)]
+        if let Some(id) = request.get("viewportRequestId").and_then(Value::as_str) {
+            {
+                let mut jobs = self.viewport_jobs.lock().map_err(|err| err.to_string())?;
+                if jobs.cancelled.iter().any(|cancelled| cancelled == id) {
+                    return Err("Operation cancelled".into());
+                }
+                jobs.active
+                    .insert(id.to_owned(), Arc::downgrade(&worker.job));
+            }
+            let response = worker.request(request);
+            // Deregister while the caller still owns the worker slot, so a
+            // delayed cancellation can't terminate a subsequent request.
+            let mut jobs = self.viewport_jobs.lock().map_err(|err| err.to_string())?;
+            jobs.active.remove(id);
+            if jobs.cancelled.iter().any(|cancelled| cancelled == id) {
+                return Err("Operation cancelled".into());
+            }
+            return response;
+        }
+        worker.request(request)
     }
 
     pub fn set_status_listener<F>(&self, listener: F)
@@ -495,7 +547,7 @@ impl UsdService {
         let epoch_before = self.cancel_epoch.load(Ordering::SeqCst);
         self.register_job(guard.as_ref().unwrap());
         let started = Instant::now();
-        let response = guard.as_mut().unwrap().request(request);
+        let response = self.request_viewport_worker(guard.as_mut().unwrap(), request);
         match response {
             Ok((mut value, bin)) => {
                 if let Some(error) = value.get("error").and_then(Value::as_str) {
@@ -567,9 +619,11 @@ impl UsdService {
             Some("inspect_stage_cameras"),
             Some("inspect_stage_curves"),
             Some("inspect_stage_skeletons"),
+            Some("cloth_drape_to_pose"),
             Some("inspect_animation"),
             Some("export_character_body"),
             Some("export_md_bridge_handoff"),
+            Some("export_zbrush_goz"),
             Some("validate_md_garment_cache"),
             Some("reset_hair"),
             Some("fur_mask_save"),
@@ -675,8 +729,9 @@ impl UsdService {
             }
         }
 
-        let is_ovrtx = (is_render || op == Some("render_output"))
-            && request.get("renderer").and_then(Value::as_str) == Some("OmniverseRTX");
+        let is_ovrtx = op == Some("cloth_drape_to_pose")
+            || ((is_render || op == Some("render_output"))
+                && request.get("renderer").and_then(Value::as_str) == Some("OmniverseRTX"));
 
         if is_ovrtx {
             // Release the isolated Hydra/Storm renderer before starting Omniverse RTX.
@@ -701,7 +756,8 @@ impl UsdService {
             }
             let epoch_before = self.cancel_epoch.load(Ordering::SeqCst);
             self.register_job(&slot.as_ref().unwrap().worker);
-            let response = slot.as_mut().unwrap().worker.request(&request);
+            let response =
+                self.request_viewport_worker(&mut slot.as_mut().unwrap().worker, &request);
             return match response {
                 Ok((mut value, bin)) => {
                     if let Some(error) = value.get("error").and_then(Value::as_str) {
@@ -727,7 +783,9 @@ impl UsdService {
                 }
                 Err(e) => {
                     *slot = None;
-                    if self.cancel_epoch.load(Ordering::SeqCst) != epoch_before {
+                    if e == "Operation cancelled"
+                        || self.cancel_epoch.load(Ordering::SeqCst) != epoch_before
+                    {
                         Err("Operation cancelled".to_string())
                     } else {
                         eprintln!("OVRTX worker IPC error (restarting): {e}");
@@ -808,6 +866,46 @@ mod tests {
                 .is_err()
         );
         assert!(service.worker.lock().unwrap().is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires ORCHFLOW_PYTHON and ORCHFLOW_USD_ROOT with a real GPU"]
+    fn cancelled_viewport_compile_allows_next_render() {
+        let service = Arc::new(UsdService::default());
+        let observer = Arc::downgrade(&service);
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed = cancelled.clone();
+        service.set_status_listener(move |status| {
+            if status["phase"]
+                .as_str()
+                .is_some_and(|phase| phase.to_ascii_lowercase().contains("compiling scene graph"))
+                && !observed.swap(true, Ordering::SeqCst)
+                && let Some(service) = observer.upgrade()
+            {
+                service.cancel_viewport_request("old-preview");
+            }
+        });
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../samples/layered.usda");
+        let mut request = serde_json::json!({
+            "operation": "render", "renderer": "HdStormRendererPlugin",
+            "width": 160, "height": 120, "viewportRequestId": "old-preview",
+            "graph": {
+                "targetNodeId": "source",
+                "nodes": [{"id": "source", "operation": "source", "inputDependencyId": "asset"}],
+                "edges": [],
+                "dependencies": [{"id": "asset", "path": path}],
+            },
+        });
+        assert_eq!(
+            service.request_binary(request.clone()).unwrap_err(),
+            "Operation cancelled"
+        );
+        assert!(cancelled.load(Ordering::SeqCst));
+        request["viewportRequestId"] = "new-preview".into();
+        let (meta, image) = service.request_binary(request).unwrap();
+        assert_eq!(meta["width"], 160);
+        assert!(!image.is_empty());
     }
 
     #[test]

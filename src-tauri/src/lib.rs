@@ -201,13 +201,14 @@ async fn place_transform(
     node_id: String,
     frame: f64,
     point: Option<[f64; 3]>,
+    edit: Option<serde_json::Value>,
     service: tauri::State<'_, std::sync::Arc<usd::UsdService>>,
 ) -> Result<serde_json::Value, String> {
     let graph = application::evaluation_graph(&project, &node_id, false)?;
     let service = service.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         service.request(serde_json::json!({
-            "operation": "place_transform", "graph": graph, "frame": frame, "point": point,
+            "operation": "place_transform", "graph": graph, "frame": frame, "point": point, "edit": edit,
         }))
     })
     .await
@@ -910,6 +911,132 @@ async fn md_bridge_status(app: tauri::AppHandle) -> Result<serde_json::Value, St
     .map_err(|e| e.to_string())?
 }
 #[tauri::command]
+async fn open_zbrush_bridge_folder(dir: Option<String>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let target_dir = dir
+            .filter(|d| !d.trim().is_empty() && std::path::Path::new(d).is_dir())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                let base = std::env::var_os("LOCALAPPDATA")
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(std::env::temp_dir);
+                base.join("Sublayer").join("zbrush_bridge")
+            });
+        std::fs::create_dir_all(&target_dir).map_err(|e| e.to_string())?;
+        #[cfg(windows)]
+        {
+            std::process::Command::new("explorer.exe")
+                .arg(&target_dir)
+                .spawn()
+                .map_err(|e| format!("Failed to open ZBrush folder: {e}"))?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+async fn sync_zbrush_goz_from_default(dest_path: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let dest = std::path::PathBuf::from(&dest_path);
+        let stem = dest
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .ok_or("Invalid GoZ destination path")?;
+        let goz_default = std::path::Path::new(r"C:\Users\Public\Pixologic\GoZProjects\Default");
+        if !goz_default.is_dir() {
+            return Ok(false);
+        }
+        let target_lower = format!("{}.goz", stem.to_ascii_lowercase());
+        let mut found: Option<std::path::PathBuf> = None;
+        if let Ok(entries) = std::fs::read_dir(goz_default) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if name == target_lower {
+                    found = Some(entry.path());
+                    break;
+                }
+            }
+        }
+        let Some(src) = found else {
+            return Ok(false);
+        };
+        let src_mtime = std::fs::metadata(&src).and_then(|m| m.modified()).ok();
+        let dst_mtime = std::fs::metadata(&dest).and_then(|m| m.modified()).ok();
+        let should_copy = match (src_mtime, dst_mtime) {
+            (Some(s), Some(d)) => s > d,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if should_copy {
+            if let Some(parent) = dest.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            std::fs::copy(&src, &dest)
+                .map_err(|e| format!("Failed to copy GoZ from ZBrush default folder: {e}"))?;
+            return Ok(true);
+        }
+        Ok(false)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+async fn send_to_zbrush_goz(
+    service: tauri::State<'_, std::sync::Arc<usd::UsdService>>,
+    project: Project,
+    node_id: String,
+    base_name: Option<String>,
+    destination: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let service = service.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        project.validate()?;
+        let node = project
+            .nodes
+            .iter()
+            .find(|n| n.id == node_id)
+            .ok_or("ZBrush node no longer exists")?;
+        let graph = application::evaluation_graph(&project, &node_id, true)?;
+        let req = serde_json::json!({
+            "operation": "export_zbrush_goz",
+            "graph": graph,
+            "selection": node.data.handoff_selection,
+            "baseName": base_name.unwrap_or_else(|| node.data.label.clone()),
+            "destination": destination,
+        });
+        let res = service.request(req)?;
+        // Also stage into Pixologic GoZProjects\Default and trigger GoZBrushFromApp.exe
+        // so ZBrush imports via native GoZ (avoiding Tool -> Import's iFlipY/iFlipZ).
+        if let Some(goz_path) = res.get("gozPath").and_then(|v| v.as_str()) {
+            let src = std::path::Path::new(goz_path);
+            let goz_default =
+                std::path::Path::new(r"C:\Users\Public\Pixologic\GoZProjects\Default");
+            let goz_app =
+                std::path::Path::new(r"C:\Users\Public\Pixologic\GoZBrush\GoZBrushFromApp.exe");
+            let goz_list =
+                std::path::Path::new(r"C:\Users\Public\Pixologic\GoZBrush\GoZ_ObjectList.txt");
+            if let Some(stem) = src.file_stem().and_then(|s| s.to_str()) {
+                if goz_default.is_dir() && goz_app.is_file() {
+                    let staged = goz_default.join(format!("{stem}.GoZ"));
+                    if std::fs::copy(src, &staged).is_ok() {
+                        let list_entry =
+                            format!("C:/Users/Public/Pixologic/GoZProjects/Default/{stem}\n");
+                        let _ = std::fs::write(goz_list, list_entry);
+                        #[cfg(windows)]
+                        {
+                            let _ = std::process::Command::new(goz_app).spawn();
+                        }
+                    }
+                }
+            }
+        }
+        Ok(res)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+#[tauri::command]
 async fn open_md_bridge_folder() -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let base = std::env::var_os("LOCALAPPDATA")
@@ -938,6 +1065,7 @@ async fn send_to_md_bridge(
     base_name: Option<String>,
     format: Option<String>,
     ramp_frames: Option<u32>,
+    project_dir: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let config = catalog_path(&app)?;
     let service = service.inner().clone();
@@ -971,17 +1099,54 @@ async fn send_to_md_bridge(
             "baseName": base_name.unwrap_or_else(|| node.data.label.clone()),
             "format": format.unwrap_or_else(|| "obj".to_string()),
             "rampFrames": ramp_frames.unwrap_or(30),
+            "outputDir": project_dir,
         });
-        service.request(req)
+        let res = service.request(req)?;
+        // Also stage into Pixologic GoZProjects\Default and trigger GoZBrushFromApp.exe
+        // so ZBrush imports via native GoZ (avoiding Tool -> Import's iFlipY/iFlipZ).
+        if let Some(goz_path) = res.get("gozPath").and_then(|v| v.as_str()) {
+            let src = std::path::Path::new(goz_path);
+            let goz_default =
+                std::path::Path::new(r"C:\Users\Public\Pixologic\GoZProjects\Default");
+            let goz_app =
+                std::path::Path::new(r"C:\Users\Public\Pixologic\GoZBrush\GoZBrushFromApp.exe");
+            let goz_list =
+                std::path::Path::new(r"C:\Users\Public\Pixologic\GoZBrush\GoZ_ObjectList.txt");
+            if let Some(stem) = src.file_stem().and_then(|s| s.to_str()) {
+                if goz_default.is_dir() && goz_app.is_file() {
+                    let staged = goz_default.join(format!("{stem}.GoZ"));
+                    if std::fs::copy(src, &staged).is_ok() {
+                        let list_entry =
+                            format!("C:/Users/Public/Pixologic/GoZProjects/Default/{stem}\n");
+                        let _ = std::fs::write(goz_list, list_entry);
+                        #[cfg(windows)]
+                        {
+                            let _ = std::process::Command::new(goz_app).spawn();
+                        }
+                    }
+                }
+            }
+        }
+        Ok(res)
     })
     .await
     .map_err(|e| e.to_string())?
 }
 #[tauri::command]
-async fn save_project(path: String, project: Project) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || project::save(&path, &project))
-        .await
-        .map_err(|e| e.to_string())?
+async fn save_project(
+    path: String,
+    project: Project,
+    create_only: Option<bool>,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if create_only.unwrap_or(false) {
+            project::save_with_mode(&path, &project, true)
+        } else {
+            project::save(&path, &project)
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 #[tauri::command]
 async fn find_missing_dependencies(
@@ -1124,6 +1289,13 @@ fn cancel_usd_operation(
 ) -> serde_json::Value {
     let terminated = service.cancel_active();
     serde_json::json!({ "cancelled": true, "terminated": terminated })
+}
+#[tauri::command]
+fn cancel_viewport_request(
+    service: tauri::State<'_, std::sync::Arc<usd::UsdService>>,
+    request_id: String,
+) {
+    service.cancel_viewport_request(&request_id);
 }
 #[tauri::command]
 async fn render_viewport_frame(
@@ -1899,6 +2071,9 @@ pub fn run() {
             md_bridge_status,
             open_md_bridge_folder,
             send_to_md_bridge,
+            open_zbrush_bridge_folder,
+            sync_zbrush_goz_from_default,
+            send_to_zbrush_goz,
             save_project,
             export_pose_rig_profile,
             load_project,
@@ -1908,6 +2083,7 @@ pub fn run() {
             find_missing_dependencies,
             usd_request,
             cancel_usd_operation,
+            cancel_viewport_request,
             render_viewport_frame,
             mcp_bridge_reply,
             open_hair_groom_window,

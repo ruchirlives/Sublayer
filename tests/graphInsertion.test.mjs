@@ -1,8 +1,43 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {detachNodeFromEdges, groupOutputs, insertExistingNodeOnEdge, insertToolbarNode} from "../src/graphInsertion.ts";
+import {appendLinkedSource, detachNodeFromEdges, extractBranch, groupOutputs, insertExistingNodeOnEdge, insertToolbarNode} from "../src/graphInsertion.ts";
 const node=(id,operation,x,y=0)=>({id,type:"stage",position:{x,y},data:{operation}});
 const project=()=>({version:2,viewport:{pinnedNodeId:"d"},dependencies:[],nodes:[node("s","source",0),node("a","transform",350),node("b","output",700,50),node("d","output",1050),node("other","source",0,400)],edges:[{id:"sa",source:"s",target:"a",sourceHandle:"out",targetHandle:"in"},{id:"ab",source:"a",target:"b"},{id:"ad",source:"a",target:"d"},{id:"bd",source:"b",target:"d"}]});
+test("adding a named linked Source preserves the graph and can safely be retried", () => {
+  const before = project();
+  const ids = ["glb", "import"];
+  const after = appendLinkedSource(before, "I:/AI/output/3d/Model.glb", "Model", () => ids.shift());
+  assert.equal(after.node.data.inputDependencyId, "glb");
+  assert.equal(after.node.data.label, "Model");
+  assert.equal(after.project.dependencies[0].path, "I:/AI/output/3d/Model.glb");
+  assert.deepEqual(after.project.edges, before.edges);
+  assert.equal(after.project.viewport, before.viewport);
+  assert.equal(after.project.nodes.length, before.nodes.length + 1);
+  const retry = appendLinkedSource(after.project, "i:/ai/output/3d/model.glb", "Retry");
+  assert.equal(retry.project, after.project);
+  assert.equal(retry.node.id, after.node.id);
+});
+test("extract a branch through its first predecessor while preserving secondary inputs", () => {
+  const original = project();
+  original.edges.push({ id: "other-b", source: "other", target: "b" });
+  const ids = ["link", "linked-source"];
+  const branch = extractBranch(original, "a", "E:/Parent.sublayer", () => ids.shift());
+  assert.equal(branch.predecessor, "s");
+  assert.deepEqual(branch.project.nodes.map(item => item.id), ["linked-source", "a", "b", "d", "other"]);
+  assert.equal(branch.project.nodes[0].data.sourceProjectFollowPin, true);
+  assert.equal(branch.project.nodes[0].data.inputDependencyId, "link");
+  assert.deepEqual(branch.project.edges[0], { ...original.edges[0], source: "linked-source", selected: false });
+  assert.deepEqual(branch.project.edges.at(-1), { ...original.edges.at(-1), selected: false });
+  assert.equal(branch.project.viewport.pinnedNodeId, "d");
+  assert.equal(original.edges[0].source, "s");
+});
+
+test("extract a root without introducing a project link", () => {
+  const branch = extractBranch(project(), "s", null);
+  assert.equal(branch.predecessor, null);
+  assert.deepEqual(branch.project.nodes.map(item => item.id), ["s", "a", "b", "d"]);
+  assert.deepEqual(branch.project.dependencies, []);
+});
 test("grouping two outputs adds a selected Group and preserves existing branches", () => {
   const before = project();
   const group = node("group", "group", 0);
@@ -55,7 +90,8 @@ test("Non-Output targets connect downstream; Output targets connect upstream",()
   assert.deepEqual(next.edges.at(-1),{id:"newedge",source:"a",target:"new"});
   assert.deepEqual(next.nodes.find(n=>n.id==="new").position,{x:696,y:0});
   assert.equal(next.nodes.find(n=>n.id==="a").position.x,350);
-  for(const id of ["b","d"])assert.equal(next.nodes.find(n=>n.id===id).position.x,variant.nodes.find(n=>n.id===id).position.x+346);
+  assert.deepEqual(next.nodes.find(n=>n.id==="b").position,{x:700,y:228});
+  assert.deepEqual(next.nodes.find(n=>n.id==="d").position,{x:1050,y:178});
   assert.equal(next.nodes.find(n=>n.id==="other").position.x,0);
   assert.deepEqual(next.edges.slice(0,p.edges.length),p.edges);
  }

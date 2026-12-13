@@ -1,11 +1,19 @@
-"""Non-destructive density-volume shading and standalone RTX atmospheric haze."""
+"""Non-destructive density-volume shading, procedural volumetric fog, and standalone RTX atmospheric haze."""
 import hashlib
 import math
 
-DEFAULTS = dict(enabled=True, atmosphereEnabled=True, volumesEnabled=True,
-                color=[.75, .75, .75], intensity=1., distanceDensity=.1,
-                startDistance=0., endDistance=100., height=0., heightDensity=.1, heightFalloff=1.,
-                volumePaths=[], volumeAutoBounds=True, volumeCenter=[0., 0., 0.], volumeSize=[2., 2., 2.], densityScale=1., volumeColor=[.9, .9, .9], anisotropy=0.)
+DEFAULTS = dict(
+    enabled=True, atmosphereEnabled=True, volumesEnabled=True,
+    color=[.75, .75, .75], intensity=1., distanceDensity=.1,
+    startDistance=0., endDistance=100., height=0., heightDensity=.1, heightFalloff=1.,
+    volumePaths=[], volumeAutoBounds=True, volumeCenter=[0., 0., 0.], volumeSize=[2., 2., 2.],
+    densityScale=1., volumeColor=[.9, .9, .9], anisotropy=0.,
+    volumetricEnabled=False, volumetricMode='perlin', volumetricDensity=.25,
+    volumetricColor=[.85, .88, .92], volumetricAnisotropy=.5,
+    volumetricNoiseScale=4., volumetricNoiseOctaves=3, volumetricNoiseContrast=.7,
+    volumetricNoisePhase=0., volumetricBillowing=False,
+    volumetricAutoBounds=True, volumetricCenter=[0., 2., 0.], volumetricSize=[20., 10., 20.],
+)
 
 
 def settings(raw=None):
@@ -13,22 +21,31 @@ def settings(raw=None):
     if raw is not None and not isinstance(raw, dict):
         raise ValueError('Fog settings must be an object')
     c = dict(DEFAULTS, **(raw or {}))
-    for key in ('enabled', 'atmosphereEnabled', 'volumesEnabled', 'volumeAutoBounds'):
+    for key in ('enabled', 'atmosphereEnabled', 'volumesEnabled', 'volumeAutoBounds',
+                'volumetricEnabled', 'volumetricBillowing', 'volumetricAutoBounds'):
         if not isinstance(c[key], bool):
             raise ValueError('Fog enable flags must be booleans')
-    for key in ('intensity', 'distanceDensity', 'startDistance', 'endDistance', 'heightDensity', 'heightFalloff', 'densityScale', 'height', 'anisotropy'):
+    if c['volumetricMode'] not in ('uniform', 'perlin', 'worley'):
+        raise ValueError('Volumetric fog mode must be uniform, perlin, or worley')
+    if isinstance(c['volumetricNoiseOctaves'], bool) or not isinstance(c['volumetricNoiseOctaves'], int) or not 1 <= c['volumetricNoiseOctaves'] <= 6:
+        raise ValueError('Volumetric fog noise octaves must be an integer between 1 and 6')
+    for key in ('intensity', 'distanceDensity', 'startDistance', 'endDistance', 'heightDensity', 'heightFalloff',
+                'densityScale', 'height', 'anisotropy', 'volumetricDensity', 'volumetricAnisotropy',
+                'volumetricNoiseScale', 'volumetricNoiseContrast', 'volumetricNoisePhase'):
         v = c[key]
         if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or abs(v) > 1e12:
             raise ValueError('Fog numbers must be finite and bounded')
-        if key not in ('height', 'anisotropy') and v < 0:
+        if key not in ('height', 'anisotropy', 'volumetricAnisotropy', 'volumetricNoisePhase') and v < 0:
             raise ValueError('Fog density and distances must be nonnegative')
-    if c['endDistance'] <= c['startDistance'] or abs(c['anisotropy']) > .99:
+    if c['volumetricNoiseScale'] <= 0 or not 0.0 <= c['volumetricNoiseContrast'] <= 1.0:
+        raise ValueError('Volumetric noise scale must be positive and contrast between 0 and 1')
+    if c['endDistance'] <= c['startDistance'] or abs(c['anisotropy']) > .99 or abs(c['volumetricAnisotropy']) > .99:
         raise ValueError('Fog end distance must exceed start; anisotropy must be between -0.99 and 0.99')
-    for key in ('color', 'volumeColor'):
+    for key in ('color', 'volumeColor', 'volumetricColor'):
         if not isinstance(c[key], (list, tuple)) or len(c[key]) != 3 or any(isinstance(v, bool) or not isinstance(v, (float, int)) or not math.isfinite(v) or not 0 <= v <= 1 for v in c[key]):
             raise ValueError('Fog colors must be three finite linear values between zero and one')
-    for key in ('volumeCenter', 'volumeSize'):
-        if not isinstance(c[key], (list, tuple)) or len(c[key]) != 3 or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or abs(v) > 1e12 or (key == 'volumeSize' and v <= 0) for v in c[key]):
+    for key in ('volumeCenter', 'volumeSize', 'volumetricCenter', 'volumetricSize'):
+        if not isinstance(c[key], (list, tuple)) or len(c[key]) != 3 or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or abs(v) > 1e12 or (key.endswith('Size') and v <= 0) for v in c[key]):
             raise ValueError('Fog volume bounds require finite centers and positive sizes')
     paths = c['volumePaths']
     if not isinstance(paths, list) or len(paths) > 10000:
@@ -86,9 +103,32 @@ def apply_atmosphere(product, cfg, up_axis, volumes_enabled=None):
     }
     for suffix, (kind, value) in specs.items():
         product.CreateAttribute('omni:rtx:fog:' + suffix, kind, custom=False).Set(value)
+    vol_on = cfg is not None and c['enabled'] and c['volumetricEnabled']
     render_volumes = volumes_enabled if volumes_enabled is not None else (cfg is not None and c['enabled'] and c['volumesEnabled'])
-    if render_volumes:
-        product.CreateAttribute('omni:rtx:pt:ptvol:enabled', Sdf.ValueTypeNames.Bool, custom=False).Set(True)
+    product.CreateAttribute('omni:rtx:rt:globalVolumetricEffects:enabled', Sdf.ValueTypeNames.Bool, custom=False).Set(vol_on)
+    product.CreateAttribute('omni:rtx:pt:ptvol:enabled', Sdf.ValueTypeNames.Bool, custom=False).Set(bool(vol_on or render_volumes))
+    product.CreateAttribute('omni:rtx:pt:ptfog:ZUp', Sdf.ValueTypeNames.Bool, custom=False).Set(str(up_axis).upper() == 'Z')
+    if vol_on:
+        dens = max(0.0, float(c['volumetricDensity']))
+        tmd = min(1.0e6, 500.0 / max(dens, 1.0e-4)) if dens > 0.0 else 1.0e6
+        atmo_h = 15.0 if c['volumetricAutoBounds'] else max(1.0, float(c['volumetricSize'][1]))
+        max_d = 300.0 if c['volumetricAutoBounds'] else max(20.0, float(max(c['volumetricSize'])) * 15.0)
+        use_noise = c['volumetricMode'] != 'uniform'
+        noise_scale = 0.02 / max(float(c['volumetricNoiseScale']), 0.01)
+        noise_min = max(0.0, min(1.0, 1.0 - float(c['volumetricNoiseContrast'])))
+        product.CreateAttribute('omni:rtx:pt:ptvol:fogHeightFallOff', Sdf.ValueTypeNames.Float, custom=False).Set(10.0)
+        product.CreateAttribute('omni:rtx:rt:inscattering:anisotropyFactor', Sdf.ValueTypeNames.Float, custom=False).Set(float(c['volumetricAnisotropy']))
+        product.CreateAttribute('omni:rtx:rt:inscattering:densityMult', Sdf.ValueTypeNames.Float, custom=False).Set(1.0 if dens > 0.0 else 0.0)
+        product.CreateAttribute('omni:rtx:rt:inscattering:atmosphereHeight', Sdf.ValueTypeNames.Float, custom=False).Set(atmo_h)
+        product.CreateAttribute('omni:rtx:rt:inscattering:singleScatteringAlbedo', Sdf.ValueTypeNames.Color3f, custom=False).Set(Gf.Vec3f(*c['volumetricColor']))
+        product.CreateAttribute('omni:rtx:rt:inscattering:transmittanceColor', Sdf.ValueTypeNames.Color3f, custom=False).Set(Gf.Vec3f(0.5, 0.5, 0.5))
+        product.CreateAttribute('omni:rtx:rt:inscattering:transmittanceMeasurementDistance', Sdf.ValueTypeNames.Float, custom=False).Set(tmd)
+        product.CreateAttribute('omni:rtx:rt:inscattering:maxDistance', Sdf.ValueTypeNames.Float, custom=False).Set(max_d)
+        product.CreateAttribute('omni:rtx:rt:inscattering:useDetailNoise', Sdf.ValueTypeNames.Bool, custom=False).Set(use_noise)
+        product.CreateAttribute('omni:rtx:rt:inscattering:detailNoiseScale', Sdf.ValueTypeNames.Float, custom=False).Set(noise_scale)
+        product.CreateAttribute('omni:rtx:rt:inscattering:noiseNumOctaves', Sdf.ValueTypeNames.UInt, custom=False).Set(int(c['volumetricNoiseOctaves']))
+        product.CreateAttribute('omni:rtx:rt:inscattering:noiseScaleRangeMin', Sdf.ValueTypeNames.Float, custom=False).Set(noise_min)
+        product.CreateAttribute('omni:rtx:rt:inscattering:noiseScaleRangeMax', Sdf.ValueTypeNames.Float, custom=False).Set(1.0)
 
 
 def apply_volumes(stage, node):

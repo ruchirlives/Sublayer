@@ -18,6 +18,7 @@ def inspect_stage_cameras(request):
             request['graph'], reload=bool(request.get('reload')), frame=frame,
         )
         cameras = []
+        transforms = UsdGeom.XformCache(Usd.TimeCode(frame))
         for prim in stage.Traverse(Usd.TraverseInstanceProxies()):
             if not prim.IsA(UsdGeom.Camera):
                 continue
@@ -32,6 +33,8 @@ def inspect_stage_cameras(request):
                 'path': str(prim.GetPath()),
                 'instanceProxy': prim.IsInstanceProxy(),
                 'settings': settings,
+                'worldTransform': usd_graph.decompose_camera_transform(transforms.GetLocalToWorldTransform(prim)),
+                'backdropReference': bool(prim.GetCustomDataByKey('sublayer:backdropReference')),
             })
         return {'cameras': cameras}
     finally:

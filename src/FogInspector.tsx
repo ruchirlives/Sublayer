@@ -4,6 +4,7 @@ import { CanvasPickButton, PrimBrowserGraphContext, ReferenceChoice } from "./Ca
 import { PrimSelectionPicker } from "./PrimSelectionPicker";
 import { PrimSelectionTable } from "./PrimSelectionTable";
 import { defaultFog, type FogSettings } from "./fileRegistry";
+import { NumberInput } from "./NumberInput";
 
 export function FogInspector({ value, onChange }: { value?: FogSettings; onChange: (value: FogSettings) => void }) {
   const [pickedVolume, setPickedVolume] = useState("");
@@ -11,14 +12,19 @@ export function FogInspector({ value, onChange }: { value?: FogSettings; onChang
   const [browseGraph, setBrowseGraph] = useState("");
   const fog = { ...defaultFog, ...value };
   const update = (patch: Partial<FogSettings>) => onChange({ ...fog, ...patch });
-  const number = (key: keyof FogSettings, label: string, min?: number, max?: number) => (
-    <label>{label}<input type="number" step="any" min={min} max={max} value={fog[key] as number}
-      onChange={e => { if (e.target.value && Number.isFinite(e.target.valueAsNumber)) update({ [key]: e.target.valueAsNumber }); }} /></label>
+  const number = (key: keyof FogSettings, label: string, min?: number, max?: number, step: number | "any" = 0.05) => (
+    <label>{label}<NumberInput step={step} min={min} max={max} value={fog[key] as number}
+      onChange={e => {
+        const parsed = e.target.valueAsNumber;
+        if (!e.target.value || !Number.isFinite(parsed)) return;
+        const clamped = min !== undefined && parsed < min ? min : max !== undefined && parsed > max ? max : parsed;
+        update({ [key]: clamped });
+      }} /></label>
   );
-  const color = (key: "color" | "volumeColor", label: string) => (
-    <fieldset><legend>{label} (linear RGB)</legend>{fog[key].map((component, i) => (
-      <input key={i} aria-label={`${label} ${["R", "G", "B"][i]}`} type="number" min={0} max={1} step={0.01} value={component}
-        onChange={e => { if (!e.target.value || !Number.isFinite(e.target.valueAsNumber)) return; const next = [...fog[key]] as [number, number, number]; next[i] = e.target.valueAsNumber; update({ [key]: next }); }} />
+  const color = (key: "color" | "volumeColor" | "volumetricColor", label: string) => (
+    <fieldset><legend>{label} (linear RGB)</legend>{(fog[key] as [number, number, number]).map((component, i) => (
+      <NumberInput key={i} aria-label={`${label} ${["R", "G", "B"][i]}`} min={0} max={1} step={0.01} value={component}
+        onChange={e => { if (!e.target.value || !Number.isFinite(e.target.valueAsNumber)) return; const next = [...(fog[key] as [number, number, number])] as [number, number, number]; next[i] = Math.max(0, Math.min(1, e.target.valueAsNumber)); update({ [key]: next }); }} />
     ))}</fieldset>
   );
   return <div className="node-options">
@@ -36,7 +42,33 @@ export function FogInspector({ value, onChange }: { value?: FogSettings; onChang
       {number("heightDensity", "Height density", 0)}
       {number("heightFalloff", "Height falloff", 0)}
     </details>
-    <details className="inspector-section" open><summary>Imported VDB shading</summary>
+    <details className="inspector-section" open><summary>Volumetric fog (RTX Path Tracing)</summary>
+      <p>True 3D light-scattering fog and god rays using procedural RTX volumes—no external VDB file needed. Requires RTX Path Tracing.</p>
+      <label><input type="checkbox" checked={Boolean(fog.volumetricEnabled)} onChange={e => update({ volumetricEnabled: e.target.checked })} />Enable volumetric fog</label>
+      <label>Pattern
+        <select value={fog.volumetricMode ?? "perlin"} onChange={e => update({ volumetricMode: e.target.value as "uniform" | "perlin" | "worley" })}>
+          <option value="perlin">3D Perlin Mist</option>
+          <option value="worley">3D Worley Clouds</option>
+          <option value="uniform">Uniform Scattering</option>
+        </select>
+      </label>
+      {number("volumetricDensity", "Density", 0)}
+      {color("volumetricColor", "Scattering albedo")}
+      {number("volumetricAnisotropy", "Anisotropy (-0.99 back / 0.99 forward)", -0.99, 0.99)}
+      {(fog.volumetricMode ?? "perlin") !== "uniform" && <>
+        {number("volumetricNoiseScale", "Noise scale (m)", 0.01)}
+        {number("volumetricNoiseContrast", "Noise contrast (0–1)", 0, 1)}
+        {(fog.volumetricMode ?? "perlin") === "perlin" && <>
+          <label>Noise octaves (1–6)<input type="number" step={1} min={1} max={6} value={fog.volumetricNoiseOctaves ?? 3}
+            onChange={e => { if (e.target.value && Number.isFinite(e.target.valueAsNumber)) update({ volumetricNoiseOctaves: Math.max(1, Math.min(6, Math.round(e.target.valueAsNumber))) }); }} /></label>
+          {number("volumetricNoisePhase", "Noise phase")}
+          <label><input type="checkbox" checked={Boolean(fog.volumetricBillowing)} onChange={e => update({ volumetricBillowing: e.target.checked })} />Billowing turbulence</label>
+        </>}
+      </>}
+      <label><input type="checkbox" checked={fog.volumetricAutoBounds ?? true} onChange={e => update({ volumetricAutoBounds: e.target.checked })} />Auto-fit scene bounds</label>
+      {!(fog.volumetricAutoBounds ?? true) && (["volumetricCenter", "volumetricSize"] as const).map(key => <fieldset key={key}><legend>{key === "volumetricCenter" ? "Volume center (m)" : "Volume size (m)"}</legend>{(fog[key] as [number, number, number]).map((v, i) => <input key={i} aria-label={`${key} ${["X", "Y", "Z"][i]}`} type="number" step="any" min={key === "volumetricSize" ? 0.01 : undefined} value={v} onChange={e => { if (!e.target.value || !Number.isFinite(e.target.valueAsNumber)) return; const next = [...(fog[key] as [number, number, number])] as [number, number, number]; next[i] = e.target.valueAsNumber; update({ [key]: next }); }} />)}</fieldset>)}
+    </details>
+    <details className="inspector-section"><summary>Imported VDB shading</summary>
       <p>Connect an existing VDB Source or USD Volume. Overrides density-volume materials only; surface materials pass through. Use RTX Path Tracing. Animated fields and volume instance proxies require a separate editable input.</p>
       <label><input type="checkbox" checked={fog.volumesEnabled} onChange={e => update({ volumesEnabled: e.target.checked })} />Apply volume shading</label>
       <p>Volume prim paths. An empty selection applies to all editable volumes.</p>

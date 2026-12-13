@@ -49,6 +49,175 @@ def skeletal_fixture(folder):
 
 
 class GraphTests(unittest.TestCase):
+    def test_background_plane_composes_with_emissive_texture(self):
+        import hashlib
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as directory:
+            image = pathlib.Path(directory) / 'plate.png'
+            Image.new('RGB', (160, 90)).save(image)
+            inputs = {
+                'targetNodeId': 'out',
+                'dependencies': [{'id': 'image', 'path': str(image)}],
+                'nodes': [
+                    {'id': name, 'operation': 'backgroundPlane', 'inputDependencyId': 'image',
+                     'transform': {'translation': [0, 2, -5]}}
+                    for name in ('left', 'right')
+                ] + [{'id': 'out', 'operation': 'output'}],
+                'edges': [
+                    {'id': name, 'source': name, 'target': 'out'}
+                    for name in ('left', 'right')
+                ],
+            }
+            stage, *_ = compile_graph(inputs)
+            branch = hashlib.sha256(b'left').hexdigest()[:16]
+            mesh = UsdGeom.Mesh.Get(stage, f'/Scene/Branch_{branch}/BackgroundPlane')
+            self.assertEqual(mesh.GetFaceVertexCountsAttr().Get()[0], 4)
+            self.assertAlmostEqual(mesh.GetPointsAttr().Get()[2][1] * 2, 90 / 160)
+            self.assertEqual(mesh.ComputeLocalToWorldTransform(0).ExtractTranslation(), (0, 2, -5))
+            material, _ = UsdShade.MaterialBindingAPI(mesh).ComputeBoundMaterial()
+            for context, port in [('mtlx', 'emission_color'), ('', 'emissiveColor')]:
+                shader, *_ = material.ComputeSurfaceSource(context)
+                texture, *_ = shader.GetInput(port).GetConnectedSource()
+                self.assertEqual(pathlib.Path(texture.GetInput('file').Get().path), image)
+            self.assertTrue(stage.GetRootLayer().anonymous)
+
+    def test_background_parallax_projects_from_a_fixed_reference_camera(self):
+        from PIL import Image
+        from pxr import Gf
+
+        with tempfile.TemporaryDirectory() as directory:
+            image = pathlib.Path(directory) / 'plate.png'
+            Image.new('RGB', (160, 90)).save(image)
+            inputs = {
+                'targetNodeId': 'plate',
+                'dependencies': [{'id': 'image', 'path': str(image)}],
+                'nodes': [{
+                    'id': 'plate', 'operation': 'backgroundPlane', 'inputDependencyId': 'image',
+                    'transform': {'translation': [3, 0, 4]},
+                    'backgroundParallax': {
+                        'verticalFov': 40, 'cameraHeight': 1.6, 'groundBreak': 0.38, 'depthSpacing': 20,
+                    },
+                }],
+                'edges': [],
+            }
+            stage, *_ = compile_graph(inputs)
+            root = '/Scene/BackgroundPlane'
+            camera = UsdGeom.Camera.Get(stage, root + '/ReferenceCamera')
+            camera_to_world = camera.ComputeLocalToWorldTransform(0)
+            self.assertTrue(Gf.IsClose(camera_to_world.ExtractTranslation(), Gf.Vec3d(3, 1.6, 4), 1e-6))
+            to_camera = camera_to_world.GetInverse()
+            x_tangent = camera.GetHorizontalApertureAttr().Get() / 100
+            y_tangent = camera.GetVerticalApertureAttr().Get() / 100
+            strips = []
+            for name in ('Ground', 'Facade', 'Skyline'):
+                mesh = UsdGeom.Mesh.Get(stage, root + '/' + name)
+                points = mesh.GetPointsAttr().Get()
+                strips.append(points)
+                to_world = mesh.ComputeLocalToWorldTransform(0)
+                uv = UsdGeom.PrimvarsAPI(mesh).GetPrimvar('st').Get()
+                for point, st in zip(points, uv):
+                    p = to_camera.Transform(to_world.Transform(Gf.Vec3d(point)))
+                    self.assertAlmostEqual(p[0] / (-p[2] * x_tangent), 2 * st[0] - 1, places=5)
+                    self.assertAlmostEqual(p[1] / (-p[2] * y_tangent), 2 * st[1] - 1, places=5)
+                self.assertTrue(UsdShade.MaterialBindingAPI(mesh).ComputeBoundMaterial()[0])
+            ground, facade, skyline = strips
+            self.assertTrue(all(abs(p[1]) < 1e-6 for p in ground))
+            self.assertEqual(ground[-2:], facade[:2])
+            self.assertEqual(facade[-2:], skyline[:2])
+            self.assertAlmostEqual(facade[0][2] - skyline[-1][2], 20, places=4)
+            self.assertTrue(stage.GetRootLayer().anonymous)
+
+    def test_background_projection_shapes_reproject_and_use_image_alpha(self):
+        import math
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as directory:
+            image = pathlib.Path(directory) / 'alpha.png'
+            Image.new('RGBA', (160, 90), (128, 70, 20, 128)).save(image)
+            plane = {
+                'id': 'plate', 'operation': 'backgroundPlane', 'inputDependencyId': 'image',
+                'backgroundParallax': {
+                    'verticalFov': 40, 'cameraHeight': 1.6, 'groundBreak': 0.38, 'depthSpacing': 20,
+                    'projectionShapes': [
+                        {'id': 'box', 'name': 'Gallery', 'transform': {'translation': [-0.3, 1.6, -3], 'rotation': [0, 25, 0]}},
+                        {'id': 'card', 'name': 'Screen', 'shape': 'card', 'transform': {'translation': [0.6, 1.6, -2]}},
+                        {'id': 'hidden', 'name': 'Hidden', 'enabled': False, 'transform': {}},
+                    ],
+                },
+            }
+            inputs = {
+                'targetNodeId': 'plate', 'dependencies': [{'id': 'image', 'path': str(image)}],
+                'nodes': [plane], 'edges': [],
+            }
+            stage, *_ = compile_graph(inputs)
+            root = '/Scene/BackgroundPlane/ProjectionShapes/Shape_'
+            tangent = math.tan(math.radians(20))
+            for key in ('box', 'card'):
+                mesh = UsdGeom.Mesh.Get(stage, root + key)
+                points = mesh.GetPointsAttr().Get()
+                self.assertTrue(points)
+                self.assertEqual(mesh.GetDoubleSidedAttr().Get(), key == 'card')
+                uv = UsdGeom.PrimvarsAPI(mesh).GetPrimvar('st').Get()
+                for point, st in zip(points, uv):
+                    self.assertAlmostEqual(st[0], 0.5 * (1 + point[0] / (-point[2] * tangent * 160 / 90)), places=5)
+                    self.assertAlmostEqual(st[1], 0.5 * (1 + (point[1] - 1.6) / (-point[2] * tangent)), places=5)
+                material, _ = UsdShade.MaterialBindingAPI(mesh).ComputeBoundMaterial()
+                preview, *_ = material.ComputeSurfaceSource()
+                surface, *_ = material.ComputeSurfaceSource('mtlx')
+                self.assertEqual(preview.GetInput('opacity').GetConnectedSource()[1], 'a')
+                self.assertTrue(surface.GetInput('opacity').HasConnectedSource())
+            self.assertFalse(stage.GetPrimAtPath(root + 'hidden'))
+            plane['backgroundParallax']['enabled'] = False
+            stage, *_ = compile_graph(inputs)
+            self.assertTrue(UsdGeom.Mesh.Get(stage, '/Scene/BackgroundPlane'))
+            self.assertFalse(stage.GetPrimAtPath(root + 'card'))
+
+    def test_extract_branch_source_follows_saved_pin_and_preserves_namespace(self):
+        import json
+        from usd_graph import _load_sublayer_project_graph
+
+        with tempfile.TemporaryDirectory() as folder:
+            directory = pathlib.Path(folder)
+            asset = directory / 'asset.usda'
+            stage = Usd.Stage.CreateNew(str(asset))
+            stage.SetDefaultPrim(UsdGeom.Cube.Define(stage, '/Box').GetPrim())
+            stage.GetRootLayer().Save()
+            parent_path = directory / 'parent.sublayer'
+            parent = {
+                'nodes': [
+                    {'id': 'pred', 'data': {'operation': 'source', 'inputDependencyId': 'asset'}},
+                    {'id': 'move', 'data': {'operation': 'transform', 'transform': {'translation': [7, 0, 0]}}},
+                    {'id': 'end', 'data': {'operation': 'output'}},
+                ],
+                'edges': [{'id': 'pm', 'source': 'pred', 'target': 'move'},
+                          {'id': 'me', 'source': 'move', 'target': 'end'}],
+                'dependencies': [{'id': 'asset', 'path': str(asset)}],
+                'viewport': {'pinnedNodeId': 'pred'},
+            }
+            parent_path.write_text(json.dumps(parent), encoding='utf-8')
+            self.assertEqual(_load_sublayer_project_graph(str(parent_path))['targetNodeId'], 'end')
+            graph = {
+                'targetNodeId': 'link',
+                'nodes': [{'id': 'link', 'operation': 'source', 'inputDependencyId': 'parent',
+                           'sourceProjectFollowPin': True}],
+                'dependencies': [{'id': 'parent', 'path': str(parent_path)}],
+                'edges': [],
+            }
+            extracted, alive, _ = compile_graph(graph)
+            box = extracted.GetPrimAtPath('/Scene/Box')
+            self.assertTrue(box)
+            self.assertEqual(UsdGeom.XformCache().GetLocalToWorldTransform(box).ExtractTranslation()[0], 0)
+            parent['viewport']['pinnedNodeId'] = 'end'
+            parent_path.write_text(json.dumps(parent), encoding='utf-8')
+            full, full_alive, _ = compile_graph(graph)
+            self.assertEqual(UsdGeom.XformCache().GetLocalToWorldTransform(full.GetPrimAtPath('/Scene/Box')).ExtractTranslation()[0], 7)
+            graph['nodes'][0]['scale'] = 1.25
+            scaled, scaled_alive, _ = compile_graph(graph)
+            box = scaled.GetPrimAtPath('/Scene/Box')
+            self.assertTrue(box)
+            self.assertAlmostEqual(UsdGeom.XformCache().GetLocalToWorldTransform(box).ExtractTranslation()[0], 8.75)
+
     def fixture(self, folder):
         path=pathlib.Path(folder)/'asset.usda'
         source=Usd.Stage.CreateNew(str(path))

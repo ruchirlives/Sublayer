@@ -54,6 +54,13 @@ A complete reference to all **27 graph nodes** in Sublayer—what each node can 
 | **Fog** (`fog`) | Adds independent **Atmospheric** haze (exponential distance/height fog) and **OpenVDB** float `density` volume shading (`OmniVolumeDensity.mdl`, auto bounds, scattering albedo, anisotropy) in NVIDIA RTX. | Creating moody depth haze in exterior shots or rendering imported `.vdb` smoke, clouds, and mist in RTX Path Tracing. |
 | **Camera** (`camera`) | Defines and frames USD cameras with interactive viewport gizmos and lens/clipping controls. | Setting up shot cameras, lookdev angles, and framing renders for viewport capture into AI video/image nodes. |
 | **PostFX** (`postfx`) | Applies tone mapping (ACES, Hable Filmic, Heji-Hable ALU, Reinhard, Iray), color grading, and per-channel RGB controls to the viewport. | Finalizing filmic contrast, exposure, and color look directly inside the Hydra viewport. |
+| **Background Plane** (`backgroundPlane`) | Links a PNG or JPEG as a flat image plane or projects it onto three connected surfaces in Parallax mode. | Placing a backdrop behind a scene with depth for small camera moves. |
+
+For a parallax backdrop, link the image, choose **Parallax**, and merge the Background Plane branch with the scene using **Group**. Set **Ground break** to the fraction of the image height from the bottom where the ground meets the façade. Set the reference camera's vertical field of view and height, then use **Transform** to position the whole backdrop and reference camera. **Skyline depth spacing** controls how far the top of the projection recedes behind the façade. The shot camera can move independently. Leave room at the image edges when framing a camera slide.
+
+Choose **Show transform gizmo** to move, rotate, or scale the backdrop in the viewport. In Parallax mode, choose a saved Camera view under **Align to camera**, or use **Scan scene cameras** to find USD cameras in the composed scene. Click **Align backdrop** to capture the selected perspective camera's pose and vertical field of view at the current frame. Alignment stores a fixed projection and resets the backdrop scale to one. Orthographic and off-axis USD cameras are unavailable for alignment.
+
+Under **Projection shapes**, add a box, choose **Box** or **Card** in its table row, and open **Transform** to place it independently in backdrop-local coordinates. A card is a double-sided XY plane. Only the portions inside the reference camera's projection are generated. Transparent PNGs use their alpha channel for opacity on the backdrop and its projection shapes.
 
 ---
 

@@ -43,6 +43,7 @@ Import a Blender character, pose it, and groom its hair on the posed scalp. Brin
 
 - **Compose OpenUSD stages.** Link USD, Alembic, OpenVDB, GoZ, and other Sublayer projects. Combine branches while preserving USD references and instance sharing. Save the graph and dependency links in one `.sublayer` project file.
 - **Edit the scene hierarchy.** Move, group, rename, or remove matching prims in a branch. Replace a prim's content while keeping its placement. Use Asset Override to relink missing textures for the affected branch.
+- **Transform selected objects.** Preview a Transform node and click an object in Scene mode to edit it at its USD pivot. The first gizmo edit adds its exact path to the target table. Select rows to outline their objects and edit them with one gizmo. Multi-row edits save as a combined entry. Clear the selection to transform the whole scene.
 - **Dress sets at scale.** Place shared instances by hand or populate a scene with Scatter. Drag assets from the [Fab library](#fab-browser-and-central-asset-library) into the graph and link their MaterialX textures.
 
 ### Pose, groom, and simulate characters

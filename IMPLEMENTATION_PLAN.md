@@ -30,6 +30,21 @@ A Windows Rust desktop application with a React Flow graph over a USD scene view
 
 ## Milestones
 
+- Corrected clothing weight projection and cloth collider evaluation for rigs with a per-mesh joint order. OpenUSD applies the joint mapping during skinning. The manual inverse-transfer calculation still uses matrices in mesh joint order. Verified in the live no-Pose graph of `BoatSceneAtNight` that the kimono reproduces its fitted shape at transfer time and all 30 frames run with the corrected body collider. The focused reorder regression, all 43 Character and Cache Sculptor tests, the frontend build and Rust formatting passed. Visual contact remains a desktop check.
+
+- Character weight transfer records the pose used to fit the garment. Drape to Pose starts at that recorded pose and skins the body collider and cloth pins through the 30-frame transition to the downstream pose. Source-skinned garments use their authored skeletal bind pose when no Character transfer pose exists. Verified the transfer pose survives composition in `BoatSceneAtNight`, the collider moves during the solve, and Newton VBD completes all 30 frames. The focused bind regression, frontend build and Rust formatting passed. Visual sleeve contact remains a desktop check.
+
+- Cache Sculptor's **Drape to Pose** action starts from the garment's authored bind points and skeleton bind transforms, follows a private 30-frame transition with the body collider and garment mask, and stores the final result as a sculpt layer in the project JSON. Both bind and current endpoints are checked before simulation. Verified on `BoatSceneAtNight`, where skeleton rest and bind transforms differ, using Newton VBD with an 8,000-vertex proxy target. Style3D returned non-finite points on this mesh in the earlier rest-pose run. The frontend build, Rust formatting, 33 project tests, 19 Cache Sculptor tests and a focused bind-versus-rest regression test passed. Desktop button interaction and visual fit remain manual checks.
+
+- Background Plane links a PNG or JPEG through the shared registry and generates an image-aspect, metre-based USD mesh in memory. It has standard placement controls and an emissive MaterialX Standard Surface with a textured UsdPreviewSurface fallback. Combine its output with the scene through Group or another merge. Verified aspect, transform, composition and both material networks with upstream OpenUSD, and rendered the courtyard PNG with headless Hydra Storm. Desktop framing and Omniverse RTX appearance remain manual checks.
+- Omniverse RTX uses the textured UsdPreviewSurface for Background Plane materials in its private preview snapshot. The MaterialX Standard Surface remains in the composed USD. Reproduced the black emission in RTX and verified textured output in headless Path Tracing and Real-Time with the courtyard PNG.
+- Background Plane Parallax mode projects one linked image onto connected ground, façade, and receding skyline surfaces in anonymous USD. It authors a fixed USD reference camera and exposes vertical FOV, camera height, ground break, and skyline depth spacing. The frontage and skyline meet at a fixed image row. Verified projection alignment, joined edges, material binding, the existing flat mode, and a 0.3 m camera slide with the courtyard PNG in headless Storm. Desktop framing and RTX verification for Parallax mode remain pending.
+- Background Plane has an optional viewport transform gizmo and can align Parallax mode to a saved Camera view or a perspective USD camera found by scanning the composed scene. Alignment captures pose and vertical FOV once. Verified the backdrop gizmo target in the pinned `CourtAfterMoonrise-Projected` output and the camera scan against its composed USD camera pose. Desktop gizmo interaction remains a manual check.
+- Background Plane's Projection shapes table adds independently transformed boxes and double-sided cards to the fixed projection. The worker clips projected surfaces to the reference camera frustum, binds the existing image, and routes PNG alpha through MaterialX and UsdPreviewSurface opacity. Verified projected UVs and both bindings with OpenUSD, and alpha in Storm from the reference view and after a camera slide. Desktop editing and RTX transparency remain manual checks.
+- RTX Output checks linked dependency revisions at job start and includes them in renderer reuse decisions. A temporary copy of the court scene reproduced stale skinning after its linked character project changed. The updated worker applied the new pose through the existing stage diff and reused the populated scene on the next unchanged output. Output also forwards the selected RTX mode and sample count.
+- Backend graph evaluation now forwards the linked Source's **Follow saved pin** setting, matching the canvas. In the court scene, the default linked Output selected a different character branch from the pinned MaterialX node. Verified the link setting round-trip in Rust and reproduced the pose and lighting differences in headless RTX with the flag off and on.
+- Release checks aligned older frontend assertions with the existing parallel branch layout, live-adjustment preview, and interactive resolution limits. All 123 frontend tests and the focused OpenUSD/RTX worker tests passed. The Rust library suite passed with 69 tests after excluding Blender tests. Five runtime tests remained ignored.
+
 
 
 ### 1. Desktop and graph foundation â€” in progress
@@ -370,7 +385,11 @@ Acceptance: a geometry-only edit must retain the original materials where corres
 
 
 
-### 6. MCP server - local stdio implementation complete; active UI bridge deferred
+### 6. MCP server and desktop project control
+
+- [x] Add `desktop_add_source` to link an existing asset directly into the live project. The command selects and reveals the node and can pin its preview. Retrying the same file reuses the existing Source.
+- [x] Add MCP operations to create and wire Character nodes, inspect prepared inputs and composed output, edit all Character settings and rule collections, link groom and cloth cache files, and export the body to a new destination. Character changes validate against the live project and commit as undoable edits. Project session checks prevent writes to a newly opened scene.
+- [x] Verify GLB insertion, selection, pinning, safe retry, stale session rejection, Character creation, input scan, mirrored joint attachment edits and body export through MCP in an isolated Sublayer desktop instance. The frontend build, focused Source test, Rust formatting, 58 MCP Rust tests and 31 OpenUSD Character and Pose tests passed.
 
 
 
@@ -1674,6 +1693,7 @@ NVIDIA viewport exposes Real-Time Path Tracing and Path Tracing. The mode is par
   - `npm run build`: passed in 164 ms with 0 warnings.
   - `cargo test --manifest-path src-tauri/Cargo.toml --target-dir I:/AI/Sublayer/build project::tests`: 17/17 passed in both crates.
 - [ ] **Remaining manual/desktop verification**: Rebuild/launch desktop (`.\scripts\build-and-launch.ps1`), open `DancerCharacter.sublayer`, click **Sim** from frame 0 (or mid-timeline) to watch live cloth draping over the dancing body, tweak `Substeps` (verify instant response with no recompile), re-click **Sim** mid-timeline to replace cache from that frame onwards, and click **Play (`▶`)** to verify smooth cached playback.
+- [x] Sim initializes a skinned garment from its evaluated current-frame pose or the latest fixed-frame drape on that same frame. Cache samples replace skinning for the simulated dress, including playback, while the rig continues to deform the body collider. Verified a scaled skinned mesh, live and committed drape handoff, animated collider pins, pre-simulation frames and cache replay. All 32 Cache Sculptor and garment-wrap tests, 31 Character and Pose tests, the focused RTX playback test, the frontend build, Rust formatting and 33 Rust project tests passed. Desktop verification remains pending.
 
 ## Scatter Node Enhancements — 2026-11-23
 
@@ -2030,6 +2050,7 @@ Runtime note: rebuilt `I:/AI/Sublayer/build/debug/Sublayer.exe` without launchin
 - [x] Evaluated the saved ChineseWithHeadress graph headlessly with the headdress target set in memory. The second Character retained all 14 upstream mesh, curve and skeleton prims while attaching the headdress. The frontend build, 30 Character and Pose tests, Rust formatting and 32 Rust project tests passed. Desktop verification remains pending.
 - [x] Persist rigid joint attachment bindings in the composed stage so a downstream Pose can re-evaluate props and head grooms together through nested Character merges. Preserve joint-space offsets during pose changes and live edits. The OpenUSD regression covers two props added at different levels and a groom following a downstream sampled pose and live bone edit.
 - [x] Add uniform ×0.01, ×1 and ×100 scale presets and signed Forward and Up selectors to each joint attachment. Map the selected local axes to the joint's +Z and +Y before applying the existing offsets, and reject parallel axes at the project boundary. Defaults retain the existing orientation. OpenUSD tests cover updated axes and scale in live attachment edits and through a downstream Pose.
+- [x] Add an additive Mirror toggle to each joint attachment. Keep the original attachment and reference its geometry for a reflected copy anchored to the opposite joint. Resolve the opposite joint by name and reflect across the skeleton's local X plane using both joints' rest orientations. Verified asymmetric joints, material bindings, live offset edits and independent posing of both sides after a downstream Character merge. All 31 Character and Pose tests, 33 Rust project tests, Rust formatting and the frontend build passed. Desktop viewport verification remains pending.
 - [x] Convert the skeleton-space points returned by OpenUSD skinning into each mesh's local space before RTX preview baking, live pose uploads and scene synchronization. Verified the saved ChineseWithHeadress garment in a headless RTX render. Its height is 1.54 m, up from 0.154 m in the old preview, and all 472,644 world-space vertices agree with OpenUSD within 0.1 micrometre. The RTX regression covers initial bake and live animation with different rig and garment scales. Desktop viewport verification remains pending.
 
 ## Blender extraction estimates — 2026-11-30
@@ -2387,3 +2408,66 @@ Runtime note: rebuilt `I:/AI/Sublayer/build/debug/Sublayer.exe` without launchin
 - [x] Resolve USDZ texture members with OpenUSD and provide temporary standalone images for Painter's resource importer.
 - [x] Verify package bytes remain unchanged and that the selected Megascans boat yields base color, roughness, metallic, normal, and AO maps from the saved project.
 - [ ] Verify import and assignment in the open Painter project from the rebuilt desktop app.
+
+## Character inspector parameter tables
+
+- [x] Put joint attachments and animated cloth caches into editable rows, and split head groom parameters into columns.
+- [x] Use one uniform attachment scale field. Display legacy nonuniform values as mixed until an explicit edit.
+- [x] Give the prim and skeleton fields a full-width line above their picker buttons in attachment rows.
+- [ ] Verify the tables and viewport gizmo actions in the desktop Character inspector.
+
+## MaterialX-style inspector tables
+
+- [x] Share the MaterialX header, cell grid, and spacing across inspector tables. Keep picker actions beside readable fields and scroll wide groups horizontally.
+- [ ] Verify narrow and wide inspector layouts in the desktop app.
+
+## Extract downstream graph branches
+
+- [x] Add a node menu action that saves a new project containing the selected node and its downstream graph, including supporting inputs needed by that graph.
+- [x] Pin the first predecessor in the original project and set the extracted Source to follow the original project's saved pin. Preserve the linked scene's USD namespace.
+- [x] Verify graph extraction, secondary inputs, root extraction, and changes to a linked project's saved pin with real OpenUSD.
+- [ ] Verify the desktop context menu and both save dialogs.
+
+## RTX HDRI orientation during upstream edits
+
+- [x] Apply the same dome orientation conversion before full population, incremental scene comparison, and HDRI deltas.
+- [x] Reproduce the flip with an upstream Source scale edit and verify repeated edits leave the dome transform untouched on RTX. All 19 prepared-preview and stage-sync tests passed.
+- [ ] Verify the original project in the desktop viewport.
+
+## Cancel viewport compilation on node switch
+
+- [x] Cancel an in-flight preview compile by request ID when selection changes, even when the node pin stays the same. Preserve queued edits and leave other worker requests running.
+- [x] Verify that a real Storm compile can be interrupted and the next preview renders successfully. Verify queue behavior for a node switch under an unchanged pin.
+- [ ] Verify rapid node switching in the desktop viewport.
+
+## Selection-driven Transform gizmos
+
+- [x] Select an object by clicking in the Transform node's Scene preview. Place the gizmo at the prim's authored USD pivot or origin. Save the first edit under its exact path and update that entry on later drags.
+- [x] Resolve selected table rows in the same USD preview and outline all matching objects. Apply a multi-row gesture as one combined transform row. With the selection cleared, apply an outer scene transform. Keep existing shared filter transforms editable and save independent row and scene edits in project JSON.
+- [x] Verify object pivots, exact paths distinguished by case, grouped and whole-scene motion, and centre placement on headless Storm and RTX. The frontend build, focused viewport queue tests, Rust formatting and 33 Rust project tests passed. The broader queue suite still reports the existing interactive preview-size mismatch.
+- [ ] Verify clicking, toggling rows, dragging and undo/redo in the Windows desktop viewport.
+
+## Geometry preservation during RTX parameter edits
+
+- [x] Replay accumulated lighting, material, binding, and visibility opinions together. Retain directly updated transforms and invalidate cached deltas that predate an incremental scene change.
+- [x] Preserve prim paths when converting the scale or axes of a linked Source that follows a project pin.
+- [x] Verify visibility replay in a regression test and render Source, HDRI, PostFX, Fog, and Light edits against the saved assembled scene. All 39 mesh and curve paths remained present.
+- [ ] Verify the edit sequence in the desktop viewport.
+
+## RTX courtyard visibility after disabling Fog
+
+- [x] Preserve the live fog state for both viewport render products when an RTX delta reopens an older snapshot. Restore the matching fog state when switching to a prepared preview.
+- [x] Verify via a regression test that replaying a snapshot baked with fog enabled retains the current disabled state.
+- [x] Reuse the same composed snapshot for automatic refinement recovery and animated frame reopens, including active visibility and fog settings.
+- [ ] Verify the sequence in the open desktop project after restarting its worker.
+
+## MaterialX Override base-colour correction
+
+- [x] Store per-rule tint and exposure controls and preserve the connected Standard Surface texture. Apply equivalent scale and bias to a separate Preview Surface UV sampler when the base colour is connected directly to one.
+- [x] Verify the correction retains the source and UV connections and leaves a shared roughness sampler untouched.
+- [ ] Verify the controls and colour response in the desktop viewport.
+
+## MaterialX colour picker
+
+- [x] Show a filled swatch and a shared picker with a colour plane, keyboard-accessible sliders, hex entry, and screen sampling when available.
+- [ ] Verify swatch contrast and screen sampling in the Windows desktop runtime.

@@ -473,7 +473,13 @@ pub fn evaluation_graph(
                 }
             }
         }
+        if let Some(settings) = &n.data.background_parallax {
+            value["backgroundParallax"] = serde_json::json!(settings);
+        }
         if n.data.operation == "source" {
+            if n.data.source_project_follow_pin {
+                value["sourceProjectFollowPin"] = serde_json::json!(true);
+            }
             if !n.data.source_variable_overrides.is_empty() {
                 value["sourceVariableOverrides"] = serde_json::to_value(&n.data.source_variable_overrides).unwrap();
             }
@@ -505,6 +511,9 @@ if n.data.operation=="camera"{if let Some(cam)=&n.data.camera{value["camera"]=se
         if n.data.operation == "transform" {
             if let Some(targets) = &n.data.transform_targets {
                 value["transformTargets"] = serde_json::to_value(targets).unwrap();
+            }
+            if let Some(transform) = &n.data.scene_transform {
+                value["sceneTransform"] = serde_json::to_value(transform).unwrap();
             }
         }
         if n.data.operation=="instancer" {value["instancer"]=serde_json::to_value(&n.data.instancer).unwrap();}

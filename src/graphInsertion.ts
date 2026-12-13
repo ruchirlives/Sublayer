@@ -1,10 +1,103 @@
-import type { StoredProject } from "./fileRegistry.ts";
-export const toolbarOperations = ["source","metahuman","blender","substance_painter","marvelous_designer","transform","group","restructure","delete","scatter","instancer","assetOverride","materialx","material_bind","light","hdri","fog","postfx","hair","fur","cache_edit","character","pose","animation","camera","output","application","comfyui","magi2"];
+import { registerFiles, type StoredProject } from "./fileRegistry.ts";
+export const toolbarOperations = ["source","backgroundPlane","metahuman","blender","substance_painter","marvelous_designer","zbrush","transform","group","restructure","delete","scatter","instancer","assetOverride","materialx","material_bind","light","hdri","fog","postfx","hair","fur","cache_edit","character","pose","animation","camera","output","application","comfyui","magi2"];
 
 export function isMediaNode(operation: string) {
   return operation === "comfyui" || operation === "magi2";
 }
+
+export function appendLinkedSource(
+  project: StoredProject, path: string, label: string, makeId = () => crypto.randomUUID(),
+) {
+  const linked = registerFiles(project.dependencies, [path], "usd", makeId);
+  const existing = project.nodes.find(node => node.data.operation === "source" &&
+    node.data.inputDependencyId === linked.ids[0]);
+  if (existing) return { project, node: existing };
+
+  const y = project.nodes.reduce((bottom, node) => Math.max(
+    bottom, node.position.y + (node.measured?.height ?? node.height ?? 180) + 48,
+  ), 180);
+  const node: StoredProject["nodes"][number] = {
+    id: makeId(), type: "stage", position: { x: 160, y },
+    data: {
+      operation: "source", label, app: "", axis: "preserve", scale: 1,
+      inputDependencyId: linked.ids[0], nativeProjectDependencyId: null, publishedDependencyId: null,
+    },
+  };
+  return { project: insertToolbarNode({ ...project, dependencies: linked.dependencies }, node, null), node };
+}
 export type DropTarget = {kind:"edge"|"node";id:string} | null;
+
+export function extractBranch(
+  project: StoredProject,
+  rootId: string,
+  parentPath: string | null,
+  makeId = () => crypto.randomUUID(),
+): { project: StoredProject; predecessor: string | null } {
+  const root = project.nodes.find(node => node.id === rootId);
+  if (!root || isMediaNode(root.data.operation)) throw new Error("Choose a USD graph node to extract.");
+  const predecessor = project.edges.find(edge => edge.target === rootId)?.source ?? null;
+  if (predecessor && !parentPath) throw new Error("Save the original project before linking it.");
+
+  const kept = new Set<string>();
+  function collect(start: Iterable<string>, direction: "source" | "target", stop?: string) {
+    const seen = new Set<string>();
+    const pending = [...start];
+    const other = direction === "source" ? "target" : "source";
+    while (pending.length) {
+      const id = pending.pop()!;
+      if (id === stop || seen.has(id)) continue;
+      seen.add(id);
+      kept.add(id);
+      for (const edge of project.edges) {
+        if (edge[other] === id) pending.push(edge[direction]);
+      }
+    }
+  }
+  collect([rootId], "target");
+  collect(kept, "source", predecessor ?? undefined);
+
+  const nodes = project.nodes.filter(node => kept.has(node.id)).map(node => ({ ...node, selected: false }));
+  let dependencies = project.dependencies;
+  let sourceId: string | null = null;
+  if (predecessor && parentPath) {
+    const linked = registerFiles(dependencies, [parentPath], "usd", makeId);
+    dependencies = linked.dependencies;
+    sourceId = makeId();
+    nodes.unshift({
+      id: sourceId, type: "stage", selected: false,
+      position: { x: root.position.x - 346, y: root.position.y },
+      data: {
+        label: parentPath.split(/[\\/]/).pop()!.replace(/\.(sublayer|orchflow|json)$/i, ""),
+        operation: "source", app: "", axis: "preserve", scale: 1,
+        inputDependencyId: linked.ids[0], sourceProjectFollowPin: true,
+        nativeProjectDependencyId: null, publishedDependencyId: null,
+      },
+    });
+  }
+
+  const edges = project.edges.flatMap(edge => {
+    if (!kept.has(edge.target)) return [];
+    if (edge.source === predecessor && sourceId) return [{ ...edge, source: sourceId, selected: false }];
+    return kept.has(edge.source) ? [{ ...edge, selected: false }] : [];
+  });
+  const procedural = project.proceduralGraph;
+  const proceduralNodes = procedural?.nodes.filter(({ data }) =>
+    (!data.targetNodeId || kept.has(data.targetNodeId)) &&
+    (!data.materialXNodeId || kept.has(data.materialXNodeId)));
+  const proceduralIds = new Set(proceduralNodes?.map(({ id }) => id));
+  const proceduralGraph = procedural && proceduralNodes?.length ? {
+    nodes: proceduralNodes,
+    edges: procedural.edges.filter(edge => proceduralIds.has(edge.source) && proceduralIds.has(edge.target)),
+  } : undefined;
+  const originalPin = project.viewport?.pinnedNodeId;
+  const pinnedNodeId = originalPin && kept.has(originalPin) ? originalPin :
+    nodes.find(node => node.data.operation === "output" && edges.some(edge => edge.target === node.id))?.id ??
+    nodes.find(node => node.id !== sourceId && !edges.some(edge => edge.source === node.id))?.id ?? rootId;
+  return { predecessor, project: {
+    ...project, nodes, edges, dependencies, proceduralGraph,
+    viewport: { ...project.viewport, pinnedNodeId },
+  } };
+}
 
 export function groupOutputs(
   project: StoredProject,

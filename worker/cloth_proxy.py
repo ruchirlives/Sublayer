@@ -66,10 +66,112 @@ def _refine_proxy_surface(pos: np.ndarray, tris: np.ndarray, roots: np.ndarray):
         roots[restore] = vertex_ids[restore]
 
 
+def detect_garment_seam_pairs(
+    verts_world: np.ndarray,
+    tris: np.ndarray,
+    seam_tol: float = 0.0025,
+) -> list[tuple[int, int]]:
+    """Detect coincident boundary vertices across disconnected garment panels (e.g. unwelded MD seams).
+
+    Only considers boundary vertices (incident to a single-triangle boundary edge) belonging to
+    different connected topology components so overlapping interior cloth folds are never glued.
+    """
+    if seam_tol <= 0.0:
+        return []
+    pos = np.ascontiguousarray(verts_world, dtype=np.float32)
+    n_verts = int(pos.shape[0])
+    t2d = np.ascontiguousarray(tris, dtype=np.int32).reshape(-1, 3)
+    if n_verts < 4 or t2d.shape[0] < 2:
+        return []
+
+    # 1. Connected components via path-compressed union-find
+    parent = list(range(n_verts))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for a, b, c in t2d.tolist():
+        ra = find(a)
+        rb = find(b)
+        if rb != ra:
+            parent[rb] = ra
+        rc = find(c)
+        if rc != ra:
+            parent[rc] = ra
+    comp = np.fromiter((find(i) for i in range(n_verts)), dtype=np.int32, count=n_verts)
+    if len(np.unique(comp)) <= 1:
+        return []
+
+    # 2. Boundary vertices (incident to edges appearing in only 1 triangle)
+    e0 = np.concatenate([t2d[:, 0], t2d[:, 1], t2d[:, 2]])
+    e1 = np.concatenate([t2d[:, 1], t2d[:, 2], t2d[:, 0]])
+    lo = np.minimum(e0, e1).astype(np.int64)
+    hi = np.maximum(e0, e1).astype(np.int64)
+    ekeys = (lo << 32) | hi
+    uniq_e, e_counts = np.unique(ekeys, return_counts=True)
+    bnd_e = uniq_e[e_counts == 1]
+    if bnd_e.size == 0:
+        return []
+    bnd_verts = np.unique(
+        np.concatenate([(bnd_e >> 32).astype(np.int32), (bnd_e & 0xFFFFFFFF).astype(np.int32)])
+    )
+    if bnd_verts.size < 2:
+        return []
+
+    # 3. Spatial hash on boundary vertices to match nearest vertex in a different component within seam_tol
+    tol = float(seam_tol)
+    tol2 = tol * tol
+    bpts = pos[bnd_verts]
+    bcomp = comp[bnd_verts]
+    bmin = bpts.min(axis=0)
+    cell = np.floor((bpts - bmin[None, :]) / tol).astype(np.int64)
+    grid: dict[tuple[int, int, int], list[int]] = {}
+    for idx_local, (ix, iy, iz) in enumerate(cell.tolist()):
+        k = (ix, iy, iz)
+        lst = grid.get(k)
+        if lst is None:
+            grid[k] = [idx_local]
+        else:
+            lst.append(idx_local)
+
+    seam_pairs: list[tuple[int, int]] = []
+    seen_pairs: set[tuple[int, int]] = set()
+    offsets = [(dx, dy, dz) for dx in (-1, 0, 1) for dy in (-1, 0, 1) for dz in (-1, 0, 1)]
+    for idx_local, (ix, iy, iz) in enumerate(cell.tolist()):
+        c_u = int(bcomp[idx_local])
+        p_u = bpts[idx_local]
+        best_j = -1
+        best_d2 = tol2
+        for dx, dy, dz in offsets:
+            nbrs = grid.get((ix + dx, iy + dy, iz + dz))
+            if not nbrs:
+                continue
+            for j in nbrs:
+                if int(bcomp[j]) == c_u:
+                    continue
+                d = bpts[j] - p_u
+                d2 = float(d[0] * d[0] + d[1] * d[1] + d[2] * d[2])
+                if d2 <= best_d2:
+                    best_d2 = d2
+                    best_j = j
+        if best_j >= 0:
+            u = int(bnd_verts[idx_local])
+            v = int(bnd_verts[best_j])
+            pair = (u, v) if u < v else (v, u)
+            if pair not in seen_pairs:
+                seen_pairs.add(pair)
+                seam_pairs.append(pair)
+    return seam_pairs
+
+
 def build_cloth_proxy(
     verts_world: np.ndarray,
     tris: np.ndarray,
     target_nodes: int = TARGET_PROXY_NODES,
+    seam_tol: float = 0.0,
 ):
     """Build a coarse cloth proxy graph and 4-neighbor fine-to-proxy binding.
 
@@ -123,6 +225,10 @@ def build_cloth_proxy(
 
     for start, end in zip(edge_starts[same_voxel].tolist(), edge_ends[same_voxel].tolist()):
         parents[find(end)] = find(start)
+    seam_pairs = detect_garment_seam_pairs(pos, t2d, seam_tol=seam_tol) if seam_tol > 0.0 else []
+    for u, v in seam_pairs:
+        if keys[u] == keys[v]:
+            parents[find(v)] = find(u)
     roots = np.fromiter((find(vertex) for vertex in range(n_verts)), dtype=np.int32, count=n_verts)
     # Degenerate source faces cannot support an elastic constraint at any resolution.
     min_area = max(1.0e-12, float(np.median(face_areas)) * 1.0e-6) if len(face_areas) else 1.0e-12
@@ -146,7 +252,18 @@ def build_cloth_proxy(
     proxy_normals[~valid_n] = np.array([0.0, 1.0, 0.0], dtype=np.float32)
 
     # 4. Keep structural edges and reconstruction adjacency on the solved surface.
-    uniq_edges = np.unique(_proxy_edges(ptris))
+    proxy_edge_keys = _proxy_edges(ptris)
+    if seam_pairs:
+        seam_arr = np.asarray(seam_pairs, dtype=np.int32)
+        sc0 = vert_to_cluster[seam_arr[:, 0]]
+        sc1 = vert_to_cluster[seam_arr[:, 1]]
+        diff_c = sc0 != sc1
+        if np.any(diff_c):
+            lo_s = np.minimum(sc0[diff_c], sc1[diff_c]).astype(np.int64)
+            hi_s = np.maximum(sc0[diff_c], sc1[diff_c]).astype(np.int64)
+            seam_keys = (lo_s << 32) | hi_s
+            proxy_edge_keys = np.concatenate([proxy_edge_keys, seam_keys])
+    uniq_edges = np.unique(proxy_edge_keys)
     edge_v0 = (uniq_edges >> 32).astype(np.int32)
     edge_v1 = (uniq_edges & 0xFFFFFFFF).astype(np.int32)
     if edge_v0.size > 0:

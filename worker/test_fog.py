@@ -98,6 +98,36 @@ class FogTests(unittest.TestCase):
         self.assertEqual(UsdGeom.Imageable(boundary).ComputeVisibility(),'invisible')
         self.assertEqual(stage.GetRootLayer().ExportToString(),before)
 
+    def test_viewport_hide_and_isolate_sync_fog_preview_boundary(self):
+        from viewport_bounds import apply_viewport_visibility
+        self.graph['nodes'][1]['fog']={'volumeAutoBounds':False,'volumeSize':[4,6,8],'volumeCenter':[1,2,3]}
+        stage, alive, _ = compile_graph(self.graph)
+        library = self.path.parent/'mdl'
+        (library/'Volume').mkdir(parents=True)
+        (library/'Volume'/'OmniVolumeDensity.mdl').write_text('fixture')
+        preview, keep = fog.prepare_rtx_preview(stage,library)
+        boundary = next(p for p in preview.GetPseudoRoot().GetChildren() if p.GetName().startswith('__FogRTX_'))
+        # Hiding the volume prim directly hides its RTX preview boundary on the session layer
+        apply_viewport_visibility(preview, None, ['/Scene/Asset/Smoke'])
+        self.assertEqual(UsdGeom.Imageable(boundary).ComputeVisibility(), 'invisible')
+        self.assertIn(boundary.GetName(), preview.GetSessionLayer().ExportToString())
+        # Clearing hidden prims restores visibility
+        apply_viewport_visibility(preview, None, [])
+        self.assertEqual(UsdGeom.Imageable(boundary).ComputeVisibility(), 'inherited')
+        # Hiding an ancestor hides the boundary too
+        apply_viewport_visibility(preview, None, ['/Scene/Asset'])
+        self.assertEqual(UsdGeom.Imageable(boundary).ComputeVisibility(), 'invisible')
+        # Isolating the volume keeps the boundary visible and hides siblings
+        apply_viewport_visibility(preview, '/Scene/Asset/Smoke', [])
+        self.assertEqual(UsdGeom.Imageable(boundary).ComputeVisibility(), 'inherited')
+        self.assertEqual(UsdGeom.Imageable(preview.GetPrimAtPath('/Scene/Asset/Cube')).ComputeVisibility(), 'invisible')
+        # Isolating a sibling hides the volume boundary
+        apply_viewport_visibility(preview, '/Scene/Asset/Cube', [])
+        self.assertEqual(UsdGeom.Imageable(boundary).ComputeVisibility(), 'invisible')
+        # Isolating an ancestor while hiding the volume hides the boundary
+        apply_viewport_visibility(preview, '/Scene/Asset', ['/Scene/Asset/Smoke'])
+        self.assertEqual(UsdGeom.Imageable(boundary).ComputeVisibility(), 'invisible')
+
     def test_atmosphere_branch_scope_downstream_precedence_and_disabled_bypass(self):
         graph = copy.deepcopy(self.graph)
         graph['nodes'] += [{'id':'later','operation':'fog','fog':{'intensity':4}}, {'id':'unconnected','operation':'fog','fog':{'intensity':8}}]
@@ -122,5 +152,41 @@ class FogTests(unittest.TestCase):
         self.assertFalse(prim.GetAttribute('omni:rtx:fog:zUp:enabled').Get())
         for patch in ({'densityScale':-1},{'intensity':float('nan')},{'color':[2,0,0]},{'endDistance':0},{'anisotropy':1},{'volumePaths':['/A.attr']}):
             with self.assertRaises(ValueError): fog.settings(patch)
+
+    def test_procedural_volumetric_fog_modes_and_rtx_preview_bounds(self):
+        from pxr import Gf
+
+        stage = Usd.Stage.CreateInMemory()
+        prim = stage.DefinePrim('/Product', 'RenderProduct')
+        cfg = {
+            'enabled': True,
+            'atmosphereEnabled': False,
+            'volumesEnabled': False,
+            'volumetricEnabled': True,
+            'volumetricMode': 'perlin',
+            'volumetricDensity': 1.0,
+            'volumetricColor': [0.8, 0.85, 0.9],
+            'volumetricAnisotropy': 0.6,
+            'volumetricNoiseScale': 4.0,
+            'volumetricNoiseOctaves': 4,
+            'volumetricNoiseContrast': 0.7,
+        }
+        fog.apply_atmosphere(prim, cfg, 'Y')
+        self.assertTrue(prim.GetAttribute('omni:rtx:rt:globalVolumetricEffects:enabled').Get())
+        self.assertTrue(prim.GetAttribute('omni:rtx:pt:ptvol:enabled').Get())
+        self.assertAlmostEqual(prim.GetAttribute('omni:rtx:rt:inscattering:anisotropyFactor').Get(), 0.6, places=5)
+        self.assertAlmostEqual(prim.GetAttribute('omni:rtx:rt:inscattering:transmittanceMeasurementDistance').Get(), 500.0, places=3)
+        self.assertAlmostEqual(prim.GetAttribute('omni:rtx:rt:inscattering:atmosphereHeight').Get(), 15.0, places=3)
+        self.assertTrue(prim.GetAttribute('omni:rtx:rt:inscattering:useDetailNoise').Get())
+        self.assertEqual(prim.GetAttribute('omni:rtx:rt:inscattering:noiseNumOctaves').Get(), 4)
+        self.assertEqual(prim.GetAttribute('omni:rtx:rt:inscattering:singleScatteringAlbedo').Get(), Gf.Vec3f(0.8, 0.85, 0.9))
+
+        # Uniform mode disables 3D detail noise
+        fog.apply_atmosphere(prim, {**cfg, 'volumetricMode': 'uniform'}, 'Y')
+        self.assertFalse(prim.GetAttribute('omni:rtx:rt:inscattering:useDetailNoise').Get())
+
+        # Disabling volumetric fog turns off globalVolumetricEffects
+        fog.apply_atmosphere(prim, {**cfg, 'volumetricEnabled': False}, 'Y')
+        self.assertFalse(prim.GetAttribute('omni:rtx:rt:globalVolumetricEffects:enabled').Get())
 
 if __name__ == '__main__': unittest.main()

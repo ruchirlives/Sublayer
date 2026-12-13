@@ -5,7 +5,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from pxr import Gf, Usd, UsdGeom, UsdSkel
+from pxr import Gf, Usd, UsdGeom, UsdShade, UsdSkel
 
 from usd_graph import compile_graph, compose_character_node, export_character_body, inspect_stage_skeletons
 from hair_sim import _build_skel_context, _triangulate_mesh
@@ -731,6 +731,87 @@ class CharacterNodeTests(unittest.TestCase):
             self.assertTrue(Gf.IsClose(world_mat3.TransformDir(Gf.Vec3d(0, 0, 1)),
                                        jw.TransformDir(Gf.Vec3d(0, 100, 0)), 1e-5))
 
+    def test_mirrored_joint_attachment_reflects_offset_and_follows_opposite_joint(self):
+        from pose_node import apply_pose
+        from usd_graph import _find_opposite_joint_index, apply_live_groom_xforms, update_rigid_character_attachments
+
+        source = Usd.Stage.CreateInMemory()
+        source.SetDefaultPrim(UsdSkel.Root.Define(source, "/Scene").GetPrim())
+        skeleton = UsdSkel.Skeleton.Define(source, "/Scene/Skeleton")
+        joints = ["root", "root/hand_l", "root/hand_r"]
+        skeleton.CreateJointsAttr(joints)
+        left = Gf.Matrix4d(1).SetRotate(Gf.Rotation(Gf.Vec3d(0, 1, 0), 25))
+        left.SetTranslateOnly(Gf.Vec3d(-1, 0, 0))
+        right = Gf.Matrix4d(1).SetRotate(Gf.Rotation(Gf.Vec3d(1, 0, 0), -40))
+        right.SetTranslateOnly(Gf.Vec3d(1, 0.1, 0))
+        transforms = [Gf.Matrix4d(1), left, right]
+        skeleton.CreateRestTransformsAttr(transforms)
+        skeleton.CreateBindTransformsAttr(transforms)
+        UsdGeom.Xform.Define(source, "/Scene/Prop")
+        cube = UsdGeom.Cube.Define(source, "/Scene/Prop/Cube")
+        material = UsdShade.Material.Define(source, "/Scene/PropMaterial")
+        UsdShade.MaterialBindingAPI.Apply(cube.GetPrim()).Bind(material)
+        rule = {"id": "prop", "targetQuery": "/Scene/Prop", "jointName": "root/hand_l",
+                "offsetTranslation": [0.25, 0.5, 0.1], "offsetRotation": [10, 20, 30]}
+        original, original_alive = compose_character_node([("rig", source)], {"character": {
+            "jointAttachments": [rule],
+        }})
+        self.assertFalse(original.GetPrimAtPath("/Scene/Prop_Mirror_1"))
+        mirrored_rule = {**rule, "mirror": True}
+        live = {}
+        mirrored, mirrored_alive = compose_character_node([("rig", source)], {"id": "character", "character": {
+            "jointAttachments": [mirrored_rule],
+        }}, live_grooms=live)
+        original_prop = mirrored.GetPrimAtPath("/Scene/Prop")
+        self.assertEqual(original_prop.GetAttribute("sublayer:rigidAttachment:joint").Get(), "root/hand_l")
+        prop = mirrored.GetPrimAtPath("/Scene/Prop_Mirror_1")
+        self.assertEqual(prop.GetAttribute("sublayer:rigidAttachment:joint").Get(), "root/hand_r")
+        clone_cube = mirrored.GetPrimAtPath("/Scene/Prop_Mirror_1/Cube")
+        self.assertTrue(clone_cube.IsA(UsdGeom.Cube))
+        bound, _ = UsdShade.MaterialBindingAPI(clone_cube).ComputeBoundMaterial()
+        self.assertEqual(str(bound.GetPath()), "/Scene/PropMaterial")
+        sample = Gf.Vec3d(0.2, 0.3, -0.1)
+        initial = UsdGeom.XformCache().GetLocalToWorldTransform(original.GetPrimAtPath("/Scene/Prop")).Transform(sample)
+        self.assertTrue(Gf.IsClose(UsdGeom.XformCache().GetLocalToWorldTransform(original_prop).Transform(sample), initial, 1e-6))
+        relative = initial - left.ExtractTranslation()
+        expected = right.ExtractTranslation() + Gf.Vec3d(-relative[0], relative[1], relative[2])
+        self.assertTrue(Gf.IsClose(UsdGeom.XformCache().GetLocalToWorldTransform(prop).Transform(sample), expected, 1e-6))
+
+        # Keep the pair through a downstream Character merge, then pose each side independently.
+        extra = Usd.Stage.CreateInMemory()
+        extra.SetDefaultPrim(UsdGeom.Xform.Define(extra, "/Scene").GetPrim())
+        posed, posed_alive = compose_character_node([("assembled", mirrored), ("extra", extra)], {"character": {}})
+        branch = next(p for p in posed.GetDefaultPrim().GetChildren() if p.GetChild("Skeleton"))
+        skeleton_path = str(branch.GetChild("Skeleton").GetPath())
+        clone_cube = branch.GetChild("Prop_Mirror_1").GetChild("Cube")
+        bound, _ = UsdShade.MaterialBindingAPI(clone_cube).ComputeBoundMaterial()
+        self.assertEqual(bound.GetPath(), branch.GetPath().AppendChild("PropMaterial"))
+        authored = []
+        for name, matrix, delta in zip(joints, transforms, (Gf.Vec3f(0), Gf.Vec3f(-3, 0, 0), Gf.Vec3f(0, 2, 0))):
+            t, q, scale = UsdSkel.DecomposeTransform(matrix)
+            authored.append({"name": name, "translation": list(t + delta),
+                             "rotation": [q.GetReal(), *q.GetImaginary()], "scale": list(scale),
+                             "translationOffset": [0, 0, 0], "rotationOffset": [0, 0, 0]})
+        apply_pose(posed, {"id": "pose", "pose": {"entries": [{"id": "entry", "joints": authored}], "mappings": [
+            {"id": "map", "entryId": "entry", "skeletonPath": skeleton_path},
+        ]}}, {}, [])
+        update_rigid_character_attachments(posed)
+        actual = UsdGeom.XformCache(1).GetLocalToWorldTransform(branch.GetChild("Prop_Mirror_1")).Transform(sample)
+        self.assertTrue(Gf.IsClose(actual, expected + Gf.Vec3d(0, 2, 0), 1e-6), actual)
+        actual = UsdGeom.XformCache(1).GetLocalToWorldTransform(branch.GetChild("Prop")).Transform(sample)
+        self.assertTrue(Gf.IsClose(actual, initial + Gf.Vec3d(-3, 0, 0), 1e-6), actual)
+
+        delta = Gf.Vec3d(0.4, 0, 0)
+        edited = {**mirrored_rule, "offsetTranslation": list(Gf.Vec3d(*rule["offsetTranslation"]) + delta)}
+        apply_live_groom_xforms([("joint", "character", "prop", edited)], live)
+        change = left.TransformDir(delta)
+        shifted = expected + Gf.Vec3d(-change[0], change[1], change[2])
+        self.assertTrue(Gf.IsClose(UsdGeom.XformCache().GetLocalToWorldTransform(prop).Transform(sample), shifted, 1e-6))
+        self.assertTrue(Gf.IsClose(UsdGeom.XformCache().GetLocalToWorldTransform(original_prop).Transform(sample), initial + change, 1e-6))
+
+        self.assertEqual(_find_opposite_joint_index(["root/LeftArm", "root/RightArm"], 0), 1)
+        self.assertIsNone(_find_opposite_joint_index(["root/hand_l", "one/hand_r", "two/hand_r"], 0))
+
     def test_character_surface_bound_groom_persists_and_follows_downstream_zup_clip_and_pose(self):
         with tempfile.TemporaryDirectory() as tmp:
             char_usd = os.path.join(tmp, "head_char.usda")
@@ -1324,11 +1405,6 @@ class CharacterNodeTests(unittest.TestCase):
             # 1. Skinning the clothing at frame 2 (the transfer pose) must land EXACTLY on posed_cloth_pts
             pts_f2 = Vt.Vec3fArray(UsdGeom.Mesh(cloth_prim).GetPointsAttr().Get())
             xf_f2 = skel_q.ComputeSkinningTransforms(2.0)
-            mapper = skin_q.GetJointMapper()
-            if mapper and not mapper.IsIdentity():
-                remapped = Vt.Matrix4dArray(len(skin_q.GetJointOrder()))
-                mapper.RemapTransforms(xf_f2, remapped)
-                xf_f2 = remapped
             skin_q.ComputeSkinnedPoints(xf_f2, pts_f2, 2.0)
             np.testing.assert_allclose(
                 np.asarray(pts_f2, dtype=np.float64),
@@ -1339,10 +1415,6 @@ class CharacterNodeTests(unittest.TestCase):
             # 2. Skinning the clothing at frame 1 (unrotated arm) must rotate it -90 deg around (0,1,0)
             pts_f1 = Vt.Vec3fArray(UsdGeom.Mesh(cloth_prim).GetPointsAttr().Get())
             xf_f1 = skel_q.ComputeSkinningTransforms(1.0)
-            if mapper and not mapper.IsIdentity():
-                remapped = Vt.Matrix4dArray(len(skin_q.GetJointOrder()))
-                mapper.RemapTransforms(xf_f1, remapped)
-                xf_f1 = remapped
             skin_q.ComputeSkinnedPoints(xf_f1, pts_f1, 1.0)
             # (-0.1, 1.4, 0.05) relative to (0,1,0) is (-0.1, 0.4, 0.05); rotated -90 deg Z -> (0.4, 0.1, 0.05) -> (0.4, 1.1, 0.05)
             expected_f1_0 = np.array([0.4, 1.1, 0.05], dtype=np.float64)

@@ -525,6 +525,86 @@ class MdGarmentWrapTests(unittest.TestCase):
                 )
                 self.assertEqual(spy_replace.call_count, 3)
 
+    def test_wrap_garment_prim_item_cache_survives_unrelated_upstream_edits_and_disk_reload(self):
+        import md_garment_cache
+        import prim_item_cache as pic
+
+        with tempfile.TemporaryDirectory() as tmp:
+            abc_file = Path(tmp) / "real_sim.abc"
+            abc_file.write_bytes(b"mock-alembic-payload")
+            upstream, cache = self._build_retopo_target_and_triangle_cache()
+            prop = UsdGeom.Cube.Define(upstream, "/Scene/UnrelatedProp")
+            prop_xform = prop.AddTranslateOp()
+            prop_xform.Set(Gf.Vec3d(0.0, 0.0, 0.0))
+
+            settings = {"targetMeshPaths": ["/Scene/RetopoDress"], "startFrame": 1, "transferMode": "wrap"}
+            orig_bind = md_garment_cache._bind_target_to_source
+
+            with mock.patch.object(pic, "_shared_items_root", return_value=tmp), \
+                 mock.patch("usd_graph._open_alembic_source_stage", return_value=cache), \
+                 mock.patch.object(md_garment_cache, "_bind_target_to_source", wraps=orig_bind) as spy_bind:
+                pic.clear_item_cache()
+                # Force disk persistence even though this tiny test runs in <0.25s
+                orig_put = pic.put_cached_layer
+                with mock.patch.object(pic, "put_cached_layer", side_effect=lambda *a, **kw: orig_put(*a, **{**kw, "disk_threshold": 0.0})):
+                    stage1, _, _ = wrap_garment(upstream, str(abc_file), settings, 0.001)
+                self.assertEqual(spy_bind.call_count, 1)
+
+                # Unrelated upstream edit (moving a sibling prop) must hit in-memory item cache!
+                prop_xform.Set(Gf.Vec3d(5.0, 2.0, -3.0))
+                stage2, _, _ = wrap_garment(upstream, str(abc_file), settings, 0.001)
+                self.assertEqual(spy_bind.call_count, 1)
+                pts1 = np.asarray(UsdGeom.Mesh.Get(stage1, "/Scene/RetopoDress").GetPointsAttr().Get(2))
+                pts2 = np.asarray(UsdGeom.Mesh.Get(stage2, "/Scene/RetopoDress").GetPointsAttr().Get(2))
+                np.testing.assert_allclose(pts2, pts1, atol=1e-6)
+
+                # Clearing in-memory cache must reload from shared disk item cache (zero re-wrap)!
+                pic.clear_item_cache()
+                stage3, _, _ = wrap_garment(upstream, str(abc_file), settings, 0.001)
+                self.assertEqual(spy_bind.call_count, 1)
+                pts3 = np.asarray(UsdGeom.Mesh.Get(stage3, "/Scene/RetopoDress").GetPointsAttr().Get(2))
+                np.testing.assert_allclose(pts3, pts1, atol=1e-6)
+
+                # Genuine edit to the garment mesh itself must invalidate and recalculate!
+                dress = UsdGeom.Mesh.Get(upstream, "/Scene/RetopoDress")
+                old_pts = list(dress.GetPointsAttr().Get())
+                old_pts[0] = Gf.Vec3f(old_pts[0][0] + 0.01, old_pts[0][1], old_pts[0][2])
+                dress.GetPointsAttr().Set(old_pts)
+                wrap_garment(upstream, str(abc_file), settings, 0.001)
+                self.assertEqual(spy_bind.call_count, 2)
+
+    def test_solidify_garment_prim_item_cache_survives_unrelated_sibling_edits(self):
+        import garment_solidify
+        import prim_item_cache as pic
+
+        with tempfile.TemporaryDirectory() as tmp:
+            upstream, _ = self._build_retopo_target_and_triangle_cache()
+            prop = UsdGeom.Cube.Define(upstream, "/Scene/UnrelatedProp")
+            prop_xform = prop.AddTranslateOp()
+            prop_xform.Set(Gf.Vec3d(0.0, 0.0, 0.0))
+
+            cfg = {"thicknessMm": 4, "offset": -1, "edgeMode": "closed", "rimSegments": 1}
+            orig_mesh = garment_solidify._solidify_mesh
+            with mock.patch.object(pic, "_shared_items_root", return_value=tmp), \
+                 mock.patch.object(garment_solidify, "_solidify_mesh", wraps=orig_mesh) as spy_solid:
+                pic.clear_item_cache()
+                s1 = solidify_garment(upstream, cfg, root_path="/Scene/RetopoDress")
+                self.assertEqual(spy_solid.call_count, 1)
+
+                # Moving an unrelated sibling must hit prim_item_cache!
+                prop_xform.Set(Gf.Vec3d(3.0, 1.0, 0.0))
+                s2 = solidify_garment(upstream, cfg, root_path="/Scene/RetopoDress")
+                self.assertEqual(spy_solid.call_count, 1)
+                np.testing.assert_allclose(
+                    np.asarray(UsdGeom.Mesh.Get(s2, "/Scene/RetopoDress").GetPointsAttr().Get()),
+                    np.asarray(UsdGeom.Mesh.Get(s1, "/Scene/RetopoDress").GetPointsAttr().Get()),
+                    atol=1e-6,
+                )
+
+                # Changing thickness must invalidate and recompute!
+                solidify_garment(upstream, {**cfg, "thicknessMm": 8}, root_path="/Scene/RetopoDress")
+                self.assertEqual(spy_solid.call_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

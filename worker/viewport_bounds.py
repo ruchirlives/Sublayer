@@ -3,7 +3,7 @@
 import math
 
 
-def transform_gizmo_translation(graph, node_id=None):
+def transform_gizmo_translation(graph, node_id=None, edit=None):
     """Resolve the active gizmo in the evaluated graph, including pinned previews."""
     if not isinstance(graph, dict):
         return None, None
@@ -23,8 +23,10 @@ def transform_gizmo_translation(graph, node_id=None):
                             return target_id, [0.0, 0.0, 0.0]
         return None, None
     for node in graph.get("nodes") or []:
-        if isinstance(node, dict) and node.get("id") == target_id and node.get("operation") == "transform":
-            translation = (node.get("transform") or {}).get("translation")
+        if isinstance(node, dict) and node.get("id") == target_id and node.get("operation") in ("transform", "backgroundPlane"):
+            from usd_graph import transform_scene_value
+            value = transform_scene_value(node) if edit or node.get('sceneTransform') else node.get('transform') or {}
+            translation = value.get("translation")
             if isinstance(translation, list) and len(translation) == 3 and all(
                 isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
                 for v in translation
@@ -32,6 +34,43 @@ def transform_gizmo_translation(graph, node_id=None):
                 return target_id, [float(v) for v in translation]
             return target_id, [0.0, 0.0, 0.0]
     return None, None
+
+
+def transform_edit_view(stage, graph, node_id, edit, frame=0.0, view_conversion=None, anchor_center=None):
+    """Resolve the selection against the displayed USD stage for outline and gizmo."""
+    if not (stage and graph and isinstance(edit, dict) and graph.get('targetNodeId') == node_id):
+        return None
+    from pxr import Gf, Usd
+    from usd_graph import _build_transform_matrix, transform_selection_paths, transform_paths_pivot, transform_scene_value
+
+    node = next((n for n in graph['nodes'] if n['id'] == node_id and n['operation'] == 'transform'), None)
+    if node is None:
+        return None
+    rows = node.get('transformTargets') or []
+    row_ids = edit.get('rowIds') or []
+    paths = []
+    basis = None
+    view = view_conversion if view_conversion is not None else Gf.Matrix4d(1)
+    if row_ids or edit.get('prim'):
+        paths = transform_selection_paths(stage, rows, edit)
+        if not paths:
+            return {'key': edit['key'], 'paths': []}
+        pivot = transform_paths_pivot(stage, paths, Usd.TimeCode(float(frame)))
+        row = next((r for r in rows if r['id'] == edit.get('editRowId')), None)
+        value = (row.get('transform') or {}) if row and row.get('enabled', True) else {}
+        scene = _build_transform_matrix(transform_scene_value(node))
+        if 'pivot' in value:
+            pivot = scene.Transform(Gf.Vec3d(*value['pivot']) + Gf.Vec3d(*value['translation']))
+        world = scene * view
+        basis = [[float(world[col][axis]) for col in range(3)] for axis in range(3)]
+    else:
+        value = transform_scene_value(node)
+        if 'pivot' not in value and anchor_center is not None:
+            return {'key': edit['key'], 'paths': [], 'pivot': list(anchor_center),
+                    'translation': value.get('translation', [0, 0, 0])}
+        pivot = Gf.Vec3d(*value.get('pivot', [0, 0, 0])) + Gf.Vec3d(*value.get('translation', [0, 0, 0]))
+    return {'key': edit['key'], 'paths': [str(path) for path in paths],
+            'pivot': list(view.Transform(pivot)), 'translation': value.get('translation', [0, 0, 0]), 'parentBasis': basis}
 
 def _resolve_joint_world(live_grooms, char_node_id, rule_id, frame=0.0, view_conversion=None):
     """Return the sampled joint_world Matrix4d closest to `frame` (with optional view_conversion)."""
@@ -101,7 +140,7 @@ def transform_gizmo_offset(stage, graph, anchor_target, live_transforms, live_gr
     node = next(
         (
             n for n in (graph.get("nodes") or [])
-            if isinstance(n, dict) and n.get("id") == anchor_target and n.get("operation") == "transform"
+            if isinstance(n, dict) and n.get("id") == anchor_target and n.get("operation") in ("transform", "backgroundPlane")
         ),
         None,
     )
@@ -112,6 +151,18 @@ def transform_gizmo_offset(stage, graph, anchor_target, live_transforms, live_gr
 
     attrs = (live_transforms or {}).get(anchor_target) or []
     transform = node.get('transform') or {}
+    if node['operation'] == 'backgroundPlane':
+        # Keep the gizmo aligned to the backdrop's transform even when the preview is pinned downstream.
+        paths = composed_transform_prim_paths(graph, anchor_target, '/Scene/BackgroundPlane')
+        cache = UsdGeom.XformCache(Usd.TimeCode(float(frame)))
+        for path in paths:
+            prim = stage.GetPrimAtPath(path)
+            if prim:
+                pivot = cache.GetLocalToWorldTransform(prim).Transform(Gf.Vec3d(*transform.get('pivot', [0, 0, 0])))
+                if view_conversion is not None:
+                    pivot = view_conversion.Transform(pivot)
+                return list(pivot - Gf.Vec3d(*anchor_center))
+        return None
     if 'pivot' in transform:
         pivot = Gf.Vec3d(*transform['pivot']) + Gf.Vec3d(*transform.get('translation', [0, 0, 0]))
         if graph.get('targetNodeId') != anchor_target:
@@ -217,16 +268,16 @@ def compute_selection_bounds(stage, selection_paths, time_code):
     return total_range if found else None
 
 
-def apply_viewport_visibility(stage, isolated_path_str, hidden_paths=None):
+def apply_viewport_visibility(stage, isolated_path_str, hidden_paths=None, frame=0):
     """Apply viewport-only isolation and hidden-prim visibility on the session layer."""
     from pxr import Sdf, Usd, UsdGeom
 
     isolate_prim_in_stage(stage, isolated_path_str)
-    if not hidden_paths:
+    if not isolated_path_str and not hidden_paths:
         return
     session = stage.GetSessionLayer()
     with Usd.EditContext(stage, session):
-        for raw_path in hidden_paths:
+        for raw_path in (hidden_paths or ()):
             try:
                 path = Sdf.Path(str(raw_path))
             except Exception:
@@ -246,6 +297,18 @@ def apply_viewport_visibility(stage, isolated_path_str, hidden_paths=None):
                     parent = parent.GetParentPath()
             if prim and prim.IsValid() and not prim.IsInstanceProxy() and prim.IsA(UsdGeom.Imageable):
                 UsdGeom.Imageable(prim).CreateVisibilityAttr().Set(UsdGeom.Tokens.invisible)
+        # Keep Fog RTX preview boundary meshes (/__FogRTX_*) in sync with their
+        # source UsdVol.Volume prims after viewport hiding and isolation.
+        for prim in stage.GetPseudoRoot().GetChildren():
+            source = prim.GetAttribute('sublayer:fog:sourceVolume')
+            if source and source.Get():
+                volume = stage.GetPrimAtPath(source.Get())
+                visibility = (
+                    UsdGeom.Imageable(volume).ComputeVisibility(Usd.TimeCode(frame))
+                    if volume and volume.IsValid()
+                    else UsdGeom.Tokens.invisible
+                )
+                UsdGeom.Imageable(prim).CreateVisibilityAttr().Set(visibility)
 
 
 def isolate_prim_in_stage(stage, isolated_path_str):

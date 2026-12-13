@@ -857,6 +857,327 @@ class TestCacheEdit(unittest.TestCase):
             usd_graph._INTERACTIVE_MANUAL_SIM = prev_manual
             ce.clear_cloth_sim_cache()
 
+    def test_cloth_skinning_applies_reordered_joint_map_once(self):
+        from pxr import Gf, Usd, UsdGeom, UsdSkel
+
+        stage = Usd.Stage.CreateInMemory()
+        rig = UsdSkel.Root.Define(stage, "/Rig")
+        skel = UsdSkel.Skeleton.Define(stage, "/Rig/Skeleton")
+        joints = ["root", "root/arm"]
+        skel.CreateJointsAttr(joints)
+        skel.CreateBindTransformsAttr([Gf.Matrix4d(1)] * 2)
+        skel.CreateRestTransformsAttr([Gf.Matrix4d(1)] * 2)
+        anim = UsdSkel.Animation.Define(stage, "/Rig/Pose")
+        anim.CreateJointsAttr(joints)
+        anim.CreateTranslationsAttr([(0, 0, 0), (0, 2, 0)])
+        anim.CreateRotationsAttr([Gf.Quatf(1)] * 2)
+        anim.CreateScalesAttr([Gf.Vec3h(1)] * 2)
+        UsdSkel.BindingAPI.Apply(skel.GetPrim()).CreateAnimationSourceRel().SetTargets([anim.GetPath()])
+        UsdSkel.BindingAPI.Apply(rig.GetPrim()).CreateSkeletonRel().SetTargets([skel.GetPath()])
+        cloth = UsdGeom.Mesh.Define(stage, "/Rig/Cloth")
+        cloth.CreatePointsAttr([(1, 0, 0)])
+        binding = UsdSkel.BindingAPI.Apply(cloth.GetPrim())
+        binding.CreateJointsAttr(["root/arm", "root"])
+        binding.SetRigidJointInfluence(0, 1.0)
+        skinned = ce._build_skel_context(stage)[str(cloth.GetPath())]
+        self.assertFalse(skinned[0].GetJointMapper().IsIdentity())
+        np.testing.assert_allclose(
+            ce._require_skinned_cloth_points(cloth, skinned, Usd.TimeCode.Default()),
+            [[1, 2, 0]],
+        )
+
+    def test_drape_to_pose_initializes_from_bind_points_and_bind_transforms(self):
+        from pxr import Gf, Sdf, Usd, UsdGeom, UsdSkel
+        from cloth_drape import FRAME_COUNT, _animate_skeleton, _cloth_bind_pose, _prepare_mesh_transition
+
+        stage = Usd.Stage.CreateInMemory()
+        rig = UsdSkel.Root.Define(stage, "/Rig")
+        skel = UsdSkel.Skeleton.Define(stage, "/Rig/Skeleton")
+        skel.CreateJointsAttr(["root"])
+        skel.CreateBindTransformsAttr([Gf.Matrix4d(1).SetTranslate(Gf.Vec3d(2, 0, 0))])
+        skel.CreateRestTransformsAttr([Gf.Matrix4d(1).SetTranslate(Gf.Vec3d(-2, 0, 0))])
+        anim = UsdSkel.Animation.Define(stage, "/Rig/Pose")
+        anim.CreateJointsAttr(["root"])
+        anim.CreateTranslationsAttr([Gf.Vec3f(5, 0, 0)])
+        anim.CreateRotationsAttr([Gf.Quatf(1)])
+        anim.CreateScalesAttr([Gf.Vec3h(1)])
+        UsdSkel.BindingAPI.Apply(skel.GetPrim()).CreateAnimationSourceRel().SetTargets([anim.GetPath()])
+        UsdSkel.BindingAPI.Apply(rig.GetPrim()).CreateSkeletonRel().SetTargets([skel.GetPath()])
+        cloth = UsdGeom.Mesh.Define(stage, "/Rig/Cloth")
+        cloth.CreatePointsAttr([(1, 2, 3)])
+        cloth.GetPointsAttr().Set([(4, 2, 3)], 7)
+        binding = UsdSkel.BindingAPI.Apply(cloth.GetPrim())
+        binding.CreateGeomBindTransformAttr(Gf.Matrix4d(1))
+        binding.SetRigidJointInfluence(0, 1.0)
+        path = str(cloth.GetPath())
+        original = ce._build_skel_context(stage)[path]
+
+        session = Sdf.Layer.CreateAnonymous()
+        simulation = Usd.Stage.Open(stage.GetRootLayer(), session)
+        simulation.SetEditTarget(session)
+        _prepare_mesh_transition(simulation, cloth.GetPrim(), Usd.TimeCode(7), original, set())
+        _animate_skeleton(simulation, original[1], Usd.TimeCode(7))
+        sim_cloth = UsdGeom.Mesh.Get(simulation, path)
+        sim_binding = ce._build_skel_context(simulation)[path]
+        np.testing.assert_allclose(
+            ce._require_skinned_cloth_points(sim_cloth, sim_binding, Usd.TimeCode(0)),
+            [[1, 2, 3]],
+        )
+        np.testing.assert_allclose(
+            ce._require_skinned_cloth_points(sim_cloth, sim_binding, Usd.TimeCode(FRAME_COUNT)),
+            ce._require_skinned_cloth_points(cloth, original, Usd.TimeCode(7)),
+        )
+        # Ensure the private simulation never mutates the original cached stage's animationSource.
+        self.assertEqual(
+            UsdSkel.BindingAPI(skel.GetPrim()).GetAnimationSourceRel().GetTargets(),
+            [anim.GetPath()],
+        )
+        fresh_original = ce._build_skel_context(stage)[path]
+        np.testing.assert_allclose(
+            ce._require_skinned_cloth_points(cloth, fresh_original, Usd.TimeCode(7)),
+            ce._require_skinned_cloth_points(cloth, original, Usd.TimeCode(7)),
+        )
+        cloth.GetPrim().CreateAttribute("sublayer:clothingBind:joints", Sdf.ValueTypeNames.TokenArray).Set(["root"])
+        cloth.GetPrim().CreateAttribute(
+            "sublayer:clothingBind:localTransforms", Sdf.ValueTypeNames.Matrix4dArray,
+        ).Set([Gf.Matrix4d(1).SetTranslate(Gf.Vec3d(3, 0, 0))])
+        _animate_skeleton(simulation, original[1], Usd.TimeCode(7), _cloth_bind_pose(cloth.GetPrim(), original[1]))
+        sim_binding = ce._build_skel_context(simulation)[path]
+        np.testing.assert_allclose(
+            ce._require_skinned_cloth_points(sim_cloth, sim_binding, Usd.TimeCode(0)),
+            [[2, 2, 3]],
+        )
+        np.testing.assert_allclose(
+            ce._require_skinned_cloth_points(sim_cloth, sim_binding, Usd.TimeCode(FRAME_COUNT)),
+            ce._require_skinned_cloth_points(cloth, original, Usd.TimeCode(7)),
+        )
+        # Ensure the private simulation never mutates the original cached stage's animationSource.
+        self.assertEqual(
+            UsdSkel.BindingAPI(skel.GetPrim()).GetAnimationSourceRel().GetTargets(),
+            [anim.GetPath()],
+        )
+        fresh_original = ce._build_skel_context(stage)[path]
+        np.testing.assert_allclose(
+            ce._require_skinned_cloth_points(cloth, fresh_original, Usd.TimeCode(7)),
+            ce._require_skinned_cloth_points(cloth, original, Usd.TimeCode(7)),
+        )
+
+    def test_drape_to_pose_bakes_and_deactivates_garment_skinning(self):
+        from pxr import Gf, Sdf, Usd, UsdGeom, UsdSkel, Vt
+        from cloth_drape import drape_to_pose
+
+        pts, counts, indices = _make_grid_mesh(5, 5, size=0.4, z_height=0.05)
+        body_pts = pts * 2.5
+        body_pts[:, 1] = 0.0
+        with tempfile.TemporaryDirectory() as td:
+            src_path = os.path.join(td, "garment.usda")
+            stage = Usd.Stage.CreateNew(src_path)
+            UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.y)
+            UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+            root = UsdSkel.Root.Define(stage, "/Rig")
+            stage.SetDefaultPrim(root.GetPrim())
+            skel = UsdSkel.Skeleton.Define(stage, "/Rig/Skeleton")
+            skel.CreateJointsAttr(["root"])
+            skel.CreateBindTransformsAttr([Gf.Matrix4d(1)])
+            skel.CreateRestTransformsAttr([Gf.Matrix4d(1)])
+            anim = UsdSkel.Animation.Define(stage, "/Rig/Pose")
+            anim.CreateJointsAttr(["root"])
+            anim.CreateTranslationsAttr([Gf.Vec3f(2.0, 0.0, 0.0)])
+            anim.CreateRotationsAttr([Gf.Quatf(1)])
+            anim.CreateScalesAttr([Gf.Vec3h(1)])
+            UsdSkel.BindingAPI.Apply(skel.GetPrim()).CreateAnimationSourceRel().SetTargets([anim.GetPath()])
+            UsdSkel.BindingAPI.Apply(root.GetPrim()).CreateSkeletonRel().SetTargets([skel.GetPath()])
+
+            for name, m_pts in (("Dress", pts), ("Body", body_pts)):
+                mesh = UsdGeom.Mesh.Define(stage, f"/Rig/{name}")
+                mesh.CreatePointsAttr(Vt.Vec3fArray.FromNumpy(m_pts))
+                mesh.CreateFaceVertexCountsAttr(Vt.IntArray.FromNumpy(counts))
+                mesh.CreateFaceVertexIndicesAttr(Vt.IntArray.FromNumpy(indices))
+                binding = UsdSkel.BindingAPI.Apply(mesh.GetPrim())
+                binding.CreateGeomBindTransformAttr(Gf.Matrix4d(1))
+                binding.SetRigidJointInfluence(0, 1.0)
+            stage.GetRootLayer().Save()
+
+            dress_path = "/Scene/Rig/Dress"
+            body_path = "/Scene/Rig/Body"
+            pin_mask = np.zeros(len(pts), dtype=np.float32)
+            pin_mask[:5] = 1.0
+            graph = {
+                "dependencies": [{"id": "d1", "path": src_path}],
+                "nodes": [
+                    {"id": "n1", "operation": "source", "inputDependencyId": "d1"},
+                    {"id": "n2", "operation": "cache_edit", "cacheEdit": {
+                        "targetQuery": dress_path, "colliderQuery": body_path,
+                        "clothSolver": "xpbd", "simSettleSteps": 2, "simEnabled": False,
+                        "maskWeights": {dress_path: ce.encode_mesh_mask(pin_mask)},
+                        "layers": [],
+                    }},
+                ],
+                "edges": [{"id": "e1", "source": "n1", "target": "n2"}],
+                "targetNodeId": "n2",
+            }
+            result = drape_to_pose(graph, 0.0)
+            self.assertEqual(result["frames"], 30)
+            custom_graph = {
+                **graph,
+                "nodes": [
+                    graph["nodes"][0],
+                    {"id": "n2", "operation": "cache_edit", "cacheEdit": {
+                        **graph["nodes"][1]["cacheEdit"], "drapeTransitionFrames": 12,
+                    }},
+                ],
+            }
+            self.assertEqual(drape_to_pose(custom_graph, 0.0)["frames"], 12)
+            layer = result["layer"]
+            self.assertTrue(layer.get("bakeSkinning"))
+            self.assertIn(dress_path, layer["deltas"])
+
+            import usd_graph as ug
+            applied_graph = {
+                **graph,
+                "nodes": [
+                    graph["nodes"][0],
+                    {"id": "n2", "operation": "cache_edit", "cacheEdit": {
+                        **graph["nodes"][1]["cacheEdit"], "layers": [layer],
+                    }},
+                ],
+            }
+            applied_stage, _keepalive, _ = ug.compile_graph(applied_graph, frame=0.0)
+            dress_prim = applied_stage.GetPrimAtPath(dress_path)
+            self.assertTrue(dress_prim.GetCustomDataByKey(ce._CLOTH_SKIN_BAKED))
+            self.assertFalse(UsdSkel.BindingAPI(dress_prim).GetInheritedSkeleton())
+            draped_pts = np.asarray(UsdGeom.Mesh(dress_prim).GetPointsAttr().Get(), dtype=np.float32)
+            # Points are stored directly in posed (+2 in X) local space and settled downward in Y.
+            self.assertGreater(float(draped_pts[:, 0].mean()), 1.5)
+            self.assertLess(float(draped_pts[:, 1].mean()), float(pts[:, 1].mean()))
+
+            # Disabling the layer restores upstream skinning cleanly.
+            disabled_graph = {
+                **graph,
+                "nodes": [
+                    graph["nodes"][0],
+                    {"id": "n2", "operation": "cache_edit", "cacheEdit": {
+                        **graph["nodes"][1]["cacheEdit"], "layers": [{**layer, "enabled": False}],
+                    }},
+                ],
+            }
+            restored_stage, _keepalive2, _ = ug.compile_graph(disabled_graph, frame=0.0)
+            restored_prim = restored_stage.GetPrimAtPath(dress_path)
+            self.assertFalse(bool(restored_prim.GetCustomDataByKey(ce._CLOTH_SKIN_BAKED)))
+            self.assertTrue(UsdSkel.BindingAPI(restored_prim).GetInheritedSkeleton())
+
+    def test_automatic_seam_stitching_welds_disconnected_panels_without_gluing_interior(self):
+        import cloth_proxy as cp
+
+        # Two disconnected 2x2 panels meeting at x=0 (seam)
+        p1, _, idx1 = _make_grid_mesh(3, 3, size=0.4, z_height=0.5)
+        p1[:, 0] -= 0.2
+        p2, _, idx2 = _make_grid_mesh(3, 3, size=0.4, z_height=0.5)
+        p2[:, 0] += 0.2
+        pts = np.vstack([p1, p2]).astype(np.float32)
+        tris = np.concatenate([idx1, idx2 + len(p1)]).astype(np.int32)
+
+        pairs = cp.detect_garment_seam_pairs(pts, tris, seam_tol=0.0025)
+        self.assertEqual(len(pairs), 3)
+        for u, v in pairs:
+            self.assertLess(float(np.linalg.norm(pts[u] - pts[v])), 1e-4)
+
+        # Proxy built with seam_tol stitches the two panels into one connected proxy graph
+        proxy = cp.build_cloth_proxy(pts, tris, target_nodes=12, seam_tol=0.0025)
+        adj = {i: set() for i in range(proxy["n_proxy"])}
+        for a, b in zip(proxy["edge_v0"].tolist(), proxy["edge_v1"].tolist()):
+            adj[a].add(b)
+            adj[b].add(a)
+        seen = set()
+        stack = [0]
+        while stack:
+            cur = stack.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            stack.extend(adj[cur] - seen)
+        self.assertEqual(len(seen), proxy["n_proxy"])
+
+        # Non-proxy topology also includes the seam edges
+        topo = ce._extract_mesh_topology(pts, tris, seam_tol=0.0025)
+        edge_set = set(zip(topo["edge_v0"].tolist(), topo["edge_v1"].tolist()))
+        for u, v in pairs:
+            self.assertIn((min(u, v), max(u, v)), edge_set)
+
+    def test_sim_starts_from_posed_dress_or_current_live_drape(self):
+        from pxr import Gf, Sdf, Usd, UsdGeom, UsdSkel, Vt
+
+        pts, counts, indices = _make_grid_mesh(4, 4, size=0.4, z_height=0.03)
+        for static_drape in ("none", "live", "committed"):
+            with self.subTest(static_drape=static_drape):
+                ce.clear_cloth_sim_cache()
+                self.addCleanup(ce.clear_cloth_sim_cache)
+                stage = Usd.Stage.CreateInMemory()
+                stage.SetStartTimeCode(0)
+                stage.SetEndTimeCode(6)
+                UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+                root = UsdSkel.Root.Define(stage, "/Rig").GetPrim()
+                skel = UsdSkel.Skeleton.Define(stage, "/Rig/Skeleton")
+                skel.CreateJointsAttr(["root"])
+                skel.CreateRestTransformsAttr([Gf.Matrix4d(1)])
+                skel.CreateBindTransformsAttr([Gf.Matrix4d(1)])
+                anim = UsdSkel.Animation.Define(stage, "/Rig/Animation")
+                anim.CreateJointsAttr(["root"])
+                anim.CreateRotationsAttr([Gf.Quatf(1)])
+                anim.CreateScalesAttr([Gf.Vec3h(1)])
+                for time, x in ((0, 0), (5, 1), (6, 1.1)):
+                    anim.CreateTranslationsAttr().Set([Gf.Vec3f(x, 0, 0)], time)
+                UsdSkel.BindingAPI.Apply(skel.GetPrim()).CreateAnimationSourceRel().SetTargets([anim.GetPath()])
+                UsdSkel.BindingAPI.Apply(root).CreateSkeletonRel().SetTargets([skel.GetPath()])
+
+                dress = UsdGeom.Mesh.Define(stage, "/Rig/Dress")
+                body = UsdGeom.Mesh.Define(stage, "/Rig/Body")
+                dress.AddScaleOp().Set(Gf.Vec3f(2))
+                body_pts = pts * 3
+                body_pts[:, 1] = 0
+                for mesh, mesh_pts, scale in ((dress, pts, 2), (body, body_pts, 1)):
+                    mesh.CreatePointsAttr(Vt.Vec3fArray.FromNumpy(mesh_pts))
+                    mesh.CreateFaceVertexCountsAttr(Vt.IntArray.FromNumpy(counts))
+                    mesh.CreateFaceVertexIndicesAttr(Vt.IntArray.FromNumpy(indices))
+                    binding = UsdSkel.BindingAPI.Apply(mesh.GetPrim())
+                    binding.CreateGeomBindTransformAttr(Gf.Matrix4d(1).SetScale(scale))
+                    binding.SetRigidJointInfluence(0, 1.0)
+
+                cfg = {
+                    "targetQuery": "/Rig/Dress", "colliderQuery": "/Rig/Body",
+                    "clothSolver": "xpbd", "simStartFrame": 5, "simSettleSteps": 2,
+                    "simSelfCollision": False, "simPinToCollider": True, "simEnabled": True,
+                }
+                expected = pts + [0.5, 0, 0]
+                if static_drape != "none":
+                    for _ in range(3):
+                        updates = ce.step_cloth_live_physics(stage, cfg, 5)
+                    draped = updates[0][1]
+                    self.assertLess(float(draped[:, 1].mean()), float(expected[:, 1].mean()))
+                    expected = draped
+                    if static_drape == "committed":
+                        committed = ce.step_cloth_live_physics(stage, cfg, 5, commit=True)
+                        np.testing.assert_allclose(committed[0][1], draped, atol=1e-5)
+                else:
+                    cfg["maskWeights"] = {"/Rig/Dress": ce.encode_mesh_mask(np.ones(len(pts), dtype=np.float32))}
+
+                first = ce.step_cloth_simulation(stage, cfg, 5, origin_frame=5, session_id=1)
+                np.testing.assert_allclose(first[0][1], expected, atol=1e-5)
+                np.testing.assert_allclose(np.asarray(dress.GetPointsAttr().Get(0)), pts, atol=1e-5)
+                self.assertFalse(UsdSkel.BindingAPI(dress.GetPrim()).GetInheritedSkeleton())
+                self.assertEqual(UsdSkel.BindingAPI(body.GetPrim()).GetInheritedSkeleton().GetPath(), skel.GetPath())
+                self.assertEqual(dress.GetPointsAttr().Get(), Vt.Vec3fArray.FromNumpy(pts))
+                if static_drape == "none":
+                    next_frame = ce.step_cloth_simulation(stage, cfg, 6, origin_frame=5, session_id=1)
+                    np.testing.assert_allclose(next_frame[0][1][:, 0], expected[:, 0] + 0.05, atol=5e-4)
+                replay_layer = Sdf.Layer.CreateAnonymous()
+                replay_layer.subLayerPaths = [stage.GetRootLayer().identifier]
+                replay = Usd.Stage.Open(replay_layer)
+                ce.apply_cache_edit(replay, cfg)
+                replay_dress = UsdGeom.Mesh(replay.GetPrimAtPath("/Rig/Dress"))
+                np.testing.assert_allclose(np.asarray(replay_dress.GetPointsAttr().Get(5)), expected, atol=1e-5)
+                self.assertFalse(UsdSkel.BindingAPI(replay_dress.GetPrim()).GetInheritedSkeleton())
+
     def test_style3d_uv_extraction_keeps_valid_triangles_and_resolves_indices(self):
         from pxr import Sdf, Usd, UsdGeom
         from cloth_newton import extract_usd_uv_panels

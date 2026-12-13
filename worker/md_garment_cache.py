@@ -313,10 +313,55 @@ def _topology(mesh, frame):
     return len(points), counts, indices
 
 
+def _md_file_stamp(path):
+    import os
+    norm = os.path.normcase(os.path.realpath(str(path)))
+    if not os.path.isfile(norm):
+        return None
+    try:
+        return (norm, os.path.getmtime(norm), os.path.getsize(norm))
+    except OSError:
+        return None
+
+
+def _md_cache_compose_hit(upstream, cached_delta):
+    from pxr import Sdf, Usd
+    from usd_graph import inherit_stage_metrics
+
+    out_layer = Sdf.Layer.CreateAnonymous('md-garment-cache.usda')
+    out_layer.subLayerPaths = [cached_delta.identifier, upstream.GetRootLayer().identifier]
+    stage = Usd.Stage.Open(out_layer)
+    inherit_stage_metrics(stage, upstream)
+    if upstream.GetDefaultPrim():
+        stage.SetDefaultPrim(stage.GetPrimAtPath(upstream.GetDefaultPrim().GetPath()))
+    c_start = cached_delta.startTimeCode
+    c_end = cached_delta.endTimeCode
+    if c_start is not None:
+        stage.SetStartTimeCode(min(upstream.GetStartTimeCode(), float(c_start)))
+    if c_end is not None:
+        stage.SetEndTimeCode(max(upstream.GetEndTimeCode(), float(c_end)))
+    return stage, out_layer
+
+
+def _md_cache_store(kind, cache_key, layer, stage, elapsed_s):
+    from pxr import Sdf
+    import prim_item_cache as _pic
+
+    delta = Sdf.Layer.CreateAnonymous(f'{kind}_item.usdc')
+    delta.TransferContent(layer)
+    delta.subLayerPaths.clear()
+    delta.startTimeCode = float(stage.GetStartTimeCode())
+    delta.endTimeCode = float(stage.GetEndTimeCode())
+    _pic.put_cached_layer(kind, cache_key, delta, elapsed_s=elapsed_s)
+
+
 def animate_garment(upstream, path, settings, meters_per_unit, *, reload=False):
+    import time as _time
     import numpy as np
     from pxr import Gf, Sdf, Usd, UsdGeom, UsdSkel, Vt
     from usd_graph import _open_alembic_source_stage, editable_instance_path, inherit_stage_metrics
+
+    t0 = _time.perf_counter()
 
     if not isinstance(settings, dict) or Path(path).suffix.lower() != '.abc':
         raise ValueError('Choose a Marvelous Designer Alembic (.abc) garment cache')
@@ -350,6 +395,34 @@ def animate_garment(upstream, path, settings, meters_per_unit, *, reload=False):
     target_topology_attrs = (base_mesh.GetFaceVertexCountsAttr(), base_mesh.GetFaceVertexIndicesAttr())
     if any(attr.ValueMightBeTimeVarying() for attr in target_topology_attrs):
         raise ValueError('Garment cache target must have fixed polygon topology')
+
+    anim_cache_key = None
+    abc_stamp = _md_file_stamp(path)
+    if abc_stamp is not None:
+        try:
+            import prim_item_cache as _pic
+            dep_fp = _pic.fingerprint_prims(upstream, [str(target_path)], include_skel=False)
+            anim_cache_key = _pic.make_item_key(
+                'md_animate',
+                str(target_path),
+                {
+                    'abc': abc_stamp,
+                    'settings': settings,
+                    'mpu_in': float(meters_per_unit),
+                    'mpu_stage': float(UsdGeom.GetStageMetersPerUnit(upstream)),
+                    'up': str(UsdGeom.GetStageUpAxis(upstream)),
+                    'pre_start': float(upstream.GetStartTimeCode()) if upstream.GetStartTimeCode() < start else None,
+                    'xf_samples': len(_xform_samples(target)),
+                },
+                dep_fp,
+            )
+            if not reload:
+                cached_delta = _pic.get_cached_layer('md_animate', anim_cache_key)
+                if cached_delta is not None:
+                    stage, out_layer = _md_cache_compose_hit(upstream, cached_delta)
+                    return stage, [upstream, cached_delta, out_layer, stage]
+        except Exception:
+            anim_cache_key = None
 
     cache = _open_alembic_source_stage(path, reload=reload)
     matches = []
@@ -431,6 +504,11 @@ def animate_garment(upstream, path, settings, meters_per_unit, *, reload=False):
         matrix = np.asarray(source_world * conversion * target_world.GetInverse())
         values = (np.asarray(source_points) @ matrix[:3, :3] + matrix[3, :3]).astype(np.float32)
         set_points(target_time, values)
+    if anim_cache_key is not None:
+        try:
+            _md_cache_store('md_animate', anim_cache_key, layer, stage, _time.perf_counter() - t0)
+        except Exception:
+            pass
     return stage, [upstream, layer, stage]
 
 
@@ -727,9 +805,12 @@ def _bind_target_to_source(target_world_pts, target_vert_uvs, src_world_pts_t0, 
 
 def wrap_garment(upstream, path, settings, meters_per_unit, *, reload=False, apply_shading=True):
     """Transfer an animated Alembic garment cache onto target retopologized mesh(es) via UV+3D wrap."""
+    import time as _time
     import numpy as np
     from pxr import Gf, Sdf, Usd, UsdGeom, UsdSkel, Vt
     from usd_graph import _open_alembic_source_stage, editable_instance_path, inherit_stage_metrics
+
+    t0 = _time.perf_counter()
 
     if not isinstance(settings, dict) or Path(path).suffix.lower() != '.abc':
         raise ValueError('Choose a Marvelous Designer Alembic (.abc) garment cache')
@@ -772,6 +853,49 @@ def wrap_garment(upstream, path, settings, meters_per_unit, *, reload=False, app
         if any(attr.ValueMightBeTimeVarying() for attr in (mesh.GetFaceVertexCountsAttr(), mesh.GetFaceVertexIndicesAttr())):
             raise ValueError('Garment wrap target must have fixed polygon topology')
         target_entries.append((resolved_path, prim, mesh, topo))
+
+    resolved_paths = [entry[0] for entry in target_entries]
+    wrap_cache_key = None
+    abc_stamp = _md_file_stamp(path)
+    if abc_stamp is not None:
+        try:
+            import prim_item_cache as _pic
+            dep_fp = _pic.fingerprint_prims(upstream, [str(p) for p in resolved_paths], include_skel=False)
+            uv_sig = []
+            for _, prim, mesh, _ in target_entries:
+                pvs = UsdGeom.PrimvarsAPI(mesh)
+                uv_found = None
+                for pv_name in ('st', 'uv', 'UVMap', 'map1'):
+                    cand = pvs.GetPrimvar(pv_name)
+                    if cand and cand.HasValue():
+                        raw_uv = cand.ComputeFlattened(start)
+                        if raw_uv is not None and len(raw_uv):
+                            arr_uv = np.asarray(raw_uv, dtype=np.float32)
+                            uv_found = (pv_name, len(arr_uv), hashlib.sha256(arr_uv.tobytes()).hexdigest()[:16])
+                            break
+                uv_sig.append((uv_found, len(_xform_samples(prim))))
+            wrap_cache_key = _pic.make_item_key(
+                'md_wrap',
+                ','.join(str(p) for p in resolved_paths[:8]) + (f'+{len(resolved_paths)}' if len(resolved_paths) > 8 else ''),
+                {
+                    'abc': abc_stamp,
+                    'settings': settings,
+                    'mpu_in': float(meters_per_unit),
+                    'mpu_stage': float(UsdGeom.GetStageMetersPerUnit(upstream)),
+                    'up': str(UsdGeom.GetStageUpAxis(upstream)),
+                    'apply_shading': bool(apply_shading),
+                    'pre_start': float(upstream.GetStartTimeCode()) if upstream.GetStartTimeCode() < start else None,
+                    'uvs': uv_sig,
+                },
+                dep_fp,
+            )
+            if not reload:
+                cached_delta = _pic.get_cached_layer('md_wrap', wrap_cache_key)
+                if cached_delta is not None:
+                    stage, out_layer = _md_cache_compose_hit(upstream, cached_delta)
+                    return stage, [upstream, cached_delta, out_layer, stage], resolved_paths
+        except Exception:
+            wrap_cache_key = None
 
     archive = _open_alembic_source_stage(path, reload=reload)
     src_meshes = []
@@ -952,11 +1076,15 @@ def wrap_garment(upstream, path, settings, meters_per_unit, *, reload=False, app
             points_attr.Set(Vt.Vec3fArray.FromNumpy(local_out), target_time)
             extent_attr.Set(Vt.Vec3fArray.FromNumpy(np.stack([local_out.min(axis=0), local_out.max(axis=0)])), target_time)
 
-    resolved_paths = [entry[0] for entry in target_entries]
     if apply_shading and smooth_normals and not subdivide:
         for target_path in resolved_paths:
             _apply_mesh_shading(UsdGeom.Mesh.Get(stage, target_path), subdivide=False, smooth_normals=True)
 
+    if wrap_cache_key is not None:
+        try:
+            _md_cache_store('md_wrap', wrap_cache_key, layer, stage, _time.perf_counter() - t0)
+        except Exception:
+            pass
     return stage, [upstream, archive, layer, stage], resolved_paths
 
 

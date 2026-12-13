@@ -146,6 +146,28 @@ test("errors do not block subsequent camera updates", async () => {
   assert.deepEqual(f.frames, ["recovered"]);
 });
 
+test("switching nodes cancels stale preview work even with the same pinned context", async () => {
+  const f = fixture();
+  f.queue.enqueue("pinned", "old preview");
+  f.tick();
+  f.queue.enqueue("pinned", "old pending preview");
+  f.queue.enqueueRequired("pinned", "commit groom");
+  f.queue.clear();
+  f.queue.enqueue("pinned", "new preview");
+  f.renders[0].reject("Operation cancelled");
+  await settled();
+  f.tick();
+  assert.equal(f.renders[1].request, "commit groom");
+  f.renders[1].resolve("groom commit frame");
+  await settled();
+  f.tick();
+  assert.equal(f.renders[2].request, "new preview");
+  f.renders[2].resolve("new frame");
+  await settled();
+  assert.deepEqual(f.errors, []);
+  assert.deepEqual(f.frames, ["new frame"]);
+});
+
 test("clear and disposal suppress stale frames and cancel scheduled work", async () => {
   const f = fixture();
   f.queue.enqueue("A", 1);
@@ -162,12 +184,26 @@ test("clear and disposal suppress stale frames and cancel scheduled work", async
 });
 
 test("interactive resolution preserves aspect and release restores display resolution", () => {
-  assert.deepEqual(previewSize(1440, 1080, true), { width: 800, height: 600 });
+  assert.deepEqual(previewSize(1920, 1440, true), { width: 1440, height: 1080 });
+  assert.deepEqual(previewSize(1440, 1080, true, true), { width: 800, height: 600 });
   assert.deepEqual(previewSize(1440, 1080, false), {
     width: 1440,
     height: 1080,
   });
   assert.deepEqual(previewSize(400, 200, true), { width: 400, height: 200 });
+});
+
+test("scoped and scene transform values keep the same viewport context during a drag", () => {
+  const node = { operation: "transform", transformTargets: [
+    { id: "selected", paths: ["/Scene/Object"], transform: { translation: [0, 0, 0] } },
+  ] };
+  const context = () => viewportGraphContext(JSON.stringify({ nodes: [node] }));
+  const before = context();
+  node.transformTargets[0].transform.translation[0] = 3;
+  node.sceneTransform = { rotation: [0, 45, 0] };
+  assert.equal(context(), before);
+  node.transformTargets[0].paths[0] = "/Scene/Other";
+  assert.notEqual(context(), before);
 });
 
 

@@ -18,6 +18,8 @@ type Delegate = { id: string; name: string; support: string };
 type OvrtxMode = "realtime" | "pathTracing";
 type CameraAnchor = { session: string; fit: number; center: [number, number, number]; radius: number; unitScale?: number; translation?: [number, number, number]; transformTarget?: string | null; gizmoOffset?: [number, number, number] | null; gizmoParentBasis?: [[number, number, number], [number, number, number], [number, number, number]] | null };
 type OrbitPick = { prim: string; point?: [number, number, number] | null };
+export type TransformEditScope = { key: string; prim?: string; rowIds?: string[]; editRowId?: string };
+type TransformEditFrame = { key: string; paths: string[]; pivot?: [number, number, number]; translation?: [number, number, number]; parentBasis?: CameraAnchor["gizmoParentBasis"] };
 type PickResult = { sourcePrim?: string; origin?: [number, number, number]; error?: string; prim: string; material?: string | null; point: Frame["pickedPoint"]; distance?: number | null; orbit?: OrbitPick | null };
 type GizmoStrokeResult = {
   center: [number, number, number];
@@ -46,6 +48,7 @@ type Frame = {
   gpu: string;
   converged: boolean;
   cameraAnchor?: CameraAnchor;
+  transformEdit?: TransformEditFrame | null;
   raySamples?:{current:number;target:number};
   frame: number;
   renderMs: number;
@@ -81,6 +84,7 @@ type Frame = {
     uniqueSourceAssets: number;
     prototypes: number;
     instances: number;
+    nodeTimings?: Record<string, { ms: number; cached?: boolean }>;
   };
   vramUsedMb?: number | null;
   vramTotalMb?: number | null;
@@ -209,6 +213,7 @@ export function NativeViewport({
   onViewportSettingsChange,
   onViewportError,
   onSceneReady,
+  onNodeTimings,
   onCommitHairGroom,
   onCommitCacheEdit,
   onTimeChange,
@@ -249,7 +254,8 @@ export function NativeViewport({
   transformGizmo?: {
     nodeId: string;
     transform: Transform;
-    onChange: (next: Transform) => void;
+    scope?: TransformEditScope;
+    onChange: (next: Transform, paths?: string[]) => void;
     onCommit?: () => void;
   } | null;
   lightOverlay?: LightOverlayConfig | null;
@@ -265,6 +271,7 @@ export function NativeViewport({
   onViewportSettingsChange?: (patch: Partial<ViewportSettings>) => void;
   onViewportError?: (error: string) => void;
   onSceneReady?: () => void;
+  onNodeTimings?: (timings: Record<string, { ms: number; cached?: boolean }>) => void;
   onCommitHairGroom?: (nodeId: string, groomDeltas: Record<string, HairGroomDelta>) => void;
   onCommitCacheEdit?: (
     nodeId: string,
@@ -393,6 +400,8 @@ export function NativeViewport({
   const [error, setError] = useState("");
   const onSceneReadyRef = useRef(onSceneReady);
   onSceneReadyRef.current = onSceneReady;
+  const onNodeTimingsRef = useRef(onNodeTimings);
+  onNodeTimingsRef.current = onNodeTimings;
   useEffect(() => {
     onViewportError?.(error);
   }, [error, onViewportError]);
@@ -402,6 +411,8 @@ export function NativeViewport({
   const [cancelledContext, setCancelledContext] = useState<string | null>(null);
   const [presentedContext, setPresentedContext] = useState("");
   const latestContextKeyRef = useRef("");
+  const lastPreviewNode = useRef(selectedNodeId);
+  const activePreviewRequest = useRef<{ id: string; cancelled: boolean; rendering: boolean } | null>(null);
   const confirmPreviewFlattenRef = useRef(confirmPreviewFlatten);
   confirmPreviewFlattenRef.current = confirmPreviewFlatten;
   const declinedFlattenContext = useRef<string | null>(null);
@@ -924,6 +935,16 @@ export function NativeViewport({
           cameraRequest.presentedViewportImageId = presentedImage?.id;
         }
         const renderContext = latestContextKeyRef.current;
+        // Edit commits must finish even if their owning inspector is left.
+        const preview = !hb && !cb && !curStroke && !pick && !cameraRequest.clothSimStep
+          ? { id: crypto.randomUUID(), cancelled: false, rendering: false } : null;
+        const sendFrame = (request: Record<string, unknown>) => {
+          if (preview?.cancelled) throw new Error("Operation cancelled");
+          if (preview) preview.rendering = false;
+          return invoke<ArrayBuffer>("render_viewport_frame", {
+            request: preview ? { ...request, viewportRequestId: preview.id } : request,
+          });
+        };
         const render=async(register:boolean, handle?: string)=>{
           const viewportRequest = {
             ...cameraRequest,
@@ -943,13 +964,13 @@ export function NativeViewport({
           };
           let buf: ArrayBuffer;
           try {
-            buf = await invoke<ArrayBuffer>("render_viewport_frame", { request: viewportRequest });
+            buf = await sendFrame(viewportRequest);
           } catch (error) {
             const prefix = "RTX_PREVIEW_FLATTEN_CONFIRMATION_REQUIRED\n";
             const message = String(error);
             if (!message.startsWith(prefix)) throw error;
             const diagnostics = message.slice(prefix.length);
-            if (queue.current !== scheduler || latestContextKeyRef.current !== renderContext) {
+            if (preview?.cancelled || queue.current !== scheduler || latestContextKeyRef.current !== renderContext) {
               throw new Error("Operation cancelled");
             }
             const { confirm } = await import("@tauri-apps/plugin-dialog");
@@ -957,7 +978,7 @@ export function NativeViewport({
               `Flatten the USD scene for this RTX preview?\n\n${diagnostics}`,
               { title: "Flatten USD preview?", kind: "warning", okLabel: "Flatten" },
             );
-            if (queue.current !== scheduler || latestContextKeyRef.current !== renderContext) {
+            if (preview?.cancelled || queue.current !== scheduler || latestContextKeyRef.current !== renderContext) {
               throw new Error("Operation cancelled");
             }
             if (!approved) {
@@ -968,9 +989,7 @@ export function NativeViewport({
               scheduler.abortAll();
               throw new Error("Operation cancelled");
             }
-            buf = await invoke<ArrayBuffer>("render_viewport_frame", {
-              request: { ...viewportRequest, previewFlattenApproved: true },
-            });
+            buf = await sendFrame({ ...viewportRequest, previewFlattenApproved: true });
           }
           if (typeof request.reloadTrigger === "number") {
             previousReload.current = request.reloadTrigger;
@@ -994,13 +1013,19 @@ export function NativeViewport({
         };
         let result:Frame;
         let usedCommitHandle = Boolean(commitHandle);
-        try{result=await render(!commitHandle && !!graph && (!graphKey || !registeredGraphs.has(registrationKey)), commitHandle);}
-        catch(error){
-          if(!graph || !String(error).includes("Unknown render graph handle"))throw error;
-          if (usedCommitHandle) committedRenderGraph = null;
-          else registeredGraphs.clear();
-          usedCommitHandle = false;
-          result=await render(true);
+        activePreviewRequest.current = preview;
+        try {
+          try {
+            result = await render(!commitHandle && !!graph && (!graphKey || !registeredGraphs.has(registrationKey)), commitHandle);
+          } catch (error) {
+            if (!graph || !String(error).includes("Unknown render graph handle")) throw error;
+            if (usedCommitHandle) committedRenderGraph = null;
+            else registeredGraphs.clear();
+            usedCommitHandle = false;
+            result = await render(true);
+          }
+        } finally {
+          if (activePreviewRequest.current === preview) activePreviewRequest.current = null;
         }
         if(graphKey && !usedCommitHandle){if(registeredGraphs.size>=32)registeredGraphs.clear();registeredGraphs.add(registrationKey);}
         // Groom data belongs to the dispatched edit even if the image is stale.
@@ -1157,6 +1182,9 @@ export function NativeViewport({
         }
         setFrame(result);
         onSceneReadyRef.current?.();
+        if (result.graphStats?.nodeTimings) {
+          onNodeTimingsRef.current?.(result.graphStats.nodeTimings);
+        }
         if (result.hairSolveStats?.totalStrands) {
           setLastHairFrame((previous) => ({
             ...previous,
@@ -1215,8 +1243,14 @@ export function NativeViewport({
     if (!isTauri()) return;
     let unlisten: (() => void) | undefined;
     listen<{ phase?: string; details?: string }>("renderer-status", (event) => {
-      if (busyRef.current && !gizmoDraggingRef.current && event.payload?.phase) {
-        setActiveStatus(event.payload.phase);
+      const phase = event.payload?.phase;
+      if (!phase) return;
+      const preview = activePreviewRequest.current;
+      if (preview && /(?:refining preview|rendering NVIDIA frame|Rendering scene\.\.\.)$/i.test(phase)) {
+        preview.rendering = true;
+      }
+      if (busyRef.current && !gizmoDraggingRef.current) {
+        setActiveStatus(phase);
       }
     }).then((fn) => {
       unlisten = fn;
@@ -1324,12 +1358,16 @@ export function NativeViewport({
           : undefined;
       }
       return spec.nodes?.some((node: { id: string; operation: string }) =>
-        node.id === transformGizmo.nodeId && node.operation === "transform",
+        node.id === transformGizmo.nodeId && ["transform", "backgroundPlane"].includes(node.operation),
       ) ? transformGizmo.nodeId : undefined;
     } catch {
       return undefined;
     }
   }, [graph, transformGizmo?.nodeId]);
+  const scopedGizmo = frame?.transformEdit?.key === transformGizmo?.scope?.key ? frame?.transformEdit : undefined;
+  const scopedOffset = scopedGizmo?.pivot && frame?.cameraAnchor?.center
+    ? scopedGizmo.pivot.map((value, axis) => value - frame.cameraAnchor!.center[axis]) as [number, number, number]
+    : undefined;
   const activeHairNodeId = useMemo(() => {
     if (!graph) return null;
     try {
@@ -1577,7 +1615,8 @@ export function NativeViewport({
               setClothLivePhysics(false);
               clothMousePullRef.current = null;
               setSimSingleStepFrame(null);
-              setSimSession((prev) => prev ? { id: prev.id, originFrame: prev.originFrame } : { id: 1, originFrame: st.time });
+              clothLiveCommitRef.current = false;
+              setSimSession((prev) => ({ id: (prev?.id ?? 0) + 1, originFrame: st.time }));
               setSimulating(true);
             }
           } else if (cmd === "action:stepFrame") {
@@ -2050,6 +2089,7 @@ export function NativeViewport({
       ...((hairPopupOpen || clothPopupOpen) ? popupCamera : camera),
       interactive: interacting || playing || simulating || livePhysics || hairPopupOpen || clothPopupOpen || Boolean(cacheBrush),
       transformGizmoNodeId: gizmoNodeId,
+      transformEdit: transformGizmo?.scope,
       frame: time,
       motionPluginRevision,
       materials,
@@ -2195,6 +2235,7 @@ export function NativeViewport({
       poseInteracting,
       livePoseOverride,
       gizmoNodeId,
+      transformGizmo?.scope,
       selectedPrim,
       isolatedPrim,
       hiddenPrims,
@@ -2209,7 +2250,7 @@ export function NativeViewport({
       drawMode,
     ],
   );
-  const context = JSON.stringify([comparison,selectedPrim,isolatedPrim,hiddenPrims,
+  const context = JSON.stringify([comparison,selectedPrim,isolatedPrim,hiddenPrims,transformGizmo?.scope?.key,
     path,
     contextGraphKey,
     renderer,
@@ -2329,6 +2370,16 @@ export function NativeViewport({
     return () => window.clearInterval(id);
   }, [showBusyStatus, activeStatus]);
   useEffect(() => {
+    if (lastPreviewNode.current !== selectedNodeId) {
+      lastPreviewNode.current = selectedNodeId;
+      const preview = activePreviewRequest.current;
+      if (preview && !preview.cancelled && !preview.rendering) {
+        preview.cancelled = true;
+        queue.current?.clear();
+        setActiveStatus(null);
+        void invoke("cancel_viewport_request", { requestId: preview.id }).catch(() => {});
+      }
+    }
     const previous = previousViewportRequest.current;
     const changedHairOwner = previous?.request.activeHairNodeId && (
       previous.request.activeHairNodeId !== request.activeHairNodeId ||
@@ -2365,7 +2416,7 @@ export function NativeViewport({
     const next = changedHairOwner ? { ...request, hairBrush: undefined } : request;
     previousViewportRequest.current = { context, request: next };
     queue.current?.enqueue(context, next);
-  }, [request, context, currentContextKey, cancelledContext, capabilities, path, renderer]);
+  }, [request, context, currentContextKey, cancelledContext, capabilities, path, renderer, selectedNodeId]);
   useEffect(() => {
     setFrame(null);
   }, [renderer, request.ovrtxMode]);
@@ -2961,6 +3012,9 @@ export function NativeViewport({
         setContextMenu(menu);
         const picked = await pickPrimAtClientPoint(event.clientX, event.clientY, false, preClickCamera, { orbit: true });
         setContextMenu((cur) => cur === menu ? { ...cur, prim: picked?.prim ?? null, material: picked?.material ?? null, orbit: picked?.orbit, picking: false } : cur);
+      } else if (cs?.button === 0 && dist < 6 && transformGizmo?.scope && gizmoNodeId) {
+        const hit = await pickPrimAtClientPoint(event.clientX, event.clientY, false, preClickCamera, { skipVolumes: true });
+        if (latestContextKeyRef.current === currentContextKey) onSelectPrim?.(hit?.prim ?? "");
       }
       return;
     }
@@ -2976,7 +3030,10 @@ export function NativeViewport({
     setGizmoStrokeLine(null);
     if (cs && cs.ctrl) {
       if (dist < 6) {
-        await pickPrimAtClientPoint(event.clientX, event.clientY);
+        if (transformGizmo?.scope && gizmoNodeId) {
+          const hit = await pickPrimAtClientPoint(event.clientX, event.clientY, false, undefined, { skipVolumes: true });
+          if (latestContextKeyRef.current === currentContextKey) onSelectPrim?.(hit?.prim ?? "");
+        } else await pickPrimAtClientPoint(event.clientX, event.clientY);
       } else if (
         transformGizmo &&
         gizmoNodeId &&
@@ -3005,18 +3062,18 @@ export function NativeViewport({
             scheduler.enqueue(context, { ...request, interactive: false });
           });
           const anchor = frame?.cameraAnchor ?? cameraAnchor.current;
-          if (res && anchor?.center) {
+          if (res && anchor?.center && (!transformGizmo.scope || scopedGizmo?.pivot)) {
             const aligned = alignTransformToWorldPose(
               transformGizmo.transform,
               res.center,
               res.basis,
               anchor.center,
-              anchor.translation,
-              anchor.gizmoOffset ?? undefined,
-              anchor.gizmoParentBasis ?? undefined,
+              scopedGizmo?.translation ?? anchor.translation,
+              scopedOffset ?? anchor.gizmoOffset ?? undefined,
+              (transformGizmo.scope ? scopedGizmo?.parentBasis : anchor.gizmoParentBasis) ?? undefined,
             );
             if (aligned) {
-              transformGizmo.onChange(aligned);
+              transformGizmo.onChange(aligned, frame?.transformEdit?.paths);
               transformGizmo.onCommit?.();
             }
           }
@@ -3601,19 +3658,21 @@ export function NativeViewport({
             onInteractingChange={onGizmoInteractingChange}
           />
         )}
-        {!onSurfacePick && transformGizmo && gizmoNodeId && frame?.cameraAnchor?.transformTarget === gizmoNodeId && (
+        {!onSurfacePick && transformGizmo && gizmoNodeId && frame?.cameraAnchor?.transformTarget === gizmoNodeId &&
+          (!transformGizmo.scope || scopedOffset) && (
           <TransformGizmo
+            key={transformGizmo.scope?.key ?? gizmoNodeId}
             transform={transformGizmo.transform}
             camera={frame.presentedCamera ?? camera}
             upAxis={upAxis}
             width={size.width}
             height={size.height}
             radius={frame.cameraAnchor?.radius ?? cameraAnchor.current?.radius ?? 1}
-            anchorTranslation={frame.cameraAnchor?.translation ?? cameraAnchor.current?.translation}
-            originOffset={frame.cameraAnchor?.gizmoOffset ?? undefined}
-            parentBasis={frame.cameraAnchor?.gizmoParentBasis ?? undefined}
+            anchorTranslation={scopedGizmo?.translation ?? frame.cameraAnchor?.translation ?? cameraAnchor.current?.translation}
+            originOffset={scopedOffset ?? frame.cameraAnchor?.gizmoOffset ?? undefined}
+            parentBasis={(transformGizmo.scope ? scopedGizmo?.parentBasis : frame.cameraAnchor?.gizmoParentBasis) ?? undefined}
             interactive={sceneMode}
-            onChange={transformGizmo.onChange}
+            onChange={(next) => transformGizmo.onChange(next, scopedGizmo?.paths)}
             onCommit={transformGizmo.onCommit}
             onInteractingChange={onGizmoInteractingChange}
           />

@@ -14,6 +14,61 @@ else:
 
 @unittest.skipUnless(os.environ.get('ORCHFLOW_USD_ROOT') or RTX, 'Imaging runtime not configured')
 class TransformPlacementImagingTests(unittest.TestCase):
+    def test_scoped_transform_gizmo_uses_object_pivot_and_shared_selection(self):
+        from test_graph import GraphTests, graph
+        from pxr import Gf, UsdGeom
+        from usd_graph import compile_graph
+
+        self.addCleanup(close_viewport)
+        with tempfile.TemporaryDirectory() as folder:
+            path, source = GraphTests().fixture(folder)
+            first = UsdGeom.XformCommonAPI(source.GetPrimAtPath('/Asset/Cube'))
+            first.SetTranslate(Gf.Vec3d(4, 0, 0))
+            first.SetPivot(Gf.Vec3f(1, 0, 0))
+            second = UsdGeom.Cube.Define(source, '/Asset/cube')
+            second.AddTranslateOp().Set(Gf.Vec3d(0, 0, 0))
+            source.GetRootLayer().Save()
+            spec = graph(path)
+            spec['targetNodeId'] = 'left'
+            node = spec['nodes'][2]
+            node['transform'] = {'translation': [10, 0, 0]}
+            a, b = '/Scene/Asset/Cube', '/Scene/Asset/cube'
+            node['transformTargets'] = [
+                {'id': 'a', 'pattern': a, 'paths': [a], 'independent': True},
+                {'id': 'b', 'pattern': b, 'paths': [b], 'independent': True},
+            ]
+            request = dict(operation='render', graph=spec, materials='solid', width=320, height=320,
+                           renderer='OmniverseRTX' if RTX else 'HdStormRendererPlugin', ovrtxMode='realtime',
+                           cameraSession='transform-selection', transformGizmoNodeId='left')
+            clicked = {'key': 'single', 'prim': a, 'editRowId': 'a'}
+            self.assertEqual(dispatch(dict(request, transformEdit=clicked))['transformEdit']['pivot'], [15, 0, 0])
+            node['transformTargets'][0]['transform'] = {'translation': [0, 2, 0]}
+            picked = dispatch(dict(request, transformEdit=clicked))['transformEdit']
+            self.assertEqual(picked['paths'], [a])
+            self.assertEqual(picked['pivot'], [15, 2, 0])
+
+            group = {'key': 'both', 'rowIds': ['a', 'b'], 'editRowId': 'both'}
+            selected = dispatch(dict(request, transformEdit=group))['transformEdit']
+            self.assertEqual(selected['paths'], [a, b])
+            self.assertEqual(selected['pivot'], [12.5, 1, 0])
+            node['transformTargets'].append({'id': 'both', 'pattern': f'{a}, {b}', 'paths': [a, b],
+                                             'independent': True, 'transform': {'translation': [0, 0, 3]}})
+            self.assertEqual(dispatch(dict(request, transformEdit=group))['transformEdit']['pivot'], [12.5, 1, 3])
+            placement = usd_dispatch(dict(operation='place_transform', graph=spec, edit=clicked))
+            self.assertEqual(placement['pivot'], [4, 0, 0])
+            self.assertEqual(placement['translation'], [0, 2, 0])
+
+            node['transform'] = {'translation': [10, 4, 0]}
+            whole = dispatch(dict(request, transformEdit={'key': 'whole'}))
+            self.assertEqual(whole['transformEdit']['pivot'], whole['cameraAnchor']['center'])
+            whole = whole['transformEdit']
+            self.assertEqual(whole['paths'], [])
+            self.assertEqual(whole['translation'], [10, 4, 0])
+            stage, layers, _ = compile_graph(spec)
+            cache = UsdGeom.XformCache()
+            self.assertEqual(list(cache.GetLocalToWorldTransform(stage.GetPrimAtPath(a)).ExtractTranslation()), [14, 6, 3])
+            self.assertEqual(list(cache.GetLocalToWorldTransform(stage.GetPrimAtPath(b)).ExtractTranslation()), [10, 4, 3])
+
     def test_orbit_and_pick_buttons_skip_volumes_and_fog_boundaries(self):
         from pathlib import Path
         from pxr import Gf, Sdf, Usd, UsdGeom, UsdShade, UsdVol

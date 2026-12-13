@@ -32,11 +32,48 @@ const inputStyle: React.CSSProperties = {
   fontFamily: "monospace",
 };
 
+function TransformFields({ value, driven, disabled, onChange }: {
+  value: Transform;
+  driven?: ReadonlySet<string>;
+  disabled?: boolean;
+  onChange: (value: Transform) => void;
+}) {
+  return <>
+    {([['translation', 'Translation · m'], ['rotation', 'Rotation · °'], ['scale', 'Scale']] as const).map(([field, label]) => (
+      <div key={field}>
+        <span className="vector-label">{label}</span>
+        <div className="vector-input inspector-vector">
+          {['X', 'Y', 'Z'].map((axis, index) => (
+            <label key={axis}>{axis}<NumberInput aria-label={`${label} ${axis}`}
+              driven={driven?.has(`${field}.${index}`)} disabled={disabled} step={field === 'rotation' ? 1 : 0.1}
+              value={value[field][index]} onChange={e => {
+                const next: [number, number, number] = [...value[field]];
+                const entered = Number(e.target.value);
+                next[index] = Number.isFinite(entered) ? entered : value[field][index];
+                onChange({ ...value, [field]: next });
+              }} />
+            </label>
+          ))}
+        </div>
+      </div>
+    ))}
+    <button type="button" disabled={disabled} onClick={() => onChange(structuredClone(identityTransform))}>Reset transform</button>
+  </>;
+}
+
 export function TransformInspector({
   value,
   drivenParameters,
   targets,
   selectedPrim,
+  selectedRows,
+  multipleRows,
+  rowSelectionEnabled,
+  onSelectRows,
+  onPreviewNode,
+  sharedTransform,
+  onSharedTransformChange,
+  sharedDrivers,
   onTransformChange,
   onTargetsChange,
   onSnapCentre,
@@ -50,6 +87,14 @@ export function TransformInspector({
   drivenParameters?: ReadonlySet<string>;
   targets?: TransformTargetRule[];
   selectedPrim?: string;
+  selectedRows: string[];
+  multipleRows: boolean;
+  rowSelectionEnabled: boolean;
+  onSelectRows: (rowIds: string[]) => void;
+  onPreviewNode: () => void;
+  sharedTransform?: Transform;
+  onSharedTransformChange: (transform: Transform) => void;
+  sharedDrivers?: ReadonlySet<string>;
   onTransformChange: (next: Transform) => void;
   onTargetsChange: (next: TransformTargetRule[]) => void;
   onSnapCentre: () => void;
@@ -63,17 +108,11 @@ export function TransformInspector({
   const current = value || identityTransform;
   const rows = targets || [];
 
-  function setAxis(field: "translation" | "rotation" | "scale", index: number, axisValue: number) {
-    const vector: [number, number, number] = [...current[field]];
-    vector[index] = Number.isFinite(axisValue) ? axisValue : field === "scale" ? 1 : 0;
-    onTransformChange({ ...current, [field]: vector });
-  }
-
   function addPatternRow(rawPattern: string) {
     const pattern = rawPattern.trim() || "*";
     onTargetsChange([
       ...rows,
-      { id: crypto.randomUUID(), enabled: true, pattern },
+      { id: crypto.randomUUID(), enabled: true, independent: true, pattern },
     ]);
   }
 
@@ -89,7 +128,7 @@ export function TransformInspector({
     }
     onTargetsChange([
       ...rows,
-      { id: crypto.randomUUID(), enabled: true, pattern: prim },
+      { id: crypto.randomUUID(), enabled: true, independent: true, pattern: prim, paths: [prim] },
     ]);
   }
 
@@ -104,37 +143,10 @@ export function TransformInspector({
   return (
     <div className="transform-settings">
       <h3 className="field-label">
-        Transform
+        {selectedRows.length || selectedPrim ? "Selection transform" : "Scene transform"}
         <InspectorHint text="Applied after merging incoming stages. Translation is in metres; rotation uses XYZ order in degrees." />
       </h3>
-      {(["translation", "rotation", "scale"] as const).map((field) => (
-        <div key={field}>
-          <span className="vector-label">
-            {field === "translation"
-              ? "Translation · m"
-              : field === "rotation"
-                ? "Rotation · °"
-                : "Scale"}
-          </span>
-          <div className="vector-input inspector-vector">
-            {["X", "Y", "Z"].map((axis, index) => (
-              <label key={axis}>
-                {axis}
-                <NumberInput
-                  aria-label={`${field} ${axis}`}
-                  driven={drivenParameters?.has(`${field}.${index}`)}
-                  step={field === "rotation" ? 1 : 0.1}
-                  value={current[field][index]}
-                  onChange={(e) => setAxis(field, index, Number(e.target.value))}
-                />
-              </label>
-            ))}
-          </div>
-        </div>
-      ))}
-      <button onClick={() => onTransformChange(structuredClone(identityTransform))}>
-        Reset transform
-      </button>
+      <TransformFields value={current} driven={drivenParameters} disabled={multipleRows} onChange={onTransformChange} />
       <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 6 }}>
         <button type="button" disabled={placementBusy || Boolean(placementDisabled)}
           title={placementDisabled ?? "Set the pivot to the centre of the filtered input bounds"} onClick={onSnapCentre}>
@@ -145,12 +157,16 @@ export function TransformInspector({
           {pickingSurface ? "Cancel surface pick" : "Pick surface position"}
         </button>
       </div>
+      {sharedTransform && <details>
+        <summary>Shared filter transform</summary>
+        <TransformFields value={sharedTransform} driven={sharedDrivers} onChange={onSharedTransformChange} />
+      </details>}
 
       <div style={{ display: "grid", gap: 6, marginTop: 8 }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
           <h3 className="field-label" style={{ margin: 0 }}>
-            Prim Filter
-            <InspectorHint text="Optional target prim filter. Leave empty to transform the stage root. Supports exact paths (/Scene/Mesh), wildcards (*Mesh*, /Scene/Char*), comma-separated patterns, and !exclude." />
+            Transform targets
+            <InspectorHint text="Click an object in the viewport or select rows here to use a selection gizmo. Clear the selection to transform the whole scene. Patterns support wildcards, comma-separated terms and !exclusions." />
           </h3>
           <button
             type="button"
@@ -161,6 +177,8 @@ export function TransformInspector({
             Add to selection
           </button>
         </div>
+        {(selectedRows.length > 0 || selectedPrim) && <button type="button" onClick={() => onSelectRows([])}>Clear selection</button>}
+        {!rowSelectionEnabled && <button type="button" onClick={onPreviewNode}>Preview this Transform</button>}
 
         <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
           <CanvasReferenceInput multiplePrims
@@ -193,6 +211,7 @@ export function TransformInspector({
           <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 11 }}>
             <thead>
               <tr style={{ background: "#162329" }}>
+                <th style={thStyle}>Select</th>
                 <th style={{ ...thStyle, width: 32, textAlign: "center" }}>On</th>
                 <th style={thStyle}>Prim / Pattern</th>
                 <th style={{ ...thStyle, width: 28 }}></th>
@@ -201,13 +220,23 @@ export function TransformInspector({
             <tbody>
               {rows.length === 0 ? (
                 <tr>
-                  <td colSpan={3} style={{ padding: 10, color: "#687b84", textAlign: "center", fontSize: 11 }}>
-                    No filter rows — transforms the stage root.
+                  <td colSpan={4} style={{ padding: 10, color: "#98acb6", textAlign: "center", fontSize: 11 }}>
+                    Drag an object’s gizmo to add its transform here.
                   </td>
                 </tr>
               ) : (
                 rows.map((row) => (
-                  <tr key={row.id} style={{ opacity: row.enabled ? 1 : 0.55 }}>
+                  <tr key={row.id} style={{ opacity: row.enabled ? 1 : 0.55, background: selectedRows.includes(row.id) ? "#213b48" : undefined }}
+                    onClick={event => {
+                      if (!rowSelectionEnabled || !row.enabled || !(event.target instanceof Element) || event.target.closest('input, button')) return;
+                      if (!event.ctrlKey && !event.metaKey && !event.shiftKey) onSelectRows([row.id]);
+                      else onSelectRows(selectedRows.includes(row.id) ? selectedRows.filter(id => id !== row.id) : [...selectedRows, row.id]);
+                    }}>
+                    <td style={{ ...tdStyle, textAlign: "center" }}>
+                      <input type="checkbox" aria-label={`Select ${row.pattern}`} checked={selectedRows.includes(row.id)}
+                        disabled={!rowSelectionEnabled || !row.enabled}
+                        onChange={e => onSelectRows(e.target.checked ? [...selectedRows, row.id] : selectedRows.filter(id => id !== row.id))} />
+                    </td>
                     <td style={{ ...tdStyle, textAlign: "center" }}>
                       <input
                         type="checkbox"
@@ -221,7 +250,7 @@ export function TransformInspector({
                         style={inputStyle}
                         placeholder="/Scene/* or *Mesh*"
                         value={row.pattern}
-                        onValueChange={path => updateRow(row.id, { pattern: path })}
+                        onValueChange={path => updateRow(row.id, { pattern: path, paths: undefined })}
                       />
                     </td>
                     <td style={{ ...tdStyle, textAlign: "center" }}>

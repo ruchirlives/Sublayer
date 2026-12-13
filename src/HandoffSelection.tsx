@@ -43,8 +43,9 @@ export function HandoffSelection({
    <div className="handoff-search">
     <button type="button" disabled={disabled||!isTauri()} onClick={()=>setOpen(true)} title={selectionHint}>Browse prims…</button>
     {!disabled && <CanvasPickButton onPick={path=>{
-     if(selection.length)setPicked(path);
-     else onChange([path]);
+     const normalized = path.startsWith("/Handoff/") ? "/Scene/" + path.slice("/Handoff/".length) : path;
+     if(selection.length)setPicked(normalized);
+     else onChange([normalized]);
     }}/>}
    </div>
    <p className="hint">Add paths or wildcard rules such as <code>*Body*</code>. Rules are evaluated when you create the handoff.</p>

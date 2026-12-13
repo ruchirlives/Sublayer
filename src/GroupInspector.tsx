@@ -16,7 +16,7 @@ export function GroupInspector({
 }: {
   groupName?: string;
   transform?: Transform;
-  onGroupNameChange: (next: string) => void;
+  onGroupNameChange?: (next: string) => void;
   onTransformChange: (next: Transform) => void;
 }) {
   const current = transform || identityTransform;
@@ -30,6 +30,7 @@ export function GroupInspector({
 
   return (
     <div className="transform-settings">
+      {onGroupNameChange && <>
       <label>
         <span className="field-label">
           Group Xform name
@@ -45,10 +46,11 @@ export function GroupInspector({
       <small className="hint" style={{ fontFamily: "monospace" }}>
         Output prim: {resolvedPrim}
       </small>
+      </>}
 
       <h3 className="field-label" style={{ marginTop: 6 }}>
         Transform
-        <InspectorHint text="Authored directly on the group Xform prim. Translation is in metres; rotation uses XYZ order in degrees." />
+        <InspectorHint text="Translation is in metres and rotation uses XYZ order in degrees." />
       </h3>
       {(["translation", "rotation", "scale"] as const).map((field) => (
         <div key={field}>

@@ -104,6 +104,21 @@ class FogImagingTests(unittest.TestCase):
         self.assertLess(abs(reset-clear).mean(), 1)
         self.assertEqual(hashlib.sha256(path.read_bytes()).digest(), original)
 
+    @unittest.skipUnless(os.environ.get('ORCHFLOW_TEST_FOG_VDB'), 'External density VDB fixture not configured')
+    def test_real_vdb_viewport_hide_and_isolate(self):
+        path = pathlib.Path(os.environ['ORCHFLOW_TEST_FOG_VDB'])
+        graph = self.graph(path, dict(atmosphereEnabled=False, densityScale=0, volumeColor=[.4, .4, .4]))
+        clear = self.pixels(graph)
+        graph['nodes'][1]['fog']['densityScale'] = 10
+        smoke = self.pixels(graph)
+        self.assertGreater((abs(smoke - clear).mean(axis=2) > 5).sum(), 100)
+        hidden = self.pixels(graph, hiddenPrims=['/Scene/Volume'])
+        self.assertLess(abs(hidden - clear).mean(), 1.5)
+        restored = self.pixels(graph, hiddenPrims=[])
+        self.assertLess(abs(restored - smoke).mean(), 2.0)
+        isolated = self.pixels(graph, isolatedPrim='/Scene/Volume', hiddenPrims=[])
+        self.assertLess(abs(isolated - smoke).mean(), 2.0)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -16,6 +16,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import heapq
+from itertools import chain
 import math
 import sys
 import zlib
@@ -26,6 +27,7 @@ import numpy as np
 from hair_colliders import (
     _build_merged_collider_mesh,
     _build_skel_context,
+    _compute_skinned_points,
     _points_to_world_np,
     _triangulate_mesh,
 )
@@ -211,7 +213,7 @@ def decode_mesh_mask(entry: dict | None, expected_count: int) -> np.ndarray:
 # ---------------------------------------------------------------------------
 
 
-def _extract_mesh_topology(verts_world: np.ndarray, tris: np.ndarray):
+def _extract_mesh_topology(verts_world: np.ndarray, tris: np.ndarray, seam_tol: float = 0.0):
     """Build structural edges, opposite-vertex bending pairs, and 1-ring CSR adjacency."""
     n_verts = int(verts_world.shape[0])
     tris_2d = np.ascontiguousarray(tris, dtype=np.int32).reshape(-1, 3)
@@ -247,6 +249,16 @@ def _extract_mesh_topology(verts_world: np.ndarray, tris: np.ndarray):
         if len(opps) == 2:
             bend_v0.append(opps[0])
             bend_v1.append(opps[1])
+    if seam_tol > 0.0:
+        import cloth_proxy as cp
+
+        for u, v in cp.detect_garment_seam_pairs(verts_world, tris_2d, seam_tol=seam_tol):
+            key = (u, v) if u < v else (v, u)
+            if key not in edge_to_opp:
+                edges_v0.append(key[0])
+                edges_v1.append(key[1])
+                adj_sets[key[0]].add(key[1])
+                adj_sets[key[1]].add(key[0])
 
     e0 = np.asarray(edges_v0, dtype=np.int32)
     e1 = np.asarray(edges_v1, dtype=np.int32)
@@ -357,12 +369,14 @@ def _cloth_proxy_target(cfg: dict) -> int:
     return target
 
 
-def _get_cloth_sim_proxy(prim_path, points, tris, target, status_label):
+def _get_cloth_sim_proxy(prim_path, points, tris, target, status_label, seam_tol: float = 0.0):
     import cloth_proxy as cp
 
     digest = hashlib.sha256()
+    digest.update(b"seam-stitch-v1")
     digest.update(prim_path.encode("utf-8"))
     digest.update(target.to_bytes(4, "little"))
+    digest.update(repr(round(float(seam_tol), 6)).encode("utf-8"))
     digest.update(points.tobytes())
     digest.update(np.ascontiguousarray(tris, dtype=np.int32).tobytes())
     key = digest.hexdigest()
@@ -372,7 +386,7 @@ def _get_cloth_sim_proxy(prim_path, points, tris, target, status_label):
         return proxy
 
     _emit_cloth_status(f"Cloth sim {status_label}: building proxy ({len(points):,} source verts, {target:,} target)...")
-    proxy = cp.build_cloth_proxy(points, tris, target_nodes=target)
+    proxy = cp.build_cloth_proxy(points, tris, target_nodes=target, seam_tol=seam_tol)
     _CLOTH_PROXY_CACHE[key] = proxy
     while len(_CLOTH_PROXY_CACHE) > 4:
         _CLOTH_PROXY_CACHE.popitem(last=False)
@@ -512,7 +526,7 @@ def _collider_is_animated(collider_prims, skel_ctx) -> bool:
     return False
 
 
-def _simulate_cloth_mesh(stage, prim, cfg: dict, status_label: str = ""):
+def _simulate_cloth_mesh(stage, prim, cfg: dict, status_label: str = "", skin_binding=None):
     """Run GPU XPBD (with CPU fallback) full-garment cloth simulation for one USD Mesh prim.
 
     Returns `(sample_times, local_frame_pts)` where `sample_times` is a list of float
@@ -555,11 +569,14 @@ def _simulate_cloth_mesh(stage, prim, cfg: dict, status_label: str = ""):
 
     # Read start-frame mesh points & triangulation
     sample_times_in = list(pts_attr.GetTimeSamples())
-    start_tc = Usd.TimeCode(float(start_f)) if sample_times_in else Usd.TimeCode.Default()
+    start_tc = Usd.TimeCode(float(start_f)) if sample_times_in or skin_binding is not None else Usd.TimeCode.Default()
     raw_start_pts = pts_attr.Get(start_tc)
     if not raw_start_pts:
         return [], []
-    start_local_np = np.ascontiguousarray(np.asarray(raw_start_pts, dtype=np.float32))
+    if skin_binding is not None:
+        start_local_np = _require_skinned_cloth_points(mesh, skin_binding, start_tc)
+    else:
+        start_local_np = np.ascontiguousarray(raw_start_pts, dtype=np.float32)
     n_verts = int(start_local_np.shape[0])
     if n_verts == 0:
         return [], []
@@ -583,9 +600,22 @@ def _simulate_cloth_mesh(stage, prim, cfg: dict, status_label: str = ""):
     self_thick = max(0.0, float(cfg.get("simSelfThickness", 0.004))) * unit_scale
     gravity_vec = (0.0, 0.0, -gravity_mag) if up_axis == "Z" else (0.0, -gravity_mag, 0.0)
 
-    # Vertex pin mask (from Cache Sculptor maskWeights)
+    # Vertex pin mask (from Cache Sculptor maskWeights, falling back to primvars:zbrush_mask if present)
     mask_map = cfg.get("maskWeights") if isinstance(cfg.get("maskWeights"), dict) else {}
-    mask_np = decode_mesh_mask(mask_map.get(prim_path), n_verts)
+    mask_entry = mask_map.get(prim_path)
+    if mask_entry is not None:
+        mask_np = decode_mesh_mask(mask_entry, n_verts)
+    else:
+        mask_np = None
+        _mp = stage.GetPrimAtPath(prim_path)
+        if _mp and _mp.IsValid():
+            _zpv = UsdGeom.PrimvarsAPI(_mp).GetPrimvar("zbrush_mask")
+            if _zpv and _zpv.HasValue():
+                _zv = _zpv.Get()
+                if _zv is not None and len(_zv) == n_verts:
+                    mask_np = np.clip(np.asarray(_zv, dtype=np.float32), 0.0, 1.0)
+        if mask_np is None:
+            mask_np = decode_mesh_mask(None, n_verts)
 
     # Discover colliders
     collider_prims = _collect_collider_prims(stage, collider_query, prim_path)
@@ -639,6 +669,13 @@ def _simulate_cloth_mesh(stage, prim, cfg: dict, status_label: str = ""):
         )
         if c_pts_end is not None:
             h.update(c_pts_end.tobytes())
+    pose_transition = bool(cfg.get("poseTransition")) and skin_binding is not None
+    h.update(b"seam-stitch-v1")
+    if pose_transition:
+        h.update(b"sim-only-pose-drape-v3")
+        for frame in range(start_f + 1, end_f + 1):
+            pin_points = _require_skinned_cloth_points(mesh, skin_binding, Usd.TimeCode(frame))
+            h.update(pin_points.tobytes())
 
     cache_key = h.hexdigest()
     cached = _CLOTH_SIM_CACHE.get(cache_key)
@@ -651,9 +688,10 @@ def _simulate_cloth_mesh(stage, prim, cfg: dict, status_label: str = ""):
 
     proxy_threshold = 120000 if cloth_solver == "style3d" else cp.PROXY_VERTEX_THRESHOLD
     use_proxy = n_verts > proxy_threshold
+    seam_tol = 0.0025 * unit_scale
     proxy = None
     if use_proxy:
-        proxy = _get_cloth_sim_proxy(prim_path, pos_world_start, tris, proxy_target, status_label)
+        proxy = _get_cloth_sim_proxy(prim_path, pos_world_start, tris, proxy_target, status_label, seam_tol=seam_tol)
         n_sim = proxy["n_proxy"]
         sim_pos_start = proxy["proxy_pos"]
         sim_mask = cp.aggregate_proxy_mask(mask_np, proxy["vert_to_cluster"], n_sim)
@@ -662,7 +700,7 @@ def _simulate_cloth_mesh(stage, prim, cfg: dict, status_label: str = ""):
         n_sim = n_verts
         sim_pos_start = pos_world_start
         sim_mask = mask_np
-        topo = _extract_mesh_topology(pos_world_start, tris)
+        topo = _extract_mesh_topology(pos_world_start, tris, seam_tol=seam_tol)
 
     inv_mass_np = np.clip(1.0 - sim_mask, 0.0, 1.0).astype(np.float32)
     inv_mass_np[sim_mask >= 0.999] = 0.0
@@ -680,6 +718,7 @@ def _simulate_cloth_mesh(stage, prim, cfg: dict, status_label: str = ""):
     max_query_dist = max(0.25 * unit_scale, margin * 12.0)
     # Give coarse proxy extra clearance so chords between ~1.5cm proxy nodes don't cut into curved limbs
     proxy_margin = (margin + median_edge * 0.35) if use_proxy else margin
+    pose_guide_radius = max(12.0 * margin, 2.0 * median_edge, 0.02 * unit_scale)
 
     out_times: list[float] = []
     out_local_frames: list[np.ndarray] = []
@@ -696,6 +735,10 @@ def _simulate_cloth_mesh(stage, prim, cfg: dict, status_label: str = ""):
         wp_local_out = wp.zeros(n_verts, dtype=wp.vec3, device=dev)
         wp_fine_start = wp.array(pos_world_start, dtype=wp.vec3, device=dev) if use_proxy else None
         wp_fine_out = wp.zeros(n_verts, dtype=wp.vec3, device=dev) if use_proxy else None
+        wp_fine_pose = None
+        wp_reference_fine = None
+        wp_previous_skin = wp.array(sim_pos_start, dtype=wp.vec3, device=dev) if pose_transition else None
+        wp_next_skin = wp.array(sim_pos_start, dtype=wp.vec3, device=dev) if pose_transition else None
         wp_fine_mask = wp.array(mask_np, dtype=float, device=dev) if use_proxy else None
         wp_bind_idx = wp.array(proxy["bind_idx"], dtype=int, device=dev) if use_proxy else None
         wp_bind_w = wp.array(proxy["bind_w"], dtype=float, device=dev) if use_proxy else None
@@ -1078,6 +1121,28 @@ def _simulate_cloth_mesh(stage, prim, cfg: dict, status_label: str = ""):
                     ],
                     device=dev,
                 )
+                if wp_fine_pose is not None:
+                    # Keep the simulated residual and remove the deformation
+                    # error the proxy would introduce even with no physics.
+                    wp.launch(
+                        ck.cloth_compute_proxy_rotations_kernel,
+                        dim=n_sim,
+                        inputs=[wp_rest_pos, wp_pin_target, wp_adj_off, wp_adj_nbr, wp_proxy_rot],
+                        device=dev,
+                    )
+                    wp.launch(
+                        ck.cloth_reconstruct_fine_kernel,
+                        dim=n_verts,
+                        inputs=[wp_fine_start, wp_reference_fine, wp_fine_mask,
+                                wp_rest_pos, wp_pin_target, wp_proxy_rot, wp_bind_idx, wp_bind_w],
+                        device=dev,
+                    )
+                    wp.launch(
+                        ck.cloth_apply_pose_residual_kernel,
+                        dim=n_verts,
+                        inputs=[wp_fine_pose, wp_reference_fine, wp_fine_out],
+                        device=dev,
+                    )
                 if wp_col_mesh is not None and wp_fine_inv_mass is not None:
                     # The reconstructed mesh only needs near-surface cleanup. Deep
                     # queries here bypass the solver and can separate adjacent vertices.
@@ -1136,7 +1201,16 @@ def _simulate_cloth_mesh(stage, prim, cfg: dict, status_label: str = ""):
                     _emit_cloth_status(f"{prefix}: frame {f}/{end_f}...")
                 tc_f = Usd.TimeCode(float(f))
                 # Update non-collider pin targets if cloth itself is animated upstream
-                if not has_bound_pins and sample_times_in and float(sim_mask.max()) > 1.0e-4:
+                if pose_transition:
+                    posed = _require_skinned_cloth_points(mesh, skin_binding, tc_f)
+                    world = np.asarray(UsdGeom.XformCache(tc_f).GetLocalToWorldTransform(prim))
+                    skin_world = _points_to_world_np(posed, world, np)
+                    if use_proxy and proxy is not None:
+                        skin_world = cp.recompute_proxy_positions(
+                            skin_world, proxy["vert_to_cluster"], proxy["cluster_counts"], n_sim,
+                        )
+                    wp_next_skin.assign(skin_world)
+                elif not has_bound_pins and sample_times_in and float(sim_mask.max()) > 1.0e-4:
                     raw_f = pts_attr.Get(tc_f)
                     if raw_f is not None and len(raw_f) == n_verts:
                         xf_f = UsdGeom.XformCache(tc_f)
@@ -1171,6 +1245,12 @@ def _simulate_cloth_mesh(stage, prim, cfg: dict, status_label: str = ""):
                         has_bound_pins = False
 
                 for s_i in range(substeps):
+                    if pose_transition:
+                        wp.launch(
+                            ck.cloth_lerp_collider_pts_kernel, dim=n_sim,
+                            inputs=[wp_previous_skin, wp_next_skin, wp_pin_target, (s_i + 1.0) / substeps],
+                            device=dev,
+                        )
                     if same_col_topo:
                         alpha = float(s_i + 1) / float(substeps)
                         wp.launch(
@@ -1182,6 +1262,8 @@ def _simulate_cloth_mesh(stage, prim, cfg: dict, status_label: str = ""):
                         wp_col_mesh.refit()
                     _run_substep(wp_col_mesh, dt_sub, inv_dt_sub, rebuild_hash=(s_i == 0))
 
+                if pose_transition:
+                    wp.copy(wp_previous_skin, wp_next_skin)
                 prev_col_pts = cur_col_pts
                 prev_col_tris = cur_col_tris
 
@@ -1362,9 +1444,10 @@ def _build_cloth_step_runner(
 
     proxy_threshold = 120000 if cloth_solver == "style3d" else cp.PROXY_VERTEX_THRESHOLD
     use_proxy = n_verts > proxy_threshold
+    seam_tol = 0.0025 * unit_scale
     proxy = None
     if use_proxy:
-        proxy = _get_cloth_sim_proxy(prim_path, pos_world_start, tris, _cloth_proxy_target(cfg), status_label)
+        proxy = _get_cloth_sim_proxy(prim_path, pos_world_start, tris, _cloth_proxy_target(cfg), status_label, seam_tol=seam_tol)
         n_sim = proxy["n_proxy"]
         sim_pos_start = proxy["proxy_pos"]
         sim_mask = cp.aggregate_proxy_mask(mask_np, proxy["vert_to_cluster"], n_sim)
@@ -1373,7 +1456,7 @@ def _build_cloth_step_runner(
         n_sim = n_verts
         sim_pos_start = pos_world_start
         sim_mask = mask_np
-        topo = _extract_mesh_topology(pos_world_start, tris)
+        topo = _extract_mesh_topology(pos_world_start, tris, seam_tol=seam_tol)
 
     inv_mass_np = np.clip(1.0 - sim_mask, 0.0, 1.0).astype(np.float32)
     inv_mass_np[sim_mask >= 0.999] = 0.0
@@ -2002,6 +2085,63 @@ def _find_or_create_cache_overlay(stage):
     return stage.GetSessionLayer()
 
 
+_CLOTH_SKIN_BAKED = "sublayer:clothSkinBaked"
+
+
+def _skinned_cloth_local_points(mesh, binding, tc):
+    from pxr import UsdGeom
+
+    points = mesh.GetPointsAttr().Get(tc)
+    if not points:
+        return None
+    skinned = _compute_skinned_points(binding, points, tc)
+    if skinned is None:
+        return None
+    xforms = UsdGeom.XformCache(tc)
+    mesh_world = xforms.GetLocalToWorldTransform(mesh.GetPrim())
+    if abs(mesh_world.GetDeterminant()) < 1e-18:
+        return None
+    to_mesh = np.asarray(
+        xforms.GetLocalToWorldTransform(binding[1].GetPrim()) * mesh_world.GetInverse()
+    )
+    return np.ascontiguousarray(_points_to_world_np(skinned, to_mesh, np), dtype=np.float32)
+
+
+def _require_skinned_cloth_points(mesh, binding, time_code):
+    points = _skinned_cloth_local_points(mesh, binding, time_code)
+    if points is None:
+        raise ValueError(f"Cannot evaluate skinned cloth at frame {time_code.GetValue():g}: {mesh.GetPath()}")
+    return points
+
+
+def _set_cloth_skin_baked(prim):
+    from pxr import UsdSkel
+
+    UsdSkel.BindingAPI.Apply(prim).CreateSkeletonRel().SetTargets([])
+    prim.SetCustomDataByKey(_CLOTH_SKIN_BAKED, True)
+
+
+def _bake_cloth_before_start(stage, mesh, binding, start_frame, entry):
+    """Keep the upstream dress motion before the first simulated sample."""
+    from pxr import Usd, Vt
+
+    pts_attr = mesh.GetPointsAttr()
+    first = math.ceil(stage.GetStartTimeCode())
+    last = start_frame - 1
+    if stage.HasAuthoredTimeCodeRange():
+        last = min(last, math.ceil(stage.GetEndTimeCode()))
+    prefix = {}
+    tail = (start_frame - 1,) if first <= last < start_frame - 1 else ()
+    for frame in chain(range(first, last + 1), tail):
+        points = _skinned_cloth_local_points(mesh, binding, Usd.TimeCode(frame))
+        if points is not None:
+            prefix[frame] = points
+    for frame, points in prefix.items():
+        pts_attr.Set(Vt.Vec3fArray.FromNumpy(points), frame)
+    entry["skin_prefix"] = prefix
+    _set_cloth_skin_baked(mesh.GetPrim())
+
+
 def step_cloth_simulation(
     stage,
     cfg: dict | None,
@@ -2043,6 +2183,7 @@ def step_cloth_simulation(
         if not sim_prims:
             return []
 
+        skel_ctx = None
         for prim in sim_prims:
             prim_path = str(prim.GetPath())
             mesh = UsdGeom.Mesh(prim)
@@ -2074,7 +2215,7 @@ def step_cloth_simulation(
             is_new_session_start = (
                 session_id is not None
                 and f_int == orig_int
-                and (runner is None or runner.get("session_id") != session_id)
+                and (runner is None or runner.get("session_id") != session_id or runner.get("stage") != stage)
             )
             can_continue = (
                 not reset
@@ -2088,28 +2229,46 @@ def step_cloth_simulation(
                 local_pts = runner["step_to"](f_int, stage)
                 runner["last_frame"] = f_int
             else:
-                # Replace cache from f_int onwards: drop any stale frames > f_int in both memory and USD overlay
-                for stale_f in [k for k in list(cache_entry["frames"].keys()) if k > f_int]:
-                    del cache_entry["frames"][stale_f]
-                for stale_t in list(pts_attr.GetTimeSamples()):
-                    if float(stale_t) > float(f_int) + 1.0e-4:
-                        pts_attr.ClearAtTime(float(stale_t))
+                binding = None
+                initial_points = None
+                if not prim.GetCustomDataByKey(_CLOTH_SKIN_BAKED):
+                    if skel_ctx is None:
+                        skel_ctx = _build_skel_context(stage)
+                    binding = skel_ctx.get(prim_path)
+                    if binding is not None:
+                        initial_points = _require_skinned_cloth_points(mesh, binding, Usd.TimeCode(f_int))
+                live = _CLOTH_LIVE_PHYSICS_RUNNERS.get(prim_path)
+                if live and live.get("stage") == stage and live.get("frame") == f_int:
+                    initial_points = live.get("latest_points", initial_points)
 
-                # Initialize solver at f_int directly from the live stage points at f_int
-                # (which already include any sculpt brush edits and/or prior cached simulation at f_int).
                 do_preroll = (f_int == orig_int) and (f_int <= sim_start_cfg) and (f_int not in cache_entry["frames"])
                 runner = _build_cloth_step_runner(
                     stage,
                     prim,
                     cfg,
                     start_f=f_int,
-                    initial_local_pts=None,
-                    do_preroll=do_preroll,
+                    initial_local_pts=initial_points,
+                    do_preroll=do_preroll and initial_points is None and "skin_prefix" not in cache_entry,
                     status_label=f"[{prim.GetName()}]",
                 )
                 if runner is None:
                     continue
+                # Seed from the displayed shape before replacing subsequent samples.
+                for stale_f in [frame for frame in cache_entry["frames"] if frame > f_int]:
+                    del cache_entry["frames"][stale_f]
+                for stale_t in pts_attr.GetTimeSamples():
+                    if stale_t > f_int + 1.0e-4:
+                        pts_attr.ClearAtTime(stale_t)
+                if binding is not None:
+                    _bake_cloth_before_start(stage, mesh, binding, f_int, cache_entry)
+                if "skin_prefix" in cache_entry:
+                    cache_entry["skin_prefix"] = {
+                        frame: points for frame, points in cache_entry["skin_prefix"].items() if frame < f_int
+                    }
+                if live and live.get("stage") == stage:
+                    _CLOTH_LIVE_PHYSICS_RUNNERS.pop(prim_path, None)
                 runner["session_id"] = session_id
+                runner["stage"] = stage
                 _CLOTH_LIVE_RUNNERS[prim_path] = runner
                 local_pts = runner["initial_points"]
 
@@ -2165,6 +2324,7 @@ def step_cloth_live_physics(
         if not sim_prims:
             return []
         mask_map = cfg.get("maskWeights") if isinstance(cfg.get("maskWeights"), dict) else {}
+        skel_ctx = None
 
         for prim in sim_prims:
             prim_path = str(prim.GetPath())
@@ -2182,8 +2342,15 @@ def step_cloth_live_physics(
             params_sig = _cloth_live_params_sig(cfg, prim_path, n_verts, mask_np, up_axis)
 
             runner = _CLOTH_LIVE_PHYSICS_RUNNERS.get(prim_path)
-            if reset or runner is None or runner.get("params_sig") != params_sig or runner.get("frame") != f_int:
+            if reset or runner is None or runner.get("stage") != stage or runner.get("params_sig") != params_sig or runner.get("frame") != f_int:
                 init_pts = np.ascontiguousarray(raw, dtype=np.float32) if not reset else None
+                binding = None
+                if not prim.GetCustomDataByKey(_CLOTH_SKIN_BAKED):
+                    if skel_ctx is None:
+                        skel_ctx = _build_skel_context(stage)
+                    binding = skel_ctx.get(prim_path)
+                    if binding is not None:
+                        init_pts = _require_skinned_cloth_points(mesh, binding, Usd.TimeCode(f_int))
                 runner = _build_cloth_step_runner(
                     stage,
                     prim,
@@ -2196,15 +2363,30 @@ def step_cloth_live_physics(
                 if runner is None or "step_live" not in runner:
                     continue
                 runner["frame"] = f_int
+                runner["stage"] = stage
+                runner["skin_binding"] = binding
                 _CLOTH_LIVE_PHYSICS_RUNNERS[prim_path] = runner
                 if reset:
                     local_pts = runner["initial_points"]
                 else:
                     local_pts = runner["step_live"](mouse_pull, cam_basis)
+            elif commit and "latest_points" in runner:
+                local_pts = runner["latest_points"]
             else:
                 local_pts = runner["step_live"](mouse_pull, cam_basis)
 
+            runner["latest_points"] = local_pts.copy()
             if commit:
+                if runner.get("skin_binding") is not None or prim.GetCustomDataByKey(_CLOTH_SKIN_BAKED):
+                    version = (int(cfg.get("simCacheVersion", 0) or 0), _cloth_proxy_target(cfg))
+                    entry = _CLOTH_LIVE_CACHE.get(prim_path)
+                    if entry is None or entry["version"] != version:
+                        entry = _CLOTH_LIVE_CACHE[prim_path] = {"version": version, "frames": {}}
+                    if not prim.GetCustomDataByKey(_CLOTH_SKIN_BAKED):
+                        _bake_cloth_before_start(stage, mesh, runner["skin_binding"], f_int, entry)
+                    entry["frames"][f_int] = local_pts.copy()
+                    _CLOTH_LIVE_RUNNERS.pop(prim_path, None)
+                    tc = Usd.TimeCode(f_int)
                 pts_attr.Set(Vt.Vec3fArray.FromNumpy(np.ascontiguousarray(local_pts, dtype=np.float32)), tc)
                 # Also sync into live CacheMeshSession so subsequent brush edits start from the live-draped pose
                 _CACHE_SESSIONS.clear()
@@ -2323,6 +2505,7 @@ def apply_cache_edit(stage, cfg: dict | None, skip_deleted_paths=None):
                     ",".join(sorted(_pre_target_paths)),
                     cfg,
                     _dep_fp,
+                    extra="skinned-cloth-v2" if sim_enabled else "",
                 )
                 _cached_ce = _pic.get_cached_layer("cache_edit", _ce_cache_key)
                 if _cached_ce is not None:
@@ -2345,6 +2528,8 @@ def apply_cache_edit(stage, cfg: dict | None, skip_deleted_paths=None):
             target_prims = [p for p in target_prims if not _is_del(str(p.GetPath()))]
         if not target_prims:
             return
+
+        skel_ctx = None
 
         # Step 1: Full-garment GPU cloth simulation ("Simulate in Sublayer")
         if sim_enabled and not skip_sim:
@@ -2376,6 +2561,9 @@ def apply_cache_edit(stage, cfg: dict | None, skip_deleted_paths=None):
                             root_layer.startTimeCode = min_f
                         if max_f > stage.GetEndTimeCode():
                             root_layer.endTimeCode = max_f
+                    if "skin_prefix" in live_entry:
+                        _set_cloth_skin_baked(prim)
+                        sorted_items = [*live_entry["skin_prefix"].items(), *sorted_items]
                     for t_i, arr in sorted_items:
                         pts_attr.Set(
                             Vt.Vec3fArray.FromNumpy(np.ascontiguousarray(arr, dtype=np.float32)),
@@ -2387,9 +2575,17 @@ def apply_cache_edit(stage, cfg: dict | None, skip_deleted_paths=None):
                     # or parameter tweaks; simulation only advances when the user clicks Simulate.
                     continue
                 label = f"[{s_idx}/{total_sim} {prim.GetName()}]" if total_sim > 1 else f"[{prim.GetName()}]"
-                sim_times, sim_frames = _simulate_cloth_mesh(stage, prim, cfg, status_label=label)
+                if skel_ctx is None:
+                    skel_ctx = _build_skel_context(stage)
+                binding = skel_ctx.get(prim_path)
+                sim_times, sim_frames = _simulate_cloth_mesh(stage, prim, cfg, status_label=label, skin_binding=binding)
                 if not sim_frames:
                     continue
+                if binding is not None:
+                    if sim_mode == "static" or len(sim_frames) == 1:
+                        _set_cloth_skin_baked(prim)
+                    else:
+                        _bake_cloth_before_start(stage, UsdGeom.Mesh(prim), binding, int(sim_times[0]), {})
                 if sim_mode == "static" or len(sim_frames) == 1:
                     pts_attr.Set(Vt.Vec3fArray.FromNumpy(np.ascontiguousarray(sim_frames[0], dtype=np.float32)))
                 else:
@@ -2445,6 +2641,28 @@ def apply_cache_edit(stage, cfg: dict | None, skip_deleted_paths=None):
 
             if not prim_layers and (t_smooth_win <= 0 or t_smooth_str <= 0.0 or len(sample_times) < 2):
                 continue
+
+            bake_layer = next(
+                (
+                    layer
+                    for layer in enabled_layers
+                    if layer.get("bakeSkinning")
+                    and isinstance(layer.get("deltas"), dict)
+                    and prim_path in layer["deltas"]
+                ),
+                None,
+            )
+            if bake_layer is not None and not prim.GetCustomDataByKey(_CLOTH_SKIN_BAKED):
+                if skel_ctx is None:
+                    skel_ctx = _build_skel_context(stage)
+                binding = skel_ctx.get(prim_path)
+                if binding is not None:
+                    bake_tc = Usd.TimeCode(float(bake_layer.get("centerFrame", 0.0)))
+                    baked_base = _skinned_cloth_local_points(mesh, binding, bake_tc)
+                    if baked_base is not None:
+                        ref_pts = Vt.Vec3fArray.FromNumpy(baked_base)
+                        sample_times = []
+                        _set_cloth_skin_baked(prim)
 
             if not sample_times:
                 # Check if any enabled layer uses temporal animation (frameRange / singleFrame)
@@ -3297,7 +3515,7 @@ class CacheMeshSession:
                         float(radius),
                         float(target_val),
                         float(strength),
-                        int(backface_mask),
+                        0,
                     ],
                     device=self._dev,
                 )
@@ -3306,7 +3524,7 @@ class CacheMeshSession:
                 t = np.clip(dists / radius, 0.0, 1.0)
                 w = ((1.0 - t * t) ** 2).astype(np.float32)
                 w[dists >= radius] = 0.0
-                blend = np.clip(strength * w * 0.5, 0.0, 1.0)
+                blend = np.clip(strength * w, 0.0, 1.0)
                 self.mask = np.clip(self.mask + (target_val - self.mask) * blend, 0.0, 1.0)
             self.mask_dirty = True
             return True
@@ -3913,6 +4131,7 @@ def _get_or_create_sessions(stage, cfg: dict, frame: float):
 
     masks_map = cfg.get("maskWeights") if isinstance(cfg.get("maskWeights"), dict) else {}
     proxy_target = _cloth_proxy_target(cfg)
+    skel_ctx = _build_skel_context(stage)
     sessions = []
 
     for prim in target_prims:
@@ -3922,18 +4141,30 @@ def _get_or_create_sessions(stage, cfg: dict, frame: float):
         if not pts_attr:
             continue
         is_anim = len(pts_attr.GetTimeSamples()) > 0
-        tc = Usd.TimeCode(frame) if is_anim else Usd.TimeCode.Default()
-        sess_key = (id(stage), pp, round(frame, 4) if is_anim else None, active_layer_id)
+        binding = skel_ctx.get(pp)
+        is_skinned = (
+            binding is not None
+            and binding[0].HasJointInfluences()
+            and not prim.GetCustomDataByKey(_CLOTH_SKIN_BAKED)
+        )
+        tc = Usd.TimeCode(frame) if (is_anim or is_skinned) else Usd.TimeCode.Default()
+        sess_key = (id(stage), pp, round(frame, 4) if (is_anim or is_skinned) else None, active_layer_id)
         sess = _CACHE_SESSIONS.get(sess_key)
         if sess is not None and sess.proxy_target == proxy_target:
             _CACHE_SESSIONS.move_to_end(sess_key)
             sessions.append((prim, sess))
             continue
 
-        cur_pts = pts_attr.Get(tc)
-        if not cur_pts or len(cur_pts) == 0:
-            continue
-        cur_local_np = np.asarray(cur_pts, dtype=np.float32).copy()
+        if is_skinned:
+            cur_local_np = _skinned_cloth_local_points(mesh, binding, tc)
+            if cur_local_np is None or len(cur_local_np) == 0:
+                continue
+            cur_local_np = cur_local_np.copy()
+        else:
+            cur_pts = pts_attr.Get(tc)
+            if not cur_pts or len(cur_pts) == 0:
+                continue
+            cur_local_np = np.asarray(cur_pts, dtype=np.float32).copy()
         n_verts = int(cur_local_np.shape[0])
 
         # Compute base_local_pts by subtracting the active layer's current contribution

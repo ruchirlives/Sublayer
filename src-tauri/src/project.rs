@@ -691,6 +691,8 @@ pub struct ComfyInputTarget {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NodeData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_parallax: Option<BackgroundParallax>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub magi_settings: Option<MagiSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub magi_first_frame_dependency_id: Option<String>,
@@ -783,6 +785,8 @@ pub struct NodeData {
     pub input_dependency_id: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub source_variable_overrides: BTreeMap<String, f64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub source_project_follow_pin: bool,
     #[serde(default)]
     pub native_project_dependency_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -795,6 +799,14 @@ pub struct NodeData {
     pub md_unify_material: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub md_solidify: Option<GarmentSolidifySettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zbrush_goz_dependency_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zbrush_prim_map: Option<BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zbrush_import_uvs: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zbrush_import_mask: Option<bool>,
     #[serde(default)]
     pub published_dependency_id: Option<String>,
     #[serde(default)]
@@ -803,6 +815,8 @@ pub struct NodeData {
     pub transform: Transform,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transform_targets: Option<Vec<TransformTargetRule>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene_transform: Option<Transform>,
     #[serde(default)]
     pub instanced: Option<bool>,
     #[serde(default)]
@@ -937,6 +951,12 @@ pub struct TransformTargetRule {
     #[serde(default = "default_true")]
     pub enabled: bool,
     pub pattern: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub independent: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paths: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform: Option<Transform>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -1000,6 +1020,8 @@ pub struct CharacterJointAttachment {
     pub skeleton_path: String,
     #[serde(default)]
     pub joint_name: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mirror: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forward_axis: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2021,6 +2043,8 @@ pub struct CacheEditLayer {
     pub fade_out: f64,
     #[serde(default = "default_cache_falloff")]
     pub falloff: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bake_skinning: Option<bool>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub deltas: BTreeMap<String, CacheEditDelta>,
 }
@@ -2088,6 +2112,8 @@ pub struct CacheEditSettings {
     pub sim_pin_to_collider: bool,
     #[serde(default)]
     pub sim_cache_version: u32,
+    #[serde(default = "default_drape_transition_frames")]
+    pub drape_transition_frames: u32,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub mask_weights: BTreeMap<String, CacheEditMask>,
     #[serde(default)]
@@ -2096,6 +2122,9 @@ pub struct CacheEditSettings {
 
 fn default_true_flag() -> bool {
     true
+}
+fn default_drape_transition_frames() -> u32 {
+    30
 }
 fn default_cache_weight() -> f64 {
     1.0
@@ -2273,6 +2302,37 @@ fn valid_fog_prim_path(path: &str) -> bool {
         })
 }
 
+fn default_fog_volumetric_mode() -> String {
+    "perlin".to_string()
+}
+fn default_fog_volumetric_density() -> f64 {
+    0.25
+}
+fn default_fog_volumetric_color() -> [f64; 3] {
+    [0.85, 0.88, 0.92]
+}
+fn default_fog_volumetric_anisotropy() -> f64 {
+    0.5
+}
+fn default_fog_volumetric_noise_scale() -> f64 {
+    4.0
+}
+fn default_fog_volumetric_noise_octaves() -> i32 {
+    3
+}
+fn default_fog_volumetric_noise_contrast() -> f64 {
+    0.7
+}
+fn default_fog_volumetric_auto_bounds() -> bool {
+    true
+}
+fn default_fog_volumetric_center() -> [f64; 3] {
+    [0.0, 2.0, 0.0]
+}
+fn default_fog_volumetric_size() -> [f64; 3] {
+    [20.0, 10.0, 20.0]
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FogSettings {
@@ -2294,6 +2354,32 @@ pub struct FogSettings {
     pub density_scale: f64,
     pub volume_color: [f64; 3],
     pub anisotropy: f64,
+    #[serde(default)]
+    pub volumetric_enabled: bool,
+    #[serde(default = "default_fog_volumetric_mode")]
+    pub volumetric_mode: String,
+    #[serde(default = "default_fog_volumetric_density")]
+    pub volumetric_density: f64,
+    #[serde(default = "default_fog_volumetric_color")]
+    pub volumetric_color: [f64; 3],
+    #[serde(default = "default_fog_volumetric_anisotropy")]
+    pub volumetric_anisotropy: f64,
+    #[serde(default = "default_fog_volumetric_noise_scale")]
+    pub volumetric_noise_scale: f64,
+    #[serde(default = "default_fog_volumetric_noise_octaves")]
+    pub volumetric_noise_octaves: i32,
+    #[serde(default = "default_fog_volumetric_noise_contrast")]
+    pub volumetric_noise_contrast: f64,
+    #[serde(default)]
+    pub volumetric_noise_phase: f64,
+    #[serde(default)]
+    pub volumetric_billowing: bool,
+    #[serde(default = "default_fog_volumetric_auto_bounds")]
+    pub volumetric_auto_bounds: bool,
+    #[serde(default = "default_fog_volumetric_center")]
+    pub volumetric_center: [f64; 3],
+    #[serde(default = "default_fog_volumetric_size")]
+    pub volumetric_size: [f64; 3],
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -2499,9 +2585,17 @@ pub struct MaterialXRule {
     pub mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub override_params: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_color_correction: Option<BaseColorCorrection>,
     pub search_type: String,
     pub query: String,
     pub material: MaterialXSettings,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BaseColorCorrection {
+    pub tint: [f64; 3],
+    pub exposure: f64,
 }
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -2800,7 +2894,40 @@ pub struct CoordinateDraft {
     pub graph_revision: String,
     pub usd_version: String,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BackgroundParallax {
+    pub vertical_fov: f64,
+    pub camera_height: f64,
+    pub ground_break: f64,
+    pub depth_spacing: f64,
+    #[serde(default = "default_true", skip_serializing_if = "std::ops::Not::not")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projection_shapes: Vec<BackgroundProjectionItem>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BackgroundProjectionItem {
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub shape: BackgroundProjectionShape,
+    pub transform: Transform,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum BackgroundProjectionShape {
+    #[default]
+    Box,
+    Card,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Transform {
     pub translation: [f64; 3],
     pub rotation: [f64; 3],
@@ -3044,13 +3171,23 @@ impl Project {
                         .into(),
                 );
             }
-            if n.data
-                .transform
-                .translation
-                .iter()
-                .chain(n.data.transform.rotation.iter())
-                .chain(n.data.transform.scale.iter())
-                .chain(n.data.transform.pivot.iter().flatten())
+            if std::iter::once(&n.data.transform)
+                .chain(n.data.scene_transform.iter())
+                .chain(
+                    n.data
+                        .transform_targets
+                        .iter()
+                        .flatten()
+                        .filter_map(|row| row.transform.as_ref()),
+                )
+                .flat_map(|transform| {
+                    transform
+                        .translation
+                        .iter()
+                        .chain(transform.rotation.iter())
+                        .chain(transform.scale.iter())
+                        .chain(transform.pivot.iter().flatten())
+                })
                 .any(|value| !value.is_finite())
             {
                 return Err("Transform values must be finite".into());
@@ -3070,9 +3207,11 @@ impl Project {
             if n.kind != "stage"
                 || ![
                     "source",
+                    "backgroundPlane",
                     "blender",
                     "substance_painter",
                     "marvelous_designer",
+                    "zbrush",
                     "metahuman",
                     "application",
                     "transform",
@@ -3151,12 +3290,27 @@ impl Project {
             if let Some(id) = &n.data.input_dependency_id {
                 check(
                     id,
-                    if n.data.operation == "metahuman" {
+                    if matches!(n.data.operation.as_str(), "metahuman" | "backgroundPlane") {
                         &DependencyKind::Asset
                     } else {
                         &DependencyKind::Usd
                     },
                 )?;
+                if n.data.operation == "backgroundPlane" {
+                    let image = self.dependencies.iter().find(|d| &d.id == id).unwrap();
+                    let extension = std::path::Path::new(&image.path)
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .map(str::to_ascii_lowercase);
+                    if image.kind != DependencyKind::Asset
+                        || !matches!(extension.as_deref(), Some("png" | "jpg" | "jpeg"))
+                    {
+                        return Err(
+                            "Background Plane requires a PNG or JPEG image registered as an asset"
+                                .into(),
+                        );
+                    }
+                }
                 if n.data.operation == "metahuman"
                     && dependencies[id.as_str()] != &DependencyKind::Asset
                 {
@@ -3175,6 +3329,23 @@ impl Project {
                     return Err("MetaHuman input must be a .dna asset".into());
                 }
             }
+            if n.data.source_project_follow_pin {
+                let linked_project = self.dependencies.iter().any(|dep| {
+                    n.data.input_dependency_id.as_ref() == Some(&dep.id)
+                        && std::path::Path::new(&dep.path)
+                            .extension()
+                            .and_then(|ext| ext.to_str())
+                            .is_some_and(|ext| {
+                                matches!(
+                                    ext.to_ascii_lowercase().as_str(),
+                                    "sublayer" | "orchflow" | "json"
+                                )
+                            })
+                });
+                if n.data.operation != "source" || !linked_project {
+                    return Err("Following the pin requires a linked project Source".into());
+                }
+            }
             if let Some(id) = &n.data.metahuman_body_dependency_id {
                 check(id, &DependencyKind::Asset)?;
                 if dependencies[id.as_str()] != &DependencyKind::Asset {
@@ -3190,6 +3361,42 @@ impl Project {
                     .ends_with(".dna")
                 {
                     return Err("MetaHuman body input must be a .dna asset".into());
+                }
+            }
+            if let Some(settings) = &n.data.background_parallax {
+                if n.data.operation != "backgroundPlane"
+                    || !(15.0..=100.0).contains(&settings.vertical_fov)
+                    || !(0.1..=100.0).contains(&settings.camera_height)
+                    || !(0.05..=0.45).contains(&settings.ground_break)
+                    || !(0.1..=1000.0).contains(&settings.depth_spacing)
+                {
+                    return Err("Invalid Background Plane parallax settings".into());
+                }
+                let mut ids = std::collections::HashSet::new();
+                if settings.projection_shapes.len() > 64
+                    || settings.projection_shapes.iter().any(|item| {
+                        let transform = &item.transform;
+                        item.id.is_empty()
+                            || item.id.len() > 64
+                            || !item
+                                .id
+                                .bytes()
+                                .all(|ch| ch.is_ascii_alphanumeric() || ch == b'_')
+                            || !ids.insert(&item.id)
+                            || item.name.len() > 256
+                            || transform
+                                .translation
+                                .iter()
+                                .chain(&transform.rotation)
+                                .chain(transform.pivot.iter().flatten())
+                                .any(|value| !value.is_finite())
+                            || transform
+                                .scale
+                                .iter()
+                                .any(|value| !value.is_finite() || *value <= 0.0)
+                    })
+                {
+                    return Err("Invalid Background Plane projection shapes".into());
                 }
             }
             if n.data.metahuman_lod > 31 {
@@ -3997,6 +4204,7 @@ impl Project {
                     f.height_density,
                     f.height_falloff,
                     f.density_scale,
+                    f.volumetric_density,
                 ]
                 .iter()
                 .all(|v| v.is_finite() && *v >= 0.0 && *v <= 1e12)
@@ -4005,18 +4213,32 @@ impl Project {
                     || f.end_distance <= f.start_distance
                     || !f.anisotropy.is_finite()
                     || f.anisotropy.abs() > 0.99
+                    || !matches!(f.volumetric_mode.as_str(), "uniform" | "perlin" | "worley")
+                    || !f.volumetric_anisotropy.is_finite()
+                    || f.volumetric_anisotropy.abs() > 0.99
+                    || !f.volumetric_noise_scale.is_finite()
+                    || f.volumetric_noise_scale <= 0.0
+                    || f.volumetric_noise_scale > 1e12
+                    || !(1..=6).contains(&f.volumetric_noise_octaves)
+                    || !f.volumetric_noise_contrast.is_finite()
+                    || !(0.0..=1.0).contains(&f.volumetric_noise_contrast)
+                    || !f.volumetric_noise_phase.is_finite()
+                    || f.volumetric_noise_phase.abs() > 1e12
                     || !f
                         .color
                         .iter()
                         .chain(f.volume_color.iter())
+                        .chain(f.volumetric_color.iter())
                         .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
                     || !f
                         .volume_center
                         .iter()
+                        .chain(f.volumetric_center.iter())
                         .all(|v| v.is_finite() && v.abs() <= 1e12)
                     || !f
                         .volume_size
                         .iter()
+                        .chain(f.volumetric_size.iter())
                         .all(|v| v.is_finite() && *v > 0.0 && *v <= 1e12)
                     || f.volume_paths.len() > 10000
                     || f.volume_paths.iter().any(|p| !valid_fog_prim_path(p))
@@ -4299,6 +4521,13 @@ impl Project {
                                 || !rule_ids.insert(&r.id)
                                 || !["simple", "regex"].contains(&r.search_type.as_str())
                                 || r.query.len() > 512
+                                || r.base_color_correction.as_ref().is_some_and(|correction| {
+                                    !(-10.0..=10.0).contains(&correction.exposure)
+                                        || correction
+                                            .tint
+                                            .iter()
+                                            .any(|value| !(0.0..=1.0).contains(value))
+                                })
                         })
                     {
                         return Err("Invalid MaterialX search rules".into());
@@ -4428,6 +4657,13 @@ impl Project {
             .any(|node| node.data.operation == "animation" && indegree[&node.id.as_str()] > 1)
         {
             return Err("Animation nodes accept one incoming scene".into());
+        }
+        if self
+            .nodes
+            .iter()
+            .any(|node| node.data.operation == "backgroundPlane" && indegree[&node.id.as_str()] > 0)
+        {
+            return Err("Background Plane nodes do not accept incoming scenes".into());
         }
         let mut queue: VecDeque<_> = indegree
             .iter()
@@ -4693,6 +4929,10 @@ fn validate_procedural_graph(pg: &ProceduralGraph) -> Result<(), String> {
     Ok(())
 }
 pub fn save(path: &str, project: &Project) -> Result<(), String> {
+    save_with_mode(path, project, false)
+}
+
+pub fn save_with_mode(path: &str, project: &Project, create_only: bool) -> Result<(), String> {
     project.validate()?;
     let extension = std::path::Path::new(path)
         .extension()
@@ -4722,7 +4962,13 @@ pub fn save(path: &str, project: &Project) -> Result<(), String> {
         writer.flush().map_err(|e| e.to_string())?;
     }
     staged.as_file().sync_all().map_err(|e| e.to_string())?;
-    staged.persist(path).map_err(|e| e.error.to_string())?;
+    if create_only {
+        staged
+            .persist_noclobber(path)
+            .map_err(|e| e.error.to_string())?;
+    } else {
+        staged.persist(path).map_err(|e| e.error.to_string())?;
+    }
     Ok(())
 }
 pub fn load(path: &str) -> Result<Project, String> {
@@ -4774,11 +5020,33 @@ mod tests {
         let mut p = project();
         p.nodes[0].data.operation = "transform".into();
         p.nodes[0].data.transform.pivot = Some([3.5, -2.0, 1.0]);
+        p.nodes[0].data.scene_transform = Some(Transform::default());
+        p.nodes[0].data.transform_targets = Some(vec![TransformTargetRule {
+            id: "scoped-prim".into(),
+            enabled: true,
+            pattern: "/Scene/Mesh".into(),
+            independent: Some(true),
+            paths: Some(vec!["/Scene/Mesh".into()]),
+            transform: Some(Transform {
+                translation: [1.0, 2.0, 3.0],
+                ..Transform::default()
+            }),
+        }]);
         let restored = Project::from_value(serde_json::to_value(&p).unwrap()).unwrap();
         let graph = crate::application::evaluation_graph(&restored, &p.nodes[0].id, false).unwrap();
         assert_eq!(
             graph["nodes"][0]["transform"]["pivot"],
             serde_json::json!([3.5, -2.0, 1.0])
+        );
+        assert_eq!(
+            graph["nodes"][0]["sceneTransform"]["scale"],
+            serde_json::json!([1., 1., 1.])
+        );
+        let row = &graph["nodes"][0]["transformTargets"][0];
+        assert_eq!(row["paths"], serde_json::json!(["/Scene/Mesh"]));
+        assert_eq!(
+            row["transform"]["translation"],
+            serde_json::json!([1., 2., 3.])
         );
         assert!(
             serde_json::to_value(Transform::default())
@@ -4840,7 +5108,12 @@ mod tests {
             "color":[0.75,0.75,0.75],"intensity":1.0,"distanceDensity":0.1,
             "startDistance":0.0,"endDistance":100.0,"height":0.0,"heightDensity":0.0,"heightFalloff":1.0,
             "volumePaths":["/Scene/Volume"],"volumeAutoBounds":true,"volumeCenter":[0.0,0.0,0.0],"volumeSize":[2.0,2.0,2.0],
-            "densityScale":2.0,"volumeColor":[0.9,0.9,0.9],"anisotropy":0.0});
+            "densityScale":2.0,"volumeColor":[0.9,0.9,0.9],"anisotropy":0.0,
+            "volumetricEnabled":false,"volumetricMode":"perlin","volumetricDensity":0.25,
+            "volumetricColor":[0.85,0.88,0.92],"volumetricAnisotropy":0.5,
+            "volumetricNoiseScale":4.0,"volumetricNoiseOctaves":3,"volumetricNoiseContrast":0.7,
+            "volumetricNoisePhase":0.0,"volumetricBillowing":false,
+            "volumetricAutoBounds":true,"volumetricCenter":[0.0,2.0,0.0],"volumetricSize":[20.0,10.0,20.0]});
         p.nodes[0].data.fog = Some(serde_json::from_value(config.clone()).unwrap());
         let restored = Project::from_value(serde_json::to_value(&p).unwrap()).unwrap();
         let graph = crate::application::evaluation_graph(&restored, &p.nodes[0].id, false).unwrap();
@@ -4852,6 +5125,8 @@ mod tests {
             ("color", serde_json::json!([2, 0, 0])),
             ("volumeSize", serde_json::json!([0, 1, 1])),
             ("volumePaths", serde_json::json!(["/Scene/../Volume"])),
+            ("volumetricMode", serde_json::json!("bogus")),
+            ("volumetricNoiseOctaves", serde_json::json!(9)),
         ] {
             let mut bad = config.clone();
             bad[key] = value;
@@ -5196,6 +5471,7 @@ mod tests {
         p.dependencies[0].path = "I:/nested.sublayer".into();
         let node_id = p.nodes[0].id.clone();
         p.nodes[0].data.operation = "source".into();
+        p.nodes[0].data.source_project_follow_pin = true;
         p.nodes[0]
             .data
             .source_variable_overrides
@@ -5218,6 +5494,7 @@ mod tests {
         let graph = crate::application::evaluation_graph(&restored, &node_id, false).unwrap();
         assert_eq!(graph["globalValues"]["amount"], 3.0);
         assert_eq!(graph["nodes"][0]["sourceVariableOverrides"]["child"], 2.0);
+        assert_eq!(graph["nodes"][0]["sourceProjectFollowPin"], true);
         assert_eq!(
             graph["proceduralGraph"]["nodes"][1]["data"]["parameter"],
             "global:child"
@@ -5603,7 +5880,7 @@ mod tests {
             serde_json::from_value(serde_json::json!({
                 "jointAttachments": [
                     {"id": "legacy"},
-                    {"id": "prop", "forwardAxis": "-X", "upAxis": "Z", "offsetScale": [100, 100, 100]}
+                    {"id": "prop", "forwardAxis": "-X", "upAxis": "Z", "offsetScale": [100, 100, 100], "mirror": true}
                 ]
             }))
             .unwrap(),
