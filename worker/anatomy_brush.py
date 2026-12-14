@@ -201,6 +201,11 @@ def displacement(tool, atlas, points, normals, hit, radius, strength, mask, back
         return np.zeros_like(points)
     falloff = np.maximum(0, 1 - distance2 / radius ** 2) ** power
     amount = strength * radius * 0.08 * weight * falloff * np.clip(1 - mask, 0, 1)
+    if atlas.cartilage is not None and tool != 'cartilage':
+        # Soft tissue can still move over partial support. Bone changes taper
+        # faster at the boundary so the cartilage keeps its own silhouette.
+        mobility = 1 - atlas.cartilage
+        amount *= mobility ** 2 if tool == 'bone' else mobility
     if atlas.protection is not None:
         amount *= (1 - atlas.protection) ** 2
     if backface is not None:

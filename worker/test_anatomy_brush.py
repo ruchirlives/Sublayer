@@ -89,3 +89,23 @@ class AnatomyBrushTest(unittest.TestCase):
                                  3, 1, np.zeros(4), None)
         np.testing.assert_array_equal(cartilage[:3], 0)
         self.assertGreater(cartilage[3, 2], 0)
+
+    def test_cartilage_constrains_other_brushes_in_both_directions(self):
+        points = np.array([[0., 0, 0], [.2, 0, 0], [0, .2, 0], [-.2, 0, 0]])
+        normals = np.tile([0., 0, 1], (4, 1))
+        regions = np.tile([0., 1, 0], (4, 1))
+        atlas = FaceAtlas(points.copy(), normals, regions, np.ones((4, 1)),
+                          np.zeros((1, 3)), np.ones(4))
+        for tool in ('muscle', 'fat', 'bone'):
+            for strength in (1, -1):
+                with self.subTest(tool=tool, strength=strength):
+                    atlas.cartilage = None
+                    baseline = displacement(tool, atlas, points, normals, points[0],
+                                            1, strength, np.zeros(4), None)
+                    atlas.cartilage = np.array([0., 0., .5, 1.])
+                    constrained = displacement(tool, atlas, points, normals, points[0],
+                                               1, strength, np.zeros(4), None)
+                    expected = .25 if tool == 'bone' else .5
+                    np.testing.assert_allclose(constrained[:2], baseline[:2])
+                    np.testing.assert_allclose(constrained[2], baseline[2] * expected)
+                    np.testing.assert_array_equal(constrained[3], 0)
