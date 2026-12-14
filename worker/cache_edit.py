@@ -2946,6 +2946,9 @@ class CacheMeshSession:
         proxy_target: int,
     ):
         self.prim_path = prim_path
+        self.anatomy_joint_frames = {}
+        self.mirror_skin_binding = None
+        self.mirror_rest_points = None
         self.base_local_pts = np.ascontiguousarray(base_local_pts, dtype=np.float32)
         self.world_mat = np.ascontiguousarray(world_mat, dtype=np.float32)
         self.inv_world_mat = np.ascontiguousarray(inv_world_mat, dtype=np.float32)
@@ -3274,6 +3277,62 @@ class CacheMeshSession:
         m = self.inv_world_mat
         return np.ascontiguousarray(self.pos_world @ m[:3, :3] + m[3, :3], dtype=np.float32)
 
+    def apply_mirrored_brush(self, brush, cam_basis, cfg, stage):
+        from pxr import Usd, UsdGeom, Vt
+        from cache_symmetry import mirror_delta, mirror_pairs
+
+        if not hasattr(self, 'mirror_geometry'):
+            authored = self.mirror_rest_points
+            self.mirror_geometry = None
+            if authored is not None and len(authored) == self.n_verts:
+                rest = np.asarray(authored, dtype=np.float64)
+                pairs = mirror_pairs(rest)
+                frames = np.broadcast_to(self.world_mat[:3, :3], (self.n_verts, 3, 3))
+                binding = self.mirror_skin_binding
+                if binding is not None:
+                    tc = Usd.TimeCode(self.frame)
+                    base = _compute_skinned_points(binding, authored, tc)
+                    if base is None:
+                        return self.apply_brush(brush, cam_basis, cfg, stage)
+                    span = max(1e-5, np.linalg.norm(np.ptp(rest, axis=0)) * .01)
+                    basis = []
+                    for direction in np.eye(3) * span:
+                        probe = Vt.Vec3fArray.FromNumpy(np.asarray(rest + direction, dtype=np.float32))
+                        posed = _compute_skinned_points(binding, probe, tc)
+                        if posed is None:
+                            return self.apply_brush(brush, cam_basis, cfg, stage)
+                        basis.append((np.asarray(posed) - np.asarray(base)) / span)
+                    skel_world = UsdGeom.XformCache(tc).GetLocalToWorldTransform(binding[1].GetPrim())
+                    frames = np.stack(basis, axis=1) @ np.asarray(skel_world)[:3, :3]
+                usable = np.abs(np.linalg.det(frames)) > 1e-12
+                pairs[~usable | ~usable[np.maximum(pairs, 0)]] = -1
+                safe_frames = np.where(usable[:, None, None], frames, np.eye(3))
+                self.mirror_geometry = pairs, frames, np.linalg.inv(safe_frames)
+        if self.mirror_geometry is None:
+            return self.apply_brush(brush, cam_basis, cfg, stage)
+
+        self.sync_pos_from_gpu()
+        self.sync_mask_from_gpu()
+        pos, mask = self.pos_world.copy(), self.mask.copy()
+        if not self.apply_brush(brush, cam_basis, cfg, stage):
+            return False
+        pairs, frames, inverse = self.mirror_geometry
+        if brush.get('tool') in ('mask', 'unmask'):
+            self.sync_mask_from_gpu()
+            self.mask = np.asarray(np.clip(mask + mirror_delta(self.mask - mask, pairs), 0, 1),
+                                   dtype=np.float32)
+            if self._gpu_ready:
+                self._wp_mask.assign(self.mask)
+        else:
+            self.sync_pos_from_gpu()
+            if brush.get('tool') == 'grab':
+                pos = self.stroke_start_world
+            delta = mirror_delta(self.pos_world - pos, pairs, frames, inverse, mask)
+            self.pos_world = np.asarray(pos + delta, dtype=np.float32)
+            if self._gpu_ready:
+                self._wp_pos.assign(self.pos_world)
+        return True
+
     def apply_brush(self, brush: dict, cam_basis: dict, cfg: dict, stage) -> bool:
         """Apply one interactive sculpt or cloth physics brush sample."""
         import cloth_kernels as ck
@@ -3346,6 +3405,17 @@ class CacheMeshSession:
             return (-hit_n).astype(np.float32)
 
         radius = fallback_radius
+        if tool in ("muscle", "fat", "bone", "cartilage"):
+            import anatomy_brush
+
+            if not hasattr(self, "anatomy_atlas"):
+                rest = _points_to_world_np(self.base_local_pts, self.world_mat, np)
+                self.anatomy_atlas = anatomy_brush.build_atlas(
+                    stage.GetPrimAtPath(self.prim_path), rest, _recompute_normals_cpu(rest, self.tris),
+                    self.anatomy_joint_frames,
+                )
+            if self.anatomy_atlas is None:
+                return False
         if new_stroke or stroke_id != self.stroke_id:
             self.sync_pos_from_gpu()
             hit_pos, hit_dist, hit_normal = _pick_surface(origin, ray_dir)
@@ -3527,6 +3597,23 @@ class CacheMeshSession:
                 blend = np.clip(strength * w, 0.0, 1.0)
                 self.mask = np.clip(self.mask + (target_val - self.mask) * blend, 0.0, 1.0)
             self.mask_dirty = True
+            return True
+
+        if tool in ("muscle", "fat", "bone", "cartilage"):
+            import anatomy_brush
+
+            self.sync_mask_from_gpu()
+            normals = _recompute_normals_cpu(self.pos_world, self.tris)
+            delta = anatomy_brush.displacement(
+                tool, self.anatomy_atlas, self.pos_world, normals, hit_pos, radius,
+                -strength if invert else strength, self.mask, bf_dir if backface_mask else None,
+            )
+            if not delta.any():
+                return False
+            self.pos_world += delta
+            if self._gpu_ready:
+                self._wp_pos.assign(self.pos_world)
+            self.dirty = True
             return True
 
         if tool == "inflate":
@@ -4208,6 +4295,22 @@ def _get_or_create_sessions(stage, cfg: dict, frame: float):
             effective_layer_scale=eff_scale,
             proxy_target=proxy_target,
         )
+        sess.mirror_rest_points = pts_attr.Get(Usd.TimeCode.Default())
+        if is_skinned:
+            sess.mirror_skin_binding = binding
+            _, query = binding
+            joints = query.GetJointOrder()
+            from anatomy_brush import body_segments
+
+            anatomy_joints = {name for start, end, _ in body_segments() for name in (start, end)}
+            joint_leaves = [str(path).split("/")[-1].lower() for path in joints]
+            if anatomy_joints.intersection(joint_leaves):
+                skel_world = xform_cache.GetLocalToWorldTransform(query.GetPrim())
+                sess.anatomy_joint_frames = {
+                    name: np.asarray(transform * skel_world)
+                    for name, transform in zip(joint_leaves, query.ComputeJointSkelTransforms(tc))
+                    if name in anatomy_joints
+                }
         _CACHE_SESSIONS[sess_key] = sess
         while len(_CACHE_SESSIONS) > _MAX_CACHE_SESSIONS:
             _CACHE_SESSIONS.popitem(last=False)
@@ -4266,7 +4369,9 @@ def step_cache_brush(
         return updates
 
     for prim, sess in sessions:
-        changed = sess.apply_brush(brush, cam_basis, cfg, stage)
+        mirror = brush.get("mirror") and not str(brush.get("tool", "")).startswith("cloth")
+        apply = sess.apply_mirrored_brush if mirror else sess.apply_brush
+        changed = apply(brush, cam_basis, cfg, stage)
         if changed and not str(brush.get("tool", "")).endswith("mask"):
             pts_out = sess.get_local_points(return_gpu=return_gpu)
             if write_usd:

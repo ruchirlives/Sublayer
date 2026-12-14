@@ -450,12 +450,13 @@ export function NativeViewport({
   const [combMode, setCombMode] = useState(false);
   const [cacheSculptMode, setCacheSculptMode] = useState(false);
   const [cacheBrushTool, setCacheBrushTool] = useState<
-    "clothDrag" | "clothRelax" | "clothInflate" | "grab" | "smooth" | "inflate" | "pinch" | "flatten" | "mask" | "unmask"
+    "clothDrag" | "clothRelax" | "clothInflate" | "grab" | "smooth" | "inflate" | "muscle" | "fat" | "bone" | "cartilage" | "pinch" | "flatten" | "mask" | "unmask"
   >("clothDrag");
   const [cacheBrushRadius, setCacheBrushRadius] = useState(0.08);
   const [cacheBrushRadiusText, setCacheBrushRadiusText] = useState("0.08");
   const [cacheBrushStrength, setCacheBrushStrength] = useState(0.75);
   const [cacheBrushStrengthText, setCacheBrushStrengthText] = useState("0.75");
+  const [cacheBrushMirror, setCacheBrushMirror] = useState(false);
   const [cacheBrushInvert, setCacheBrushInvert] = useState(false);
   const [showCacheMask, setShowCacheMask] = useState(false);
   const [cacheBrush, setCacheBrush] = useState<{
@@ -468,6 +469,7 @@ export function NativeViewport({
     strength: number;
     tool: string;
     invert?: boolean;
+    mirror?: boolean;
     newStroke?: boolean;
     commitUsd?: boolean;
     commitOnly?: boolean;
@@ -491,7 +493,7 @@ export function NativeViewport({
   const clothDragIdRef = useRef(0);
   const clothMousePullRef = useRef<{ active: boolean; dragId: number; nx: number; ny: number } | null>(null);
   const [clothPopupTool, setClothPopupTool] = useState<
-    "orbit" | "pull" | "clothDrag" | "clothRelax" | "clothInflate" | "grab" | "smooth" | "inflate" | "pinch" | "flatten" | "mask" | "unmask"
+    "orbit" | "pull" | "clothDrag" | "clothRelax" | "clothInflate" | "grab" | "smooth" | "inflate" | "muscle" | "fat" | "bone" | "cartilage" | "pinch" | "flatten" | "mask" | "unmask"
   >("pull");
   const popupCacheBrushRef = useRef<{ nx: number; ny: number; strokeId: number } | null>(null);
   const cacheSculptDirtyRef = useRef(false);
@@ -1451,6 +1453,7 @@ export function NativeViewport({
     cacheBrushRadius,
     cacheBrushStrength,
     cacheBrushInvert,
+    cacheBrushMirror,
     showCacheMask,
     playing,
     playLoop,
@@ -1478,6 +1481,7 @@ export function NativeViewport({
     cacheBrushRadius,
     cacheBrushStrength,
     cacheBrushInvert,
+    cacheBrushMirror,
     showCacheMask,
     playing,
     playLoop,
@@ -1584,6 +1588,8 @@ export function NativeViewport({
             setCacheSculptMode(true);
             setSimulating(false);
             setPlaying(false);
+          } else if (cmd === "toggle:mirror") {
+            setCacheBrushMirror((v) => !v);
           } else if (cmd === "toggle:invert") {
             setCacheBrushInvert((v) => !v);
           } else if (cmd === "toggle:showMask") {
@@ -1820,6 +1826,7 @@ export function NativeViewport({
               radius: st.cacheBrushRadius,
               strength: st.cacheBrushStrength,
               tool: st.clothPopupTool,
+              mirror: st.cacheBrushMirror,
               invert: st.cacheBrushInvert !== Boolean(e.shiftKey),
               newStroke: true,
               strokeId: sid,
@@ -1900,6 +1907,7 @@ export function NativeViewport({
               radius: st.cacheBrushRadius,
               strength: st.cacheBrushStrength,
               tool: (st.clothPopupTool === "orbit" || st.clothPopupTool === "pull") ? st.cacheBrushTool : st.clothPopupTool,
+              mirror: st.cacheBrushMirror,
               invert: st.cacheBrushInvert !== Boolean(e.shiftKey),
               strokeId: prev.strokeId,
               seq: ++cacheSeqRef.current,
@@ -1955,6 +1963,7 @@ export function NativeViewport({
               radius: st.cacheBrushRadius,
               strength: st.cacheBrushStrength,
               tool: (st.clothPopupTool === "orbit" || st.clothPopupTool === "pull") ? st.cacheBrushTool : st.clothPopupTool,
+              mirror: st.cacheBrushMirror,
               invert: st.cacheBrushInvert !== Boolean(e.shiftKey),
               commitUsd: true,
               commitOnly: Math.hypot(nx - prev.nx, ny - prev.ny) < 1e-4,
@@ -2108,6 +2117,7 @@ export function NativeViewport({
             simRunning: simulating,
             playing,
             playLoop,
+            mirror: cacheBrushMirror,
             invert: cacheBrushInvert,
             showMask: effectiveShowCacheMask,
             realtime: ovrtxMode === "realtime",
@@ -2214,6 +2224,7 @@ export function NativeViewport({
       playing,
       playLoop,
       cacheBrushInvert,
+      cacheBrushMirror,
       cacheBrushRadius,
       cacheBrushStrength,
       playEnd,
@@ -2747,6 +2758,7 @@ export function NativeViewport({
           screenRadiusFrac,
           strength: cacheBrushStrength,
           tool: cacheBrushTool,
+          mirror: cacheBrushMirror,
           invert: cacheBrushInvert || (!canvasModeHeld && event.shiftKey),
           newStroke: true,
           strokeId,
@@ -2975,7 +2987,8 @@ export function NativeViewport({
         radius: cacheBrushRadius,
         strength: cacheBrushStrength,
         tool: cacheBrushTool,
-        invert: cacheBrushInvert || (!canvasModeHeld && event.shiftKey),
+        mirror: cacheBrushMirror,
+          invert: cacheBrushInvert || (!canvasModeHeld && event.shiftKey),
         commitUsd: true,
         commitOnly: true,
         strokeId: prev.strokeId,
@@ -3164,7 +3177,8 @@ export function NativeViewport({
         screenRadiusFrac,
         strength: cacheBrushStrength,
         tool: cacheBrushTool,
-        invert: cacheBrushInvert || (!canvasModeHeld && event.shiftKey),
+        mirror: cacheBrushMirror,
+          invert: cacheBrushInvert || (!canvasModeHeld && event.shiftKey),
         strokeId: prev.strokeId,
         seq: ++cacheSeqRef.current,
       });
@@ -3531,16 +3545,31 @@ export function NativeViewport({
           const pxRad = getCacheBrushPxRad(size.width, size.height);
           const isCloth = cacheBrushTool.startsWith("cloth");
           const outerPxRad = Math.min(size.height * 0.65, pxRad * patchFalloff);
-          const rgb =
+          const anatomyColours: Record<string, string> = {
+            muscle: "244, 114, 102",
+            fat: "250, 204, 80",
+            bone: "230, 230, 255",
+            cartilage: "45, 212, 191",
+          };
+          const anatomyColour = anatomyColours[cacheBrushTool];
+          const rgb = anatomyColour ?? (
             cacheBrushTool === "mask"
               ? "249, 115, 22"
               : cacheBrushTool === "unmask"
                 ? "16, 185, 129"
                 : isCloth
                   ? "56, 189, 248"
-                  : "168, 85, 247";
+                  : "168, 85, 247");
           return (
             <>
+              {anatomyColour && (
+                <div style={{
+                  position: "absolute", pointerEvents: "none",
+                  left: brushCursor.x - pxRad, top: brushCursor.y - pxRad,
+                  width: pxRad * 2, height: pxRad * 2, borderRadius: "50%",
+                  background: `radial-gradient(circle, rgba(${rgb}, 0.24), rgba(${rgb}, 0) 72%)`,
+                }} />
+              )}
               {isCloth && (
                 <div
                   style={{
@@ -4098,6 +4127,10 @@ export function NativeViewport({
                     ["grab", "Grab", "Screen-plane sculpt grab brush"],
                     ["smooth", "Smooth", "Volume-preserving Taubin surface smooth brush"],
                     ["inflate", "Inflate", "Displace along surface normals (Shift to push in)"],
+                    ["muscle", "Muscle", "Sculpt along the fitted face or body region. Shift or Invert reduces bulk."],
+                    ["fat", "Fat", "Fill a fitted tissue region. Shift or Invert hollows it."],
+                    ["bone", "Bone", "Project a face or joint contour. Shift or Invert recesses it."],
+                    ["cartilage", "Cartilage", "Shape a supported nose or joint contour. Shift or Invert recesses it."],
                     ["pinch", "Pinch", "Sharpen folds and creases toward cursor"],
                     ["flatten", "Flatten", "Flatten surface toward local average plane"],
                     ["mask", "Mask", "Paint vertex mask / pin weights to lock cloth or mesh regions"],
@@ -4166,6 +4199,16 @@ export function NativeViewport({
                     title="Invert brush direction (or hold Shift while dragging)"
                   >
                     Invert
+                  </button>
+                  <button
+                    type="button"
+                    className={cacheBrushMirror ? "chosen" : ""}
+                    aria-pressed={cacheBrushMirror}
+                    disabled={cacheBrushTool.startsWith("cloth")}
+                    onClick={() => setCacheBrushMirror((v) => !v)}
+                    title="Mirror sculpt and mask strokes across the mesh's rest-pose X axis"
+                  >
+                    Mirror
                   </button>
                   <button
                     type="button"
