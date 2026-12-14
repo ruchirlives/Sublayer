@@ -469,6 +469,13 @@ def stage_from_reader(reader, lod, dna):
         if targets:
             binding.CreateBlendShapesAttr(channels)
             binding.CreateBlendShapeTargetsRel().SetTargets(targets)
+            from anatomy_brush import PROTECTION_PRIMVAR, expression_protection
+
+            protection = expression_protection(mesh.GetPrim(), n)
+            if protection.any():
+                UsdGeom.PrimvarsAPI(mesh).CreatePrimvar(
+                    PROTECTION_PRIMVAR, Sdf.ValueTypeNames.FloatArray, UsdGeom.Tokens.vertex,
+                ).Set(Vt.FloatArray.FromNumpy(protection))
     return stage
 
 

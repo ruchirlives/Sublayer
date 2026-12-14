@@ -3,7 +3,7 @@ import unittest
 import numpy as np
 from pxr import Usd, UsdGeom, UsdSkel
 
-from anatomy_brush import displacement, build_atlas, FaceAtlas
+from anatomy_brush import displacement, build_atlas, expression_protection, FaceAtlas
 
 
 class AnatomyBrushTest(unittest.TestCase):
@@ -60,3 +60,16 @@ class AnatomyBrushTest(unittest.TestCase):
         points[:] += dab('fat', -4)
         np.testing.assert_allclose(points[:3, 2], -.02)
         np.testing.assert_allclose(dab('fat', -4), 0, atol=1e-15)
+
+    def test_expression_protection_uses_sparse_contact_targets(self):
+        stage = Usd.Stage.CreateInMemory()
+        prim = UsdGeom.Mesh.Define(stage, '/Skin').GetPrim()
+        binding = UsdSkel.BindingAPI.Apply(prim)
+        blink = UsdSkel.BlendShape.Define(stage, '/Blink')
+        blink.CreatePointIndicesAttr([1, 3])
+        blink.CreateOffsetsAttr([(0, 0, 1), (0, 0, .125)])
+        binding.CreateBlendShapesAttr(['eyeBlinkLeft'])
+        binding.CreateBlendShapeTargetsRel().SetTargets(['/Blink'])
+        np.testing.assert_allclose(expression_protection(prim, 4), [0, 1, 0, .25])
+        binding.GetBlendShapesAttr().Set(['mouthSmileLeft'])
+        np.testing.assert_array_equal(expression_protection(prim, 4), 0)

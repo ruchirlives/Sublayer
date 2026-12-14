@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 
 import numpy as np
-from pxr import UsdSkel
+from pxr import UsdGeom, UsdSkel
 
 
 def _skin_weights(prim, count):
@@ -30,6 +30,39 @@ def _skin_weights(prim, count):
     return joints, ids.reshape(count, width), values.reshape(count, width)
 
 
+PROTECTION_PRIMVAR = 'sublayer:facialSculptProtection'
+
+
+def expression_protection(prim, count):
+    """Estimate which points need protection from lip-contact and blink targets."""
+    binding = UsdSkel.BindingAPI(prim)
+    names = binding.GetBlendShapesAttr().Get() or []
+    targets = binding.GetBlendShapeTargetsRel().GetForwardedTargets()
+    protection = np.zeros(count, dtype=np.float32)
+    if len(names) != len(targets):
+        return protection
+    for name, path in zip(names, targets):
+        name = str(name).lower()
+        if not any(key in name for key in ('eyeblink', 'eye_blink', 'mouthclose',
+                                           'mouth_close', 'lipspress', 'lip_press')):
+            continue
+        shape = UsdSkel.BlendShape.Get(prim.GetStage(), path)
+        if not shape:
+            continue
+        offsets = np.asarray(shape.GetOffsetsAttr().Get(), dtype=np.float32)
+        if offsets.ndim != 2 or offsets.shape[1] != 3 or not len(offsets):
+            continue
+        indices = shape.GetPointIndicesAttr().Get()
+        indices = np.asarray(indices if indices else np.arange(count), dtype=np.int64)
+        if indices.shape != (len(offsets),) or np.any((indices < 0) | (indices >= count)):
+            continue
+        magnitude = np.linalg.norm(offsets, axis=1)
+        peak = magnitude.max()
+        if np.isfinite(peak) and peak > 0:
+            np.maximum.at(protection, indices, np.clip(2 * magnitude / peak, 0, 1))
+    return protection
+
+
 @dataclass
 class FaceAtlas:
     rest: np.ndarray
@@ -38,13 +71,29 @@ class FaceAtlas:
     compartments: np.ndarray
     axes: np.ndarray
     depth: np.ndarray
+    protection: np.ndarray | None = None
 
 
 def build_atlas(prim, rest, normals):
     skin = _skin_weights(prim, len(rest))
     if skin is None:
         return None
-    return fit_atlas(rest, normals, *skin)
+    atlas = fit_atlas(rest, normals, *skin)
+    if atlas is None:
+        return None
+    primvar = UsdGeom.PrimvarsAPI(prim).GetPrimvar(PROTECTION_PRIMVAR)
+    protection = np.asarray(primvar.ComputeFlattened(), dtype=np.float32) if primvar else None
+    if protection is None or protection.shape != (len(rest),) or not np.isfinite(protection).all():
+        protection = expression_protection(prim, len(rest))
+    joints, indices, weights = skin
+    protected = np.array([
+        str(joint).split('/')[-1].lower().startswith('facial_')
+        and any(key in str(joint).split('/')[-1].lower() for key in ('lip', 'eyelid', 'eyelash'))
+        for joint in joints
+    ])
+    joint_protection = (protected[indices] * weights).sum(axis=1)
+    atlas.protection = np.clip(np.maximum(protection, joint_protection), 0, 1)
+    return atlas
 
 
 def fit_atlas(rest, normals, joints, ids, values):
@@ -122,6 +171,8 @@ def displacement(tool, atlas, points, normals, hit, radius, strength, mask, back
         return np.zeros_like(points)
     falloff = np.maximum(0, 1 - distance2 / radius ** 2) ** power
     amount = strength * radius * 0.08 * weight * falloff * np.clip(1 - mask, 0, 1)
+    if atlas.protection is not None:
+        amount *= (1 - atlas.protection) ** 2
     if backface is not None:
         amount[normals @ backface > 0.25] = 0
     delta = amount[:, None] * direction
