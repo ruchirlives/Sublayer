@@ -3349,10 +3349,11 @@ class CacheMeshSession:
         if tool in ("muscle", "fat", "bone"):
             import anatomy_brush
 
-            if not hasattr(self, "facial_regions"):
-                self.facial_regions = anatomy_brush.facial_regions(
-                    stage.GetPrimAtPath(self.prim_path), self.n_verts)
-            if self.facial_regions is None:
+            if not hasattr(self, "face_atlas"):
+                rest = _points_to_world_np(self.base_local_pts, self.world_mat, np)
+                self.face_atlas = anatomy_brush.build_atlas(
+                    stage.GetPrimAtPath(self.prim_path), rest, _recompute_normals_cpu(rest, self.tris))
+            if self.face_atlas is None:
                 return False
         if new_stroke or stroke_id != self.stroke_id:
             self.sync_pos_from_gpu()
@@ -3543,7 +3544,7 @@ class CacheMeshSession:
             self.sync_mask_from_gpu()
             normals = _recompute_normals_cpu(self.pos_world, self.tris)
             delta = anatomy_brush.displacement(
-                tool, self.facial_regions, self.pos_world, normals, hit_pos, radius,
+                tool, self.face_atlas, self.pos_world, normals, hit_pos, radius,
                 -strength if invert else strength, self.mask, bf_dir if backface_mask else None,
             )
             if not delta.any():
