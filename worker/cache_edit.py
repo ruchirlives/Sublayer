@@ -4240,12 +4240,16 @@ def _get_or_create_sessions(stage, cfg: dict, frame: float):
         if is_skinned:
             _, query = binding
             joints = query.GetJointOrder()
-            if any(str(path).endswith(("upperarm_l", "upperarm_r")) for path in joints):
+            from anatomy_brush import body_segments
+
+            anatomy_joints = {name for start, end, _ in body_segments() for name in (start, end)}
+            joint_leaves = [str(path).split("/")[-1].lower() for path in joints]
+            if anatomy_joints.intersection(joint_leaves):
                 skel_world = xform_cache.GetLocalToWorldTransform(query.GetPrim())
                 sess.anatomy_joint_frames = {
-                    str(path).split("/")[-1].lower(): np.asarray(transform * skel_world)
-                    for path, transform in zip(joints, query.ComputeJointSkelTransforms(tc))
-                    if str(path).endswith(("upperarm_l", "upperarm_r", "lowerarm_l", "lowerarm_r"))
+                    name: np.asarray(transform * skel_world)
+                    for name, transform in zip(joint_leaves, query.ComputeJointSkelTransforms(tc))
+                    if name in anatomy_joints
                 }
         _CACHE_SESSIONS[sess_key] = sess
         while len(_CACHE_SESSIONS) > _MAX_CACHE_SESSIONS:

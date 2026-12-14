@@ -111,7 +111,7 @@ class AnatomyBrushTest(unittest.TestCase):
                     np.testing.assert_array_equal(constrained[3], 0)
 
     def test_upper_arm_atlas_follows_pose_and_isolates_elbow(self):
-        from anatomy_brush import fit_arms
+        from anatomy_brush import fit_body
 
         straight = np.array([[.5, .1, 0], [.5, -.1, 0], [1, .1, 0], [1.5, 0, 0]])
         normals = np.tile([0., 0, 1], (4, 1))
@@ -126,7 +126,7 @@ class AnatomyBrushTest(unittest.TestCase):
                 upper, lower = np.eye(4), np.eye(4)
                 upper[:3, :3] = rotation
                 lower[3, :3] = [1., 0, 0] @ rotation
-                atlas = fit_arms(points, normals, joints, ids, np.ones((4, 1)),
+                atlas = fit_body(points, normals, joints, ids, np.ones((4, 1)),
                                  dict(zip(joints, (upper, lower))))
                 np.testing.assert_allclose(atlas.axes[0], rotation[0])
                 for tool, hit in (('muscle', 0), ('fat', 0), ('bone', 2), ('cartilage', 2)):
@@ -134,3 +134,31 @@ class AnatomyBrushTest(unittest.TestCase):
                                         .8, 1, np.zeros(4), None)
                     self.assertGreater(edit[hit, 2], 0)
                     np.testing.assert_array_equal(edit[-1], 0)
+
+    def test_body_regions_respect_joint_support_and_missing_pairs(self):
+        from anatomy_brush import fit_body
+
+        for proximal, distal, joint_has_cartilage in (
+            ('thigh_l', 'calf_l', True),
+            ('calf_r', 'foot_r', True),
+            ('foot_l', 'ball_l', True),
+            ('lowerarm_r', 'hand_r', True),
+            ('hand_l', 'middle_01_l', True),
+            ('index_01_r', 'index_02_r', True),
+            ('pelvis', 'spine_01', False),
+            ('spine_03', 'spine_04', False),
+            ('neck_02', 'head', False),
+        ):
+            with self.subTest(proximal=proximal):
+                rest = np.array([[.5, .1, 0], [1., .1, 0], [.5, -.1, 0]])
+                normals = np.tile([0., 0, 1], (3, 1))
+                end = np.eye(4)
+                end[3, 0] = 1
+                args = (rest, normals, [proximal, distal, 'unrelated'],
+                        np.arange(3).reshape(-1, 1), np.ones((3, 1)))
+                atlas = fit_body(*args, {proximal: np.eye(4), distal: end})
+                self.assertGreater(atlas.regions[0, 0], 0)
+                self.assertGreater(atlas.bone[1], 0)
+                self.assertEqual(bool(atlas.cartilage[1]), joint_has_cartilage)
+                self.assertEqual(atlas.regions[2, 0], 0)
+                self.assertIsNone(fit_body(*args, {proximal: np.eye(4)}))

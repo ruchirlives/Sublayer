@@ -83,7 +83,7 @@ def build_atlas(prim, rest, normals, joint_frames=None):
         return None
     atlas = fit_atlas(rest, normals, *skin)
     if atlas is None:
-        return fit_arms(rest, normals, *skin, joint_frames or {})
+        return fit_body(rest, normals, *skin, joint_frames or {})
     primvar = UsdGeom.PrimvarsAPI(prim).GetPrimvar(PROTECTION_PRIMVAR)
     protection = np.asarray(primvar.ComputeFlattened(), dtype=np.float32) if primvar else None
     if protection is None or protection.shape != (len(rest),) or not np.isfinite(protection).all():
@@ -158,38 +158,58 @@ def fit_atlas(rest, normals, joints, ids, values):
                      cartilage=np.clip(cartilage, 0, 1))
 
 
-def fit_arms(rest, normals, joints, ids, values, joint_frames):
-    """Fit upper-arm compartments around the posed shoulder and elbow."""
+def body_segments():
+    """Yield supported MetaHuman joint pairs and optional proximal influences."""
+    yield 'pelvis', 'spine_01', ()
+    for index in range(1, 5):
+        yield f'spine_{index:02}', f'spine_{index + 1:02}', ()
+    yield 'spine_05', 'neck_01', ()
+    yield 'neck_01', 'neck_02', ()
+    yield 'neck_02', 'head', ()
+    for side in ('l', 'r'):
+        for start, end in (
+            ('clavicle', 'upperarm'), ('upperarm', 'lowerarm'), ('lowerarm', 'hand'),
+            ('hand', 'middle_01'), ('thigh', 'calf'), ('calf', 'foot'), ('foot', 'ball'),
+        ):
+            yield f'{start}_{side}', f'{end}_{side}', (f'{start}_twist',)
+        for finger in ('thumb', 'index', 'middle', 'ring', 'pinky'):
+            for index in range(1, 3):
+                yield f'{finger}_{index:02}_{side}', f'{finger}_{index + 1:02}_{side}', ()
+
+
+def fit_body(rest, normals, joints, ids, values, joint_frames):
+    """Fit tissue regions between supported posed joints."""
     leaves = [str(path).split('/')[-1].lower() for path in joints]
     compartments, axes, attachments = [], [], []
     fat = np.zeros(len(rest), dtype=np.float32)
     bone = np.zeros_like(fat)
     cartilage = np.zeros_like(fat)
     depth = np.zeros_like(fat)
-    for side in ('l', 'r'):
-        upper = f'upperarm_{side}'
-        lower = f'lowerarm_{side}'
+    for upper, lower, twist_prefixes in body_segments():
         if upper not in joint_frames or lower not in joint_frames:
             continue
-        shoulder, elbow = joint_frames[upper][3, :3], joint_frames[lower][3, :3]
-        segment = elbow - shoulder
+        origin, endpoint = joint_frames[upper][3, :3], joint_frames[lower][3, :3]
+        segment = endpoint - origin
         length = np.linalg.norm(segment)
         if length <= 1e-6:
             continue
         axis = segment / length
         basis = joint_frames[upper][:3, :3]
-        # Choose a transverse direction in the posed humerus frame.
+        # Choose a transverse direction in the posed proximal joint frame.
         transverse = basis - (basis @ axis)[:, None] * axis
         bend = transverse[np.linalg.norm(transverse, axis=1).argmax()]
-        bend /= np.linalg.norm(bend)
+        bend_length = np.linalg.norm(bend)
+        if bend_length <= 1e-6:
+            continue
+        bend = bend / bend_length
         upper_ids = [i for i, name in enumerate(leaves)
-                     if name == upper or (name.startswith('upperarm_twist') and name.endswith('_' + side))]
+                     if name == upper or (twist_prefixes and name.startswith(twist_prefixes) and name[-2:] == upper[-2:])]
         lower_ids = [i for i, name in enumerate(leaves) if name == lower]
         upper_weight = np.where(np.isin(ids, upper_ids), values, 0).sum(axis=1)
         lower_weight = np.where(np.isin(ids, lower_ids), values, 0).sum(axis=1)
         if not upper_weight.any():
             continue
-        relative = rest - shoulder
+        relative = rest - origin
         t = relative @ axis / length
         fat_weight = upper_weight * np.clip(t * 8, 0, 1) * np.clip((1.1 - t) * 8, 0, 1)
         split = np.clip(.5 + (relative @ bend) / (.24 * length), 0, 1)
@@ -198,11 +218,13 @@ def fit_arms(rest, normals, joints, ids, values, joint_frames):
         axes.extend((axis, axis))
         attachments.extend((attachment, attachment))
         fat = np.maximum(fat, fat_weight)
-        elbow_distance = np.linalg.norm(rest - elbow, axis=1) / length
+        joint_distance = np.linalg.norm(rest - endpoint, axis=1) / length
         joint_weight = np.clip(upper_weight + lower_weight, 0, 1)
-        bone = np.maximum(bone, joint_weight * np.clip(1 - elbow_distance / .28, 0, 1))
-        cartilage = np.maximum(cartilage, joint_weight * np.clip(1 - elbow_distance / .18, 0, 1))
-        depth = np.maximum(depth, length * (.025 * fat_weight + .02 * bone))
+        bone_weight = joint_weight * np.clip(1 - joint_distance / .28, 0, 1)
+        bone = np.maximum(bone, bone_weight)
+        if not upper.startswith(('spine_', 'neck_', 'pelvis')):
+            cartilage = np.maximum(cartilage, joint_weight * np.clip(1 - joint_distance / .18, 0, 1))
+        depth = np.maximum(depth, length * (.025 * fat_weight + .02 * bone_weight))
     if not compartments:
         return None
     regions = np.column_stack((fat, np.zeros_like(fat), np.zeros_like(fat)))
