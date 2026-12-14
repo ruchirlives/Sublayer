@@ -450,7 +450,7 @@ export function NativeViewport({
   const [combMode, setCombMode] = useState(false);
   const [cacheSculptMode, setCacheSculptMode] = useState(false);
   const [cacheBrushTool, setCacheBrushTool] = useState<
-    "clothDrag" | "clothRelax" | "clothInflate" | "grab" | "smooth" | "inflate" | "pinch" | "flatten" | "mask" | "unmask"
+    "clothDrag" | "clothRelax" | "clothInflate" | "grab" | "smooth" | "inflate" | "muscle" | "fat" | "bone" | "pinch" | "flatten" | "mask" | "unmask"
   >("clothDrag");
   const [cacheBrushRadius, setCacheBrushRadius] = useState(0.08);
   const [cacheBrushRadiusText, setCacheBrushRadiusText] = useState("0.08");
@@ -491,7 +491,7 @@ export function NativeViewport({
   const clothDragIdRef = useRef(0);
   const clothMousePullRef = useRef<{ active: boolean; dragId: number; nx: number; ny: number } | null>(null);
   const [clothPopupTool, setClothPopupTool] = useState<
-    "orbit" | "pull" | "clothDrag" | "clothRelax" | "clothInflate" | "grab" | "smooth" | "inflate" | "pinch" | "flatten" | "mask" | "unmask"
+    "orbit" | "pull" | "clothDrag" | "clothRelax" | "clothInflate" | "grab" | "smooth" | "inflate" | "muscle" | "fat" | "bone" | "pinch" | "flatten" | "mask" | "unmask"
   >("pull");
   const popupCacheBrushRef = useRef<{ nx: number; ny: number; strokeId: number } | null>(null);
   const cacheSculptDirtyRef = useRef(false);
@@ -4098,6 +4098,9 @@ export function NativeViewport({
                     ["grab", "Grab", "Screen-plane sculpt grab brush"],
                     ["smooth", "Smooth", "Volume-preserving Taubin surface smooth brush"],
                     ["inflate", "Inflate", "Displace along surface normals (Shift to push in)"],
+                    ["muscle", "Muscle", "Experimental MetaHuman lower face: bulk the dominant joint region (invert to reduce)"],
+                    ["fat", "Fat", "Experimental MetaHuman lower face: soften and fill the cheek (invert to hollow)"],
+                    ["bone", "Bone", "Experimental MetaHuman jaw and chin: project a patch together (invert to recess)"],
                     ["pinch", "Pinch", "Sharpen folds and creases toward cursor"],
                     ["flatten", "Flatten", "Flatten surface toward local average plane"],
                     ["mask", "Mask", "Paint vertex mask / pin weights to lock cloth or mesh regions"],

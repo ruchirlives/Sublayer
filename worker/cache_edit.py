@@ -3346,6 +3346,14 @@ class CacheMeshSession:
             return (-hit_n).astype(np.float32)
 
         radius = fallback_radius
+        if tool in ("muscle", "fat", "bone"):
+            import anatomy_brush
+
+            if not hasattr(self, "facial_regions"):
+                self.facial_regions = anatomy_brush.facial_regions(
+                    stage.GetPrimAtPath(self.prim_path), self.n_verts)
+            if self.facial_regions is None:
+                return False
         if new_stroke or stroke_id != self.stroke_id:
             self.sync_pos_from_gpu()
             hit_pos, hit_dist, hit_normal = _pick_surface(origin, ray_dir)
@@ -3527,6 +3535,23 @@ class CacheMeshSession:
                 blend = np.clip(strength * w, 0.0, 1.0)
                 self.mask = np.clip(self.mask + (target_val - self.mask) * blend, 0.0, 1.0)
             self.mask_dirty = True
+            return True
+
+        if tool in ("muscle", "fat", "bone"):
+            import anatomy_brush
+
+            self.sync_mask_from_gpu()
+            normals = _recompute_normals_cpu(self.pos_world, self.tris)
+            delta = anatomy_brush.displacement(
+                tool, self.facial_regions, self.pos_world, normals, hit_pos, radius,
+                -strength if invert else strength, self.mask, bf_dir if backface_mask else None,
+            )
+            if not delta.any():
+                return False
+            self.pos_world += delta
+            if self._gpu_ready:
+                self._wp_pos.assign(self.pos_world)
+            self.dirty = True
             return True
 
         if tool == "inflate":
