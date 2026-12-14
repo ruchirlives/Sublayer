@@ -121,6 +121,7 @@ CLOTH_TOOLBAR_ITEMS = [
     ("tool:flatten", "Flat", True, 36, 0),
     ("tool:mask", "Mask", True, 40, 0),
     ("tool:unmask", "Unmask", True, 50, 0),
+    ("toggle:mirror", "Mirror", True, 48, 0),
     ("toggle:invert", "Inv", True, 30, 0),
     ("toggle:showMask", "Masks", True, 44, 0),
     ("action:radiusDown", "Rad-", False, 36, 0),
@@ -380,6 +381,7 @@ class NativeCudaViewport:
                 "playing": False,
                 "playLoop": True,
                 "invert": False,
+                "mirror": False,
                 "showMask": False,
                 "realtime": True,
             }

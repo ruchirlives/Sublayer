@@ -456,6 +456,7 @@ export function NativeViewport({
   const [cacheBrushRadiusText, setCacheBrushRadiusText] = useState("0.08");
   const [cacheBrushStrength, setCacheBrushStrength] = useState(0.75);
   const [cacheBrushStrengthText, setCacheBrushStrengthText] = useState("0.75");
+  const [cacheBrushMirror, setCacheBrushMirror] = useState(false);
   const [cacheBrushInvert, setCacheBrushInvert] = useState(false);
   const [showCacheMask, setShowCacheMask] = useState(false);
   const [cacheBrush, setCacheBrush] = useState<{
@@ -468,6 +469,7 @@ export function NativeViewport({
     strength: number;
     tool: string;
     invert?: boolean;
+    mirror?: boolean;
     newStroke?: boolean;
     commitUsd?: boolean;
     commitOnly?: boolean;
@@ -1451,6 +1453,7 @@ export function NativeViewport({
     cacheBrushRadius,
     cacheBrushStrength,
     cacheBrushInvert,
+    cacheBrushMirror,
     showCacheMask,
     playing,
     playLoop,
@@ -1478,6 +1481,7 @@ export function NativeViewport({
     cacheBrushRadius,
     cacheBrushStrength,
     cacheBrushInvert,
+    cacheBrushMirror,
     showCacheMask,
     playing,
     playLoop,
@@ -1584,6 +1588,8 @@ export function NativeViewport({
             setCacheSculptMode(true);
             setSimulating(false);
             setPlaying(false);
+          } else if (cmd === "toggle:mirror") {
+            setCacheBrushMirror((v) => !v);
           } else if (cmd === "toggle:invert") {
             setCacheBrushInvert((v) => !v);
           } else if (cmd === "toggle:showMask") {
@@ -1820,6 +1826,7 @@ export function NativeViewport({
               radius: st.cacheBrushRadius,
               strength: st.cacheBrushStrength,
               tool: st.clothPopupTool,
+              mirror: st.cacheBrushMirror,
               invert: st.cacheBrushInvert !== Boolean(e.shiftKey),
               newStroke: true,
               strokeId: sid,
@@ -1900,6 +1907,7 @@ export function NativeViewport({
               radius: st.cacheBrushRadius,
               strength: st.cacheBrushStrength,
               tool: (st.clothPopupTool === "orbit" || st.clothPopupTool === "pull") ? st.cacheBrushTool : st.clothPopupTool,
+              mirror: st.cacheBrushMirror,
               invert: st.cacheBrushInvert !== Boolean(e.shiftKey),
               strokeId: prev.strokeId,
               seq: ++cacheSeqRef.current,
@@ -1955,6 +1963,7 @@ export function NativeViewport({
               radius: st.cacheBrushRadius,
               strength: st.cacheBrushStrength,
               tool: (st.clothPopupTool === "orbit" || st.clothPopupTool === "pull") ? st.cacheBrushTool : st.clothPopupTool,
+              mirror: st.cacheBrushMirror,
               invert: st.cacheBrushInvert !== Boolean(e.shiftKey),
               commitUsd: true,
               commitOnly: Math.hypot(nx - prev.nx, ny - prev.ny) < 1e-4,
@@ -2108,6 +2117,7 @@ export function NativeViewport({
             simRunning: simulating,
             playing,
             playLoop,
+            mirror: cacheBrushMirror,
             invert: cacheBrushInvert,
             showMask: effectiveShowCacheMask,
             realtime: ovrtxMode === "realtime",
@@ -2214,6 +2224,7 @@ export function NativeViewport({
       playing,
       playLoop,
       cacheBrushInvert,
+      cacheBrushMirror,
       cacheBrushRadius,
       cacheBrushStrength,
       playEnd,
@@ -2747,6 +2758,7 @@ export function NativeViewport({
           screenRadiusFrac,
           strength: cacheBrushStrength,
           tool: cacheBrushTool,
+          mirror: cacheBrushMirror,
           invert: cacheBrushInvert || (!canvasModeHeld && event.shiftKey),
           newStroke: true,
           strokeId,
@@ -2975,7 +2987,8 @@ export function NativeViewport({
         radius: cacheBrushRadius,
         strength: cacheBrushStrength,
         tool: cacheBrushTool,
-        invert: cacheBrushInvert || (!canvasModeHeld && event.shiftKey),
+        mirror: cacheBrushMirror,
+          invert: cacheBrushInvert || (!canvasModeHeld && event.shiftKey),
         commitUsd: true,
         commitOnly: true,
         strokeId: prev.strokeId,
@@ -3164,7 +3177,8 @@ export function NativeViewport({
         screenRadiusFrac,
         strength: cacheBrushStrength,
         tool: cacheBrushTool,
-        invert: cacheBrushInvert || (!canvasModeHeld && event.shiftKey),
+        mirror: cacheBrushMirror,
+          invert: cacheBrushInvert || (!canvasModeHeld && event.shiftKey),
         strokeId: prev.strokeId,
         seq: ++cacheSeqRef.current,
       });
@@ -4185,6 +4199,16 @@ export function NativeViewport({
                     title="Invert brush direction (or hold Shift while dragging)"
                   >
                     Invert
+                  </button>
+                  <button
+                    type="button"
+                    className={cacheBrushMirror ? "chosen" : ""}
+                    aria-pressed={cacheBrushMirror}
+                    disabled={cacheBrushTool.startsWith("cloth")}
+                    onClick={() => setCacheBrushMirror((v) => !v)}
+                    title="Mirror sculpt and mask strokes across the mesh's rest-pose X axis"
+                  >
+                    Mirror
                   </button>
                   <button
                     type="button"
