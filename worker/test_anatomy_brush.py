@@ -109,3 +109,28 @@ class AnatomyBrushTest(unittest.TestCase):
                     np.testing.assert_allclose(constrained[:2], baseline[:2])
                     np.testing.assert_allclose(constrained[2], baseline[2] * expected)
                     np.testing.assert_array_equal(constrained[3], 0)
+
+    def test_upper_arm_atlas_follows_pose_and_isolates_elbow(self):
+        from anatomy_brush import fit_arms
+
+        straight = np.array([[.5, .1, 0], [.5, -.1, 0], [1, .1, 0], [1.5, 0, 0]])
+        normals = np.tile([0., 0, 1], (4, 1))
+        joints = ['upperarm_l', 'lowerarm_l']
+        ids = np.array([[0], [0], [1], [1]])
+        for rotation in (np.eye(3), np.array([[0., 1, 0], [-1., 0, 0], [0., 0, 1]])):
+            with self.subTest(rotation=rotation):
+                points = straight @ rotation
+                # Bring the forearm up in the second pose.
+                if rotation[0, 1]:
+                    points[-1] = points[2] + [.5, 0, 0]
+                upper, lower = np.eye(4), np.eye(4)
+                upper[:3, :3] = rotation
+                lower[3, :3] = [1., 0, 0] @ rotation
+                atlas = fit_arms(points, normals, joints, ids, np.ones((4, 1)),
+                                 dict(zip(joints, (upper, lower))))
+                np.testing.assert_allclose(atlas.axes[0], rotation[0])
+                for tool, hit in (('muscle', 0), ('fat', 0), ('bone', 2), ('cartilage', 2)):
+                    edit = displacement(tool, atlas, points, normals, points[hit],
+                                        .8, 1, np.zeros(4), None)
+                    self.assertGreater(edit[hit, 2], 0)
+                    np.testing.assert_array_equal(edit[-1], 0)

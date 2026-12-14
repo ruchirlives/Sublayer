@@ -2946,6 +2946,7 @@ class CacheMeshSession:
         proxy_target: int,
     ):
         self.prim_path = prim_path
+        self.anatomy_joint_frames = {}
         self.base_local_pts = np.ascontiguousarray(base_local_pts, dtype=np.float32)
         self.world_mat = np.ascontiguousarray(world_mat, dtype=np.float32)
         self.inv_world_mat = np.ascontiguousarray(inv_world_mat, dtype=np.float32)
@@ -3349,11 +3350,13 @@ class CacheMeshSession:
         if tool in ("muscle", "fat", "bone", "cartilage"):
             import anatomy_brush
 
-            if not hasattr(self, "face_atlas"):
+            if not hasattr(self, "anatomy_atlas"):
                 rest = _points_to_world_np(self.base_local_pts, self.world_mat, np)
-                self.face_atlas = anatomy_brush.build_atlas(
-                    stage.GetPrimAtPath(self.prim_path), rest, _recompute_normals_cpu(rest, self.tris))
-            if self.face_atlas is None:
+                self.anatomy_atlas = anatomy_brush.build_atlas(
+                    stage.GetPrimAtPath(self.prim_path), rest, _recompute_normals_cpu(rest, self.tris),
+                    self.anatomy_joint_frames,
+                )
+            if self.anatomy_atlas is None:
                 return False
         if new_stroke or stroke_id != self.stroke_id:
             self.sync_pos_from_gpu()
@@ -3544,7 +3547,7 @@ class CacheMeshSession:
             self.sync_mask_from_gpu()
             normals = _recompute_normals_cpu(self.pos_world, self.tris)
             delta = anatomy_brush.displacement(
-                tool, self.face_atlas, self.pos_world, normals, hit_pos, radius,
+                tool, self.anatomy_atlas, self.pos_world, normals, hit_pos, radius,
                 -strength if invert else strength, self.mask, bf_dir if backface_mask else None,
             )
             if not delta.any():
@@ -4234,6 +4237,16 @@ def _get_or_create_sessions(stage, cfg: dict, frame: float):
             effective_layer_scale=eff_scale,
             proxy_target=proxy_target,
         )
+        if is_skinned:
+            _, query = binding
+            joints = query.GetJointOrder()
+            if any(str(path).endswith(("upperarm_l", "upperarm_r")) for path in joints):
+                skel_world = xform_cache.GetLocalToWorldTransform(query.GetPrim())
+                sess.anatomy_joint_frames = {
+                    str(path).split("/")[-1].lower(): np.asarray(transform * skel_world)
+                    for path, transform in zip(joints, query.ComputeJointSkelTransforms(tc))
+                    if str(path).endswith(("upperarm_l", "upperarm_r", "lowerarm_l", "lowerarm_r"))
+                }
         _CACHE_SESSIONS[sess_key] = sess
         while len(_CACHE_SESSIONS) > _MAX_CACHE_SESSIONS:
             _CACHE_SESSIONS.popitem(last=False)

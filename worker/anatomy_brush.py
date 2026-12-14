@@ -74,15 +74,16 @@ class FaceAtlas:
     protection: np.ndarray | None = None
     attachment_weights: np.ndarray | None = None
     cartilage: np.ndarray | None = None
+    bone: np.ndarray | None = None
 
 
-def build_atlas(prim, rest, normals):
+def build_atlas(prim, rest, normals, joint_frames=None):
     skin = _skin_weights(prim, len(rest))
     if skin is None:
         return None
     atlas = fit_atlas(rest, normals, *skin)
     if atlas is None:
-        return None
+        return fit_arms(rest, normals, *skin, joint_frames or {})
     primvar = UsdGeom.PrimvarsAPI(prim).GetPrimvar(PROTECTION_PRIMVAR)
     protection = np.asarray(primvar.ComputeFlattened(), dtype=np.float32) if primvar else None
     if protection is None or protection.shape != (len(rest),) or not np.isfinite(protection).all():
@@ -157,13 +158,66 @@ def fit_atlas(rest, normals, joints, ids, values):
                      cartilage=np.clip(cartilage, 0, 1))
 
 
+def fit_arms(rest, normals, joints, ids, values, joint_frames):
+    """Fit upper-arm compartments around the posed shoulder and elbow."""
+    leaves = [str(path).split('/')[-1].lower() for path in joints]
+    compartments, axes, attachments = [], [], []
+    fat = np.zeros(len(rest), dtype=np.float32)
+    bone = np.zeros_like(fat)
+    cartilage = np.zeros_like(fat)
+    depth = np.zeros_like(fat)
+    for side in ('l', 'r'):
+        upper = f'upperarm_{side}'
+        lower = f'lowerarm_{side}'
+        if upper not in joint_frames or lower not in joint_frames:
+            continue
+        shoulder, elbow = joint_frames[upper][3, :3], joint_frames[lower][3, :3]
+        segment = elbow - shoulder
+        length = np.linalg.norm(segment)
+        if length <= 1e-6:
+            continue
+        axis = segment / length
+        basis = joint_frames[upper][:3, :3]
+        # Choose a transverse direction in the posed humerus frame.
+        transverse = basis - (basis @ axis)[:, None] * axis
+        bend = transverse[np.linalg.norm(transverse, axis=1).argmax()]
+        bend /= np.linalg.norm(bend)
+        upper_ids = [i for i, name in enumerate(leaves)
+                     if name == upper or (name.startswith('upperarm_twist') and name.endswith('_' + side))]
+        lower_ids = [i for i, name in enumerate(leaves) if name == lower]
+        upper_weight = np.where(np.isin(ids, upper_ids), values, 0).sum(axis=1)
+        lower_weight = np.where(np.isin(ids, lower_ids), values, 0).sum(axis=1)
+        if not upper_weight.any():
+            continue
+        relative = rest - shoulder
+        t = relative @ axis / length
+        fat_weight = upper_weight * np.clip(t * 8, 0, 1) * np.clip((1.1 - t) * 8, 0, 1)
+        split = np.clip(.5 + (relative @ bend) / (.24 * length), 0, 1)
+        attachment = np.clip(np.minimum(t - .06, .94 - t) * 5, 0, 1)
+        compartments.extend((fat_weight * split, fat_weight * (1 - split)))
+        axes.extend((axis, axis))
+        attachments.extend((attachment, attachment))
+        fat = np.maximum(fat, fat_weight)
+        elbow_distance = np.linalg.norm(rest - elbow, axis=1) / length
+        joint_weight = np.clip(upper_weight + lower_weight, 0, 1)
+        bone = np.maximum(bone, joint_weight * np.clip(1 - elbow_distance / .28, 0, 1))
+        cartilage = np.maximum(cartilage, joint_weight * np.clip(1 - elbow_distance / .18, 0, 1))
+        depth = np.maximum(depth, length * (.025 * fat_weight + .02 * bone))
+    if not compartments:
+        return None
+    regions = np.column_stack((fat, np.zeros_like(fat), np.zeros_like(fat)))
+    return FaceAtlas(rest.copy(), normals.copy(), regions, np.column_stack(compartments),
+                     np.asarray(axes), depth, attachment_weights=np.column_stack(attachments),
+                     cartilage=cartilage, bone=bone)
+
+
 def displacement(tool, atlas, points, normals, hit, radius, strength, mask, backface):
     offsets = points - hit
     distance2 = np.einsum('ij,ij->i', offsets, offsets)
     nearest = int(distance2.argmin())
     influences = atlas.compartments[nearest]
     dominant = int(influences.argmax())
-    if tool != "cartilage" and influences[dominant] <= 0:
+    if tool in ("muscle", "fat") and influences[dominant] <= 0:
         return np.zeros_like(points)
     cheek, jaw, chin = atlas.regions.T
     direction = normals
@@ -186,7 +240,7 @@ def displacement(tool, atlas, points, normals, hit, radius, strength, mask, back
         weight = overlap * np.sqrt(np.clip(cheek + 0.35 * (jaw + chin), 0, 1))
         power = 1.5
     elif tool == 'bone':
-        weight = np.clip(jaw + chin, 0, 1)
+        weight = atlas.bone if atlas.bone is not None else np.clip(jaw + chin, 0, 1)
         direction = atlas.normals[nearest]
         power = 1
     elif tool == 'cartilage':
