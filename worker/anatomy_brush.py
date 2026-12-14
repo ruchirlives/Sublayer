@@ -72,6 +72,8 @@ class FaceAtlas:
     axes: np.ndarray
     depth: np.ndarray
     protection: np.ndarray | None = None
+    attachment_weights: np.ndarray | None = None
+    cartilage: np.ndarray | None = None
 
 
 def build_atlas(prim, rest, normals):
@@ -105,14 +107,19 @@ def fit_atlas(rest, normals, joints, ids, values):
     regions = np.zeros((len(rest), 3), dtype=np.float32)
     compartments = []
     axes = []
+    attachment_weights = []
+    cartilage = np.zeros(len(rest), dtype=np.float32)
     for index, path in enumerate(joints):
         name = str(path).split('/')[-1].lower()
         if not name.startswith('facial_'):
             continue
+        weights = np.where(ids == index, values, 0).sum(axis=1)
+        if any(key in name for key in ('nosetip', 'nose_tip', 'noseala', 'nose_ala',
+                                       'nasal', 'nostril', 'earcartilage', 'ear_cartilage')):
+            cartilage += weights
         column = next((i for i, key in enumerate(('cheek', 'jaw', 'chin')) if key in name), None)
         if column is None:
             continue
-        weights = np.where(ids == index, values, 0).sum(axis=1)
         active = weights > 0
         if not active.any():
             continue
@@ -126,13 +133,28 @@ def fit_atlas(rest, normals, joints, ids, values):
         # Round or point-like regions have no reliable preferred direction.
         axis = vectors[:, -1] if eigenvalues[-1] > 1.1 * eigenvalues[-2] else np.zeros(3)
         axes.append(axis)
-    if not compartments:
+        # The two ends of a fitted influence approximate fixed attachment sites.
+        # Taper bulk near both ends, allowing the belly between them to expand.
+        along = rest @ axis
+        lower, upper = along[active].min(), along[active].max()
+        if upper > lower:
+            t = np.clip((along - lower) / (upper - lower), 0, 1)
+            attachment_weights.append(np.clip(np.minimum(t, 1 - t) * 5, 0, 1))
+        else:
+            attachment_weights.append(np.ones(len(rest), dtype=np.float32))
+    if not compartments and not cartilage.any():
         return None
+    if not compartments:
+        compartments.append(np.zeros(len(rest), dtype=np.float32))
+        axes.append(np.zeros(3, dtype=np.float32))
+        attachment_weights.append(np.ones(len(rest), dtype=np.float32))
     # A scale-relative inner envelope limits repeated inward tissue edits.
-    span = np.linalg.norm(np.ptp(rest[regions.sum(axis=1) > 0], axis=0))
+    span = np.linalg.norm(np.ptp(rest[(regions.sum(axis=1) + cartilage) > 0], axis=0))
     depth = span * (0.025 + 0.055 * regions[:, 0])
     return FaceAtlas(rest.copy(), normals.copy(), regions, np.column_stack(compartments),
-                     np.asarray(axes, dtype=np.float32), depth)
+                     np.asarray(axes, dtype=np.float32), depth,
+                     attachment_weights=np.column_stack(attachment_weights),
+                     cartilage=np.clip(cartilage, 0, 1))
 
 
 def displacement(tool, atlas, points, normals, hit, radius, strength, mask, backface):
@@ -141,7 +163,7 @@ def displacement(tool, atlas, points, normals, hit, radius, strength, mask, back
     nearest = int(distance2.argmin())
     influences = atlas.compartments[nearest]
     dominant = int(influences.argmax())
-    if influences[dominant] <= 0:
+    if tool != "cartilage" and influences[dominant] <= 0:
         return np.zeros_like(points)
     cheek, jaw, chin = atlas.regions.T
     direction = normals
@@ -155,6 +177,8 @@ def displacement(tool, atlas, points, normals, hit, radius, strength, mask, back
             across2 = np.maximum(0, distance2 - along ** 2)
             distance2 = distance2 + 2 * across2
         weight = atlas.compartments[:, dominant] ** 2
+        if atlas.attachment_weights is not None:
+            weight *= atlas.attachment_weights[:, dominant]
         power = 2
     elif tool == 'fat':
         # Overlapping influences blend at boundaries. Disjoint pads stay isolated.
@@ -165,9 +189,15 @@ def displacement(tool, atlas, points, normals, hit, radius, strength, mask, back
         weight = np.clip(jaw + chin, 0, 1)
         direction = atlas.normals[nearest]
         power = 1
+    elif tool == 'cartilage':
+        if atlas.cartilage is None:
+            return np.zeros_like(points)
+        weight = atlas.cartilage
+        direction = 0.5 * (normals + atlas.normals[nearest])
+        power = 2
     else:
         raise ValueError(f'Unknown anatomy brush {tool}')
-    if weight[nearest] <= 0:
+    if tool != "muscle" and weight[nearest] <= 0:
         return np.zeros_like(points)
     falloff = np.maximum(0, 1 - distance2 / radius ** 2) ** power
     amount = strength * radius * 0.08 * weight * falloff * np.clip(1 - mask, 0, 1)

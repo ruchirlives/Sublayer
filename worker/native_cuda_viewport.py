@@ -116,6 +116,7 @@ CLOTH_TOOLBAR_ITEMS = [
     ("tool:muscle", "Muscle", True, 48, 0),
     ("tool:fat", "Fat", True, 32, 0),
     ("tool:bone", "Bone", True, 40, 0),
+    ("tool:cartilage", "Cartilage", True, 60, 0),
     ("tool:pinch", "Pinch", True, 40, 0),
     ("tool:flatten", "Flat", True, 36, 0),
     ("tool:mask", "Mask", True, 40, 0),

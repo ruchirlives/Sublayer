@@ -73,3 +73,19 @@ class AnatomyBrushTest(unittest.TestCase):
         np.testing.assert_allclose(expression_protection(prim, 4), [0, 1, 0, .25])
         binding.GetBlendShapesAttr().Set(['mouthSmileLeft'])
         np.testing.assert_array_equal(expression_protection(prim, 4), 0)
+
+    def test_attachment_taper_and_cartilage_are_local(self):
+        from anatomy_brush import fit_atlas
+
+        points = np.array([[-1., 0, 0], [0., 0, 0], [1., 0, 0], [0., .5, 0]])
+        normals = np.tile([0., 0, 1], (4, 1))
+        atlas = fit_atlas(points, normals, ['FACIAL_L_Cheek', 'FACIAL_C_NoseTip'],
+                          np.array([[0], [0], [0], [1]]), np.ones((4, 1)))
+        muscle = displacement('muscle', atlas, points, normals, points[1],
+                              3, 1, np.zeros(4), None)
+        np.testing.assert_array_equal(muscle[[0, 2, 3]], 0)
+        self.assertGreater(muscle[1, 2], 0)
+        cartilage = displacement('cartilage', atlas, points, normals, points[3],
+                                 3, 1, np.zeros(4), None)
+        np.testing.assert_array_equal(cartilage[:3], 0)
+        self.assertGreater(cartilage[3, 2], 0)

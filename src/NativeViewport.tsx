@@ -450,7 +450,7 @@ export function NativeViewport({
   const [combMode, setCombMode] = useState(false);
   const [cacheSculptMode, setCacheSculptMode] = useState(false);
   const [cacheBrushTool, setCacheBrushTool] = useState<
-    "clothDrag" | "clothRelax" | "clothInflate" | "grab" | "smooth" | "inflate" | "muscle" | "fat" | "bone" | "pinch" | "flatten" | "mask" | "unmask"
+    "clothDrag" | "clothRelax" | "clothInflate" | "grab" | "smooth" | "inflate" | "muscle" | "fat" | "bone" | "cartilage" | "pinch" | "flatten" | "mask" | "unmask"
   >("clothDrag");
   const [cacheBrushRadius, setCacheBrushRadius] = useState(0.08);
   const [cacheBrushRadiusText, setCacheBrushRadiusText] = useState("0.08");
@@ -491,7 +491,7 @@ export function NativeViewport({
   const clothDragIdRef = useRef(0);
   const clothMousePullRef = useRef<{ active: boolean; dragId: number; nx: number; ny: number } | null>(null);
   const [clothPopupTool, setClothPopupTool] = useState<
-    "orbit" | "pull" | "clothDrag" | "clothRelax" | "clothInflate" | "grab" | "smooth" | "inflate" | "muscle" | "fat" | "bone" | "pinch" | "flatten" | "mask" | "unmask"
+    "orbit" | "pull" | "clothDrag" | "clothRelax" | "clothInflate" | "grab" | "smooth" | "inflate" | "muscle" | "fat" | "bone" | "cartilage" | "pinch" | "flatten" | "mask" | "unmask"
   >("pull");
   const popupCacheBrushRef = useRef<{ nx: number; ny: number; strokeId: number } | null>(null);
   const cacheSculptDirtyRef = useRef(false);
@@ -3531,16 +3531,31 @@ export function NativeViewport({
           const pxRad = getCacheBrushPxRad(size.width, size.height);
           const isCloth = cacheBrushTool.startsWith("cloth");
           const outerPxRad = Math.min(size.height * 0.65, pxRad * patchFalloff);
-          const rgb =
+          const anatomyColours: Record<string, string> = {
+            muscle: "244, 114, 102",
+            fat: "250, 204, 80",
+            bone: "230, 230, 255",
+            cartilage: "45, 212, 191",
+          };
+          const anatomyColour = anatomyColours[cacheBrushTool];
+          const rgb = anatomyColour ?? (
             cacheBrushTool === "mask"
               ? "249, 115, 22"
               : cacheBrushTool === "unmask"
                 ? "16, 185, 129"
                 : isCloth
                   ? "56, 189, 248"
-                  : "168, 85, 247";
+                  : "168, 85, 247");
           return (
             <>
+              {anatomyColour && (
+                <div style={{
+                  position: "absolute", pointerEvents: "none",
+                  left: brushCursor.x - pxRad, top: brushCursor.y - pxRad,
+                  width: pxRad * 2, height: pxRad * 2, borderRadius: "50%",
+                  background: `radial-gradient(circle, rgba(${rgb}, 0.24), rgba(${rgb}, 0) 72%)`,
+                }} />
+              )}
               {isCloth && (
                 <div
                   style={{
@@ -4101,6 +4116,7 @@ export function NativeViewport({
                     ["muscle", "Muscle", "Sculpt along the fitted lower-face region. Shift or Invert reduces bulk."],
                     ["fat", "Fat", "Fill the cheek within its fitted region. Shift or Invert hollows it."],
                     ["bone", "Bone", "Project a jaw or chin patch. Shift or Invert recesses it."],
+                    ["cartilage", "Cartilage", "Shape rigged nasal cartilage. Shift or Invert recesses it."],
                     ["pinch", "Pinch", "Sharpen folds and creases toward cursor"],
                     ["flatten", "Flatten", "Flatten surface toward local average plane"],
                     ["mask", "Mask", "Paint vertex mask / pin weights to lock cloth or mesh regions"],

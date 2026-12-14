@@ -3346,7 +3346,7 @@ class CacheMeshSession:
             return (-hit_n).astype(np.float32)
 
         radius = fallback_radius
-        if tool in ("muscle", "fat", "bone"):
+        if tool in ("muscle", "fat", "bone", "cartilage"):
             import anatomy_brush
 
             if not hasattr(self, "face_atlas"):
@@ -3538,7 +3538,7 @@ class CacheMeshSession:
             self.mask_dirty = True
             return True
 
-        if tool in ("muscle", "fat", "bone"):
+        if tool in ("muscle", "fat", "bone", "cartilage"):
             import anatomy_brush
 
             self.sync_mask_from_gpu()
