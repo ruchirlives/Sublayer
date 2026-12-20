@@ -345,6 +345,10 @@ export function MaterialXPanel({
 
   const PARAM_TO_OVERRIDE_KEY: Record<string, string> = {
     base_color: "baseColor",
+    baseColorTextureDependencyId: "baseColorTextureDependencyId",
+    metallicTextureDependencyId: "metallicTextureDependencyId",
+    roughnessTextureDependencyId: "roughnessTextureDependencyId",
+    normalTextureDependencyId: "normalTextureDependencyId",
     specular_roughness: "roughness",
     metalness: "metalness",
     specular: "specular",
@@ -883,10 +887,25 @@ export function MaterialXPanel({
                       {(["baseColorTextureDependencyId", "metallicTextureDependencyId", "roughnessTextureDependencyId", "normalTextureDependencyId"] as const).map((slotKey) => {
                         const depId = rowMat[slotKey];
                         const texPath = depId ? (project.dependencies.find((d) => d.id === depId)?.path || "") : "";
+                        const ovProps = cellProcProps(row.id, slotKey);
+                        const enableOverrideIfNeeded = () => {
+                          if (row.mode === "override" && !(row.overrideParams ?? []).includes(slotKey)) {
+                            patch(row.id, { overrideParams: [...(row.overrideParams ?? []), slotKey] });
+                          }
+                        };
                         return (
-                          <td key={slotKey}>
+                          <td key={slotKey} {...ovProps}>
                             <div style={{ display: "flex", gap: "4px", alignItems: "center" }}>
-                              <button type="button" disabled={busy || !isTauri()} onClick={() => _browse(row.id, slotKey)} style={{ fontSize: "10px", padding: "2px 6px" }} title={texPath || "Browse texture"}>
+                              <button
+                                type="button"
+                                disabled={busy || !isTauri()}
+                                onClick={() => {
+                                  enableOverrideIfNeeded();
+                                  void _browse(row.id, slotKey);
+                                }}
+                                style={{ fontSize: "10px", padding: "2px 6px" }}
+                                title={ovProps.title || texPath || "Browse texture"}
+                              >
                                 {texPath ? texPath.split(/[\\/]/).pop() : "Browse"}
                               </button>
                               {depId && (

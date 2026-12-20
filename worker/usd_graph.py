@@ -69,6 +69,8 @@ _MAX_SOURCE_STAGE_CACHE = 64
 _MULTI_ROOT_CACHE = {}
 _MAX_MULTI_ROOT_CACHE = 64
 _NODE_RESULT_CACHE = {}
+_NODE_MX_SELECTIONS_CACHE = {}
+_GOZ_PARSE_CACHE = {}
 _MAX_NODE_RESULT_CACHE = 128
 _MATERIAL_SHADER_CACHE = {}
 _MAX_MATERIAL_SHADER_CACHE = 128
@@ -81,6 +83,8 @@ def clear_graph_caches():
     _SOURCE_STAGE_CACHE.clear()
     _MULTI_ROOT_CACHE.clear()
     _NODE_RESULT_CACHE.clear()
+    _NODE_MX_SELECTIONS_CACHE.clear()
+    _GOZ_PARSE_CACHE.clear()
     _MATERIAL_SHADER_CACHE.clear()
     _MATERIAL_SELECTION_CACHE.clear()
     _STAGE_TRAITS_CACHE.clear()
@@ -127,6 +131,7 @@ def _disk_cache_dirs():
         os.path.join(tmp, 'sublayer_metahuman_cache'),
         os.path.join(tmp, 'sublayer_hdri_blur_cache'),
         os.path.join(tmp, 'sublayer_sp_pbr'),
+        os.path.join(tmp, 'sublayer_globalskin_cache'),
     ]
     seen = set()
     unique = []
@@ -173,6 +178,7 @@ def _extracted_texture_cache_dirs():
         os.path.join(tmp, 'sublayer_gltf_cache'),
         os.path.join(tmp, 'sublayer_sp_pbr'),
         os.path.join(tmp, 'sublayer_hdri_blur_cache'),
+        os.path.join(tmp, 'sublayer_globalskin_cache'),
     )
     return tuple(os.path.normcase(os.path.abspath(d)) for d in dirs)
 
@@ -428,23 +434,61 @@ def query_scene_children(stage, request):
     search = request.get('search', '')
     if not isinstance(search, str) or len(search) > 512:
         raise ValueError('Invalid object search')
+    prim_type = request.get('primType', '')
+    if not isinstance(prim_type, str) or len(prim_type) > 64:
+        raise ValueError('Invalid prim type filter')
+    prim_type = prim_type.strip()
+    search_text = search.strip()
     replacement_choices = request.get('replacementChoices') is True
     replacement_picker = replacement_choices or request.get('replacementPicker') is True
     if replacement_picker:
         from source_replacements import selectable_prim
-    if search or replacement_choices:
+    if search_text or replacement_choices or prim_type:
         children = []
-        needle = search.casefold()
-        pattern = re.compile(fnmatch.translate(needle)) if request.get('searchPattern') is True and search else None
+        needle = search_text.casefold()
+        use_pattern = request.get('searchPattern') is True and bool(needle)
+        single_pattern = None
+        inc_patterns = []
+        exc_patterns = []
+        if use_pattern:
+            if ',' in needle or needle.startswith('!'):
+                for raw_term in needle.split(','):
+                    term = raw_term.strip()
+                    if not term:
+                        continue
+                    if term.startswith('!'):
+                        exc = term[1:].strip()
+                        if exc:
+                            exc_patterns.append(re.compile(fnmatch.translate(exc)))
+                    else:
+                        inc_patterns.append(re.compile(fnmatch.translate(term)))
+            else:
+                single_pattern = re.compile(fnmatch.translate(needle))
+
+        def _pattern_hits(compiled, p_path, p_name, p_label):
+            return bool(
+                compiled.fullmatch(p_path)
+                or compiled.fullmatch(p_name)
+                or (p_label and compiled.fullmatch(p_label))
+            )
+
         for count, prim in enumerate(stage.Traverse(Usd.TraverseInstanceProxies())):
             if count >= 100000:
                 raise ValueError('Object search exceeds the 100,000-prim budget; narrow the scene')
-            prim_path = str(prim.GetPath()).casefold()
-            label = str(prim.GetCustomDataByKey('sublayer:characterInputLabel') or '').casefold()
-            if pattern and not (pattern.fullmatch(prim_path) or pattern.fullmatch(prim.GetName().casefold())
-                                or (label and pattern.fullmatch(label))):
+            if prim_type and (prim.GetTypeName() or 'Scope') != prim_type:
                 continue
-            if not pattern and needle not in prim_path and needle not in label:
+            prim_path = str(prim.GetPath()).casefold()
+            prim_name = prim.GetName().casefold()
+            label = str(prim.GetCustomDataByKey('sublayer:characterInputLabel') or '').casefold()
+            if single_pattern is not None:
+                if not _pattern_hits(single_pattern, prim_path, prim_name, label):
+                    continue
+            elif use_pattern:
+                if exc_patterns and any(_pattern_hits(p, prim_path, prim_name, label) for p in exc_patterns):
+                    continue
+                if inc_patterns and not any(_pattern_hits(p, prim_path, prim_name, label) for p in inc_patterns):
+                    continue
+            elif needle and needle not in prim_path and needle not in label:
                 continue
             if replacement_choices and (prim == stage.GetDefaultPrim() or not selectable_prim(prim)):
                 continue
@@ -3974,8 +4018,10 @@ def _generated_stage_cache_versions(nodes):
             versions['blenderStageMetricsVersion'] = 1
         if op == 'backgroundPlane':
             versions['backgroundPlaneMaterialVersion'] = 4
+        if op == 'globalskin':
+            versions['globalSkinShaderVersion'] = 2
         if node.get('mdSolidify'):
-            versions['garmentSolidifyVersion'] = 2
+            versions['garmentSolidifyVersion'] = 3
         if node.get('mdGarmentCache'):
             versions['mdGarmentCacheVersion'] = 1
         hdri = node.get('hdri')
@@ -3994,12 +4040,16 @@ def _generated_stage_cache_versions(nodes):
             versions['surfaceBindingPersistVersion'] = 4
         if op == 'hair':
             versions['staticBoundHairSampleVersion'] = 2
+            if (node.get('hair') or {}).get('surfaceBindings') or (node.get('hair') or {}).get('surfaceMeshPath'):
+                versions['posedSurfaceBindingVersion'] = 1
+            if (node.get('hair') or {}).get('hairLocks'):
+                versions['hairLockSurfaceVersion'] = 6
         if op == 'character' and (node.get('character') or {}).get('headGrooms'):
             versions['headGroomSurfaceTargetVersion'] = 1
     return versions
 
 
-def _compiled_graph_cache_paths(graph, needed, lookup, files, target):
+def _compiled_graph_cache_paths(graph, needed, lookup, files, target, frame=0.0):
     import hashlib, json, tempfile
     cache_dir = os.path.join(tempfile.gettempdir(), 'sublayer_graph_cache')
     dep_stamps = []
@@ -4041,12 +4091,14 @@ def _compiled_graph_cache_paths(graph, needed, lookup, files, target):
     if procedural:
         payload['procedural'] = procedural
     if any(entry[1].lower().endswith(('.sublayer', '.orchflow')) for entry in dep_stamps):
-        payload['nestedProjectVersion'] = 8
+        payload['nestedProjectVersion'] = 9
     if any(entry[1].lower().endswith('.fbx') for entry in dep_stamps):
         payload['fbxImportVersion'] = 2
     if any(entry[1].lower().endswith('.obj') for entry in dep_stamps):
         payload['objMaterialVersion'] = 2
     payload.update(_generated_stage_cache_versions(lookup[nid] for nid in needed))
+    if any(lookup[nid].get('operation') == 'hair' and any((lookup[nid].get('hair') or {}).get(key) for key in ('hairLocks', 'surfaceBindings', 'surfaceMeshPath')) for nid in needed):
+        payload['hairLockFrame'] = float(frame)
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode('utf-8')).hexdigest()[:32]
     return cache_dir, os.path.join(cache_dir, f"{digest}.usdc"), os.path.join(cache_dir, f"{digest}.json")
 
@@ -4138,6 +4190,7 @@ _OP_DISPLAY_NAMES = {
     'pose': 'Pose',
     'character': 'Character',
     'metahuman': 'MetaHuman',
+    'globalskin': 'GlobalSkin',
     'hdri': 'HDRI',
     'light': 'Light',
     'fog': 'Fog',
@@ -4276,7 +4329,7 @@ def graph_after_groom_commit(graph, node_id, deltas):
     # curve prim paths, geometry, and transforms. Live point/topology edits already
     # reach those same prims without needing a full OpenUSD graph recompile.
     geometry_passthrough = (
-        'output', 'camera', 'materialx', 'material_bind',
+        'output', 'camera', 'materialx', 'material_bind', 'globalskin',
         'hdri', 'light', 'fog', 'postfx', 'sky', 'environment',
     )
     while target != node_id:
@@ -4322,6 +4375,8 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
     targeted_reload_id = str(reload_node_id).strip() if (reload and reload_node_id) else None
     if reload and not targeted_reload_id:
         _NODE_RESULT_CACHE.clear()
+        _NODE_MX_SELECTIONS_CACHE.clear()
+        _GOZ_PARSE_CACHE.clear()
         _MATERIAL_SELECTION_CACHE.clear()
         _STAGE_TRAITS_CACHE.clear()
     report_status("OpenUSD: Compiling scene graph...")
@@ -4361,6 +4416,13 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
                 queue.append(destination)
     if len(order) != len(nodes):
         raise ValueError('USD graph contains a cycle')
+    downstream_hair = set()
+    hair_descendants = set()
+    for nid in order:
+        if any(lookup[e['source']]['operation'] == 'hair' or e['source'] in hair_descendants for e in incoming[nid]):
+            hair_descendants.add(nid)
+            if lookup[nid]['operation'] == 'hair':
+                downstream_hair.add(nid)
     live_node_ids = set()
     live_carrier_nodes = set()
     if live_transforms is not None:
@@ -4399,6 +4461,17 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
         # an adapter execution. Its upstream graph is not executed again here.
         if lookup[id]['operation'] not in ('application', 'substance_painter', 'marvelous_designer') or lookup[id].get('liveAdjustment') or lookup[id].get('mdBridgeDependencyId') or lookup[id].get('mdGarmentCacheDependencyId'):
             stack.extend(edge['source'] for edge in incoming[id])
+    live_pose_carriers = set()
+    if live_poses is not None:
+        lp_stack = [nid for nid in needed if lookup[nid].get('operation') == 'pose']
+        while lp_stack:
+            pid = lp_stack.pop()
+            if pid in live_pose_carriers or pid not in needed:
+                continue
+            live_pose_carriers.add(pid)
+            for dst in outgoing[pid]:
+                if dst in needed:
+                    lp_stack.append(dst)
     keepalive, assets, results = [], {}, {}
     override_cache = {}
     fur_bounds_nodes = set()
@@ -4466,14 +4539,25 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
         and all(lookup[nid].get('loadPayloads', True) is not False for nid in needed)
         and not any(lookup[nid].get('useAsPayload') or 'sourceFrame' in lookup[nid] for nid in needed)
         and not any(lookup[nid].get('sourceReplacements') or lookup[nid].get('sourcePassThrough') is False for nid in needed)
-        and not any(lookup[nid].get('operation') in ('blender', 'metahuman', 'instancer', 'fog', 'fur', 'animation') for nid in needed)
+        and not any(lookup[nid].get('operation') in ('blender', 'metahuman', 'instancer', 'fog', 'fur', 'animation', 'globalskin') for nid in needed)
         and not any(entry.get('bvh') is not None for nid in needed
                     for entry in (lookup[nid].get('pose') or {}).get('entries', []))
         and not any(str(files.get(lookup[nid].get('inputDependencyId'), '')).lower().endswith('.bvh') for nid in needed)
         and not any(lookup[nid].get('operation') in ('application', 'substance_painter', 'marvelous_designer') and lookup[nid].get('liveAdjustment') for nid in needed)
         and not any(lookup[nid].get('operation') == 'cache_edit' and (lookup[nid].get('cacheEdit') or {}).get('simEnabled') for nid in needed)
+        and not (
+            live_grooms is not None
+            and any(
+                lookup[nid].get('operation') == 'character'
+                and (
+                    (lookup[nid].get('character') or {}).get('jointAttachments')
+                    or (lookup[nid].get('character') or {}).get('headGrooms')
+                )
+                for nid in needed
+            )
+        )
     )
-    graph_cache_paths = _compiled_graph_cache_paths(graph, needed, lookup, files, target) if can_disk_cache else None
+    graph_cache_paths = _compiled_graph_cache_paths(graph, needed, lookup, files, target, frame) if can_disk_cache else None
     if reload and graph_cache_paths is not None:
         for p in (graph_cache_paths[1], graph_cache_paths[2]):
             if os.path.isfile(p):
@@ -4504,6 +4588,8 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
     elif reload and targeted_reload_id:
         # Unknown reloadNodeId: fall back to full reload so we never serve stale data.
         _NODE_RESULT_CACHE.clear()
+        _NODE_MX_SELECTIONS_CACHE.clear()
+        _GOZ_PARSE_CACHE.clear()
         _MATERIAL_SELECTION_CACHE.clear()
         _STAGE_TRAITS_CACHE.clear()
 
@@ -4625,6 +4711,7 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
         megascans_normal_convention='opengl',
         source_variable_overrides=None,
         source_project_follow_pin=False,
+        source_conversion_preserve_root=False,
         source_frame=None,
         unify_obj_material=False,
         reload_override=None,
@@ -4655,6 +4742,7 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
             norm_path,
             source_options,
             source_project_follow_pin,
+            source_conversion_preserve_root,
             source_frame,
             bool(instanced),
             str(axis or 'preserve'),
@@ -4708,7 +4796,7 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
                     _SOURCE_STAGE_CACHE.pop(next(iter(_SOURCE_STAGE_CACHE)), None)
                 _SOURCE_STAGE_CACHE[cache_key] = (mtime, source)
         keepalive.append(source)
-        if (source_project_follow_pin and axis == 'preserve' and front_axis == 'preserve'
+        if ((source_project_follow_pin or source_conversion_preserve_root) and axis == 'preserve' and front_axis == 'preserve'
                 and node_scale == 1.0 and load_flag and not payload_flag):
             assets[key] = source
             return source
@@ -4722,7 +4810,7 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
             node_scale=node_scale,
             load_payloads=load_flag,
             use_as_payload=payload_flag,
-            preserve_scene_root=source_project_follow_pin,
+            preserve_scene_root=source_project_follow_pin or source_conversion_preserve_root,
         )
         assets[key] = stage
         return stage
@@ -4736,15 +4824,27 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
         paths = tuple(files[did] for did in (
             node.get('inputDependencyId'), node.get('metahumanBodyDependencyId')
         ) if did and did in files)
-        if paths not in metahuman_materials:
-            metahuman_materials[paths] = inspect_metahuman_materials(paths)
-        return metahuman_materials[paths]
+        head_bc_did = node.get('metahumanHeadBasecolorDependencyId')
+        head_bc_path = files.get(head_bc_did) if head_bc_did else None
+        cache_key = (paths, head_bc_path)
+        if cache_key not in metahuman_materials:
+            textures, mat_sig = inspect_metahuman_materials(paths)
+            textures = {
+                slot: {ch_k: _resolve_live_texture_path(ch_v) for ch_k, ch_v in ch.items()}
+                for slot, ch in (textures or {}).items()
+            }
+            if head_bc_path and os.path.isfile(head_bc_path):
+                textures.setdefault('head', {})['baseColor'] = _resolve_live_texture_path(head_bc_path)
+                st = os.stat(head_bc_path)
+                mat_sig = (mat_sig, ('head_bc_override', os.path.normcase(os.path.realpath(head_bc_path)), st.st_mtime_ns, st.st_size))
+            metahuman_materials[cache_key] = (textures, mat_sig)
+        return metahuman_materials[cache_key]
 
     def _node_cache_sig(nid):
         import json as _json
         n = lookup[nid]
         dep_stamps = _pose_dependency_stamps(n, files)
-        for k_name in ('inputDependencyId', 'publishedDependencyId', 'nativeProjectDependencyId', 'metahumanBodyDependencyId', 'mdBridgeDependencyId', 'mdGarmentCacheDependencyId'):
+        for k_name in ('inputDependencyId', 'publishedDependencyId', 'nativeProjectDependencyId', 'metahumanBodyDependencyId', 'metahumanHeadBasecolorDependencyId', 'mdBridgeDependencyId', 'mdGarmentCacheDependencyId'):
             did = n.get(k_name)
             if did and did in files:
                 p = files[did]
@@ -4770,14 +4870,41 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
         if n.get('operation') == 'metahuman' and bool(n.get('metahumanMaterials', True)):
             _, material_stamp = _metahuman_materials(n)
             dep_stamps.append(('mh_mats', material_stamp))
+        if n.get('operation') == 'hdri' and isinstance(n.get('hdri'), dict):
+            hdri_cfg = n['hdri']
+            hdri_dids = []
+            if hdri_cfg.get('textureDependencyId'):
+                hdri_dids.append(('hdri', hdri_cfg['textureDependencyId']))
+            for idx, dome in enumerate(hdri_cfg.get('domes') or []):
+                if isinstance(dome, dict) and dome.get('textureDependencyId'):
+                    hdri_dids.append((f'hdri_dome_{idx}', dome['textureDependencyId']))
+            for tag, did in hdri_dids:
+                if did in files:
+                    np_p = os.path.normcase(os.path.realpath(files[did]))
+                    if os.path.isfile(np_p):
+                        dep_stamps.append((tag, did, np_p, os.path.getmtime(np_p), os.path.getsize(np_p)))
+                    else:
+                        dep_stamps.append((tag, did, np_p, 0.0, -1))
         in_sigs = [(edge['id'], node_hashes.get(edge['source'], edge['source'])) for edge in incoming[nid]]
         extra = _material_cache_signature(graph, n)
-        cache_node = {k: v for k, v in n.items() if k != 'postFx'} if n.get('operation') == 'postfx' else n
+        _UI_ONLY_NODE_KEYS = frozenset((
+            'label', 'name', 'position', 'selected', 'measured',
+            'width', 'height', 'dragging', 'resizing', 'zIndex',
+        ))
+        _op = n.get('operation')
+        if _op == 'postfx':
+            cache_node = {k: v for k, v in n.items() if k != 'postFx' and k not in _UI_ONLY_NODE_KEYS}
+        elif _op == 'camera':
+            cache_node = {k: v for k, v in n.items() if k not in ('cameraViews', 'activeCameraViewId', 'camera') and k not in _UI_ONLY_NODE_KEYS}
+        else:
+            cache_node = {k: v for k, v in n.items() if k not in _UI_ONLY_NODE_KEYS}
         cache_versions = _generated_stage_cache_versions((n,))
+        if n.get('operation') == 'hair' and any((n.get('hair') or {}).get(key) for key in ('hairLocks', 'surfaceBindings', 'surfaceMeshPath')):
+            cache_versions['hairLockFrame'] = float(frame)
         if any(len(entry) > 1 and str(entry[1]).lower().endswith('.fbx') for entry in dep_stamps):
             cache_versions['fbxImportVersion'] = 2
         if any(len(entry) > 1 and str(entry[1]).lower().endswith(('.sublayer', '.orchflow')) for entry in dep_stamps):
-            cache_versions['nestedProjectVersion'] = 8
+            cache_versions['nestedProjectVersion'] = 9
         return hashlib.sha256(_json.dumps({'n': cache_node, 'in': in_sigs, 'deps': dep_stamps, 'pg': extra, 'furBounds': nid in fur_bounds_nodes, **cache_versions}, sort_keys=True).encode('utf-8')).hexdigest()
 
     def author_node_materials(stage, node, inputs):
@@ -4945,7 +5072,18 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
                 if upstream_parent and upstream_parent.IsValid():
                     parent_xf = UsdGeom.Xformable(upstream_parent).GetLocalTransformation()
                     if parent_xf != Gf.Matrix4d(1):
-                        garment_mount.AddTransformOp(opSuffix='cancelParent').Set(parent_xf.GetInverse())
+                        existing_op = next(
+                            (
+                                op
+                                for op in garment_mount.GetOrderedXformOps()
+                                if op.GetOpName() == 'xformOp:transform:cancelParent'
+                            ),
+                            None,
+                        )
+                        if existing_op is not None:
+                            existing_op.Set(parent_xf.GetInverse())
+                        else:
+                            garment_mount.AddTransformOp(opSuffix='cancelParent').Set(parent_xf.GetInverse())
                 garment_prim = UsdGeom.Xform.Define(stage, garment_mount.GetPath().AppendChild('Garment')).GetPrim()
                 garment_default = garment_stage.GetDefaultPrim()
                 garment_target = garment_default.GetPath() if (garment_default and garment_default.IsValid()) else Sdf.Path('/Scene')
@@ -4997,6 +5135,7 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
                         megascans_normal_convention=node.get('megascansNormalConvention', 'opengl'),
                         source_variable_overrides=node.get('sourceVariableOverrides'),
                         source_project_follow_pin=node.get('sourceProjectFollowPin', False),
+                        source_conversion_preserve_root=bool(node.get('sourceConversionPreserveRoot') or (node.get('sourceConversion') or {}).get('followPin')),
                         source_frame=node.get('sourceFrame'),
                     ),
                 ),
@@ -5010,6 +5149,7 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
                 raise ValueError('MetaHuman needs a linked Head or Body .dna file')
             lod = node.get('metahumanLod', 0)
             load_mats = bool(node.get('metahumanMaterials', True))
+            include_eyelashes = bool(node.get('metahumanEyelashes', True))
             textures, mat_sig = _metahuman_materials(node) if load_mats else (None, None)
 
             def dna_stamp(path):
@@ -5026,7 +5166,7 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
             axis = node.get('axis', 'preserve')
             front_axis = node.get('frontAxis', 'preserve')
             scale = node.get('scale', 1.0)
-            key = (rig_key, mat_sig, axis, front_axis, scale)
+            key = (rig_key, mat_sig, include_eyelashes, axis, front_axis, scale)
             if key not in assets:
                 rig = metahuman_stages.get(rig_key)
                 if rig is None:
@@ -5049,17 +5189,27 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
                         _touch_cache_file(cache_path)
                     metahuman_stages[rig_key] = rig
                 keepalive.append(rig)
-                material_key = (rig_key, mat_sig)
+                material_key = (rig_key, mat_sig, include_eyelashes)
                 dna_stage = metahuman_stages.get(material_key)
                 if dna_stage is None:
                     dna_stage = rig
-                    if load_mats:
+                    if load_mats or not include_eyelashes:
                         layer = Sdf.Layer.CreateAnonymous('metahuman_materials.usda')
                         layer.subLayerPaths = [rig.GetRootLayer().identifier]
                         dna_stage = Usd.Stage.Open(layer)
                         inherit_stage_metrics(dna_stage, rig)
                         dna_stage.SetDefaultPrim(dna_stage.GetPrimAtPath(rig.GetDefaultPrim().GetPath()))
-                        apply_metahuman_materials(dna_stage, textures_by_slot=textures)
+                        if not include_eyelashes:
+                            from metahuman import _classify_mesh_slot
+                            lash_prims = [
+                                prim for prim in dna_stage.Traverse()
+                                if prim.IsA(UsdGeom.Mesh) and _classify_mesh_slot(prim.GetName(), str(prim.GetPath())) == 'eyelashes'
+                            ]
+                            for prim in lash_prims:
+                                if prim.IsValid():
+                                    prim.SetActive(False)
+                        if load_mats:
+                            apply_metahuman_materials(dna_stage, textures_by_slot=textures)
                     metahuman_stages[material_key] = dna_stage
                 keepalive.append(dna_stage)
                 assets[key] = wrap_source_stage(dna_stage, instanced=False, axis=axis, front_axis=front_axis, node_scale=scale)
@@ -5151,7 +5301,7 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
                 inputs.insert(0, ('own-source', source_stage(usd_dep, instanced=instanced, node_scale=node.get('scale', 1.0), reload_override=effective_reload)))
             elif not inputs:
                 raise ValueError(f'Blender node "{node.get("label", id)}" needs a linked .blend file.')
-        elif operation not in ('source', 'blender', 'substance_painter', 'marvelous_designer', 'zbrush', 'transform', 'group', 'restructure', 'output', 'assetOverride', 'materialx', 'material_bind', 'light', 'hdri', 'fog', 'postfx', 'hair', 'fur', 'cache_edit', 'camera', 'delete', 'scatter', 'instancer', 'character', 'pose', 'animation'):
+        elif operation not in ('source', 'blender', 'substance_painter', 'marvelous_designer', 'zbrush', 'transform', 'group', 'restructure', 'output', 'assetOverride', 'materialx', 'material_bind', 'globalskin', 'light', 'hdri', 'fog', 'postfx', 'hair', 'fur', 'cache_edit', 'camera', 'delete', 'scatter', 'instancer', 'character', 'pose', 'animation'):
             raise ValueError(f'Unsupported USD graph operation: {operation}')
         if not inputs:
             raise ValueError(f'{operation.title()} node needs a linked USD file or incoming USD connection')
@@ -5163,7 +5313,7 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
             stage = Usd.Stage.Open(overlay)
             inherit_stage_metrics(stage, upstream)
             stage.SetDefaultPrim(stage.GetPrimAtPath(upstream.GetDefaultPrim().GetPath()))
-            apply_volumes(stage, node)
+            apply_volumes(stage, node, frame)
             keepalive.extend([upstream, overlay, stage])
             results[id] = stage
             return
@@ -5193,7 +5343,7 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
             keepalive.extend([upstream, overlay, stage])
             from pose_node import apply_pose
             apply_pose(stage, node, files, keepalive, reload, live_poses=live_poses)
-            update_rigid_character_attachments(stage)
+            update_rigid_character_attachments(stage, live_grooms=live_grooms)
             update_surface_bound_hair(stage, frame, all_timecodes=True)
             results[id] = stage
             return
@@ -5249,6 +5399,18 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
             else:
                 results[id] = upstream
             return
+        if operation == 'globalskin' and len(inputs) == 1:
+            from globalskin_node import apply_globalskin
+            upstream = inputs[0][1]
+            overlay = Sdf.Layer.CreateAnonymous('globalskin.usda')
+            overlay.subLayerPaths = [upstream.GetRootLayer().identifier]
+            stage = Usd.Stage.Open(overlay)
+            inherit_stage_metrics(stage, upstream)
+            stage.SetDefaultPrim(stage.GetPrimAtPath(upstream.GetDefaultPrim().GetPath()))
+            apply_globalskin(stage, node.get('globalSkin'), node_id=id)
+            keepalive.extend([upstream, overlay, stage])
+            results[id] = stage
+            return
         if operation == 'hdri' and len(inputs)==1:
             upstream = inputs[0][1]
             overlay = Sdf.Layer.CreateAnonymous('hdri.usda')
@@ -5273,6 +5435,9 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
                 skip_deleted_paths=downstream_deleted.get(id),
                 interactive_hair=(id in live_hair_nodes),
                 keepalive=keepalive,
+                node_id=id,
+                downstream=id in downstream_hair,
+                frame=frame,
             )
             keepalive.extend([upstream, overlay, stage])
             results[id] = stage
@@ -5504,15 +5669,18 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
         if operation == 'delete':apply_delete(stage,node.get('deletePaths',[]))
         if operation == 'materialx':
             author_node_materials(stage, node, inputs)
+        if operation == 'globalskin':
+            from globalskin_node import apply_globalskin
+            apply_globalskin(stage, node.get('globalSkin'), node_id=id)
         if operation == 'light':apply_light_overrides(stage,node.get('lightOverrides',[]),spatial_scale=node.get('scale',1.0),intensity_scale=node.get('lightIntensityScale',1.0))
         if operation == 'camera' and node.get('cameraOverrides'):
             from scene_cameras import apply_camera_overrides
             apply_camera_overrides(stage, node['cameraOverrides'])
         if operation == 'fog':
             from fog import apply_volumes
-            apply_volumes(stage, node)
+            apply_volumes(stage, node, frame)
         if operation == 'hdri':apply_hdri(stage,node.get('hdri'),files)
-        if operation == 'hair':apply_hair(stage,node.get('hair'),skip_deleted_paths=downstream_deleted.get(id),interactive_hair=(id in live_hair_nodes),keepalive=keepalive)
+        if operation == 'hair':apply_hair(stage,node.get('hair'),skip_deleted_paths=downstream_deleted.get(id),interactive_hair=(id in live_hair_nodes),keepalive=keepalive,node_id=id,downstream=id in downstream_hair,frame=frame)
         if operation == 'fur':
             del_set = downstream_deleted.get(id)
             fur_cfg_eff = node.get('fur')
@@ -5552,7 +5720,7 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
         if operation == 'pose':
             from pose_node import apply_pose
             apply_pose(stage, node, files, keepalive, reload, live_poses=live_poses)
-            update_rigid_character_attachments(stage)
+            update_rigid_character_attachments(stage, live_grooms=live_grooms)
             update_surface_bound_hair(stage, frame, all_timecodes=True)
         if operation == 'source' and (node.get('sourceReplacements') or node.get('sourcePassThrough') is False):
             from source_replacements import replace_source_prims
@@ -5568,12 +5736,12 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
     _DISK_UNSAFE_OPS = (
         'instancer', 'fog', 'fur', 'animation',
         'application', 'substance_painter', 'marvelous_designer', 'zbrush',
-        'light', 'hdri', 'assetOverride', 'pose', 'character',
+        'assetOverride', 'pose', 'character',
     )
-    # These ops already have dedicated disk caches, so they skip writing a
-    # redundant node_<sig>.usdc copy, while still allowing deterministic
-    # downstream nodes (such as Hair) to use the shared node disk cache.
-    _DISK_SKIP_SELF_OPS = ('blender', 'metahuman')
+    # These ops already have dedicated disk caches or are lightweight scene overlays,
+    # so they skip writing a redundant node_<sig>.usdc copy, while still allowing
+    # deterministic downstream nodes (such as Hair) to use the shared node disk cache.
+    _DISK_SKIP_SELF_OPS = ('blender', 'metahuman', 'hdri', 'light', 'globalskin')
     node_disk_safe = {}
     node_deterministic = {}
     node_timings = {}
@@ -5607,13 +5775,13 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
         )
         can_node_cache = (
             id not in live_carrier_nodes
+            and id not in live_pose_carriers
             and id not in live_hair_nodes
-            and op not in ('application', 'substance_painter', 'assetOverride', 'light', 'hdri')
+            and op not in ('application', 'substance_painter', 'assetOverride')
             and not (op == 'marvelous_designer' and node.get('liveAdjustment'))
             and can_cache_fur
             and not (live_poses is not None and op == 'pose')
             and not (live_grooms is not None and op == 'character')
-            and not (mx_selections_out is not None and node.get('materialXRules') is not None)
         )
         can_store_node_cache = can_node_cache and not skip_any
         upstream_disk_safe = all(node_disk_safe.get(e['source'], False) for e in incoming[id])
@@ -5659,6 +5827,8 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
         if can_node_cache and not node_reload and sig in _NODE_RESULT_CACHE:
             c_stage, c_keep = _NODE_RESULT_CACHE.pop(sig)
             _NODE_RESULT_CACHE[sig] = (c_stage, c_keep)
+            if mx_selections_out is not None and sig in _NODE_MX_SELECTIONS_CACHE:
+                mx_selections_out[id] = _NODE_MX_SELECTIONS_CACHE[sig]
             results[id] = c_stage
             keepalive.extend(c_keep)
             node_timings[id] = {'ms': 0.0, 'cached': True}
@@ -5690,8 +5860,12 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
         node_timings[id] = {'ms': round(node_elapsed_s * 1000.0, 1), 'cached': False}
         if can_store_node_cache:
             while len(_NODE_RESULT_CACHE) >= _MAX_NODE_RESULT_CACHE:
-                _NODE_RESULT_CACHE.pop(next(iter(_NODE_RESULT_CACHE)), None)
+                old_sig = next(iter(_NODE_RESULT_CACHE))
+                _NODE_RESULT_CACHE.pop(old_sig, None)
+                _NODE_MX_SELECTIONS_CACHE.pop(old_sig, None)
             _NODE_RESULT_CACHE[sig] = (results[id], keepalive[before_keep:])
+            if mx_selections_out is not None and id in mx_selections_out:
+                _NODE_MX_SELECTIONS_CACHE[sig] = mx_selections_out[id]
         if can_store_node_cache and can_node_disk_cache and use_node_disk_cache and node_elapsed_s >= _disk_cache_threshold:
             _save_node_disk_cache(node_cache_dir, node_cache_usdc, results[id])
     result = results[target]
@@ -6646,9 +6820,22 @@ def _goz_pack_block(tag, count, payload):
 
 def _apply_zbrush_goz_overlay(upstream, goz_path, prim_map=None, *, import_uvs=False, import_mask=False):
     """Apply sculpted GoZ subtools over the live upstream USD stage in an anonymous layer."""
+    import numpy as np
     from pxr import Gf, Sdf, Usd, UsdGeom, Vt
 
-    meshes = _parse_goz_file(goz_path)
+    norm_goz = os.path.normcase(os.path.realpath(goz_path))
+    try:
+        st_goz = os.stat(norm_goz)
+        goz_key = (norm_goz, st_goz.st_mtime_ns, st_goz.st_size)
+    except OSError:
+        goz_key = None
+    meshes = _GOZ_PARSE_CACHE.get(goz_key) if goz_key is not None else None
+    if meshes is None:
+        meshes = _parse_goz_file(goz_path)
+        if goz_key is not None:
+            if len(_GOZ_PARSE_CACHE) >= 16:
+                _GOZ_PARSE_CACHE.pop(next(iter(_GOZ_PARSE_CACHE)), None)
+            _GOZ_PARSE_CACHE[goz_key] = meshes
     overlay = Sdf.Layer.CreateAnonymous('zbrush_goz.usda')
     overlay.subLayerPaths = [upstream.GetRootLayer().identifier]
     stage = Usd.Stage.Open(overlay)
@@ -6668,13 +6855,35 @@ def _apply_zbrush_goz_overlay(upstream, goz_path, prim_map=None, *, import_uvs=F
             name_to_prim.setdefault(prim.GetName(), prim)
             name_to_prim.setdefault(prim.GetName().lower(), prim)
 
+    import re
+
+    pmap_lower = {k.lower(): v for k, v in pmap.items()}
+    pmap_base = {}
+    for k, v in pmap.items():
+        pmap_base.setdefault(re.sub(r'_\d+$', '', k).lower(), v)
+    name_base_to_prim = {}
+    for k, v in name_to_prim.items():
+        name_base_to_prim.setdefault(re.sub(r'_\d+$', '', k).lower(), v)
     pmap_values = list(pmap.values())
     for gm_idx, gm in enumerate(meshes):
         raw_name = str(gm.get('name') or 'Mesh')
-        target_path = pmap.get(raw_name) or pmap.get(raw_name.lower())
+        base_name = re.sub(r'_\d+$', '', raw_name)
+        target_path = (
+            pmap.get(raw_name)
+            or pmap_lower.get(raw_name.lower())
+            or pmap.get(base_name)
+            or pmap_lower.get(base_name.lower())
+            or pmap_base.get(base_name.lower())
+        )
         target_prim = stage.GetPrimAtPath(target_path) if target_path else None
         if not target_prim or not target_prim.IsValid() or not target_prim.IsA(UsdGeom.Mesh):
-            target_prim = name_to_prim.get(raw_name) or name_to_prim.get(raw_name.lower())
+            target_prim = (
+                name_to_prim.get(raw_name)
+                or name_to_prim.get(raw_name.lower())
+                or name_to_prim.get(base_name)
+                or name_to_prim.get(base_name.lower())
+                or name_base_to_prim.get(base_name.lower())
+            )
         if (not target_prim or not target_prim.IsValid()) and len(pmap_values) == len(meshes):
             tp = stage.GetPrimAtPath(pmap_values[gm_idx])
             if tp and tp.IsValid() and tp.IsA(UsdGeom.Mesh):
@@ -6684,6 +6893,7 @@ def _apply_zbrush_goz_overlay(upstream, goz_path, prim_map=None, *, import_uvs=F
             if tp and tp.IsValid() and tp.IsA(UsdGeom.Mesh):
                 target_prim = tp
         if not target_prim or not target_prim.IsValid() or target_prim.IsInstanceProxy():
+            print(f'[zbrush] Warning: GoZ subtool "{raw_name}" did not match any upstream USD mesh prim', file=sys.stderr)
             continue
 
         mesh = UsdGeom.Mesh(target_prim)
@@ -6692,8 +6902,28 @@ def _apply_zbrush_goz_overlay(upstream, goz_path, prim_map=None, *, import_uvs=F
         verts = gm.get('points') or gm.get('vertices') or []
         if not verts:
             continue
-        local_pts = Vt.Vec3fArray([Gf.Vec3f(inv_world.Transform(Gf.Vec3d(v[0], -v[1], -v[2]))) for v in verts])
+        # Vectorized ZBrush -> local USD transform (Y/Z negated from GoZ space)
+        v_np = np.asarray(verts, dtype=np.float64)
+        v_goz = np.empty_like(v_np)
+        v_goz[:, 0] = v_np[:, 0]
+        v_goz[:, 1] = -v_np[:, 1]
+        v_goz[:, 2] = -v_np[:, 2]
+        m_inv = np.asarray(inv_world, dtype=np.float64)
+        local_np = (v_goz @ m_inv[:3, :3] + m_inv[3, :3]).astype(np.float32)
+        local_pts = Vt.Vec3fArray.FromNumpy(local_np)
         orig_pts = mesh.GetPointsAttr().Get(sample_tc) or mesh.GetPointsAttr().Get()
+        moved_verts = 0
+        max_delta = 0.0
+        if orig_pts is not None and len(orig_pts) == len(local_pts):
+            orig_np = np.asarray(orig_pts, dtype=np.float32)
+            dists = np.linalg.norm(local_np - orig_np, axis=1)
+            moved_verts = int(np.count_nonzero(dists > 1e-4))
+            max_delta = float(dists.max()) if len(dists) else 0.0
+        print(
+            f'[zbrush] Applied "{raw_name}" -> {target_prim.GetPath()} '
+            f'({len(local_pts)} verts, {moved_verts} moved, max_delta={max_delta:.4f})',
+            file=sys.stderr,
+        )
         mesh.CreatePointsAttr().Set(local_pts)
 
         # If topology changed, also update faceVertexCounts and faceVertexIndices
@@ -6764,10 +6994,12 @@ def export_zbrush_goz(request):
 
     sample_tc = Usd.TimeCode(stage.GetStartTimeCode())
     xform_cache = UsdGeom.XformCache(sample_tc)
-    buf = bytearray(b'GoZb 1.0 ZBrush...............\x00\x00')[:32]
+    goz_header = b'GoZb 1.0 ZBrush...............\x00\x00'[:32]
+    buf = bytearray(goz_header)
     prim_map = {}
     used_names = set()
     mesh_count = 0
+    subtool_entries = []
 
     for prim in stage.Traverse(Usd.TraverseInstanceProxies()):
         if not prim.IsActive() or not prim.IsA(UsdGeom.Mesh):
@@ -6783,24 +7015,6 @@ def export_zbrush_goz(request):
         indices = mesh.GetFaceVertexIndicesAttr().Get(sample_tc) or mesh.GetFaceVertexIndicesAttr().Get()
         if not pts or not counts or not indices:
             continue
-
-        base_sub = prim.GetName()
-        sub_name = base_sub
-        suffix = 1
-        while sub_name in used_names:
-            sub_name = f'{base_sub}_{suffix}'
-            suffix += 1
-        used_names.add(sub_name)
-        prim_map[sub_name] = prim_path
-
-        world_mat = xform_cache.GetLocalToWorldTransform(prim)
-        buf.extend(_goz_pack_block(1, 1, f'GoZMesh_{sub_name}'.encode('utf-8') + b'\x00'))
-
-        v_buf = bytearray()
-        for p in pts:
-            wp = world_mat.Transform(Gf.Vec3d(p))
-            v_buf.extend(struct.pack('<3f', float(wp[0]), float(-wp[1]), float(-wp[2])))
-        buf.extend(_goz_pack_block(10001, len(pts), bytes(v_buf)))
 
         f_buf = bytearray()
         face_corners = []
@@ -6823,7 +7037,26 @@ def export_zbrush_goz(request):
         n_faces = len(face_corners)
         if n_faces == 0:
             continue
-        buf.extend(_goz_pack_block(20001, n_faces, bytes(f_buf)))
+
+        base_sub = re.sub(r'[^A-Za-z0-9_\-]+', '_', prim.GetName()).strip('_') or 'Mesh'
+        sub_name = base_sub
+        suffix = 1
+        while sub_name in used_names:
+            sub_name = f'{base_sub}_{suffix}'
+            suffix += 1
+        used_names.add(sub_name)
+        prim_map[sub_name] = prim_path
+
+        world_mat = xform_cache.GetLocalToWorldTransform(prim)
+        sub_blocks = bytearray()
+        sub_blocks.extend(_goz_pack_block(1, 1, f'GoZMesh_{sub_name}'.encode('utf-8') + b'\x00'))
+
+        v_buf = bytearray()
+        for p in pts:
+            wp = world_mat.Transform(Gf.Vec3d(p))
+            v_buf.extend(struct.pack('<3f', float(wp[0]), float(-wp[1]), float(-wp[2])))
+        sub_blocks.extend(_goz_pack_block(10001, len(pts), bytes(v_buf)))
+        sub_blocks.extend(_goz_pack_block(20001, n_faces, bytes(f_buf)))
 
         pv_api = UsdGeom.PrimvarsAPI(prim)
         st_pv = pv_api.GetPrimvar('st')
@@ -6843,31 +7076,49 @@ def export_zbrush_goz(request):
                                 uv_buf.extend(struct.pack('<2f', u, 1.0 - v))
                             else:
                                 uv_buf.extend(struct.pack('<2f', 0.0, 0.0))
-                buf.extend(_goz_pack_block(25001, n_faces, bytes(uv_buf)))
+                sub_blocks.extend(_goz_pack_block(25001, n_faces, bytes(uv_buf)))
 
+        buf.extend(sub_blocks)
+        subtool_entries.append((sub_name, prim_path, bytes(sub_blocks)))
         mesh_count += 1
 
     if mesh_count == 0:
         raise ValueError('No active polygon meshes found to export to ZBrush GoZ')
 
-    buf.extend(_goz_pack_block(0, 0, b''))
-    tmp_path = f'{goz_path}.{uuid.uuid4().hex}.tmp.goz'
-    try:
-        with open(tmp_path, 'wb') as out:
-            out.write(buf)
-        os.replace(tmp_path, goz_path)
-    finally:
-        if os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
+    end_block = _goz_pack_block(0, 0, b'')
+    buf.extend(end_block)
+
+    def _write_goz_atomic(target_path, payload_bytes):
+        tmp_p = f'{target_path}.{uuid.uuid4().hex}.tmp.goz'
+        try:
+            with open(tmp_p, 'wb') as out:
+                out.write(payload_bytes)
+            os.replace(tmp_p, target_path)
+        finally:
+            if os.path.exists(tmp_p):
+                try:
+                    os.remove(tmp_p)
+                except OSError:
+                    pass
+
+    _write_goz_atomic(goz_path, buf)
+
+    subtool_files = []
+    if mesh_count == 1:
+        sub_name, prim_path, _ = subtool_entries[0]
+        subtool_files.append({'name': sub_name, 'primPath': prim_path, 'path': goz_path})
+    else:
+        for sub_name, prim_path, sub_blocks in subtool_entries:
+            sub_path = os.path.join(bridge_dir, f'{slug}__{sub_name}.goz')
+            _write_goz_atomic(sub_path, goz_header + sub_blocks + end_block)
+            subtool_files.append({'name': sub_name, 'primPath': prim_path, 'path': sub_path})
 
     return {
         'gozPath': goz_path,
         'bridgeDir': bridge_dir,
         'meshCount': mesh_count,
         'primMap': prim_map,
+        'subtoolFiles': subtool_files,
         'exportedAt': int(time.time() * 1000),
     }
 
@@ -6879,6 +7130,13 @@ def export_handoff(request, prepared=None, tag_identity=True):
     destination=pathlib.Path(request.get('destination',''))
     if not destination.is_absolute() or destination.suffix.lower() not in ('.usd','.usdc','.usda'):
         raise ValueError('Choose an absolute .usd or .usdc binary destination, or .usda text destination')
+    replacement_revisions = []
+    for path in sorted(set(request.get('quickstartTargets', []))):
+        try:
+            stat = os.stat(path)
+            replacement_revisions.append({'path':path,'size':stat.st_size,'modifiedNs':str(stat.st_mtime_ns)})
+        except OSError:
+            replacement_revisions.append({'path':path,'size':None,'modifiedNs':None})
     if destination.is_symlink():raise ValueError('Cannot replace a symlink handoff')
     replacing=destination.exists()
     if replacing:
@@ -6913,8 +7171,11 @@ def export_handoff(request, prepared=None, tag_identity=True):
                     val = attr.Get(sample_tc)
                     if val is not None:
                         attr.Set(val, Usd.TimeCode.Default())
-    write_single_file_snapshot(stage,destination,replacing)
-    return {**report,'policy':request.get('policy'),'path':str(destination),'layerPaths':[],'fileSizeBytes':destination.stat().st_size}
+    staged = pathlib.Path(request['stagedDestination']) if request.get('stagedDestination') else destination
+    if staged != destination and (staged.parent != destination.parent or staged.exists() or staged.is_symlink()):
+        raise ValueError('Invalid staged handoff destination')
+    write_single_file_snapshot(stage,staged,replacing if staged == destination else False)
+    return {**report,'policy':request.get('policy'),'path':str(destination),'layerPaths':[],'fileSizeBytes':staged.stat().st_size,'replacementRevisions':replacement_revisions}
 
 
 def materialx_settings(settings,files):
@@ -7084,6 +7345,52 @@ def _material_cache_signature(graph, node):
     materials = [node.get('materialX')] if rules is None else [rule.get('material') for rule in rules]
     textures = [_material_texture_paths(material or {}, files) for material in materials]
     return [signatures, textures] if any(signatures) or any(textures) else None
+
+
+_SEEN_LIVE_TEXTURE_STAMPS = {}
+
+
+def _resolve_live_texture_path(path):
+    """Key preview texture paths by (path, mtime_ns, size) under %TEMP% so Omniverse RTX's
+    path-keyed GPU/disk cache never serves stale pixels after an in-place file overwrite
+    (even across Sublayer restarts). Original user asset folders and project JSON stay untouched.
+    """
+    if not path or not isinstance(path, str):
+        return path
+    try:
+        st = os.stat(path)
+    except OSError:
+        return path
+    norm = os.path.normcase(os.path.realpath(path))
+    stamp = (st.st_mtime_ns, st.st_size)
+    cached = _SEEN_LIVE_TEXTURE_STAMPS.get(norm)
+    if cached is not None and cached[0] == stamp and os.path.isfile(cached[1]):
+        return cached[1]
+    import shutil
+    import tempfile
+    digest = hashlib.sha256(f"{norm}:{stamp[0]}:{stamp[1]}".encode("utf-8")).hexdigest()[:16]
+    cache_dir = os.path.join(tempfile.gettempdir(), "sublayer_tex_reload", digest)
+    dst = os.path.join(cache_dir, os.path.basename(path))
+    if not os.path.isfile(dst):
+        os.makedirs(cache_dir, exist_ok=True)
+        try:
+            os.link(path, dst)
+        except OSError:
+            shutil.copy2(path, dst)
+    _SEEN_LIVE_TEXTURE_STAMPS[norm] = (stamp, dst)
+    return dst
+
+
+def _image_is_rgba(path):
+    """Return True if path is a 4-channel (RGBA) image file."""
+    if not path or not isinstance(path, str) or not os.path.isfile(path):
+        return False
+    try:
+        from PIL import Image
+        with Image.open(path) as im:
+            return im.mode in ('RGBA', 'LA', 'PA')
+    except Exception:
+        return False
 
 
 def _material_texture_paths(material, files):
@@ -7276,7 +7583,7 @@ def author_materialx(stage,settings,files,procedural_subgraph=None):
     from pxr import UsdShade,UsdGeom,Sdf,Gf,Sdr
     procedural_mtlx = _procedural_mtlx()
     m=materialx_settings(settings,files)
-    texture_paths = _material_texture_paths(m, files)
+    texture_paths = {k: _resolve_live_texture_path(v) for k, v in _material_texture_paths(m, files).items()}
     procedural_subgraph = procedural_mtlx.bind_texture_files(procedural_subgraph, files)
     # Resolve UV primvar: prefer standard 'st', but auto-detect groom root UVs on BasisCurves
     # when 'st' is absent so fur/hair textures sample root UVs rather than along-strand coords.
@@ -8397,7 +8704,7 @@ def _correct_connected_base_color(stage, clone_path, shader, is_preview, gain):
     color.ConnectToSource(adjusted.CreateOutput('rgb', Sdf.ValueTypeNames.Float3))
 
 
-def _apply_material_param_overrides(stage, targets, mat_settings, override_params, override_id, correction=None):
+def _apply_material_param_overrides(stage, targets, mat_settings, override_params, override_id, correction=None, files=None):
     if not override_params and correction is None:
         return
     gain = None
@@ -8491,7 +8798,13 @@ def _apply_material_param_overrides(stage, targets, mat_settings, override_param
                 if not is_preview and 'standard_surface' not in sid:
                     continue
                 color = shader.GetInput('diffuseColor' if is_preview else 'base_color')
-                if (gain is not None and color and color.HasConnectedSource()) or any(key in mat_settings and key in PARAM_MAP and
+                has_tex_override = any(
+                    key in ('baseColorTextureDependencyId', 'roughnessTextureDependencyId', 'metallicTextureDependencyId', 'normalTextureDependencyId')
+                    and mat_settings.get(key)
+                    and (files or {}).get(mat_settings.get(key))
+                    for key in override_params
+                )
+                if (gain is not None and color and color.HasConnectedSource()) or has_tex_override or any(key in mat_settings and key in PARAM_MAP and
                        PARAM_MAP[key][1 if is_preview else 0] for key in override_params):
                     shaders.append((p.GetPath().MakeRelativePath(source_path), is_preview))
             overrides[cache_key] = None
@@ -8562,6 +8875,95 @@ def _apply_material_param_overrides(stage, targets, mat_settings, override_param
                         if was_connected:
                             inp.GetAttr().SetConnections([])
                         inp.Set(resolved_val)
+
+                # Per-slot texture map overrides (each texture channel can be overridden individually)
+                TEXTURE_MAP = {
+                    'baseColorTextureDependencyId': ('base_color', 'diffuseColor', 'color3', 'sRGB'),
+                    'roughnessTextureDependencyId': ('specular_roughness', 'roughness', 'float', 'raw'),
+                    'metallicTextureDependencyId': ('metalness', 'metallic', 'float', 'raw'),
+                    'normalTextureDependencyId': ('normal', 'normal', 'normal', 'raw'),
+                }
+                for tex_key in override_params:
+                    if tex_key not in TEXTURE_MAP:
+                        continue
+                    dep_id = mat_settings.get(tex_key)
+                    tex_path = (files or {}).get(dep_id) if dep_id else None
+                    if not tex_path:
+                        continue
+                    tex_path = _resolve_live_texture_path(tex_path)
+                    mtlx_inp, prev_inp, tex_kind, color_space = TEXTURE_MAP[tex_key]
+                    if is_preview:
+                        reader = UsdShade.Shader.Define(stage, clone_path.AppendChild('OverrideUVReader'))
+                        reader.CreateIdAttr('UsdPrimvarReader_float2')
+                        reader.CreateInput('varname', Sdf.ValueTypeNames.Token).Set('st')
+                        uv_out = reader.CreateOutput('result', Sdf.ValueTypeNames.Float2)
+                        tex_sh = UsdShade.Shader.Define(stage, clone_path.AppendChild(f'OverridePrevTex_{prev_inp}'))
+                        tex_sh.CreateIdAttr('UsdUVTexture')
+                        tex_sh.CreateInput('file', Sdf.ValueTypeNames.Asset).Set(Sdf.AssetPath(tex_path))
+                        tex_sh.CreateInput('sourceColorSpace', Sdf.ValueTypeNames.Token).Set(color_space)
+                        tex_sh.CreateInput('st', Sdf.ValueTypeNames.Float2).ConnectToSource(uv_out)
+                        if tex_kind == 'color3':
+                            t_out = tex_sh.CreateOutput('rgb', Sdf.ValueTypeNames.Float3)
+                            shader.CreateInput(prev_inp, Sdf.ValueTypeNames.Color3f).ConnectToSource(t_out)
+                        elif tex_kind == 'normal':
+                            tex_sh.CreateInput('scale', Sdf.ValueTypeNames.Float4).Set(Gf.Vec4f(2.0, 2.0, 2.0, 1.0))
+                            tex_sh.CreateInput('bias', Sdf.ValueTypeNames.Float4).Set(Gf.Vec4f(-1.0, -1.0, -1.0, 0.0))
+                            t_out = tex_sh.CreateOutput('rgb', Sdf.ValueTypeNames.Float3)
+                            shader.CreateInput(prev_inp, Sdf.ValueTypeNames.Normal3f).ConnectToSource(t_out)
+                        else:
+                            t_out = tex_sh.CreateOutput('r', Sdf.ValueTypeNames.Float)
+                            shader.CreateInput(prev_inp, Sdf.ValueTypeNames.Float).ConnectToSource(t_out)
+                    else:
+                        existing_in = shader.GetInput(mtlx_inp)
+                        if existing_in and existing_in.HasConnectedSource():
+                            src_info = existing_in.GetConnectedSource()
+                            if src_info and src_info[0]:
+                                src_sh = UsdShade.Shader(src_info[0].GetPrim())
+                                src_id = str(src_sh.GetIdAttr().Get() or '')
+                                # Follow 1-hop converter (e.g. ND_convert_color4_color3 -> ND_image_color4)
+                                if src_id.startswith('ND_convert_') and src_sh.GetInput('in') and src_sh.GetInput('in').HasConnectedSource():
+                                    up_info = src_sh.GetInput('in').GetConnectedSource()
+                                    if up_info and up_info[0]:
+                                        src_sh = UsdShade.Shader(up_info[0].GetPrim())
+                                        src_id = str(src_sh.GetIdAttr().Get() or '')
+                                if src_id.startswith('ND_image_') and src_sh.GetInput('file'):
+                                    src_sh.GetInput('file').Set(Sdf.AssetPath(tex_path))
+                                    continue
+                        uv_sh = UsdShade.Shader.Define(stage, clone_path.AppendChild('OverrideMtlxUV'))
+                        uv_sh.CreateIdAttr('ND_geompropvalue_vector2')
+                        uv_sh.CreateInput('geomprop', Sdf.ValueTypeNames.String).Set('st')
+                        mtlx_uv_out = uv_sh.CreateOutput('out', Sdf.ValueTypeNames.Float2)
+                        tex_sh = UsdShade.Shader.Define(stage, clone_path.AppendChild(f'OverrideTex_{mtlx_inp}'))
+                        file_in = tex_sh.CreateInput('file', Sdf.ValueTypeNames.Asset)
+                        file_in.Set(Sdf.AssetPath(tex_path))
+                        file_in.GetAttr().SetColorSpace('srgb_texture' if color_space == 'sRGB' else color_space)
+                        tex_sh.CreateInput('texcoord', Sdf.ValueTypeNames.Float2).ConnectToSource(mtlx_uv_out)
+                        if tex_kind == 'color3':
+                            if _image_is_rgba(tex_path):
+                                tex_sh.CreateIdAttr('ND_image_color4')
+                                rgba_out = tex_sh.CreateOutput('out', Sdf.ValueTypeNames.Color4f)
+                                conv_sh = UsdShade.Shader.Define(stage, clone_path.AppendChild(f'OverrideTexRGB_{mtlx_inp}'))
+                                conv_sh.CreateIdAttr('ND_convert_color4_color3')
+                                conv_sh.CreateInput('in', Sdf.ValueTypeNames.Color4f).ConnectToSource(rgba_out)
+                                t_out = conv_sh.CreateOutput('out', Sdf.ValueTypeNames.Color3f)
+                            else:
+                                tex_sh.CreateIdAttr('ND_image_color3')
+                                t_out = tex_sh.CreateOutput('out', Sdf.ValueTypeNames.Color3f)
+                            shader.CreateInput(mtlx_inp, Sdf.ValueTypeNames.Color3f).ConnectToSource(t_out)
+                        elif tex_kind == 'normal':
+                            tex_sh.CreateIdAttr('ND_image_vector3')
+                            t_out = tex_sh.CreateOutput('out', Sdf.ValueTypeNames.Float3)
+                            nmap = UsdShade.Shader.Define(stage, clone_path.AppendChild(f'OverrideNormalMap_{mtlx_inp}'))
+                            nmap.CreateIdAttr('ND_normalmap_float')
+                            nmap.CreateInput('in', Sdf.ValueTypeNames.Float3).ConnectToSource(t_out)
+                            nmap.CreateInput('space', Sdf.ValueTypeNames.String).Set('tangent')
+                            nmap.CreateInput('scale', Sdf.ValueTypeNames.Float).Set(1.0)
+                            n_out = nmap.CreateOutput('out', Sdf.ValueTypeNames.Float3)
+                            shader.CreateInput(mtlx_inp, Sdf.ValueTypeNames.Float3).ConnectToSource(n_out)
+                        else:
+                            tex_sh.CreateIdAttr('ND_image_float')
+                            t_out = tex_sh.CreateOutput('out', Sdf.ValueTypeNames.Float)
+                            shader.CreateInput(mtlx_inp, Sdf.ValueTypeNames.Float).ConnectToSource(t_out)
         clone = overrides[cache_key]
         if clone:
             if (
@@ -8609,7 +9011,7 @@ def author_materialx_rules(stage,node,files,procedural_graph=None,selected_overr
         if targets:
             if rule.get('mode') == 'override':
                 _apply_material_param_overrides(stage, targets, rule.get('material') or {}, rule.get('overrideParams') or [],
-                                                (node.get('id'), rule.get('id'), index), rule.get('baseColorCorrection'))
+                                                (node.get('id'), rule.get('id'), index), rule.get('baseColorCorrection'), files=files)
                 continue
             sub=procedural_mtlx.collect_rule_subgraph(procedural_graph,node.get('id'),rule.get('id'))
             material=author_materialx(stage,{**rule['material'],'bindingTargets':targets},files,procedural_subgraph=sub)
@@ -8618,6 +9020,30 @@ def author_materialx_rules(stage,node,files,procedural_graph=None,selected_overr
                     for purpose in (UsdShade.Tokens.allPurpose,UsdShade.Tokens.full,UsdShade.Tokens.preview):
                         UsdShade.MaterialBindingAPI(stage.GetPrimAtPath(path)).Bind(material,bindingStrength=UsdShade.Tokens.weakerThanDescendants,materialPurpose=purpose)
     return stats
+
+
+def globalskin_matches(request, stage=None):
+    from pxr import UsdShade
+    from globalskin_node import globalskin_targets, globalskin_material_scope, resolve_globalskin_textures_dir
+    graph = request['graph']
+    target = graph['targetNodeId']
+    node = next(n for n in graph['nodes'] if n['id'] == target)
+    if node['operation'] != 'globalskin':
+        raise ValueError('Choose a GlobalSkin node')
+    cfg = node.get('globalSkin') or {}
+    textures = resolve_globalskin_textures_dir(cfg.get('pluginFolder', ''))
+    if not any(e['target'] == target for e in graph['edges']):
+        return {'connected': False, 'texturesReady': bool(textures), 'matches': []}
+    if stage is None:
+        stage, alive, _ = compile_graph(graph, frame=request.get('frame', 0.0))
+    scope = globalskin_material_scope(target)
+    matches = []
+    for prim, slot in globalskin_targets(stage, cfg):
+        material, _ = UsdShade.MaterialBindingAPI(prim).ComputeBoundMaterial()
+        bound = bool(material and material.GetPath().HasPrefix(scope))
+        matches.append({'path': str(prim.GetPath()), 'slot': slot,
+                        'bound': bound, 'instanceProxy': prim.IsInstanceProxy()})
+    return {'connected': True, 'texturesReady': bool(textures), 'matches': matches}
 
 
 def materialx_rule_matches(request):
@@ -8664,6 +9090,8 @@ def asset_override_inputs(request):
             if child and child.identifier not in layers:
                 layers[child.identifier] = child
                 pending.append(child)
+    from smoke_volume import cache_root
+    generated_smoke_root = asset_key(str(cache_root())) + os.sep
     discovered = {}
     for layer in layers.values():
         origins = json.loads(layer.customLayerData.get('orchflowAssetOrigins', '{}'))
@@ -8678,6 +9106,8 @@ def asset_override_inputs(request):
             if not original or original.startswith('anon:'):
                 return path
             key = asset_key(original)
+            if key.startswith(generated_smoke_root):
+                return path
             if key not in discovered:
                 kind = 'usd' if os.path.splitext(original)[1].lower() in ('.usd', '.usda', '.usdc', '.usdz') else 'asset'
                 discovered[key] = {'path': original, 'kind': kind}
@@ -9514,7 +9944,9 @@ def _apply_single_hdri_dome(stage, prim_path_str, params, files, create=True):
 def apply_hdri(stage, hdri_cfg, files):
     cfg = hdri_cfg if isinstance(hdri_cfg, dict) else {}
     touched = []
-    primary = _apply_single_hdri_dome(stage, '/Scene/OrchFlowHDRI', cfg, files, create=True)
+    primary_path = '/Scene/OrchFlowHDRI'
+    primary_enabled = bool(cfg.get('enabled', True))
+    primary = _apply_single_hdri_dome(stage, primary_path, cfg, files, create=True)
     if primary:
         touched.append(primary)
     for item in (cfg.get('domes') or []):
@@ -9524,13 +9956,44 @@ def apply_hdri(stage, hdri_cfg, files):
         if not prim_path:
             continue
         mode = str(item.get('mode') or 'override')
+        # An upstream HDRI node can have the same canonical dome path. When
+        # the local primary is soloed, its settings own that path; the upstream
+        # OFF override must not deactivate the replacement dome.
+        if primary_enabled and mode == 'override' and prim_path == primary_path:
+            continue
         p = _apply_single_hdri_dome(stage, prim_path, item, files, create=(mode == 'create'))
         if p:
             touched.append(p)
     return touched
 
 
-def _hair_query_matches(raw_query, prim_path_str):
+def resolve_hair_lock_query(stage, raw_query):
+    """Resolve a saved generated curve leaf to the current curve in its stable groom scope."""
+    import re
+    from pxr import UsdGeom
+
+    terms = []
+    for term in str(raw_query or '').split(','):
+        term = term.strip()
+        exclusion = term.startswith('!')
+        path = term[1:].strip() if exclusion else term
+        if re.fullmatch(r'/(?:[A-Za-z0-9_]+/)*HairLocks_Groom(?:_[A-Za-z0-9_]+)?/Curves_[0-9a-fA-F]{8}', path):
+            prim = stage.GetPrimAtPath(path)
+            if not prim or not prim.IsActive():
+                scope = stage.GetPrimAtPath(path.rsplit('/', 1)[0])
+                if scope:
+                    curves = [
+                        child for child in scope.GetChildren()
+                        if child.IsActive() and child.IsA(UsdGeom.BasisCurves)
+                        and child.HasAttribute('sublayer:hairLockIds')
+                    ]
+                    if len(curves) == 1:
+                        path = str(curves[0].GetPath())
+        terms.append(('!' if exclusion else '') + path)
+    return ', '.join(terms)
+
+
+def _hair_query_matches(raw_query, prim_path_str, *, include_facial_on_wildcard=False):
     import fnmatch
 
     terms = [t.strip().lower() for t in str(raw_query or '').split(',') if t.strip()]
@@ -9552,7 +10015,7 @@ def _hair_query_matches(raw_query, prim_path_str):
     if excludes and any(_hit(t) for t in excludes):
         return False
     if not includes or '*' in includes:
-        if any(tag in low for tag in ('/eyebrow_groom', '/eyelash_groom', '/hairlocks_groom')):
+        if not include_facial_on_wildcard and any(tag in low for tag in ('/eyebrow_groom', '/eyelash_groom', '/hairlocks_groom')):
             return False
         return True
     return any(_hit(t) for t in includes)
@@ -9680,6 +10143,17 @@ def inspect_stage_skeletons(request):
                     ]
                     for wm in world_mats
                 ]
+            facial_controls = []
+            try:
+                from pose_node import _find_head_dna_source
+                head_dna = _find_head_dna_source(prim)
+                if head_dna:
+                    from metahuman_riglogic import get_facial_riglogic_solver
+                    f_solver = get_facial_riglogic_solver(head_dna)
+                    if f_solver is not None:
+                        facial_controls = list(f_solver.raw_control_names)
+            except Exception:
+                facial_controls = []
             skeletons.append({
                 'path': str(prim.GetPath()),
                 'name': prim.GetName(),
@@ -9689,6 +10163,8 @@ def inspect_stage_skeletons(request):
                 'skelToWorld': [[float(world[r][c]) for c in range(4)] for r in range(4)] if local else None,
                 'instanceProxy': bool(prim.IsInstanceProxy()),
                 'bvhSource': bool(prim.GetCustomDataByKey('sublayer:bvhSourceSkeleton')),
+                'hasFacialRig': bool(facial_controls),
+                'facialControls': facial_controls,
             })
         elif prim.IsA(UsdSkel.Animation):
             anim = UsdSkel.Animation(prim)
@@ -10681,6 +11157,28 @@ def apply_live_groom_xforms(changed_grooms, live_grooms):
                 mat_op.Set(local_mat, tc)
                 tc_mats.append((tc, local_mat))
             prim_updates.append((pe['prim_path'], tc_mats))
+        for ee in entry.get('exploded_entries') or []:
+            from pxr import Gf, Usd, UsdGeom
+            ex_offset = _joint_attachment_offset({
+                **nj,
+                'offsetTranslation': [0.0, 0.0, 0.0],
+                'offsetPivot': [0.0, 0.0, 0.0],
+            }) * Gf.Matrix4d(1.0).SetScale(ee['joint_scale'])
+            ee['mat_op'].Set(ex_offset)
+            bbox_cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_], useExtentsHint=False)
+            bbox = bbox_cache.ComputeWorldBound(ee['dup_prim'])
+            rng = bbox.ComputeAlignedRange()
+            ex_x, ex_y, ex_z = ee['explode_pos']
+            if not rng.IsEmpty():
+                bcenter = (rng.GetMin() + rng.GetMax()) * 0.5
+                shift_mat = Gf.Matrix4d(1.0).SetTranslate(
+                    Gf.Vec3d(ex_x - float(bcenter[0]), ex_y - float(bcenter[1]), ex_z - float(bcenter[2]))
+                )
+                place_mat = ex_offset * shift_mat
+            else:
+                place_mat = ex_offset * Gf.Matrix4d(1.0).SetTranslate(Gf.Vec3d(ex_x, ex_y, ex_z))
+            ee['mat_op'].Set(place_mat)
+            prim_updates.append((ee['prim_path'], [(Usd.TimeCode.Default(), place_mat)]))
     return prim_updates
 
 
@@ -11385,22 +11883,36 @@ def _reference_mirrored_attachment(stage, source):
     return mirror
 
 
-def _author_rigid_attachment(prim, skeleton, joint, joint_space):
-    from pxr import Sdf, UsdGeom
+def _author_rigid_attachment(prim, skeleton, joint, joint_space, *, node_id=None, rule_id=None, mirror_basis=None):
+    from pxr import Gf, Sdf, UsdGeom
 
     prefix = 'sublayer:rigidAttachment'
     prim.CreateRelationship(prefix + ':skeleton').SetTargets([skeleton.GetPath()])
     prim.CreateAttribute(prefix + ':joint', Sdf.ValueTypeNames.Token).Set(joint)
     anchor = prim.CreateAttribute(prefix + ':jointSpace', Sdf.ValueTypeNames.Matrix4d)
     anchor.Set(joint_space)
+    if node_id:
+        prim.CreateAttribute(prefix + ':nodeId', Sdf.ValueTypeNames.String).Set(str(node_id))
+    if rule_id:
+        prim.CreateAttribute(prefix + ':ruleId', Sdf.ValueTypeNames.String).Set(str(rule_id))
+    if mirror_basis is not None:
+        prim.CreateAttribute(prefix + ':mirrorBasis', Sdf.ValueTypeNames.Matrix4d).Set(Gf.Matrix4d(mirror_basis))
     xf = UsdGeom.Xformable(prim)
+    preserved_scale_ops = [
+        op
+        for op in xf.GetOrderedXformOps()
+        if op.GetOpType() == UsdGeom.XformOp.TypeScale and 'rigidAttachment' not in op.GetOpName()
+    ]
     xf.ClearXformOpOrder()
-    return xf.AddTransformOp(opSuffix='rigidAttachment'), anchor
+    mat_op = xf.AddTransformOp(opSuffix='rigidAttachment')
+    if preserved_scale_ops:
+        xf.SetXformOpOrder([mat_op] + preserved_scale_ops)
+    return mat_op, anchor
 
 
-def update_rigid_character_attachments(stage, attachments=None):
+def update_rigid_character_attachments(stage, attachments=None, live_grooms=None):
     """Recompose rigid prop and groom xforms against the current skeletal pose."""
-    from pxr import Usd, UsdGeom, UsdSkel
+    from pxr import Gf, Sdf, Usd, UsdGeom, UsdSkel
 
     prefixes = ('sublayer:rigidAttachment', 'sublayer:headGroom')
     if attachments is None:
@@ -11408,7 +11920,7 @@ def update_rigid_character_attachments(stage, attachments=None):
             prim for prim in stage.Traverse()
             if any(prim.HasRelationship(prefix + ':skeleton') for prefix in prefixes)
         ]
-    if not attachments:
+    if not attachments and not live_grooms:
         return []
     cache = UsdSkel.Cache()
     for prim in stage.Traverse():
@@ -11417,6 +11929,7 @@ def update_rigid_character_attachments(stage, attachments=None):
 
     xforms = UsdGeom.XformCache()
     updates = []
+    refreshed_rules = {}
     for prim in attachments:
         prefix = next((p for p in prefixes if prim.HasRelationship(p + ':skeleton')), None)
         if prefix is None:
@@ -11430,7 +11943,8 @@ def update_rigid_character_attachments(stage, attachments=None):
         if not query or not joint:
             continue
         joint_index = _find_joint_index(query.GetJointOrder(), joint)
-        anchor = prim.GetAttribute(prefix + ':jointSpace').Get()
+        anchor_attr = prim.GetAttribute(prefix + ':jointSpace')
+        anchor = anchor_attr.Get() if anchor_attr else None
         op_name = 'xformOp:transform:rigidAttachment' if prefix == prefixes[0] else 'xformOp:transform'
         transform = next((op for op in UsdGeom.Xformable(prim).GetOrderedXformOps() if op.GetOpName() == op_name), None)
         if joint_index is None or anchor is None or not transform:
@@ -11438,6 +11952,7 @@ def update_rigid_character_attachments(stage, attachments=None):
         parent = prim.GetParent()
         animation = query.GetAnimQuery()
         samples = set(animation.GetJointTransformTimeSamples()) if animation else set()
+        samples.update(transform.GetTimeSamples())
         for ancestor in (skeleton, parent):
             while ancestor and not ancestor.IsPseudoRoot():
                 xf = UsdGeom.Xformable(ancestor)
@@ -11450,16 +11965,88 @@ def update_rigid_character_attachments(stage, attachments=None):
         if len(samples) > 1 and 0 < end - start <= 1000:
             samples.update(float(frame) for frame in range(int(round(start)), int(round(end)) + 1))
 
+        mirror_attr = prim.GetAttribute(prefix + ':mirrorBasis') if prefix == prefixes[0] else None
+        mirror_basis = Gf.Matrix4d(mirror_attr.Get()) if (mirror_attr and mirror_attr.HasAuthoredValue()) else Gf.Matrix4d(1.0)
+        offset_only = anchor * mirror_basis.GetInverse()
+
         transform.GetAttr().Clear()
-        for timecode in [Usd.TimeCode.Default(), *map(Usd.TimeCode, sorted(samples))]:
+        timecode_list = [Usd.TimeCode.Default(), *map(Usd.TimeCode, sorted(samples))]
+        sample_records = []
+        joint_world_samples = []
+        for timecode in timecode_list:
             joints = query.ComputeJointSkelTransforms(timecode)
             if joints is None or joint_index >= len(joints):
                 continue
             xforms.SetTime(timecode)
-            joint_world = joints[joint_index] * xforms.GetLocalToWorldTransform(skeleton)
-            parent_world = xforms.GetLocalToWorldTransform(parent)
-            transform.Set(anchor * joint_world * parent_world.GetInverse(), timecode)
+            skel_world = xforms.GetLocalToWorldTransform(skeleton)
+            raw_joint_world = joints[joint_index] * skel_world
+            joint_world_with_mirror = mirror_basis * raw_joint_world
+            parent_world = (
+                xforms.GetLocalToWorldTransform(parent)
+                if parent and parent.GetPath() != Sdf.Path.absoluteRootPath
+                else Gf.Matrix4d(1.0)
+            )
+            post_mat = joint_world_with_mirror * parent_world.GetInverse()
+            transform.Set(offset_only * post_mat, timecode)
+            if live_grooms is not None and prefix == prefixes[0]:
+                sample_records.append((timecode, post_mat))
+                if not timecode.IsDefault() or not samples:
+                    joint_world_samples.append((timecode, Gf.Matrix4d(raw_joint_world)))
+        if live_grooms is not None and prefix == prefixes[0]:
+            nid_attr = prim.GetAttribute(prefix + ':nodeId')
+            rid_attr = prim.GetAttribute(prefix + ':ruleId')
+            nid = nid_attr.Get() if (nid_attr and nid_attr.HasAuthoredValue()) else None
+            rid = rid_attr.Get() if (rid_attr and rid_attr.HasAuthoredValue()) else None
+            if nid and rid:
+                key = ('joint', nid, rid)
+                bucket = refreshed_rules.setdefault(key, {'prim_entries': [], 'joint_world_samples': None})
+                if bucket['joint_world_samples'] is None and joint_world_samples:
+                    bucket['joint_world_samples'] = joint_world_samples
+                bucket['prim_entries'].append({
+                    'prim_path': str(prim.GetPath()),
+                    'mat_op': transform,
+                    'joint_space_attr': anchor_attr,
+                    'mirror_basis': mirror_basis,
+                    'samples': sample_records,
+                })
         updates.append(prim)
+
+    if live_grooms is not None:
+        for key, bucket in refreshed_rules.items():
+            prev_entry = live_grooms.get(key) or {}
+            live_grooms[key] = {
+                **prev_entry,
+                'kind': 'joint',
+                'prim_entries': bucket['prim_entries'],
+                'joint_world_samples': bucket['joint_world_samples'] or prev_entry.get('joint_world_samples') or [],
+            }
+        # Also refresh joint_world_samples for joint rules whose targetQuery matched 0 prims
+        for key, entry in list(live_grooms.items()):
+            if (
+                isinstance(key, tuple)
+                and len(key) == 3
+                and key[0] == 'joint'
+                and key not in refreshed_rules
+                and isinstance(entry, dict)
+                and entry.get('skeleton_path')
+                and entry.get('joint_name')
+            ):
+                sk = stage.GetPrimAtPath(entry['skeleton_path'])
+                if sk and sk.IsValid() and sk.IsA(UsdSkel.Skeleton):
+                    sq = cache.GetSkelQuery(UsdSkel.Skeleton(sk))
+                    ji = _find_joint_index(sq.GetJointOrder(), entry['joint_name']) if sq else None
+                    if sq and ji is not None:
+                        anim = sq.GetAnimQuery()
+                        ts = sorted(set(float(t) for t in anim.GetJointTransformTimeSamples())) if anim else []
+                        tcs = [Usd.TimeCode(t) for t in ts] if ts else [Usd.TimeCode.Default()]
+                        jws = []
+                        for tc in tcs:
+                            joints = sq.ComputeJointSkelTransforms(tc)
+                            if joints is not None and ji < len(joints):
+                                xforms.SetTime(tc)
+                                jws.append((tc, Gf.Matrix4d(joints[ji] * xforms.GetLocalToWorldTransform(sk))))
+                        if jws:
+                            entry['joint_world_samples'] = jws
     return updates
 
 
@@ -11654,7 +12241,7 @@ def compose_character_node(inputs, node, files=None, reload=False, wrap_fn=None,
             if str(p.GetPath()) != '/Scene'
             and not p.IsA(UsdSkel.Skeleton)
             and not p.IsA(UsdSkel.Animation)
-            and _hair_query_matches(query, str(p.GetPath()))
+            and _character_query_matches(query, str(p.GetPath()))
         ]
         for m_prim in _filter_outermost_prims(matched):
             referenced_prims.append(m_prim)
@@ -11726,7 +12313,7 @@ def compose_character_node(inputs, node, files=None, reload=False, wrap_fn=None,
     # 2. Joint attachments (assign wildcard prims/Xforms to follow joints via UsdSkel.Cache)
     joint_rules = [
         r for r in (cfg.get('jointAttachments') or [])
-        if r.get('enabled', True) and str(r.get('targetQuery') or '').strip() and str(r.get('jointName') or '').strip()
+        if r.get('enabled', True) and str(r.get('jointName') or '').strip()
     ]
     if joint_rules:
         skel_cache = UsdSkel.Cache()
@@ -11735,6 +12322,19 @@ def compose_character_node(inputs, node, files=None, reload=False, wrap_fn=None,
         start_tc = stage.GetStartTimeCode()
         end_tc = stage.GetEndTimeCode()
         attachment_prims = list(stage.Traverse())
+
+        def _prim_display_path(p):
+            parts = []
+            cur = p
+            while cur and cur.IsValid() and not cur.IsPseudoRoot():
+                name = cur.GetName()
+                if name.startswith('Branch_'):
+                    dn = cur.GetDisplayName()
+                    if dn:
+                        name = dn
+                parts.append(name)
+                cur = cur.GetParent()
+            return '/' + '/'.join(reversed(parts))
 
         for rule in joint_rules:
             target_skel = _resolve_skeleton(rule.get('skeletonPath'))
@@ -11747,31 +12347,6 @@ def compose_character_node(inputs, node, files=None, reload=False, wrap_fn=None,
             joint_idx = _find_joint_index(joint_order, rule.get('jointName'))
             if joint_idx is None:
                 continue
-
-            query = str(rule.get('targetQuery') or '').strip()
-            matched = [
-                p for p in attachment_prims
-                if str(p.GetPath()) != '/Scene'
-                and p.IsA(UsdGeom.Xformable)
-                and not p.IsA(UsdSkel.Skeleton)
-                and not p.IsA(UsdSkel.Animation)
-                and not target_skel.GetPath().HasPrefix(p.GetPath())
-                and _hair_query_matches(query, str(p.GetPath()))
-            ]
-            outermost = _filter_outermost_prims(matched)
-            if not outermost:
-                continue
-            attachments = [(prim, joint_idx, Gf.Matrix4d(1)) for prim in outermost]
-            if rule.get('mirror'):
-                opposite = _find_opposite_joint_index(joint_order, joint_idx)
-                if opposite is None:
-                    raise ValueError(f'No unique opposite joint for {joint_order[joint_idx]}')
-                mirror_basis = _mirrored_joint_basis(skel_query, joint_idx, opposite)
-                attachments.extend(
-                    (_reference_mirrored_attachment(stage, prim), opposite, mirror_basis) for prim in outermost
-                )
-            referenced_prims.extend(prim for prim, _, _ in attachments)
-            referenced_prims.append(target_skel)
 
             anim_query = skel_query.GetAnimQuery()
             anim_samples = anim_query.GetJointTransformTimeSamples() if anim_query else []
@@ -11786,10 +12361,56 @@ def compose_character_node(inputs, node, files=None, reload=False, wrap_fn=None,
             else:
                 timecodes = [Usd.TimeCode.Default()]
 
-            offset_mat = _joint_attachment_offset(rule)
-
-            live_prim_entries = []
             joint_world_samples = []
+            if live_grooms is not None:
+                for tc in timecodes:
+                    xform_cache.SetTime(tc)
+                    joint_skel_xforms = skel_query.ComputeJointSkelTransforms(tc)
+                    if joint_skel_xforms and joint_idx < len(joint_skel_xforms):
+                        skel_world = xform_cache.GetLocalToWorldTransform(target_skel)
+                        joint_world_samples.append((tc, Gf.Matrix4d(joint_skel_xforms[joint_idx] * skel_world)))
+
+            query = str(rule.get('targetQuery') or '').strip()
+            matched = [
+                p for p in attachment_prims
+                if query
+                and str(p.GetPath()) != '/Scene'
+                and p.IsA(UsdGeom.Xformable)
+                and not p.IsA(UsdSkel.Skeleton)
+                and not p.IsA(UsdSkel.Animation)
+                and not target_skel.GetPath().HasPrefix(p.GetPath())
+                and (
+                    _character_query_matches(query, str(p.GetPath()))
+                    or _character_query_matches(query, _prim_display_path(p))
+                )
+            ]
+            outermost = _filter_outermost_prims(matched)
+            if not outermost:
+                if live_grooms is not None and joint_world_samples:
+                    live_grooms[('joint', node.get('id'), rule.get('id'))] = {
+                        'kind': 'joint',
+                        'prim_entries': [],
+                        'joint_world_samples': joint_world_samples,
+                        'skeleton_path': str(target_skel.GetPath()),
+                        'joint_name': joint_order[joint_idx],
+                    }
+                continue
+            attachments = [(prim, joint_idx, Gf.Matrix4d(1)) for prim in outermost]
+            if rule.get('mirror'):
+                opposite = _find_opposite_joint_index(joint_order, joint_idx)
+                if opposite is None:
+                    # Central joint (e.g. head, neck, spine, pelvis): mirror across the
+                    # skeleton's lateral symmetry plane on the same joint.
+                    opposite = joint_idx
+                mirror_basis = _mirrored_joint_basis(skel_query, joint_idx, opposite)
+                attachments.extend(
+                    (_reference_mirrored_attachment(stage, prim), opposite, mirror_basis) for prim in outermost
+                )
+            referenced_prims.extend(prim for prim, _, _ in attachments)
+            referenced_prims.append(target_skel)
+
+            offset_mat = _joint_attachment_offset(rule)
+            live_prim_entries = []
 
             for attachment_index, (prim, attachment_joint, mirror_basis) in enumerate(attachments):
                 if prim.HasAPI(UsdSkel.BindingAPI):
@@ -11797,7 +12418,13 @@ def compose_character_node(inputs, node, files=None, reload=False, wrap_fn=None,
                     if rel and rel.HasAuthoredTargets():
                         rel.ClearTargets(True)
                 mat_op, joint_space_attr = _author_rigid_attachment(
-                    prim, target_skel, joint_order[attachment_joint], offset_mat * mirror_basis,
+                    prim,
+                    target_skel,
+                    joint_order[attachment_joint],
+                    offset_mat * mirror_basis,
+                    node_id=node.get('id'),
+                    rule_id=rule.get('id'),
+                    mirror_basis=mirror_basis,
                 )
                 sample_records = []
                 for tc in timecodes:
@@ -11807,8 +12434,6 @@ def compose_character_node(inputs, node, files=None, reload=False, wrap_fn=None,
                         continue
                     skel_world = xform_cache.GetLocalToWorldTransform(target_skel)
                     joint_world = mirror_basis * joint_skel_xforms[attachment_joint] * skel_world
-                    if attachment_index == 0 and live_grooms is not None:
-                        joint_world_samples.append((tc, Gf.Matrix4d(joint_world)))
                     parent = prim.GetParent()
                     parent_world = (
                         xform_cache.GetLocalToWorldTransform(parent)
@@ -11827,12 +12452,157 @@ def compose_character_node(inputs, node, files=None, reload=False, wrap_fn=None,
                         'mirror_basis': mirror_basis,
                         'samples': sample_records,
                     })
-            if live_grooms is not None and live_prim_entries:
+            if live_grooms is not None:
                 live_grooms[('joint', node.get('id'), rule.get('id'))] = {
                     'kind': 'joint',
                     'prim_entries': live_prim_entries,
                     'joint_world_samples': joint_world_samples,
+                    'skeleton_path': str(target_skel.GetPath()),
+                    'joint_name': joint_order[joint_idx],
                 }
+
+        if cfg.get('explodedPreview'):
+            preview_root_path = Sdf.Path('/Scene/_ExplodedPreview')
+            preview_root = stage.DefinePrim(preview_root_path, 'Xform')
+            left_idx = 0
+            right_idx = 0
+            for rule_index, rule in enumerate(joint_rules):
+                target_skel = _resolve_skeleton(rule.get('skeletonPath'))
+                if not target_skel:
+                    continue
+                skel_query = skel_cache.GetSkelQuery(UsdSkel.Skeleton(target_skel))
+                if not skel_query:
+                    continue
+                joint_order = skel_query.GetJointOrder()
+                joint_idx = _find_joint_index(joint_order, rule.get('jointName'))
+                if joint_idx is None:
+                    continue
+                query = str(rule.get('targetQuery') or '').strip()
+                if not query:
+                    continue
+                matched = [
+                    p for p in attachment_prims
+                    if str(p.GetPath()) != '/Scene'
+                    and not str(p.GetPath()).startswith('/Scene/_ExplodedPreview')
+                    and p.IsA(UsdGeom.Xformable)
+                    and not p.IsA(UsdSkel.Skeleton)
+                    and not p.IsA(UsdSkel.Animation)
+                    and not target_skel.GetPath().HasPrefix(p.GetPath())
+                    and (
+                        _character_query_matches(query, str(p.GetPath()))
+                        or _character_query_matches(query, _prim_display_path(p))
+                    )
+                ]
+                outermost = _filter_outermost_prims(matched)
+                if not outermost:
+                    continue
+                joint_name = str(rule.get('jointName') or '')
+                jl = joint_name.lower()
+                is_char_right = any(tok in jl for tok in ('_r', '.r', '-r', 'right'))
+                is_char_left = any(tok in jl for tok in ('_l', '.l', '-l', 'left'))
+                if is_char_right and not is_char_left:
+                    side = -1
+                    slot = left_idx
+                    left_idx += 1
+                elif is_char_left and not is_char_right:
+                    side = 1
+                    slot = right_idx
+                    right_idx += 1
+                elif rule_index % 2 == 0:
+                    side = -1
+                    slot = left_idx
+                    left_idx += 1
+                else:
+                    side = 1
+                    slot = right_idx
+                    right_idx += 1
+
+                tc_default = Usd.TimeCode.Default()
+                xform_cache.SetTime(tc_default)
+                joint_skel_xforms = skel_query.ComputeJointSkelTransforms(tc_default)
+                if joint_skel_xforms and joint_idx < len(joint_skel_xforms):
+                    skel_world = xform_cache.GetLocalToWorldTransform(target_skel)
+                    joint_world = Gf.Matrix4d(joint_skel_xforms[joint_idx] * skel_world)
+                    j_pos = joint_world.ExtractTranslation()
+                    target_y = float(j_pos[1])
+                    joint_scale = Gf.Vec3d(
+                        joint_world.GetRow3(0).GetLength(),
+                        joint_world.GetRow3(1).GetLength(),
+                        joint_world.GetRow3(2).GetLength(),
+                    )
+                else:
+                    target_y = 1.2 + slot * 0.45
+                    joint_scale = Gf.Vec3d(1.0, 1.0, 1.0)
+
+                explode_axis = str(cfg.get('explodedAxis') or 'X').upper()
+                if explode_axis == 'Z':
+                    explode_x = 0.0
+                    explode_z = float(side * 0.95)
+                else:
+                    explode_x = float(side * 0.95)
+                    explode_z = 0.0
+                explode_y = float(max(0.95, min(1.75, target_y)))
+                offset_mat = _joint_attachment_offset({
+                    **rule,
+                    'offsetTranslation': [0.0, 0.0, 0.0],
+                    'offsetPivot': [0.0, 0.0, 0.0],
+                }) * Gf.Matrix4d(1.0).SetScale(joint_scale)
+                bbox_cache = UsdGeom.BBoxCache(tc_default, [UsdGeom.Tokens.default_], useExtentsHint=False)
+
+                import hashlib
+                sig_str = f"{rule.get('forwardAxis')}|{rule.get('upAxis')}|{rule.get('offsetScale')}|{rule.get('offsetRotation')}"
+                sig_hash = hashlib.md5(sig_str.encode('utf-8')).hexdigest()[:6]
+
+                for dup_i, src_prim in enumerate(outermost):
+                    dup_name = f'{src_prim.GetName()}_{rule_index}_{dup_i}_{sig_hash}'
+                    dup_path = _character_generated_path(stage, preview_root_path, dup_name, 1)
+                    dup_prim = stage.OverridePrim(dup_path)
+                    src_path = src_prim.GetPath()
+                    dup_prim.GetReferences().AddInternalReference(src_path)
+                    for original in Usd.PrimRange(src_prim):
+                        for prop in original.GetAuthoredProperties():
+                            if isinstance(prop, Usd.Relationship):
+                                targets = prop.GetTargets()
+                                if any(not t.HasPrefix(src_path) for t in targets):
+                                    rel = stage.GetRelationshipAtPath(prop.GetPath().ReplacePrefix(src_path, dup_path))
+                                    if rel:
+                                        rel.SetTargets([t.ReplacePrefix(src_path, dup_path) for t in targets])
+                    if dup_prim.HasAPI(UsdSkel.BindingAPI):
+                        rel = dup_prim.GetRelationship('skel:skeleton')
+                        if rel and rel.HasAuthoredTargets():
+                            rel.ClearTargets(True)
+                    dup_xf = UsdGeom.Xformable(dup_prim)
+                    dup_xf.ClearXformOpOrder()
+                    mat_op = dup_xf.AddTransformOp(opSuffix='explodedPreview')
+                    mat_op.Set(offset_mat)
+                    bbox = bbox_cache.ComputeWorldBound(dup_prim)
+                    rng = bbox.ComputeAlignedRange()
+                    if not rng.IsEmpty():
+                        bcenter = (rng.GetMin() + rng.GetMax()) * 0.5
+                        shift_mat = Gf.Matrix4d(1.0).SetTranslate(
+                            Gf.Vec3d(
+                                explode_x - float(bcenter[0]),
+                                explode_y + dup_i * 0.35 - float(bcenter[1]),
+                                explode_z - float(bcenter[2]),
+                            )
+                        )
+                        place_mat = offset_mat * shift_mat
+                    else:
+                        place_mat = offset_mat * Gf.Matrix4d(1.0).SetTranslate(
+                            Gf.Vec3d(explode_x, explode_y + dup_i * 0.35, explode_z)
+                        )
+                    mat_op.Set(place_mat)
+                    if live_grooms is not None:
+                        lg_entry = live_grooms.get(('joint', node.get('id'), rule.get('id')))
+                        if lg_entry is not None:
+                            lg_entry.setdefault('exploded_entries', []).append({
+                                'prim_path': str(dup_path),
+                                'dup_prim': dup_prim,
+                                'mat_op': mat_op,
+                                'joint_scale': joint_scale,
+                                'explode_pos': (explode_x, explode_y + dup_i * 0.35, explode_z),
+                            })
+                            lg_entry['exploded_pos'] = [explode_x, explode_y + dup_i * 0.35, explode_z]
 
     # 3. Animated Cloth Caches (attached to character root with scale/up/front overrides)
     cloth_caches = [
@@ -12055,7 +12825,7 @@ def compose_character_node(inputs, node, files=None, reload=False, wrap_fn=None,
                     )
                     rigid_grooms[prim.GetPath()] = prim
         if not skel_pose_changed:
-            update_rigid_character_attachments(stage, rigid_grooms.values())
+            update_rigid_character_attachments(stage, rigid_grooms.values(), live_grooms=live_grooms)
 
     # Filter new accessory inputs at a merge. A single input and any composed
     # upstream Character already carry the complete set of retained prims.
@@ -12076,7 +12846,7 @@ def compose_character_node(inputs, node, files=None, reload=False, wrap_fn=None,
         _prune_unreferenced_character_branches(stage, inherited_branches | {base_branch_path}, referenced_prims)
 
     if skel_pose_changed:
-        update_rigid_character_attachments(stage)
+        update_rigid_character_attachments(stage, live_grooms=live_grooms)
     if deformed_surfaces:
         update_surface_bound_hair(stage, frame=0.0, all_timecodes=True, skip_paths=bound_in_this_node)
     return stage, keepalive
@@ -12829,19 +13599,19 @@ def update_surface_bound_hair(stage, frame=0.0, all_timecodes=False, skip_paths=
     return updates
 
 
-def _apply_hair_surface_binding(stage, cfg):
+def _apply_hair_surface_binding(stage, cfg, frame=None):
     rows = cfg.get('surfaceBindings')
     if rows is None:
-        return _apply_hair_surface_binding_row(stage, cfg)
+        return _apply_hair_surface_binding_row(stage, cfg, frame=frame)
     if not isinstance(rows, list) or len(rows) > 256:
         raise ValueError('Hair surface bindings must be a list of up to 256 rows')
     from pxr import UsdGeom
-    ready = []
-    assigned = set()
+    ready = {}
+    assigned = {}
     for row in rows:
         if not isinstance(row, dict):
             raise ValueError('Invalid hair surface binding row')
-        query = str(row.get('groomQuery') or '').strip()
+        query = resolve_hair_lock_query(stage, row.get('groomQuery')).strip()
         target = str(row.get('targetMeshPath') or '').strip()
         if not query or not target:
             continue
@@ -12851,19 +13621,27 @@ def _apply_hair_surface_binding(stage, cfg):
         matched = [
             str(p.GetPath()) for p in stage.Traverse()
             if not p.IsInstanceProxy() and p.IsA(UsdGeom.BasisCurves)
-            and _hair_query_matches(query, str(p.GetPath()))
+            and _hair_query_matches(query, str(p.GetPath()), include_facial_on_wildcard=True)
         ]
-        if assigned.intersection(matched):
-            raise ValueError('A groom matches multiple surface binding rows. Use non-overlapping groom selections.')
-        assigned.update(matched)
-        ready.append({**cfg, 'surfaceMeshPath': target, 'targetQuery': query})
+        for path in matched:
+            previous_target = assigned.get(path)
+            if previous_target is not None and previous_target != target:
+                raise ValueError(
+                    f'Groom "{path}" matches surface binding rows targeting different meshes '
+                    f'("{previous_target}" and "{target}"). Use non-overlapping groom selections.'
+                )
+            assigned[path] = target
+            ready.setdefault(target, set()).add(path)
     bound = False
-    for row_cfg in ready:
-        bound = _apply_hair_surface_binding_row(stage, row_cfg, explicit_query=True) or bound
+    for target, paths in ready.items():
+        row_cfg = {**cfg, 'surfaceMeshPath': target}
+        bound = _apply_hair_surface_binding_row(
+            stage, row_cfg, explicit_query=True, frame=frame, matched_paths=paths
+        ) or bound
     return bound
 
 
-def _apply_hair_surface_binding_row(stage, cfg, explicit_query=False):
+def _apply_hair_surface_binding_row(stage, cfg, explicit_query=False, frame=None, matched_paths=None):
     """Bind matching Hair/CreatedHair BasisCurves to a deforming surface mesh via barycentric triangle frames."""
     import numpy as np
     from pxr import Gf, Sdf, Usd, UsdGeom, UsdSkel, Vt
@@ -12936,21 +13714,21 @@ def _apply_hair_surface_binding_row(stage, cfg, explicit_query=False):
     timecodes = [Usd.TimeCode(t) for t in sorted(tc_set)] or [Usd.TimeCode.Default()]
     xform_cache = UsdGeom.XformCache()
 
-    # Check if the surface mesh has Default() rest points; Alembic cloth caches often only have time samples.
-    has_default_pts = bool(UsdGeom.Mesh(mesh_prim).GetPointsAttr().Get(Usd.TimeCode.Default()))
-    bind_tc = Usd.TimeCode.Default() if has_default_pts else timecodes[0]
+    # Bind both groom and target in the same evaluated pose. Default mesh
+    # points on a skinned scalp are typically still in its bind pose.
+    if frame is None:
+        bind_tc = Usd.TimeCode.Default() if UsdGeom.Mesh(mesh_prim).GetPointsAttr().Get() else timecodes[0]
+    else:
+        bind_tc = Usd.TimeCode(float(frame))
 
     tris = _triangulate_mesh_indices(mesh_prim)
     if tris.shape[0] == 0:
         return False
-    if has_default_pts:
-        verts_rest = _evaluate_mesh_world_points(mesh_prim, Usd.TimeCode.Default(), xform_cache, skin_entry, rest_only=True)
-    else:
-        verts_rest = _evaluate_mesh_world_points(mesh_prim, bind_tc, xform_cache, skin_entry, rest_only=False)
+    verts_rest = _evaluate_mesh_world_points(mesh_prim, bind_tc, xform_cache, skin_entry)
     if verts_rest.shape[0] == 0:
         return False
 
-    raw_query = str(cfg.get('targetQuery') or '').strip()
+    raw_query = resolve_hair_lock_query(stage, cfg.get('targetQuery')).strip()
     raw_low = raw_query.lower()
     curve_prims = []
     for prim in stage.Traverse():
@@ -12958,11 +13736,14 @@ def _apply_hair_surface_binding_row(stage, cfg, explicit_query=False):
             continue
         p_str = str(prim.GetPath())
         is_created = (p_str == '/Scene/CreatedHair' or p_str.endswith('/CreatedHair'))
-        if is_created and not explicit_query:
+        if matched_paths is not None:
+            if p_str in matched_paths:
+                curve_prims.append(prim)
+        elif is_created and not explicit_query:
             if '!/scene/createdhair' in raw_low or '!createdhair' in raw_low:
                 continue
             curve_prims.append(prim)
-        elif _hair_query_matches(raw_query, p_str):
+        elif _hair_query_matches(raw_query, p_str, include_facial_on_wildcard=explicit_query):
             curve_prims.append(prim)
 
     if not curve_prims:
@@ -12975,10 +13756,8 @@ def _apply_hair_surface_binding_row(stage, cfg, explicit_query=False):
     bound_any = False
     for curves_prim in curve_prims:
         curves = UsdGeom.BasisCurves(curves_prim)
-        counts = curves.GetCurveVertexCountsAttr().Get()
-        pts_rest_vt = curves.GetPointsAttr().Get(Usd.TimeCode.Default())
-        if not pts_rest_vt:
-            pts_rest_vt = curves.GetPointsAttr().Get(bind_tc)
+        counts = curves.GetCurveVertexCountsAttr().Get(bind_tc)
+        pts_rest_vt = curves.GetPointsAttr().Get(bind_tc)
         if not counts or not pts_rest_vt:
             continue
         counts_np = np.asarray(counts, dtype=np.int32)
@@ -13027,6 +13806,7 @@ def _apply_hair_surface_binding_row(stage, cfg, explicit_query=False):
         static_inv_xf = None if _prim_xform_might_be_time_varying(curves_prim) else curves_world_rest.GetInverse()
 
         pts_attr = curves.CreatePointsAttr()
+        extent_attr = curves.CreateExtentAttr()
         for tc in timecodes:
             tc_key = 'default' if tc.IsDefault() else float(tc.GetValue())
             if tc_key in verts_def_cache:
@@ -13047,6 +13827,7 @@ def _apply_hair_surface_binding_row(stage, cfg, explicit_query=False):
                 uniform_segs=uniform_segs, strand_of_vert=strand_of_vert,
             )
             pts_attr.Set(Vt.Vec3fArray.FromNumpy(pts_local_def), tc)
+            extent_attr.Set(Vt.Vec3fArray.FromNumpy(np.asarray([pts_local_def.min(axis=0), pts_local_def.max(axis=0)], dtype=np.float32)), tc)
         bound_any = True
 
     if bound_any and tc_set:
@@ -13116,7 +13897,30 @@ def _apply_fur_per_item_cached(stage, fur_cfg, files, node_id, keepalive):
         _pic.put_cached_layer("fur", key, item_layer, elapsed_s=elapsed)
 
 
-def apply_hair(stage, hair_cfg, skip_deleted_paths=None, interactive_hair=False, keepalive=None):
+def has_foreign_hair_lock_scope(stage, graph):
+    """Whether the legacy lock scope contains curves supplied by an upstream asset."""
+    from pxr import UsdGeom
+
+    local_ids = {
+        str(lock["id"])
+        for node in (graph or {}).get("nodes", [])
+        if node.get("operation") == "hair"
+        for lock in (node.get("hair") or {}).get("hairLocks") or []
+        if isinstance(lock, dict) and lock.get("id")
+    }
+    scope = stage.GetPrimAtPath("/Scene/HairLocks_Groom")
+    if scope:
+        for child in scope.GetChildren():
+            if not child.IsActive() or not child.IsA(UsdGeom.BasisCurves):
+                continue
+            attr = child.GetAttribute("sublayer:hairLockIds")
+            ids = attr.Get() if attr else None
+            if not ids or not set(map(str, ids)).issubset(local_ids):
+                return True
+    return False
+
+
+def apply_hair(stage, hair_cfg, skip_deleted_paths=None, interactive_hair=False, keepalive=None, node_id="", downstream=False, frame=None):
     if globals().get('_SKIP_HAIR_GENERATION', False):
         return
     import math
@@ -13138,9 +13942,12 @@ def apply_hair(stage, hair_cfg, skip_deleted_paths=None, interactive_hair=False,
     eyebrow_cfg = cfg.get('eyebrow')
     eyelash_cfg = cfg.get('eyelash')
     hair_locks_cfg = cfg.get('hairLocks')
+    from eyebrow_node import _sanitize_name
+    lock_owner = f"Groom_{_sanitize_name(node_id)}" if node_id and (downstream or stage.GetPrimAtPath('/Scene/HairLocks_Groom')) else ""
+    lock_scope = f"/Scene/HairLocks_{lock_owner or 'Groom'}"
     _has_brow = isinstance(eyebrow_cfg, dict) and len(eyebrow_cfg.get('points') or []) >= 2 and not _skip_deleted('/Scene/Eyebrow_Groom')
     _has_lash = isinstance(eyelash_cfg, dict) and (len(eyelash_cfg.get('upperPoints') or []) >= 2 or len(eyelash_cfg.get('lowerPoints') or []) >= 2) and not _skip_deleted('/Scene/Eyelash_Groom')
-    _has_locks = isinstance(hair_locks_cfg, list) and any(isinstance(l, dict) and l.get('enabled', True) and len(l.get('points') or []) >= 2 for l in hair_locks_cfg) and not _skip_deleted('/Scene/HairLocks_Groom')
+    _has_locks = isinstance(hair_locks_cfg, list) and any(isinstance(l, dict) and l.get('enabled', True) and len(l.get('points') or []) >= 2 for l in hair_locks_cfg) and not _skip_deleted(lock_scope)
 
     # Per-item (per-prim) cache lookup: keyed ONLY by this Hair node's config +
     # the specific curves/scalp/collider prims it actually reads (never by unrelated siblings).
@@ -13150,6 +13957,9 @@ def apply_hair(stage, hair_cfg, skip_deleted_paths=None, interactive_hair=False,
         keepalive is not None
         and not interactive_hair
         and not cfg.get('simEnabled')
+        and not _has_locks
+        # Mesh-only fingerprints do not include the driving skeleton pose.
+        and not (cfg.get('surfaceBindings') or cfg.get('surfaceMeshPath'))
         and not globals().get('_SKIP_SIMULATION', False)
     )
     _hair_cache_key = None
@@ -13160,12 +13970,21 @@ def apply_hair(stage, hair_cfg, skip_deleted_paths=None, interactive_hair=False,
             import prim_item_cache as _pic
             _dep_paths = set()
             _raw_q = str(cfg.get('targetQuery') or '').strip()
+            _binding_queries = [
+                str(_row.get('groomQuery') or '').strip()
+                for _row in (cfg.get('surfaceBindings') or [])
+                if isinstance(_row, dict) and str(_row.get('groomQuery') or '').strip()
+            ]
             for _p in stage.Traverse():
                 if not _p.IsValid() or not _p.IsActive():
                     continue
                 _ps = str(_p.GetPath())
-                if _p.IsA(UsdGeom.BasisCurves) and (not _skip_deleted(_ps)) and _hair_query_matches(_ps, _raw_q):
-                    _dep_paths.add(_ps)
+                if _p.IsA(UsdGeom.BasisCurves) and (not _skip_deleted(_ps)):
+                    if _hair_query_matches(_raw_q, _ps) or any(
+                        _hair_query_matches(_bq, _ps, include_facial_on_wildcard=True)
+                        for _bq in _binding_queries
+                    ):
+                        _dep_paths.add(_ps)
             if isinstance(cfg.get('surfaceMeshPath'), str) and cfg['surfaceMeshPath'].strip():
                 _dep_paths.add(cfg['surfaceMeshPath'].strip())
             if isinstance(cfg.get('surfaceBindings'), list):
@@ -13209,7 +14028,7 @@ def apply_hair(stage, hair_cfg, skip_deleted_paths=None, interactive_hair=False,
     if _hair_item_layer is not None:
         stage.SetEditTarget(Usd.EditTarget(_hair_item_layer))
     try:
-        _apply_hair_body(stage, cfg, eyebrow_cfg, eyelash_cfg, hair_locks_cfg, _has_brow, _has_lash, _has_locks, skip_deleted_paths, _skip_deleted)
+        _apply_hair_body(stage, cfg, eyebrow_cfg, eyelash_cfg, hair_locks_cfg, _has_brow, _has_lash, _has_locks, skip_deleted_paths, _skip_deleted, lock_owner, frame, keepalive)
     finally:
         if _hair_item_layer is not None:
             stage.SetEditTarget(_prev_edit_target)
@@ -13221,9 +14040,9 @@ def apply_hair(stage, hair_cfg, skip_deleted_paths=None, interactive_hair=False,
             pass
 
 
-def _apply_hair_body(stage, cfg, eyebrow_cfg, eyelash_cfg, hair_locks_cfg, _has_brow, _has_lash, _has_locks, skip_deleted_paths, _skip_deleted):
+def _apply_hair_body(stage, cfg, eyebrow_cfg, eyelash_cfg, hair_locks_cfg, _has_brow, _has_lash, _has_locks, skip_deleted_paths, _skip_deleted, lock_owner="", frame=None, keepalive=None):
     import math
-    from pxr import UsdGeom, Vt
+    from pxr import Usd, UsdGeom, Vt
     if _has_brow or _has_lash or _has_locks:
         import os, sys
         _here = globals().get('__file__')
@@ -13242,8 +14061,8 @@ def _apply_hair_body(stage, cfg, eyebrow_cfg, eyelash_cfg, hair_locks_cfg, _has_
             from eyebrow_node import apply_eyelash
             apply_eyelash(stage, eyelash_cfg)
         if _has_locks:
-            from eyebrow_node import apply_hair_locks
-            apply_hair_locks(stage, hair_locks_cfg)
+            from eyebrow_node import apply_cached_hair_locks
+            apply_cached_hair_locks(stage, hair_locks_cfg, lock_owner, Usd.TimeCode(float(frame or 0.0)), keepalive)
     width_mode = str(cfg.get('widthMode') or 'multiply')
     if width_mode not in ('multiply', 'set'):
         raise ValueError('Hair width mode must be multiply or set')
@@ -13292,7 +14111,7 @@ def _apply_hair_body(stage, cfg, eyebrow_cfg, eyelash_cfg, hair_locks_cfg, _has_
                 break
         from hair_sim import apply_hair_simulation
         hair_matcher = (
-            (lambda path_str, query: (not _skip_deleted(path_str)) and _hair_query_matches(path_str, query))
+            (lambda query, path_str: (not _skip_deleted(path_str)) and _hair_query_matches(query, path_str))
             if skip_deleted_paths
             else _hair_query_matches
         )
@@ -13304,21 +14123,21 @@ def _apply_hair_body(stage, cfg, eyebrow_cfg, eyelash_cfg, hair_locks_cfg, _has_
                 hair_matcher,
             )
             if surface_mesh_path:
-                _apply_hair_surface_binding(stage, cfg)
+                _apply_hair_surface_binding(stage, cfg, frame=frame)
         elif surface_mesh_path and sim_mode == 'animated':
             # Bake static groom/created hair first, bind to the deforming surface across frames,
             # then run animated GPU physics with roots locked to the moving surface.
             if cfg.get('groomDeltas'):
                 apply_hair_simulation(stage, {**cfg, 'simMode': 'static', 'settleSteps': 1, 'gravity': 0.0}, hair_matcher)
-            _apply_hair_surface_binding(stage, cfg)
+            _apply_hair_surface_binding(stage, cfg, frame=frame)
             sim_cfg = {k: v for k, v in cfg.items() if k != 'groomDeltas'}
             apply_hair_simulation(stage, sim_cfg, hair_matcher)
         else:
             apply_hair_simulation(stage, cfg, hair_matcher)
             if surface_mesh_path:
-                _apply_hair_surface_binding(stage, cfg)
+                _apply_hair_surface_binding(stage, cfg, frame=frame)
     elif surface_mesh_path and evaluate_geometry:
-        _apply_hair_surface_binding(stage, cfg)
+        _apply_hair_surface_binding(stage, cfg, frame=frame)
 
     if not width_is_identity:
         _apply_hair_widths(stage, raw_query, width_mode, width, taper, root_scale)
@@ -13326,6 +14145,8 @@ def _apply_hair_body(stage, cfg, eyebrow_cfg, eyelash_cfg, hair_locks_cfg, _has_
 
 def _apply_hair_widths(stage, raw_query, width_mode, width, taper, root_scale):
     from pxr import UsdGeom, Vt
+
+    raw_query = resolve_hair_lock_query(stage, raw_query)
 
     has_profile = abs(taper) >= 1e-9 or abs(root_scale - 1.0) >= 1e-9
     for prim in stage.Traverse():
@@ -14552,7 +15373,7 @@ def _open_sublayer_source_stage(path, reload=False, source_variable_overrides=No
         variant = ''
     frame_tag = f':f={float(source_frame):.6f}' if source_frame is not None else ''
     target_tag = ':follow-pin' if follow_pin else ''
-    path_hash = hashlib.sha256(f'v10:{norm_path}:{variant}{frame_tag}{target_tag}'.encode('utf-8')).hexdigest()[:12]
+    path_hash = hashlib.sha256(f'v11:{norm_path}:{variant}{frame_tag}{target_tag}'.encode('utf-8')).hexdigest()[:12]
     stamp = _sublayer_project_stamp(norm_path)
     cache_dir = _shared_cache_dir('projects')
     os.makedirs(cache_dir, exist_ok=True)
@@ -14670,29 +15491,76 @@ def _open_source_stage(
     return source
 
 
+def _check_source_conversion_cache(destination, cache_id):
+    from pxr import Sdf
+    layer = Sdf.Layer.OpenAsAnonymous(destination)
+    if not layer or layer.customLayerData.get('sublayerSourceConversionId') != cache_id:
+        raise ValueError('Only the USD cache generated for this Source node may be replaced or deleted')
+
+
+def delete_source_conversion(request):
+    destination = os.path.abspath(request['destination'])
+    cache_id = request.get('cacheId')
+    if not cache_id:
+        raise ValueError('Source conversion cache identity is required')
+    if os.path.exists(destination):
+        _check_source_conversion_cache(destination, cache_id)
+        os.remove(destination)
+    return {'deleted': True}
+
+
 def convert_source_to_usd(request):
+    import tempfile
+    from pxr import Usd
     path = request.get('path')
     destination = request.get('destination')
     if not isinstance(path, str) or not path.strip():
         raise ValueError('A source file path is required')
     if not isinstance(destination, str) or not destination.strip():
         raise ValueError('A destination USD path is required')
+    destination = os.path.abspath(destination)
     ext = os.path.splitext(destination)[1].lower()
     if ext not in ('.usd', '.usda', '.usdc'):
         raise ValueError('Destination must be a .usd, .usda, or .usdc file')
-    stage = _open_source_stage(path)
-    out_dir = os.path.dirname(os.path.abspath(destination))
-    if out_dir and not os.path.isdir(out_dir):
-        os.makedirs(out_dir, exist_ok=True)
-    if not stage.Export(destination):
-        raise ValueError(f'Failed exporting converted USD to {destination}')
-    abs_dest = os.path.abspath(destination)
-    return {
-        'exported': abs_dest,
-        'destination': abs_dest,
-        'primCount': sum(1 for _ in stage.Traverse()),
-        'sourceFormat': os.path.splitext(path)[1].lstrip('.').lower(),
-    }
+    if os.path.normcase(os.path.realpath(path)) == os.path.normcase(os.path.realpath(destination)):
+        raise ValueError('The original Source file is protected')
+    cache_id = request.get('cacheId')
+    replace = bool(request.get('replace'))
+    if cache_id and os.path.exists(destination):
+        if not replace:
+            raise ValueError('Choose a new destination for the Source USD cache')
+        _check_source_conversion_cache(destination, cache_id)
+    stage = _open_source_stage(path, reload=replace, load_payloads=True,
+                               megascans_lod=request.get('megascansLod', 0),
+                               megascans_resolution=request.get('megascansResolution', 'auto'),
+                               megascans_normal_convention=request.get('megascansNormalConvention', 'opengl'),
+                               source_variable_overrides=request.get('sourceVariableOverrides'),
+                               source_project_follow_pin=bool(request.get('sourceProjectFollowPin')))
+    out_dir = os.path.dirname(destination)
+    os.makedirs(out_dir, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix='.sublayer-source-', suffix=ext, dir=out_dir)
+    os.close(fd)
+    try:
+        flattened = stage.Flatten()
+        if cache_id:
+            flattened.customLayerData = {**flattened.customLayerData, 'sublayerSourceConversionId': cache_id}
+        if not flattened.Export(temporary) or not Usd.Stage.Open(temporary):
+            raise ValueError(f'Failed exporting converted USD to {destination}')
+        if cache_id and os.path.exists(destination):
+            if not replace:
+                raise ValueError('The Source USD cache destination already exists')
+            _check_source_conversion_cache(destination, cache_id)
+        if cache_id and not replace:
+            # Windows rename fails if a destination is created concurrently.
+            os.rename(temporary, destination)
+        else:
+            os.replace(temporary, destination)
+    finally:
+        if os.path.exists(temporary):
+            os.remove(temporary)
+    return {'exported': destination, 'destination': destination,
+            'primCount': sum(1 for _ in stage.Traverse()),
+            'sourceFormat': os.path.splitext(path)[1].lstrip('.').lower()}
 
 
 def _pose_dependency_stamps(node, files):

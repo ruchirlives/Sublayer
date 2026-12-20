@@ -76,6 +76,24 @@ def _is_light_type(type_name: str) -> bool:
     )
 
 
+def shader_signature(prim, timecode):
+    from pxr import UsdShade
+    if not (prim.IsA(UsdShade.Shader) or prim.IsA(UsdShade.Material)):
+        return ''
+    digest = hashlib.sha256()
+    for attr in prim.GetAuthoredAttributes():
+        name = attr.GetName()
+        if name.startswith(('inputs:', 'outputs:')) or name == 'info:id':
+            digest.update(name.encode('utf-8'))
+            try:
+                connections = attr.GetConnections()
+                value = str([str(path) for path in connections]) if connections else repr(attr.Get(timecode))
+                digest.update(value.encode('utf-8', errors='ignore'))
+            except Exception:
+                pass
+    return digest.hexdigest()[:20]
+
+
 @dataclass
 class PrimSnapshot:
     path: str
@@ -265,22 +283,7 @@ class OvstageSyncEngine:
                 except Exception:
                     pass
 
-            shader_sig = ""
-            if prim.IsA(UsdShade.Shader) or prim.IsA(UsdShade.Material):
-                s_h = hashlib.sha256()
-                for attr in prim.GetAuthoredAttributes():
-                    an = attr.GetName()
-                    if an.startswith("inputs:") or an.startswith("outputs:") or an == "info:id":
-                        s_h.update(an.encode("utf-8"))
-                        try:
-                            conns = attr.GetConnections()
-                            if conns:
-                                s_h.update(str([str(c) for c in conns]).encode("utf-8"))
-                            else:
-                                s_h.update(repr(attr.Get(tc)).encode("utf-8", errors="ignore"))
-                        except Exception:
-                            pass
-                shader_sig = s_h.hexdigest()[:20]
+            shader_sig = shader_signature(prim, tc)
 
             light_sig = ""
             light_scalars: dict[str, Any] = {}

@@ -195,8 +195,14 @@ function globToRegex(pattern: string): RegExp {
   return new RegExp(`^${escaped}$`, "i");
 }
 
+function stableHairLockQuery(query: string): string {
+  return query.split(",").map(term =>
+    term.replace(/^(\s*!?\/.*HairLocks_Groom(?:_[^/]+)?)\/Curves_[0-9a-f]{8}(\s*)$/i, "$1$2"),
+  ).join(",");
+}
+
 function hairQueryMatches(rawQuery: string, primPath: string): boolean {
-  const terms = rawQuery
+  const terms = stableHairLockQuery(rawQuery)
     .split(",")
     .map((t) => t.trim().toLowerCase())
     .filter(Boolean);
@@ -307,7 +313,7 @@ export function HairInspector({ value, graph, onChange, activeSplineTool = null,
         const wasSelected = hairQueryMatches(currentQuery, c.path);
         return c.path === primPath ? !wasSelected : wasSelected;
       })
-      .map((c) => c.path);
+      .map((c) => stableHairLockQuery(c.path));
     if (nextSelected.length === editable.length) {
       update({ [key]: key === "colliderQuery" ? "*" : "" } as Partial<HairSettings>);
     } else if (nextSelected.length === 0) {
@@ -323,16 +329,17 @@ export function HairInspector({ value, graph, onChange, activeSplineTool = null,
         <span className="field-label">Target curves</span>
         <CanvasReferenceInput multiplePrims
           type="text"
+          selectType="BasisCurves"
           placeholder="* (all BasisCurves), names, or !exclusions"
           value={settings.targetQuery}
-          onValueChange={path => update({ targetQuery: path })}
+          onValueChange={path => update({ targetQuery: stableHairLockQuery(path) })}
           onDragOver={(e) => {
             if (e.dataTransfer.types.includes("application/orchflow-prim-path")) {
               e.preventDefault();
             }
           }}
           onDrop={(e) => {
-            const primPath = e.dataTransfer.getData("application/orchflow-prim-path");
+            const primPath = stableHairLockQuery(e.dataTransfer.getData("application/orchflow-prim-path"));
             if (!primPath) return;
             e.preventDefault();
             const current = settings.targetQuery.trim();
@@ -464,11 +471,11 @@ export function HairInspector({ value, graph, onChange, activeSplineTool = null,
               <tbody>{bindingRows.map((row) => (
                 <tr key={row.id}>
                   <td style={{ padding: "6px 4px", verticalAlign: "top" }}>
-                    <CanvasReferenceInput aria-label="Groom selection" placeholder="Groom path or pattern" value={row.groomQuery}
-                      onValueChange={groomQuery => patchBinding(row.id, { groomQuery })} />
+                    <CanvasReferenceInput multiplePrims selectType="BasisCurves" aria-label="Groom selection" placeholder="Groom paths or wildcards (*, *Eyebrow*)" value={row.groomQuery}
+                      onValueChange={groomQuery => patchBinding(row.id, { groomQuery: stableHairLockQuery(groomQuery) })} />
                   </td>
                   <td style={{ padding: "6px 4px", verticalAlign: "top" }}>
-                    <CanvasReferenceInput aria-label="Target mesh" placeholder="Deforming mesh path" value={row.targetMeshPath}
+                    <CanvasReferenceInput selectType="Mesh" aria-label="Target mesh" placeholder="Deforming mesh path" value={row.targetMeshPath}
                       onValueChange={targetMeshPath => patchBinding(row.id, { targetMeshPath })} />
                   </td>
                   <td style={{ verticalAlign: "top", paddingTop: 6 }}><button type="button" title="Remove binding" aria-label="Remove binding"
@@ -569,6 +576,7 @@ export function HairInspector({ value, graph, onChange, activeSplineTool = null,
                 <span className="field-label">Collider meshes</span>
                 <CanvasReferenceInput multiplePrims
                   type="text"
+                  selectType="Mesh"
                   placeholder="* (all meshes), __none__, or !exclude"
                   value={settings.colliderQuery}
                   onValueChange={path => update({ colliderQuery: path })}

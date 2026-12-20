@@ -85,22 +85,48 @@ def _is_created_hair_path(path_str: str) -> bool:
     return path_str == "/Scene/CreatedHair" or path_str.endswith("/CreatedHair")
 
 
-def _hair_matches_or_created(query_matcher, raw_query, path_str: str) -> bool:
+def _hair_matches_or_created(query_matcher, raw_query, path_str: str, stage=None, hair_cfg=None) -> bool:
     if _is_created_hair_path(path_str):
         raw_low = str(raw_query or "").lower()
         if "!/scene/createdhair" in raw_low or "!createdhair" in raw_low:
             return False
         return True
-    return query_matcher(raw_query, path_str)
+    if query_matcher(raw_query, path_str):
+        return True
+
+    # The ordinary wildcard intentionally excludes facial groom scopes. A Hair
+    # node's own spline locks are scalp hair and should enter its brush/physics
+    # session by default, without implicitly selecting inherited facial grooms.
+    if stage is None or not hair_cfg or "/hairlocks_groom" not in path_str.lower():
+        return False
+    terms = [term.strip() for term in str(raw_query or "").split(",") if term.strip()]
+    includes = [term for term in terms if not term.startswith("!")]
+    if includes and "*" not in includes:
+        return False
+    own_ids = {
+        str(lock["id"]) for lock in hair_cfg.get("hairLocks") or []
+        if isinstance(lock, dict) and lock.get("id") and lock.get("enabled", True)
+    }
+    if not own_ids:
+        return False
+    prim = stage.GetPrimAtPath(path_str)
+    ids_attr = prim.GetAttribute("sublayer:hairLockIds") if prim else None
+    ids = ids_attr.Get() if ids_attr else None
+    if not ids or not set(map(str, ids)).issubset(own_ids):
+        return False
+    explicit_query = ", ".join([path_str, *(term for term in terms if term.startswith("!"))])
+    return query_matcher(explicit_query, path_str)
 
 
-def _brush_curve_paths(stage, raw_query, query_matcher):
+def _brush_curve_paths(stage, raw_query, query_matcher, hair_cfg=None):
+    from usd_graph import resolve_hair_lock_query
+    raw_query = resolve_hair_lock_query(stage, raw_query)
     global _BRUSH_CURVE_INDEX
     if _BRUSH_CURVE_INDEX is None or _BRUSH_CURVE_INDEX.stage is not stage:
         if _BRUSH_CURVE_INDEX is not None:
             _BRUSH_CURVE_INDEX.notice.Revoke()
         _BRUSH_CURVE_INDEX = _BrushCurveIndex(stage)
-    return tuple(path for path in _BRUSH_CURVE_INDEX.curve_paths() if _hair_matches_or_created(query_matcher, raw_query, path))
+    return tuple(path for path in _BRUSH_CURVE_INDEX.curve_paths() if _hair_matches_or_created(query_matcher, raw_query, path, stage, hair_cfg))
 
 
 def reset_hair_sessions():
@@ -138,13 +164,108 @@ def _session_local_points(sess, np):
     return np.ascontiguousarray(local, dtype=np.float32)
 
 
+_FACIAL_GROOM_SCOPES = ("/Scene/Eyebrow_Groom", "/Scene/Eyelash_Groom", "/Scene/HairLocks_Groom")
+
+
+def _facial_scope_for_path(path_str: str) -> str | None:
+    if not path_str:
+        return None
+    for scope in _FACIAL_GROOM_SCOPES:
+        if path_str == scope or path_str.startswith(scope + "/"):
+            return scope
+    parts = path_str.split("/")
+    for index, part in enumerate(parts):
+        if part.startswith("HairLocks_Groom_"):
+            return "/".join(parts[:index + 1])
+    return None
+
+
+def _read_hair_lock_slices(curve_prim, counts_np):
+    if curve_prim is None or not curve_prim.IsValid():
+        return None
+    ids_attr = curve_prim.GetAttribute("sublayer:hairLockIds")
+    cnts_attr = curve_prim.GetAttribute("sublayer:hairLockStrandCounts")
+    if not ids_attr or not cnts_attr:
+        return None
+    lock_ids = ids_attr.Get()
+    lock_cnts = cnts_attr.Get()
+    if not lock_ids or not lock_cnts or len(lock_ids) != len(lock_cnts):
+        return None
+    if sum(int(c) for c in lock_cnts) != len(counts_np):
+        return None
+    slices = []
+    s_idx = 0
+    v_idx = 0
+    for lid, s_cnt in zip(lock_ids, lock_cnts):
+        s_cnt = int(s_cnt)
+        v_cnt = int(counts_np[s_idx : s_idx + s_cnt].sum())
+        slices.append((str(lid), s_cnt, v_idx, v_idx + v_cnt))
+        s_idx += s_cnt
+        v_idx += v_cnt
+    return slices
+
+
+def _lookup_prim_groom_delta(groom_deltas: dict, p_str: str):
+    if not isinstance(groom_deltas, dict):
+        return None
+    exact = groom_deltas.get(p_str)
+    if exact is not None:
+        return exact
+    scope = _facial_scope_for_path(p_str)
+    if scope is None:
+        return None
+    scoped = groom_deltas.get(scope)
+    if scoped is not None:
+        return scoped
+    prefix = scope + "/"
+    for k, v in groom_deltas.items():
+        if isinstance(k, str) and k.startswith(prefix) and "::lock:" not in k:
+            return v
+    return None
+
+
+def _resolve_prim_groom_delta_and_sig(curve_prim, p_str: str, groom_deltas: dict, counts_np, total_verts: int, np):
+    scope = _facial_scope_for_path(p_str)
+    lock_slices = _read_hair_lock_slices(curve_prim, counts_np) if scope and scope.rsplit("/", 1)[-1].startswith("HairLocks_Groom") else None
+    if lock_slices and isinstance(groom_deltas, dict):
+        per_lock_hits = []
+        sig_parts = []
+        for lid, s_cnt, v_start, v_end in lock_slices:
+            lkey = f"{scope}::lock:{lid}"
+            raw_ld = groom_deltas.get(lkey)
+            if raw_ld is None:
+                raw_ld = groom_deltas.get(f"/Scene/HairLocks_Groom::lock:{lid}")
+            if raw_ld is not None:
+                sig_parts.append((lid, _groom_signature(raw_ld)))
+                dec = _decode_groom_delta(raw_ld, v_end - v_start, s_cnt, np)
+                if dec is not None:
+                    per_lock_hits.append((v_start, v_end, dec))
+        if sig_parts:
+            if per_lock_hits:
+                combined = np.zeros((total_verts, 3), dtype=np.float32)
+                for v_start, v_end, dec in per_lock_hits:
+                    combined[v_start:v_end] = dec
+                return combined, tuple(sig_parts), None
+            return None, tuple(sig_parts), None
+    raw_prim_delta = _lookup_prim_groom_delta(groom_deltas, p_str)
+    prim_groom_sig = _groom_signature(raw_prim_delta)
+    topo_override = _decode_topology_override(raw_prim_delta, np)
+    delta_local_np = (
+        None
+        if topo_override is not None
+        else _decode_groom_delta(raw_prim_delta, total_verts, len(counts_np), np)
+    )
+    return delta_local_np, prim_groom_sig, topo_override
+
+
 def export_session_groom_deltas(stage, hair_cfg, query_matcher, *, local_updates=None, acknowledge=False):
     """Return sparse groomDeltas dict for all matching prims in active sessions."""
     from pxr import UsdGeom
 
     wp, np, _device = _ensure_warp()
     cfg = hair_cfg if isinstance(hair_cfg, dict) else {}
-    raw_query = str(cfg.get("targetQuery") or "").strip()
+    from usd_graph import resolve_hair_lock_query
+    raw_query = resolve_hair_lock_query(stage, cfg.get("targetQuery"))
     updated_points = dict(local_updates or ())
     if local_updates is None:
         paths = (str(prim.GetPath()) for prim in stage.Traverse()
@@ -156,7 +277,7 @@ def export_session_groom_deltas(stage, hair_cfg, query_matcher, *, local_updates
         paths = updated_points.keys()
         deltas_out = dict(cfg.get("groomDeltas") or {})
     for p_str in paths:
-        if not _hair_matches_or_created(query_matcher, raw_query, p_str):
+        if not _hair_matches_or_created(query_matcher, raw_query, p_str, stage, cfg):
             continue
         sess = _ACTIVE_SIM_SESSIONS.get(p_str)
         if sess is None:
@@ -164,12 +285,41 @@ def export_session_groom_deltas(stage, hair_cfg, query_matcher, *, local_updates
         base_local = sess.get("base_settled_local_np")
         if base_local is None:
             continue
-        delta_key = "/Scene/CreatedHair" if _is_created_hair_path(p_str) else p_str
-        deltas_out.pop(p_str, None)
-        deltas_out.pop(delta_key, None)
+        scope = _facial_scope_for_path(p_str)
+        prim = stage.GetPrimAtPath(p_str) if stage is not None else None
+        lock_slices = (
+            _read_hair_lock_slices(prim, sess["counts_np"])
+            if (scope and scope.rsplit("/", 1)[-1].startswith("HairLocks_Groom") and not sess.get("topology_dirty"))
+            else None
+        )
         local_np = updated_points.get(p_str)
         if local_np is None:
             local_np = _session_local_points(sess, np)
+        if lock_slices and local_np.shape == base_local.shape:
+            for stale_k in [k for k in deltas_out if k == p_str or k == scope or (isinstance(k, str) and k.startswith(scope + "/"))]:
+                deltas_out.pop(stale_k, None)
+            delta = local_np - base_local
+            sig_parts = []
+            for lid, s_cnt, v_start, v_end in lock_slices:
+                lkey = f"{scope}::lock:{lid}"
+                deltas_out.pop(lkey, None)
+                if scope != "/Scene/HairLocks_Groom":
+                    deltas_out.pop(f"/Scene/HairLocks_Groom::lock:{lid}", None)
+                lock_delta = delta[v_start:v_end]
+                if lock_delta.size and float(np.max(np.abs(lock_delta))) > 1e-6:
+                    encoded = _encode_groom_delta(lock_delta, s_cnt, np)
+                    deltas_out[lkey] = encoded
+                    sig_parts.append((lid, _groom_signature(encoded)))
+            if acknowledge:
+                sess["synced_groom_sig"] = tuple(sig_parts) if sig_parts else None
+                sess["dirty_groom"] = False
+            continue
+        delta_key = "/Scene/CreatedHair" if _is_created_hair_path(p_str) else (scope or p_str)
+        deltas_out.pop(p_str, None)
+        deltas_out.pop(delta_key, None)
+        if scope:
+            for stale_k in [k for k in deltas_out if isinstance(k, str) and k.startswith(scope + "/")]:
+                deltas_out.pop(stale_k, None)
         if sess.get("topology_dirty"):
             zero_delta = np.zeros_like(local_np, dtype=np.float32)
             deltas_out[delta_key] = _encode_groom_delta(
@@ -200,7 +350,8 @@ def apply_hair_simulation(stage, hair_cfg, query_matcher):
     if not bool(cfg.get("simEnabled", False)):
         return
 
-    raw_query = str(cfg.get("targetQuery") or "").strip()
+    from usd_graph import resolve_hair_lock_query
+    raw_query = resolve_hair_lock_query(stage, cfg.get("targetQuery"))
     sim_mode = str(cfg.get("simMode") or "static").strip().lower()
     if sim_mode == "groom_only":
         sim_mode = "static"
@@ -249,7 +400,7 @@ def apply_hair_simulation(stage, hair_cfg, query_matcher):
     for prim in stage.Traverse():
         if prim.IsInstanceProxy():
             continue
-        if prim.IsA(UsdGeom.BasisCurves) and _hair_matches_or_created(query_matcher, raw_query, str(prim.GetPath())):
+        if prim.IsA(UsdGeom.BasisCurves) and _hair_matches_or_created(query_matcher, raw_query, str(prim.GetPath()), stage, cfg):
             curve_prims.append(prim)
         elif prim.IsA(UsdGeom.Mesh) and collider_query != "__none__":
             if query_matcher(collider_query, str(prim.GetPath())):
@@ -260,7 +411,9 @@ def apply_hair_simulation(stage, hair_cfg, query_matcher):
     saved_deltas = cfg.get("groomDeltas") if isinstance(cfg.get("groomDeltas"), dict) else {}
     existing_curve_paths = {str(p.GetPath()) for p in curve_prims}
     for d_path, d_val in saved_deltas.items():
-        if d_path in existing_curve_paths or not _hair_matches_or_created(query_matcher, raw_query, d_path):
+        if "::lock:" in d_path or d_path in _FACIAL_GROOM_SCOPES:
+            continue
+        if resolve_hair_lock_query(stage, d_path) in existing_curve_paths or not _hair_matches_or_created(query_matcher, raw_query, d_path, stage, cfg):
             continue
         if _decode_topology_override(d_val, np) is not None:
             from pxr import Gf, Sdf, UsdShade
@@ -321,7 +474,7 @@ def apply_hair_simulation(stage, hair_cfg, query_matcher):
                 rest_tc = Usd.TimeCode(point_samples[0])
         groom_deltas = cfg.get("groomDeltas") if isinstance(cfg.get("groomDeltas"), dict) else {}
         p_str = str(curve_prim.GetPath())
-        raw_prim_delta = groom_deltas.get(p_str)
+        raw_prim_delta = _lookup_prim_groom_delta(groom_deltas, p_str)
         prim_groom_sig = _groom_signature(raw_prim_delta)
         topo_override = _decode_topology_override(raw_prim_delta, np)
         if topo_override is not None:
@@ -366,17 +519,19 @@ def apply_hair_simulation(stage, hair_cfg, query_matcher):
         scaled_margin = margin * unit_scale
         rest_world_np = _points_to_world_np(rest_pts, curve_l2w, np)
 
-        delta_local_np = (
-            None
-            if topo_override is not None
-            else _decode_groom_delta(raw_prim_delta, total_verts, len(counts_np), np)
-        )
+        if topo_override is not None:
+            delta_local_np = None
+            prim_groom_sig = ""
+        else:
+            delta_local_np, prim_groom_sig, _ = _resolve_prim_groom_delta_and_sig(
+                curve_prim, p_str, groom_deltas, counts_np, total_verts, np
+            )
 
         cache_key = _compute_cache_key(
             curve_prim.GetPath(), cfg, rest_world_np, counts_np, collider_paths, fps
         )
-        cached = None if topo_override is not None else _SIM_CACHE.get(cache_key)
-        if cached is None and topo_override is None:
+        cached = _SIM_CACHE.get(cache_key)
+        if cached is None:
             cached = _load_hair_disk_cache(cache_key)
         if cached is not None:
             _SIM_CACHE.move_to_end(cache_key)
@@ -914,7 +1069,6 @@ def apply_hair_simulation(stage, hair_cfg, query_matcher):
         while len(_SIM_CACHE) > _MAX_CACHE_ENTRIES:
             _SIM_CACHE.popitem(last=False)
         _save_hair_disk_cache(cache_key, frame_results)
-        _save_hair_disk_cache(cache_key, frame_results)
 
 
 
@@ -963,12 +1117,13 @@ def step_hair_brush(
     ) = kernels
 
     cfg = hair_cfg if isinstance(hair_cfg, dict) else {}
-    raw_query = str(cfg.get("targetQuery") or "").strip()
+    from usd_graph import resolve_hair_lock_query
+    raw_query = resolve_hair_lock_query(stage, cfg.get("targetQuery"))
     settle_only = bool(brush.get("settleOnly", False))
     tool = str(brush.get("tool") or "comb").lower()
 
     # Ensure active GPU sessions exist for matching BasisCurves
-    matching_paths = _brush_curve_paths(stage, raw_query, query_matcher)
+    matching_paths = _brush_curve_paths(stage, raw_query, query_matcher, cfg)
     if (
         not settle_only
         and tool == "drawlock"
@@ -2013,10 +2168,11 @@ def get_pinned_strand_vertex_colors(stage, hair_cfg, query_matcher, include_colo
     """Return (total_pinned_strands, [(prim_path, float32_colors_np), ...]) for active hair sessions."""
     import numpy as np
     cfg = hair_cfg if isinstance(hair_cfg, dict) else {}
-    raw_query = str(cfg.get("targetQuery") or "").strip()
+    from usd_graph import resolve_hair_lock_query
+    raw_query = resolve_hair_lock_query(stage, cfg.get("targetQuery"))
     total_pinned = 0
     color_updates = []
-    for p_str in _brush_curve_paths(stage, raw_query, query_matcher):
+    for p_str in _brush_curve_paths(stage, raw_query, query_matcher, cfg):
         sess = _ACTIVE_SIM_SESSIONS.get(p_str)
         if not sess:
             continue
@@ -2037,9 +2193,10 @@ def get_active_hair_points(stage, hair_cfg, query_matcher):
     """Return [(prim_path, local_float32_np), ...] for active hair sim sessions."""
     import numpy as np
     cfg = hair_cfg if isinstance(hair_cfg, dict) else {}
-    raw_query = str(cfg.get("targetQuery") or "").strip()
+    from usd_graph import resolve_hair_lock_query
+    raw_query = resolve_hair_lock_query(stage, cfg.get("targetQuery"))
     updates = []
-    for p_str in _brush_curve_paths(stage, raw_query, query_matcher):
+    for p_str in _brush_curve_paths(stage, raw_query, query_matcher, cfg):
         sess = _ACTIVE_SIM_SESSIONS.get(p_str)
         if not sess:
             continue
@@ -2051,10 +2208,11 @@ def pop_topology_changed(stage, hair_cfg, query_matcher):
     """Return True and clear flag if any active session changed strand count/topology."""
     from pxr import UsdGeom
     cfg = hair_cfg if isinstance(hair_cfg, dict) else {}
-    raw_query = str(cfg.get("targetQuery") or "").strip()
+    from usd_graph import resolve_hair_lock_query
+    raw_query = resolve_hair_lock_query(stage, cfg.get("targetQuery"))
     changed = False
     for p_str, sess in _ACTIVE_SIM_SESSIONS.items():
-        if not sess.get("needs_stage_repopulate") or not _hair_matches_or_created(query_matcher, raw_query, p_str):
+        if not sess.get("needs_stage_repopulate") or not _hair_matches_or_created(query_matcher, raw_query, p_str, stage, cfg):
             continue
         prim = stage.GetPrimAtPath(p_str)
         if not prim or not prim.IsActive() or not prim.IsLoaded() or not prim.IsDefined() or prim.IsAbstract():

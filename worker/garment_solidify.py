@@ -1,5 +1,6 @@
 """Add a polygon shell to a pulled garment in a private USD layer."""
 
+import hashlib
 import math
 from dataclasses import dataclass
 
@@ -148,6 +149,35 @@ def _round_rim(rim, shell, points, world_normals, linear, inverse, thickness, or
         local_normals[:-1, rim.ends], local_normals[:-1, rim.starts],
         local_normals[1:, rim.starts], local_normals[1:, rim.ends],
     ), axis=2).reshape(-1, 3)
+
+
+def _primvar_fingerprint(mesh):
+    """Include the actual remapped data in the shell cache identity."""
+    digest = hashlib.sha256()
+    attributes = []
+    for primvar in UsdGeom.PrimvarsAPI(mesh).GetPrimvarsWithValues():
+        digest.update(repr((
+            str(primvar.GetPrimvarName()), str(primvar.GetInterpolation()),
+            primvar.GetElementSize(), primvar.IsIndexed(),
+        )).encode("utf-8"))
+        attributes.append(primvar.GetAttr())
+        if primvar.IsIndexed():
+            attributes.append(primvar.GetIndicesAttr())
+    for subset in UsdGeom.Subset.GetAllGeomSubsets(mesh):
+        digest.update(str(subset.GetElementTypeAttr().Get()).encode("utf-8"))
+        attributes.append(subset.GetIndicesAttr())
+    for attr in attributes:
+        digest.update(str(attr.GetPath()).encode("utf-8"))
+        for time in [Usd.TimeCode.Default(), *attr.GetTimeSamples()]:
+            digest.update(str(time).encode("utf-8"))
+            values = attr.Get(time)
+            array = np.asarray(values)
+            if array.dtype.kind in "biuf":
+                digest.update(repr((array.shape, str(array.dtype))).encode("utf-8"))
+                digest.update(array.tobytes())
+            else:
+                digest.update(str(values).encode("utf-8"))
+    return digest.hexdigest()
 
 
 def _remap_primvars_and_subsets(mesh, output, topology, source_sizes):
@@ -338,6 +368,7 @@ def solidify_garment(garment, settings, *, root_path=None):
                     "edgeMode": edge_mode,
                     "rimSegments": segments,
                     "times": time_sig,
+                    "primvars": [_primvar_fingerprint(UsdGeom.Mesh(p)) for p in mesh_prims],
                 },
                 dep_fp,
             )

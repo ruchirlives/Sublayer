@@ -28,7 +28,30 @@ def _find_body_dna_source(skel_prim):
     return None
 
 
-def _write_pose_trs(output, authored, skel_prim=None, matched_names=None):
+def _find_head_dna_source(skel_prim):
+    if not skel_prim or not skel_prim.IsValid():
+        return None
+    ancestors = []
+    p = skel_prim
+    while p and p.IsValid() and not p.IsPseudoRoot():
+        ancestors.append(p)
+        p = p.GetParent()
+    for key in ('sublayer:headDnaSource', 'sublayer:dnaSource'):
+        for prim in ancestors:
+            val = prim.GetCustomDataByKey(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    skel_root = next((a for a in ancestors if a.IsA(UsdSkel.Root)), None)
+    if skel_root is not None:
+        for prim in Usd.PrimRange(skel_root):
+            for key in ('sublayer:headDnaSource', 'sublayer:dnaSource'):
+                val = prim.GetCustomDataByKey(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+    return None
+
+
+def _write_pose_trs(output, authored, skel_prim=None, matched_names=None, facial_controls=None):
     translations = []
     rotations = []
     scales = []
@@ -72,6 +95,44 @@ def _write_pose_trs(output, authored, skel_prim=None, matched_names=None):
                         im = dq.GetImaginary()
                         rotations[idx] = Gf.Quatf(float(dq.GetReal()), float(im[0]), float(im[1]), float(im[2]))
                         scales[idx] = Gf.Vec3h(float(ds[0]), float(ds[1]), float(ds[2]))
+
+        if isinstance(facial_controls, dict):
+            head_dna = _find_head_dna_source(skel_prim)
+            if head_dna:
+                from metahuman_riglogic import get_facial_riglogic_solver
+                f_solver = get_facial_riglogic_solver(head_dna)
+                if f_solver is not None:
+                    f_updates, bs_map = f_solver.evaluate(matched_names, facial_controls)
+                    for idx, mat in f_updates.items():
+                        if 0 <= idx < len(translations):
+                            decomposed = UsdSkel.DecomposeTransform(mat)
+                            if decomposed is not None:
+                                dt, dq, ds = decomposed
+                                translations[idx] = Gf.Vec3f(float(dt[0]), float(dt[1]), float(dt[2]))
+                                im = dq.GetImaginary()
+                                rotations[idx] = Gf.Quatf(float(dq.GetReal()), float(im[0]), float(im[1]), float(im[2]))
+                                scales[idx] = Gf.Vec3h(float(ds[0]), float(ds[1]), float(ds[2]))
+                    if bs_map:
+                        existing_bs = list(output.GetBlendShapesAttr().Get() or [])
+                        if existing_bs:
+                            merged_names = list(existing_bs)
+                            seen_bs = set(existing_bs)
+                            for k in bs_map:
+                                if k not in seen_bs:
+                                    merged_names.append(k)
+                                    seen_bs.add(k)
+                            old_weights = list(output.GetBlendShapeWeightsAttr().Get() or [])
+                            weights_out = [
+                                float(bs_map[k]) if k in bs_map else (float(old_weights[i]) if i < len(old_weights) else 0.0)
+                                for i, k in enumerate(merged_names)
+                            ]
+                            output.CreateBlendShapesAttr().Set(merged_names)
+                            output.CreateBlendShapeWeightsAttr().Set(Vt.FloatArray(weights_out))
+                        else:
+                            names_out = list(bs_map.keys())
+                            weights_out = [float(bs_map[k]) for k in names_out]
+                            output.CreateBlendShapesAttr().Set(names_out)
+                            output.CreateBlendShapeWeightsAttr().Set(Vt.FloatArray(weights_out))
 
     output.CreateTranslationsAttr().Set(Vt.Vec3fArray(translations))
     rot_attr = output.CreateRotationsAttr()
@@ -177,7 +238,13 @@ def update_live_pose(node, targets):
         if not matched_joints:
             return False
         output.CreateJointsAttr(matched_names)
-        if not _write_pose_trs(output, matched_joints, skel_prim=skel_prim, matched_names=matched_names):
+        if not _write_pose_trs(
+            output,
+            matched_joints,
+            skel_prim=skel_prim,
+            matched_names=matched_names,
+            facial_controls=entry.get('facialControls'),
+        ):
             return False
         if skel_prim and skel_prim.IsValid():
             rel = UsdSkel.BindingAPI(skel_prim).GetAnimationSourceRel()
@@ -249,7 +316,13 @@ def apply_pose(stage, node, files, keepalive, reload=False, live_poses=None):
             if entry.get('blendShapes'):
                 output.CreateBlendShapesAttr(entry['blendShapes'])
                 output.CreateBlendShapeWeightsAttr(entry['blendShapeWeights'])
-            if not _write_pose_trs(output, matched_joints, skel_prim=target, matched_names=matched_names):
+            if not _write_pose_trs(
+                output,
+                matched_joints,
+                skel_prim=target,
+                matched_names=matched_names,
+                facial_controls=entry.get('facialControls'),
+            ):
                 raise ValueError('Cannot author pose transforms')
             UsdSkel.BindingAPI.Apply(target).CreateAnimationSourceRel().SetTargets([output.GetPath()])
             if live_poses is not None:

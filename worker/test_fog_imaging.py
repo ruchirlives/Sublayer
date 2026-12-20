@@ -67,6 +67,96 @@ class FogImagingTests(unittest.TestCase):
                 self.assertLess(abs(removed-clear).mean(), 3)
             self.assertEqual(path.read_bytes(), original)
 
+    def character_proxy(self, path):
+        from pxr import UsdLux
+        stage = Usd.Stage.CreateNew(str(path))
+        root = UsdGeom.Xform.Define(stage, '/Character')
+        body = UsdGeom.Mesh.Define(stage, '/Character/Body')
+        body.CreatePointsAttr([(-.3,-1,-.25),(.3,-1,-.25),(.3,1,-.25),(-.3,1,-.25),
+                               (-.3,-1,.25),(.3,-1,.25),(.3,1,.25),(-.3,1,.25)])
+        body.CreateFaceVertexCountsAttr([4]*6)
+        body.CreateFaceVertexIndicesAttr([0,3,2,1,4,5,6,7,0,1,5,4,1,2,6,5,2,3,7,6,3,0,4,7])
+        body.CreateSubdivisionSchemeAttr('none')
+        body.CreateExtentAttr([(-.3,-1,-.25),(.3,1,.25)])
+        body.CreateDisplayColorAttr([(.12,.18,.28)])
+        stage.SetDefaultPrim(root.GetPrim())
+        UsdGeom.SetStageMetersPerUnit(stage, 1)
+        UsdGeom.SetStageUpAxis(stage, 'Y')
+        light = UsdLux.DistantLight.Define(stage, '/Character/Key')
+        light.CreateIntensityAttr(3000)
+        light.AddRotateXYZOp().Set((-40,35,0))
+        stage.GetRootLayer().Save()
+
+    def test_procedural_tendrils_and_wisps_path_tracing(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = pathlib.Path(folder) / 'character-proxy.usda'
+            self.character_proxy(path)
+            original = path.read_bytes()
+            config = dict(atmosphereEnabled=False, volumesEnabled=False, volumetricEnabled=True,
+                          volumetricMode='tendrils', volumetricDensity=.5, volumetricAnisotropy=0,
+                          smokeThickness=.018, smokeResolution=512, smokeFilaments=4)
+            graph = self.graph(path, config)
+            tendrils = self.pixels(graph, width=640, height=480, maxSamples=128)
+            config['volumetricMode'] = 'wisps'
+            wisps = self.pixels(graph, width=640, height=480, maxSamples=128)
+            config['volumetricDensity'] = 0
+            clear = self.pixels(graph, width=640, height=480, maxSamples=128)
+            for name, pixels in [('tendrils', tendrils), ('wisps', wisps)]:
+                changed = int((abs(pixels - clear).mean(axis=2) > 5).sum())
+                print(f'{name}: {changed} changed pixels')
+                self.assertGreater(changed, 100)
+                self.assertLess(changed, clear.shape[0] * clear.shape[1] * .5)
+            self.assertGreater(int((abs(tendrils - wisps).mean(axis=2) > 5).sum()), 100)
+            config['volumetricDensity'] = .5
+            restored = self.pixels(graph, width=640, height=480, maxSamples=128)
+            self.assertLess(abs(restored - wisps).mean(), 2)
+            config['enabled'] = False
+            bypass = self.pixels(graph, width=640, height=480, maxSamples=128)
+            self.assertLess(abs(bypass - clear).mean(), 2)
+            self.assertEqual(path.read_bytes(), original)
+            output = os.environ.get('SUBLAYER_TEST_SMOKE_IMAGES')
+            if output:
+                for name, pixels in [('tendrils', tendrils), ('wisps', wisps), ('clear', clear)]:
+                    Image.fromarray(pixels.astype('uint8')).save(pathlib.Path(output) / f'procedural-{name}.png')
+
+    def test_silk_wisps_path_tracing_two_colors_and_bypass(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = pathlib.Path(folder) / 'silk-proxy.usda'
+            self.character_proxy(path)
+            original = path.read_bytes()
+            config = dict(atmosphereEnabled=False, volumesEnabled=False, volumetricEnabled=True,
+                          volumetricMode='silk', volumetricDensity=.8, volumetricAnisotropy=.15,
+                          volumetricColor=[.98,.78,.42], silkSecondaryColor=[.42,.88,.92],
+                          silkSecondaryDensity=.75, smokeTendrilCount=2, smokeFilaments=5,
+                          smokeResolution=512, smokeThickness=.018, smokeSwirl=.8,
+                          silkRibbonWidth=.14, silkTwist=.8)
+            graph = self.graph(path, config)
+            render = dict(width=720, height=540, maxSamples=128)
+            silk = self.pixels(graph, **render)
+            config['silkSecondaryDensity'] = 0
+            gold = self.pixels(graph, **render)
+            config['silkSecondaryDensity'] = .75
+            config['volumetricDensity'] = 0
+            clear = self.pixels(graph, **render)
+            primary_changes = int((abs(gold-clear).mean(axis=2) > 5).sum())
+            secondary_changes = int((abs(silk-gold).mean(axis=2) > 5).sum())
+            print(f'Silk ribbons: {primary_changes} primary and {secondary_changes} secondary changed pixels')
+            self.assertGreater(primary_changes, 100)
+            self.assertGreater(secondary_changes, 100)
+            self.assertLess(primary_changes + secondary_changes, clear.shape[0] * clear.shape[1] * .5)
+            config['volumetricDensity'] = .8
+            self.assertLess(abs(self.pixels(graph, **render)-silk).mean(), 2)
+            config['silkTwist'] = -.6
+            twisted = self.pixels(graph, **render)
+            self.assertGreater(int((abs(twisted-silk).mean(axis=2) > 5).sum()), 100)
+            config['enabled'] = False
+            self.assertLess(abs(self.pixels(graph, **render)-clear).mean(), 2)
+            self.assertEqual(path.read_bytes(), original)
+            output = os.environ.get('SUBLAYER_TEST_SMOKE_IMAGES')
+            if output:
+                Image.fromarray(silk.astype('uint8')).save(pathlib.Path(output) / 'silk-wisps.png')
+                Image.fromarray(gold.astype('uint8')).save(pathlib.Path(output) / 'silk-primary.png')
+
     @unittest.skipUnless(os.environ.get('ORCHFLOW_TEST_FOG_VDB'), 'External density VDB fixture not configured')
     def test_real_vdb_density_pixels_bounds_refresh_and_source_preservation(self):
         import hashlib

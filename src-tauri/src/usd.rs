@@ -75,6 +75,7 @@ fn spawn_stdout_reader(
     status_listener: Option<StatusListener>,
     log_prefix: &'static str,
     invalid_msg: &'static str,
+    status_source: &'static str,
 ) -> Receiver<WorkerResponse> {
     let (sender, responses) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
@@ -94,7 +95,10 @@ fn spawn_stdout_reader(
             let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
             if let Some(payload) = trimmed.strip_prefix("ORCHFLOW_STATUS:") {
                 if let Some(ref cb) = status_listener {
-                    if let Ok(v) = serde_json::from_str::<Value>(payload) {
+                    if let Ok(mut v) = serde_json::from_str::<Value>(payload) {
+                        if let Some(obj) = v.as_object_mut() {
+                            obj.insert("source".into(), Value::String(status_source.into()));
+                        }
                         cb(v);
                     }
                 }
@@ -169,11 +173,36 @@ fn ensure_worker_script_dir() -> Result<std::path::PathBuf, String> {
         ),
         ("cache_edit.py", include_str!("../../worker/cache_edit.py")),
         (
+            "anatomy_brush.py",
+            include_str!("../../worker/anatomy_brush.py"),
+        ),
+        (
+            "ecorche_tissue.py",
+            include_str!("../../worker/ecorche_tissue.py"),
+        ),
+        (
+            "ecorche_scene.py",
+            include_str!("../../worker/ecorche_scene.py"),
+        ),
+        (
+            "newton_tissue.py",
+            include_str!("../../worker/newton_tissue.py"),
+        ),
+        (
             "garment_solidify.py",
             include_str!("../../worker/garment_solidify.py"),
         ),
         ("megascans.py", include_str!("../../worker/megascans.py")),
         ("usd_graph.py", include_str!("../../worker/usd_graph.py")),
+        ("fog.py", include_str!("../../worker/fog.py")),
+        (
+            "smoke_volume.py",
+            include_str!("../../worker/smoke_volume.py"),
+        ),
+        (
+            "procedural_smoke.py",
+            include_str!("../../worker/procedural_smoke.py"),
+        ),
         (
             "eyebrow_node.py",
             include_str!("../../worker/eyebrow_node.py"),
@@ -255,7 +284,10 @@ fn create_ovrtx_scratch() -> Result<tempfile::TempDir, String> {
 }
 
 impl Worker {
-    fn start(status_listener: Option<StatusListener>) -> Result<Self, String> {
+    fn start(
+        status_listener: Option<StatusListener>,
+        status_source: &'static str,
+    ) -> Result<Self, String> {
         let python = crate::runtime_setup::find_imaging_python()
             .unwrap_or_else(|| std::path::PathBuf::from("python"));
         let script_dir = ensure_worker_script_dir()?;
@@ -294,8 +326,13 @@ impl Worker {
         })?;
         let input = child.stdin.take().ok_or("Worker stdin unavailable")?;
         let output = child.stdout.take().ok_or("Worker stdout unavailable")?;
-        let responses =
-            spawn_stdout_reader(output, status_listener, "USD", "Invalid worker response");
+        let responses = spawn_stdout_reader(
+            output,
+            status_listener,
+            "USD",
+            "Invalid worker response",
+            status_source,
+        );
         Ok(Self {
             child,
             _scratch: None,
@@ -349,6 +386,7 @@ impl Worker {
             status_listener,
             "OVRTX",
             "Invalid ovrtx worker response",
+            "viewport",
         );
         Ok(Self {
             child,
@@ -365,29 +403,39 @@ impl Worker {
             .write_all(b"\n")
             .and_then(|_| self.input.flush())
             .map_err(|e| e.to_string())?;
-        self.responses
-            .recv_timeout(Duration::from_secs(
-                if matches!(
-                    request.get("operation").and_then(Value::as_str),
-                    Some(
-                        "review_publication"
-                            | "publish_reviewed"
-                            | "reconcile_upstream"
-                            | "validate_manual_baseline"
-                            | "cloth_drape_to_pose"
-                    )
-                ) {
-                    900
-                } else if matches!(
-                    request.get("operation").and_then(Value::as_str),
-                    Some("render" | "scene_children")
-                ) {
-                    300 // First-time MaterialX/RTX shader compilation or cold Blender extraction may exceed 60s.
-                } else {
-                    300
-                },
-            ))
-            .map_err(|e| {
+        // RTX output jobs may accumulate thousands of samples across a frame
+        // sequence. The RTX worker has a per-phase watchdog; let it report a
+        // stalled render without imposing a five-minute limit on healthy jobs.
+        let response = if request.get("operation").and_then(Value::as_str) == Some("render_output")
+            && request.get("renderer").and_then(Value::as_str) == Some("OmniverseRTX")
+        {
+            self.responses.recv().map_err(|e| e.to_string())
+        } else {
+            self.responses
+                .recv_timeout(Duration::from_secs(
+                    if matches!(
+                        request.get("operation").and_then(Value::as_str),
+                        Some(
+                            "review_publication"
+                                | "publish_reviewed"
+                                | "reconcile_upstream"
+                                | "validate_manual_baseline"
+                                | "cloth_drape_to_pose"
+                        )
+                    ) {
+                        900
+                    } else if matches!(
+                        request.get("operation").and_then(Value::as_str),
+                        Some("render" | "scene_children")
+                    ) {
+                        300 // First-time MaterialX/RTX shader compilation or cold Blender extraction may exceed 60s.
+                    } else {
+                        300
+                    },
+                ))
+                .map_err(|e| e.to_string())
+        };
+        response.map_err(|e| {
                 match self.child.try_wait() {
                     Ok(Some(status)) => format!("USD worker exited ({status}); the next request will restart it. See backend stderr for native crash diagnostics."),
                     _ => format!("USD worker stopped or timed out ({e}); the next request will restart it"),
@@ -517,7 +565,7 @@ impl UsdService {
         let mut slot = self.inspection_worker.lock().map_err(|e| e.to_string())?;
         if slot.is_none() {
             let listener = self.status_listener.lock().ok().and_then(|s| s.clone());
-            *slot = Some(Worker::start(listener)?);
+            *slot = Some(Worker::start(listener, "inspection")?);
         }
         Ok(())
     }
@@ -538,11 +586,12 @@ impl UsdService {
         status_listener: &Mutex<Option<StatusListener>>,
         request: &Value,
         is_capabilities: bool,
+        status_source: &'static str,
     ) -> WorkerResponse {
         let mut guard = slot.lock().map_err(|e| e.to_string())?;
         if guard.is_none() {
             let listener = status_listener.lock().ok().and_then(|s| s.clone());
-            *guard = Some(Worker::start(listener)?);
+            *guard = Some(Worker::start(listener, status_source)?);
         }
         let epoch_before = self.cancel_epoch.load(Ordering::SeqCst);
         self.register_job(guard.as_ref().unwrap());
@@ -612,6 +661,7 @@ impl UsdService {
             Some("reconcile_upstream"),
             Some("materialx_document"),
             Some("materialx_rule_matches"),
+            Some("globalskin_matches"),
             Some("asset_override_inputs"),
             Some("inspect_stage_materials"),
             Some("inspect_stage_lights"),
@@ -619,6 +669,7 @@ impl UsdService {
             Some("inspect_stage_cameras"),
             Some("inspect_stage_curves"),
             Some("inspect_stage_skeletons"),
+            Some("resolve_head_uv"),
             Some("cloth_drape_to_pose"),
             Some("inspect_animation"),
             Some("export_character_body"),
@@ -629,6 +680,7 @@ impl UsdService {
             Some("fur_mask_save"),
             Some("fur_mask_action"),
             Some("convert_source_to_usd"),
+            Some("delete_source_conversion"),
             Some("sp_build_materials"),
             Some("sp_extract_normal_maps"),
             Some("sp_extract_pbr_maps"),
@@ -696,6 +748,27 @@ impl UsdService {
                 serde_json::json!({"cleared": true, "cachedScenes": 0}),
                 None,
             ));
+        }
+
+        if op == Some("globalskin_matches")
+            && request.get("previewGraph").is_some_and(Value::is_string)
+        {
+            // Let the active render finish, then inspect its prepared USD stage. Avoid a second
+            // full scene evaluation on the inspection worker while RTX is rendering.
+            let mut rtx = self.ovrtx_worker.lock().map_err(|e| e.to_string())?;
+            if let Some(active) = rtx.as_mut() {
+                let mut prepared_request = request.clone();
+                prepared_request["operation"] = "globalskin_matches_prepared".into();
+                match active.worker.request(&prepared_request) {
+                    Ok((value, bin))
+                        if value.get("available").and_then(Value::as_bool) == Some(true) =>
+                    {
+                        return Ok((value, bin));
+                    }
+                    Err(_) => *rtx = None,
+                    _ => {}
+                }
+            }
         }
 
         if is_scene_children {
@@ -805,6 +878,7 @@ impl UsdService {
                 &self.status_listener,
                 &request,
                 false,
+                "inspection",
             );
         }
 
@@ -816,13 +890,20 @@ impl UsdService {
             drop(rtx);
             let mut request = request;
             request["preparedPreview"] = Value::Bool(true);
-            return self.send_to_slot(&self.worker, &self.status_listener, &request, false);
+            return self.send_to_slot(
+                &self.worker,
+                &self.status_listener,
+                &request,
+                false,
+                "viewport",
+            );
         }
         self.send_to_slot(
             &self.worker,
             &self.status_listener,
             &request,
             op == Some("capabilities"),
+            "viewport",
         )
     }
     pub fn shutdown(&self) {

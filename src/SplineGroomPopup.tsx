@@ -220,6 +220,10 @@ export function SplineGroomPopup({
                   <NumberInput min={0} max={1.5} step={0.05} value={lash.lowerCurl} onChange={(e) => patchLash({ lowerCurl: Math.max(0, Number(e.target.value) || 0) })} />
                 </label>
                 <label>
+                  <span className="field-label">Flare (L ↔ R)</span>
+                  <NumberInput min={-2.5} max={3} step={0.1} value={lash.flare ?? 1.0} onChange={(e) => patchLash({ flare: Math.max(-2.5, Math.min(3, Number(e.target.value))) })} />
+                </label>
+                <label>
                   <span className="field-label">Clump (0-1)</span>
                   <NumberInput min={0} max={1} step={0.05} value={lash.clump} onChange={(e) => patchLash({ clump: Math.max(0, Math.min(1, Number(e.target.value) || 0)) })} />
                 </label>
@@ -291,7 +295,7 @@ export function SplineGroomPopup({
                   onClick={() => {
                     const base = createHairLockEntry(locks.length + 1);
                     const next: HairLockEntry = activeLock
-                      ? { ...activeLock, id: base.id, name: base.name, points: [], seed: locks.length + 1 }
+                      ? { ...activeLock, id: base.id, name: base.name, enabled: true, points: [], targetPrim: undefined, seed: locks.length + 1 }
                       : base;
                     update({ hairLocks: [...locks, next] });
                     setSelectedLockId(next.id);

@@ -1,16 +1,36 @@
 import { useContext, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { CanvasPickButton, PrimBrowserGraphContext, ReferenceChoice } from "./CanvasReferencePicker";
+import { ColorPicker } from "./ColorPicker";
 import { PrimSelectionPicker } from "./PrimSelectionPicker";
 import { PrimSelectionTable } from "./PrimSelectionTable";
 import { defaultFog, type FogSettings } from "./fileRegistry";
 import { NumberInput } from "./NumberInput";
+
+function rgbToHex([r, g, b]: [number, number, number]): string {
+  const toHex = (c: number) =>
+    Math.max(0, Math.min(255, Math.round(Math.max(0, Math.min(1, c)) * 255)))
+      .toString(16)
+      .padStart(2, "0");
+  return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
+}
+
+function hexToRgb(hex: string): [number, number, number] {
+  const clean = hex.replace("#", "");
+  if (clean.length !== 6) return [1, 1, 1];
+  const r = parseInt(clean.slice(0, 2), 16) / 255;
+  const g = parseInt(clean.slice(2, 4), 16) / 255;
+  const b = parseInt(clean.slice(4, 6), 16) / 255;
+  return [Number(r.toFixed(3)), Number(g.toFixed(3)), Number(b.toFixed(3))];
+}
 
 export function FogInspector({ value, onChange }: { value?: FogSettings; onChange: (value: FogSettings) => void }) {
   const [pickedVolume, setPickedVolume] = useState("");
   const getGraph = useContext(PrimBrowserGraphContext);
   const [browseGraph, setBrowseGraph] = useState("");
   const fog = { ...defaultFog, ...value };
+  const silk = fog.volumetricMode === "silk";
+  const localized = silk || fog.volumetricMode === "wisps" || fog.volumetricMode === "tendrils";
   const update = (patch: Partial<FogSettings>) => onChange({ ...fog, ...patch });
   const number = (key: keyof FogSettings, label: string, min?: number, max?: number, step: number | "any" = 0.05) => (
     <label>{label}<NumberInput step={step} min={min} max={max} value={fog[key] as number}
@@ -18,15 +38,23 @@ export function FogInspector({ value, onChange }: { value?: FogSettings; onChang
         const parsed = e.target.valueAsNumber;
         if (!e.target.value || !Number.isFinite(parsed)) return;
         const clamped = min !== undefined && parsed < min ? min : max !== undefined && parsed > max ? max : parsed;
-        update({ [key]: clamped });
+        update({ [key]: key === "smokeSeed" || key === "smokeTendrilCount" || key === "smokeFilaments" ? Math.round(clamped) : clamped });
       }} /></label>
   );
-  const color = (key: "color" | "volumeColor" | "volumetricColor", label: string) => (
-    <fieldset><legend>{label} (linear RGB)</legend>{(fog[key] as [number, number, number]).map((component, i) => (
-      <NumberInput key={i} aria-label={`${label} ${["R", "G", "B"][i]}`} min={0} max={1} step={0.01} value={component}
-        onChange={e => { if (!e.target.value || !Number.isFinite(e.target.valueAsNumber)) return; const next = [...(fog[key] as [number, number, number])] as [number, number, number]; next[i] = Math.max(0, Math.min(1, e.target.valueAsNumber)); update({ [key]: next }); }} />
-    ))}</fieldset>
-  );
+  const color = (key: "color" | "volumeColor" | "volumetricColor" | "silkSecondaryColor", label: string) => {
+    const rgb = fog[key] as [number, number, number];
+    return (
+      <div className="color-picker-row">
+        <span>{label}</span>
+        <ColorPicker
+          label={label}
+          title={`RGB: ${rgb.map(v => v.toFixed(2)).join(", ")}`}
+          value={rgbToHex(rgb)}
+          onChange={hex => update({ [key]: hexToRgb(hex) })}
+        />
+      </div>
+    );
+  };
   return <div className="node-options">
     <p>RTX fog controls. Storm and Aurora do not preview these effects. Original USD and VDB files stay linked and unchanged.</p>
     <label><input type="checkbox" checked={fog.enabled} onChange={e => update({ enabled: e.target.checked })} />Enable Fog node</label>
@@ -43,19 +71,48 @@ export function FogInspector({ value, onChange }: { value?: FogSettings; onChang
       {number("heightFalloff", "Height falloff", 0)}
     </details>
     <details className="inspector-section" open><summary>Volumetric fog (RTX Path Tracing)</summary>
-      <p>True 3D light-scattering fog and god rays using procedural RTX volumes—no external VDB file needed. Requires RTX Path Tracing.</p>
+      <p>Procedural global scattering or localized smoke and silk wisps. Requires RTX Path Tracing.</p>
       <label><input type="checkbox" checked={Boolean(fog.volumetricEnabled)} onChange={e => update({ volumetricEnabled: e.target.checked })} />Enable volumetric fog</label>
       <label>Pattern
-        <select value={fog.volumetricMode ?? "perlin"} onChange={e => update({ volumetricMode: e.target.value as "uniform" | "perlin" | "worley" })}>
+        <select value={fog.volumetricMode ?? "perlin"} onChange={e => {
+          const mode = e.target.value as FogSettings["volumetricMode"];
+          if (mode === "silk") {
+            update({ volumetricMode: mode, volumetricDensity: 0.8, volumetricColor: [0.98, 0.78, 0.42], volumetricAnisotropy: 0.15,
+              smokeTendrilCount: 2, smokeFilaments: 5, smokeResolution: 512, smokeThickness: 0.018, smokeSwirl: 0.8,
+              silkRibbonWidth: 0.14, silkTwist: 0.8, silkFeather: 0.28, silkSecondaryColor: [0.42, 0.88, 0.92], silkSecondaryDensity: 0.75 });
+          } else update({ volumetricMode: mode });
+        }}>
+          <option value="silk">Silk Wisps</option>
+          <option value="tendrils">Swirling Smoke Tendrils</option>
+          <option value="wisps">Low-lying Wispy Mist</option>
           <option value="perlin">3D Perlin Mist</option>
           <option value="worley">3D Worley Clouds</option>
           <option value="uniform">Uniform Scattering</option>
         </select>
       </label>
       {number("volumetricDensity", "Density", 0)}
-      {color("volumetricColor", "Scattering albedo")}
+      {color("volumetricColor", silk ? "Primary ribbon color" : "Scattering albedo")}
+      {silk && <>
+        {color("silkSecondaryColor", "Secondary wisp color")}
+        {number("silkSecondaryDensity", "Secondary density", 0, 2)}
+        {number("silkRibbonWidth", "Ribbon half-width (relative)", 0.025, 0.24, 0.005)}
+        {number("silkTwist", "Ribbon twist (turns)", -3, 3)}
+        {number("silkFeather", "Edge feathering", 0.05, 1)}
+      </>}
       {number("volumetricAnisotropy", "Anisotropy (-0.99 back / 0.99 forward)", -0.99, 0.99)}
-      {(fog.volumetricMode ?? "perlin") !== "uniform" && <>
+      {localized && <>
+        {number("smokeTendrilCount", silk ? "Ribbons per color" : "Tendril count", 1, 12, 1)}
+        {number("smokeFilaments", silk ? "Filament detail" : "Fine branches per tendril", 0, 8, 1)}
+        {number("smokeThickness", "Thickness (relative)", 0.005, 0.12, 0.005)}
+        {number("smokeSwirl", "Swirl (turns)", -3, 3, 0.05)}
+        {number("smokeTurbulence", "Turbulence", 0, 1)}
+        {number("smokeSeed", "Seed", 0, 2147483647, 1)}
+        {number("volumetricNoisePhase", "Phase (radians)")}
+        <label>Resolution<select value={fog.smokeResolution} onChange={e => update({ smokeResolution: Number(e.target.value) })}>
+          <option value={64}>64</option><option value={128}>128</option><option value={256}>256</option><option value={512}>512 (fine detail)</option>
+        </select></label>
+      </>}
+      {!localized && (fog.volumetricMode ?? "perlin") !== "uniform" && <>
         {number("volumetricNoiseScale", "Noise scale (m)", 0.01)}
         {number("volumetricNoiseContrast", "Noise contrast (0–1)", 0, 1)}
         {(fog.volumetricMode ?? "perlin") === "perlin" && <>

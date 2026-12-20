@@ -17,6 +17,37 @@ class SceneOverviewTests(unittest.TestCase):
   self.assertEqual(paths('*/body'), [])
   self.assertEqual(paths('body'), ['/Scene/Body', '/Scene/Bodyguard', '/Other/Body'])
 
+ def test_prim_browser_filters_by_prim_type_and_wildcard_exclusions(self):
+  from usd_graph import query_scene_children
+
+  stage = Usd.Stage.CreateInMemory()
+  UsdGeom.Xform.Define(stage, '/Scene')
+  UsdGeom.Mesh.Define(stage, '/Scene/Head')
+  UsdGeom.Scope.Define(stage, '/Scene/Eyebrow_Groom')
+  UsdGeom.BasisCurves.Define(stage, '/Scene/Eyebrow_Groom/Curves_a')
+  UsdGeom.Scope.Define(stage, '/Scene/Eyelash_Groom')
+  UsdGeom.BasisCurves.Define(stage, '/Scene/Eyelash_Groom/Curves_b')
+  UsdGeom.BasisCurves.Define(stage, '/Scene/ScalpHair')
+
+  def paths(**kwargs):
+   result = query_scene_children(stage, kwargs)
+   return [row['path'] for row in result['children']]
+
+  self.assertEqual(
+   paths(primType='BasisCurves'),
+   ['/Scene/Eyebrow_Groom/Curves_a', '/Scene/Eyelash_Groom/Curves_b', '/Scene/ScalpHair'],
+  )
+  self.assertEqual(
+   paths(primType='BasisCurves', search='*Eyebrow*', searchPattern=True),
+   ['/Scene/Eyebrow_Groom/Curves_a'],
+  )
+  self.assertEqual(
+   paths(primType='BasisCurves', search='*, !*Eyelash*', searchPattern=True),
+   ['/Scene/Eyebrow_Groom/Curves_a', '/Scene/ScalpHair'],
+  )
+  with self.assertRaises(ValueError):
+   query_scene_children(stage, {'primType': 'x' * 65})
+
  def test_hierarchy_children_include_instance_proxies_without_source_edits(self):
   with tempfile.TemporaryDirectory() as folder:
    asset=pathlib.Path(folder)/'asset.usda';s=Usd.Stage.CreateNew(str(asset));x=UsdGeom.Xform.Define(s,'/Asset');s.SetDefaultPrim(x.GetPrim());UsdGeom.Sphere.Define(s,'/Asset/Sphere');s.GetRootLayer().Save()

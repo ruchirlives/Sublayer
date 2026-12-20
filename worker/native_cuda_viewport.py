@@ -21,6 +21,7 @@ WS_CHILD = 0x40000000
 WS_CLIPSIBLINGS = 0x04000000
 WS_CLIPCHILDREN = 0x02000000
 WS_VISIBLE = 0x10000000
+WS_EX_TOPMOST = 0x00000008
 BS_PUSHBUTTON = 0x00000000
 BS_CHECKBOX = 0x00000002
 BS_PUSHLIKE = 0x00001000
@@ -48,7 +49,11 @@ WM_MBUTTONDOWN = 0x0207
 WM_MBUTTONUP = 0x0208
 WM_MOUSEWHEEL = 0x020A
 WM_APP_PRESENT = 0x8001
+WM_APP_PROGRESS = 0x8002
+SW_HIDE = 0
 SW_SHOW = 5
+PBS_MARQUEE = 0x08
+PBM_SETMARQUEE = 0x040A
 SWP_NOZORDER = 0x0004
 SWP_NOACTIVATE = 0x0010
 VK_SHIFT = 0x10
@@ -56,7 +61,8 @@ VK_CONTROL = 0x11
 VK_MENU = 0x12
 
 TOOLBAR_H = 38
-CLOTH_TOOLBAR_H = 66
+CLOTH_TOOLBAR_ROW_H = 30
+CLOTH_TOOLBAR_H = 3 * CLOTH_TOOLBAR_ROW_H + 6
 
 DXGI_FORMAT_R8G8B8A8_UNORM = 28
 DXGI_USAGE_RENDER_TARGET_OUTPUT = 0x20
@@ -104,44 +110,53 @@ TOOLBAR_ITEMS = [
 ]
 
 CLOTH_TOOLBAR_ITEMS = [
-    # Row 0: Navigation, MD Pull & Cache Sculptor / Cloth Physics brushes
-    ("tool:orbit", "Nav", True, 36, 0),
-    ("tool:pull", "Pull", True, 38, 0),
-    ("tool:clothDrag", "CDrag", True, 44, 0),
-    ("tool:clothRelax", "CRelax", True, 48, 0),
-    ("tool:clothInflate", "CPush", True, 44, 0),
-    ("tool:grab", "Grab", True, 38, 0),
-    ("tool:smooth", "Smooth", True, 48, 0),
-    ("tool:inflate", "Inflate", True, 46, 0),
-    ("tool:muscle", "Muscle", True, 48, 0),
-    ("tool:fat", "Fat", True, 32, 0),
-    ("tool:bone", "Bone", True, 40, 0),
-    ("tool:cartilage", "Cartilage", True, 60, 0),
-    ("tool:pinch", "Pinch", True, 40, 0),
-    ("tool:flatten", "Flat", True, 36, 0),
-    ("tool:mask", "Mask", True, 40, 0),
-    ("tool:unmask", "Unmask", True, 50, 0),
-    ("toggle:mirror", "Mirror", True, 48, 0),
-    ("toggle:invert", "Inv", True, 30, 0),
-    ("toggle:showMask", "Masks", True, 44, 0),
-    ("action:radiusDown", "Rad-", False, 36, 0),
-    ("action:radiusUp", "Rad+", False, 36, 0),
-    ("action:strengthDown", "Str-", False, 34, 0),
-    ("action:strengthUp", "Str+", False, 34, 0),
-    ("action:undo", "Undo", False, 40, 0),
-    # Row 1: Live Physics, Timeline Sim, Playback & Viewport controls
-    ("toggle:livePhysics", "LivePhys", True, 56, 1),
-    ("toggle:simRunning", "Sim", True, 40, 1),
-    ("action:stepFrame", "Sim+1", False, 46, 1),
-    ("action:resetSim", "Reset", False, 44, 1),
-    ("action:jumpStart", "|<", False, 26, 1),
-    ("action:prevFrame", "<", False, 24, 1),
-    ("toggle:playing", "Play", True, 40, 1),
-    ("action:nextFrame", ">", False, 24, 1),
-    ("toggle:playLoop", "Loop", True, 38, 1),
-    ("toggle:realtime", "RT/PT", True, 44, 1),
-    ("action:frame", "Frame", False, 46, 1),
-    ("action:done", "Done", False, 42, 1),
+    # Row 0: Navigation, Cloth, Sculpt & Anatomy brushes
+    ("tool:orbit", "Nav", True, 44, 0),
+    ("tool:pull", "Pull", True, 44, 0),
+    ("tool:clothDrag", "CDrag", True, 52, 0),
+    ("tool:clothRelax", "CRelax", True, 56, 0),
+    ("tool:clothInflate", "CPush", True, 52, 0),
+    ("tool:grab", "Grab", True, 46, 0),
+    ("tool:smooth", "Smooth", True, 58, 0),
+    ("tool:inflate", "Inflate", True, 54, 0),
+    ("tool:muscle", "Muscle", True, 58, 0),
+    ("tool:fat", "Fat", True, 40, 0),
+    ("tool:bone", "Bone", True, 48, 0),
+    ("tool:cartilage", "Cartilage", True, 68, 0),
+    ("tool:skinStretch", "Skin", True, 44, 0),
+    # Row 1: Finishing brushes & stroke controls
+    ("tool:pinch", "Pinch", True, 48, 1),
+    ("tool:flatten", "Flat", True, 44, 1),
+    ("tool:mask", "Mask", True, 48, 1),
+    ("tool:unmask", "Unmask", True, 58, 1),
+    ("toggle:mirror", "Mirror", True, 54, 1),
+    ("toggle:invert", "Inv", True, 38, 1),
+    ("toggle:showMask", "Masks", True, 52, 1),
+    ("toggle:showEcorcheBone", "vBone", True, 50, 1),
+    ("toggle:showEcorcheMuscle", "vMusc", True, 50, 1),
+    ("toggle:showEcorcheFat", "vFat", True, 40, 1),
+    ("toggle:showEcorcheCart", "vCart", True, 44, 1),
+    ("action:radiusDown", "Rad-", False, 44, 1),
+    ("action:radiusUp", "Rad+", False, 44, 1),
+    ("action:strengthDown", "Str-", False, 42, 1),
+    ("action:strengthUp", "Str+", False, 42, 1),
+    ("action:undo", "Undo", False, 48, 1),
+    # Row 2: Live Physics, Timeline Sim, Playback & Viewport controls
+    ("toggle:livePhysics", "ClothPhys", True, 72, 2),
+    ("toggle:anatomyPhysics", "AnatomyPhys", True, 92, 2),
+    ("action:anatomyPrepare", "Prep", False, 46, 2),
+    ("action:anatomyReset", "AnatRst", False, 62, 2),
+    ("toggle:simRunning", "Sim", True, 44, 2),
+    ("action:stepFrame", "Sim+1", False, 52, 2),
+    ("action:resetSim", "Reset", False, 50, 2),
+    ("action:jumpStart", "|<", False, 30, 2),
+    ("action:prevFrame", "<", False, 28, 2),
+    ("toggle:playing", "Play", True, 46, 2),
+    ("action:nextFrame", ">", False, 28, 2),
+    ("toggle:playLoop", "Loop", True, 46, 2),
+    ("toggle:realtime", "RT/PT", True, 52, 2),
+    ("action:frame", "Frame", False, 52, 2),
+    ("action:done", "Done", False, 48, 2),
 ]
 
 
@@ -383,6 +398,10 @@ class NativeCudaViewport:
                 "invert": False,
                 "mirror": False,
                 "showMask": False,
+                "showEcorcheBone": False,
+                "showEcorcheMuscle": False,
+                "showEcorcheFat": False,
+                "showEcorcheCart": False,
                 "realtime": True,
             }
             if self.mode == "cloth"
@@ -409,6 +428,10 @@ class NativeCudaViewport:
         self._pending_resize = None
         self._pending_frame = None
         self._pending_status = None
+        self._last_status_text = ""
+        self._prog_hwnd = None
+        self._busy_active = False
+        self._busy_text = None
         self._present_done = threading.Event()
         self._present_error = None
         self._wndproc_ref = None
@@ -429,6 +452,46 @@ class NativeCudaViewport:
 
     def set_status(self, text):
         self._pending_status = str(text)
+
+    def set_busy(self, busy, text=None):
+        self._busy_active = bool(busy)
+        self._busy_text = str(text) if (busy and text) else None
+        if self._hwnd and not self._closed:
+            user32.PostMessageW(self._hwnd, WM_APP_PROGRESS, 0, 0)
+
+    def _layout_status_and_progress(self, nw=None):
+        if self.mode != "cloth" or not self._status_hwnd:
+            return
+        if nw is None:
+            nw = self._canvas_size[0]
+        sx = getattr(self, "_cloth_status_x", 480)
+        sy = getattr(self, "_cloth_status_y", 68)
+        if self._prog_hwnd and self._busy_active:
+            pw = 136
+            user32.SetWindowPos(self._prog_hwnd, None, sx, sy + 1, pw, 18, SWP_NOZORDER | SWP_NOACTIVATE)
+            user32.ShowWindow(self._prog_hwnd, SW_SHOW)
+            user32.SendMessageW(self._prog_hwnd, PBM_SETMARQUEE, 1, 30)
+            st_x = sx + pw + 8
+            st_w = max(80, nw - st_x - 6)
+            user32.SetWindowPos(self._status_hwnd, None, st_x, sy, st_w, 20, SWP_NOZORDER | SWP_NOACTIVATE)
+        else:
+            if self._prog_hwnd:
+                user32.SendMessageW(self._prog_hwnd, PBM_SETMARQUEE, 0, 0)
+                user32.ShowWindow(self._prog_hwnd, SW_HIDE)
+            st_w = max(120, nw - sx - 6)
+            user32.SetWindowPos(self._status_hwnd, None, sx, sy, st_w, 20, SWP_NOZORDER | SWP_NOACTIVATE)
+
+    def _apply_busy_ui(self, busy, text=None):
+        self._busy_active = bool(busy)
+        self._busy_text = str(text) if (busy and text) else None
+        self._layout_status_and_progress()
+        if self._status_hwnd:
+            if self._busy_active and self._busy_text:
+                user32.SetWindowTextW(self._status_hwnd, self._busy_text)
+            elif not self._busy_active and self._last_status_text:
+                user32.SetWindowTextW(self._status_hwnd, self._last_status_text)
+        if self._hwnd:
+            user32.UpdateWindow(self._hwnd)
 
     def set_toggles(self, toggles):
         if isinstance(toggles, dict):
@@ -529,15 +592,16 @@ class NativeCudaViewport:
                     user32.SetWindowPos(self._canvas_hwnd, None, 0, self._toolbar_h, nw, ch, SWP_NOZORDER | SWP_NOACTIVATE)
                 if self._status_hwnd:
                     if self.mode == "cloth":
-                        sx = getattr(self, "_cloth_status_x", 480)
-                        sw = max(120, nw - sx - 6)
-                        user32.SetWindowPos(self._status_hwnd, None, sx, 39, sw, 20, SWP_NOZORDER | SWP_NOACTIVATE)
+                        self._layout_status_and_progress(nw)
                     else:
                         sw = 244
                         sx = max(6, nw - sw - 6)
                         user32.SetWindowPos(self._status_hwnd, None, sx, 9, sw, TOOLBAR_H - 16, SWP_NOZORDER | SWP_NOACTIVATE)
                 if self.on_input is not None:
                     self.on_input({"type": "resize", "width": nw, "height": ch})
+                return 0
+            if msg == WM_APP_PROGRESS:
+                self._apply_busy_ui(self._busy_active, self._busy_text)
                 return 0
             if msg in (WM_KEYDOWN, WM_MOUSEWHEEL) and self.on_input is not None and self._canvas_hwnd:
                 self._emit_win32_input(self._canvas_hwnd, msg, wp, lp)
@@ -553,9 +617,57 @@ class NativeCudaViewport:
                             "drawDensity": val,
                         })
                 return 0
+            if msg == 0x0138:  # WM_CTLCOLORSTATIC: dark toolbar labels with crisp light text
+                hdc = wt.HDC(wp)
+                gdi32.SetTextColor(hdc, 0x00ECEEF2)
+                gdi32.SetBkColor(hdc, 0x001E1A16)
+                if not getattr(self, "_dark_bg_brush", None):
+                    self._dark_bg_brush = gdi32.CreateSolidBrush(0x001E1A16)
+                return self._dark_bg_brush
+            if msg == 0x0020 and (int(lp) & 0xFFFF) == 1:  # WM_SETCURSOR in HTCLIENT
+                if self._active_tool in ("muscle", "fat", "bone", "cartilage", "skinStretch"):
+                    user32.SetCursor(user32.LoadCursorW(None, ctypes.cast(32515, wt.LPCWSTR)))
+                    return 1
             if msg == WM_COMMAND:
                 ctrl_id = int(wp) & 0xFFFF
                 notify_code = (int(wp) >> 16) & 0xFFFF
+                if ctrl_id == 213:  # Apply All button
+                    self._apply_busy_ui(True, "Applying anatomy edit...")
+                    if self.on_input is not None:
+                        self.on_input({"type": "toolbar", "command": "action:anatomyApplyAll"})
+                    if self._canvas_hwnd:
+                        user32.SetFocus(self._canvas_hwnd)
+                    return 0
+                if ctrl_id in (210, 211, 212, 214, 215, 216) and notify_code == 0x0300:  # EN_CHANGE
+                    ctrl_map = {
+                        210: "_grav_hwnd",
+                        211: "_int_hwnd",
+                        212: "_amt_hwnd",
+                        214: "_sub_hwnd",
+                        215: "_iter_hwnd",
+                        216: "_tens_hwnd",
+                    }
+                    ehwnd = getattr(self, ctrl_map[ctrl_id], None)
+                    if ehwnd:
+                        tbuf = ctypes.create_unicode_buffer(32)
+                        user32.GetWindowTextW(ehwnd, tbuf, 32)
+                        try:
+                            fval = float(tbuf.value.strip())
+                            if ctrl_id == 210 and 0.0 <= fval <= 10.0 and self.on_input is not None:
+                                self.on_input({"type": "toolbar", "command": "set:anatomyGravity", "anatomyGravity": fval})
+                            elif ctrl_id == 211 and 0.1 <= fval <= 100.0 and self.on_input is not None:
+                                self.on_input({"type": "toolbar", "command": "set:anatomyIntensity", "anatomyIntensity": fval})
+                            elif ctrl_id == 212 and -100.0 <= fval <= 100.0 and self.on_input is not None:
+                                self.on_input({"type": "toolbar", "command": "set:anatomyGlobalAmount", "anatomyGlobalAmount": fval})
+                            elif ctrl_id == 214 and 1 <= int(fval) <= 32 and self.on_input is not None:
+                                self.on_input({"type": "toolbar", "command": "set:simSubsteps", "simSubsteps": int(fval)})
+                            elif ctrl_id == 215 and 1 <= int(fval) <= 32 and self.on_input is not None:
+                                self.on_input({"type": "toolbar", "command": "set:simIterations", "simIterations": int(fval)})
+                            elif ctrl_id == 216 and 0.1 <= fval <= 10.0 and self.on_input is not None:
+                                self.on_input({"type": "toolbar", "command": "set:skinTension", "skinTension": fval})
+                        except ValueError:
+                            pass
+                    return 0
                 if ctrl_id == 200 and notify_code == 1 and getattr(self, "_vpct_hwnd", None):
                     sel = int(user32.SendMessageW(self._vpct_hwnd, 0x0147, 0, 0))
                     pct = 100 if sel <= 0 else (50 if sel == 1 else 25)
@@ -594,6 +706,13 @@ class NativeCudaViewport:
                     elif cmd_id.startswith("toggle:"):
                         k = cmd_id.split(":", 1)[1]
                         self._toggles[k] = not self._toggles.get(k, False)
+                    if cmd_id == "action:anatomyPrepare":
+                        self._apply_busy_ui(True, "Preparing soft-body solver...")
+                    elif cmd_id == "toggle:anatomyPhysics":
+                        if self._toggles.get("anatomyPhysics"):
+                            self._apply_busy_ui(True, "Starting AnatomyPhys...")
+                        else:
+                            self._apply_busy_ui(False)
                     self._sync_button_states()
                     if self._canvas_hwnd:
                         user32.SetFocus(self._canvas_hwnd)
@@ -669,7 +788,8 @@ class NativeCudaViewport:
         user32.RegisterClassExW(ctypes.byref(wc_c))
 
         hwnd = user32.CreateWindowExW(
-            0, cls_name, self.title, WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN,
+            WS_EX_TOPMOST if self.mode == "cloth" else 0,
+            cls_name, self.title, WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN,
             CW_USEDEFAULT, CW_USEDEFAULT, width, height + self._toolbar_h,
             None, None, hinst, None,
         )
@@ -680,15 +800,18 @@ class NativeCudaViewport:
             return
         self._hwnd = hwnd
 
-        # Create toolbar buttons along the top strip (1 row for hair, 2 rows for cloth)
-        gui_font = gdi32.GetStockObject(DEFAULT_GUI_FONT)
-        row_x = {0: 6, 1: 6}
+        # Create toolbar buttons along the top strip with crisp Segoe UI font.
+        gui_font = gdi32.CreateFontW(
+            -14, 0, 0, 0, 500, 0, 0, 0, 1, 0, 0, 5, 0, "Segoe UI",
+        ) or gdi32.GetStockObject(DEFAULT_GUI_FONT)
+        self._ui_font = gui_font
+        row_x = {0: 8, 1: 8, 2: 8}
         for idx, item in enumerate(self._toolbar_items, start=100):
             _cmd, label, is_toggle, bw = item[0], item[1], item[2], item[3]
             row = item[4] if len(item) > 4 else 0
-            bx = row_x.get(row, 6)
-            by = (5 if row == 0 else 35) if self.mode == "cloth" else 6
-            bh_px = 26 if self.mode == "cloth" else (TOOLBAR_H - 12)
+            bx = row_x.get(row, 8)
+            by = 5 + row * CLOTH_TOOLBAR_ROW_H if self.mode == "cloth" else 6
+            bh_px = 27 if self.mode == "cloth" else (TOOLBAR_H - 12)
             bstyle = WS_CHILD | WS_VISIBLE | (BS_CHECKBOX | BS_PUSHLIKE if is_toggle else BS_PUSHBUTTON)
             bh = user32.CreateWindowExW(
                 0, "BUTTON", label, bstyle,
@@ -698,9 +821,163 @@ class NativeCudaViewport:
             if bh:
                 user32.SendMessageW(bh, WM_SETFONT, gui_font, 1)
                 self._btn_hwnds[idx] = bh
-            row_x[row] = bx + bw + 3
+            row_x[row] = bx + bw + 5
         bx = row_x[0]
-        self._cloth_status_x = row_x[1] + 6
+        if self.mode == "cloth":
+            # Editable Gravity & Intensity numeric boxes on Row 1
+            r1x = row_x.get(1, 6) + 4
+            r1y = 5 + 1 * CLOTH_TOOLBAR_ROW_H
+            glbl = user32.CreateWindowExW(
+                0, "STATIC", "Grav", WS_CHILD | WS_VISIBLE,
+                r1x, r1y + 5, 28, 18, hwnd, None, hinst, None,
+            )
+            if glbl:
+                user32.SendMessageW(glbl, WM_SETFONT, gui_font, 1)
+            self._grav_hwnd = user32.CreateWindowExW(
+                0x00000200, "EDIT", "0.65", WS_CHILD | WS_VISIBLE | 0x0080,
+                r1x + 30, r1y + 2, 40, 22, hwnd, ctypes.c_void_p(210), hinst, None,
+            )
+            if self._grav_hwnd:
+                user32.SendMessageW(self._grav_hwnd, WM_SETFONT, gui_font, 1)
+            ilbl = user32.CreateWindowExW(
+                0, "STATIC", "Int", WS_CHILD | WS_VISIBLE,
+                r1x + 76, r1y + 5, 20, 18, hwnd, None, hinst, None,
+            )
+            if ilbl:
+                user32.SendMessageW(ilbl, WM_SETFONT, gui_font, 1)
+            self._int_hwnd = user32.CreateWindowExW(
+                0x00000200, "EDIT", "1.00", WS_CHILD | WS_VISIBLE | 0x0080,
+                r1x + 98, r1y + 2, 40, 22, hwnd, ctypes.c_void_p(211), hinst, None,
+            )
+            if self._int_hwnd:
+                user32.SendMessageW(self._int_hwnd, WM_SETFONT, gui_font, 1)
+            albl = user32.CreateWindowExW(
+                0, "STATIC", "Amt", WS_CHILD | WS_VISIBLE,
+                r1x + 144, r1y + 5, 24, 18, hwnd, None, hinst, None,
+            )
+            if albl:
+                user32.SendMessageW(albl, WM_SETFONT, gui_font, 1)
+            self._amt_hwnd = user32.CreateWindowExW(
+                0x00000200, "EDIT", "5.00", WS_CHILD | WS_VISIBLE | 0x0080,
+                r1x + 170, r1y + 2, 40, 22, hwnd, ctypes.c_void_p(212), hinst, None,
+            )
+            if self._amt_hwnd:
+                user32.SendMessageW(self._amt_hwnd, WM_SETFONT, gui_font, 1)
+            abtn = user32.CreateWindowExW(
+                0, "BUTTON", "Apply All", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                r1x + 214, r1y, 64, 26, hwnd, ctypes.c_void_p(213), hinst, None,
+            )
+            if abtn:
+                user32.SendMessageW(abtn, WM_SETFONT, gui_font, 1)
+            # Row 2 sim parameter controls (Substeps, Iterations) right after Done
+            r2x = row_x.get(2, 6) + 4
+            r2y = 5 + 2 * CLOTH_TOOLBAR_ROW_H
+            slbl = user32.CreateWindowExW(
+                0, "STATIC", "Sub", WS_CHILD | WS_VISIBLE,
+                r2x, r2y + 5, 24, 18, hwnd, None, hinst, None,
+            )
+            if slbl:
+                user32.SendMessageW(slbl, WM_SETFONT, gui_font, 1)
+            self._sub_hwnd = user32.CreateWindowExW(
+                0x00000200, "EDIT", "10", WS_CHILD | WS_VISIBLE | 0x0080,
+                r2x + 26, r2y + 2, 32, 22, hwnd, ctypes.c_void_p(214), hinst, None,
+            )
+            if self._sub_hwnd:
+                user32.SendMessageW(self._sub_hwnd, WM_SETFONT, gui_font, 1)
+            itlbl = user32.CreateWindowExW(
+                0, "STATIC", "Iter", WS_CHILD | WS_VISIBLE,
+                r2x + 62, r2y + 5, 22, 18, hwnd, None, hinst, None,
+            )
+            if itlbl:
+                user32.SendMessageW(itlbl, WM_SETFONT, gui_font, 1)
+            self._iter_hwnd = user32.CreateWindowExW(
+                0x00000200, "EDIT", "8", WS_CHILD | WS_VISIBLE | 0x0080,
+                r2x + 86, r2y + 2, 32, 22, hwnd, ctypes.c_void_p(215), hinst, None,
+            )
+            if self._iter_hwnd:
+                user32.SendMessageW(self._iter_hwnd, WM_SETFONT, gui_font, 1)
+            tlbl = user32.CreateWindowExW(
+                0, "STATIC", "Tens", WS_CHILD | WS_VISIBLE,
+                r2x + 122, r2y + 5, 28, 18, hwnd, None, hinst, None,
+            )
+            if tlbl:
+                user32.SendMessageW(tlbl, WM_SETFONT, gui_font, 1)
+            self._tens_hwnd = user32.CreateWindowExW(
+                0x00000200, "EDIT", "1.0", WS_CHILD | WS_VISIBLE | 0x0080,
+                r2x + 152, r2y + 2, 36, 22, hwnd, ctypes.c_void_p(216), hinst, None,
+            )
+            if self._tens_hwnd:
+                user32.SendMessageW(self._tens_hwnd, WM_SETFONT, gui_font, 1)
+            # Subclass all 6 numerical EDIT boxes for vertical mouse-drag scrubbing
+            # (click-and-drag up/down adjusts value live; normal click still types)
+            self._num_scrub_procs = []
+            self._num_scrub_state = {}
+            user32.SetWindowLongPtrW.argtypes = [wt.HWND, ctypes.c_int, ctypes.c_ssize_t]
+            user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+            user32.CallWindowProcW.argtypes = [ctypes.c_ssize_t, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+            user32.CallWindowProcW.restype = ctypes.c_ssize_t
+            _scrub_specs = [
+                (self._grav_hwnd, 0.02, 0.0, 10.0, False),
+                (self._int_hwnd, 0.25, 0.1, 100.0, False),
+                (self._amt_hwnd, 0.10, -100.0, 100.0, False),
+                (self._sub_hwnd, 0.25, 1.0, 32.0, True),
+                (self._iter_hwnd, 0.25, 1.0, 32.0, True),
+                (self._tens_hwnd, 0.05, 0.1, 10.0, False),
+            ]
+            for e_hwnd, step_v, vmin, vmax, is_int in _scrub_specs:
+                if not e_hwnd:
+                    continue
+                key = int(e_hwnd)
+                self._num_scrub_state[key] = {"down": False, "drag": False, "y0": 0, "v0": vmin}
+
+                def _make_scrub_proc(k, step_val, lo, hi, as_int):
+                    def _proc(ch, msg, wp, lp):
+                        st = self._num_scrub_state[k]
+                        orig = st["orig"]
+                        if msg == WM_LBUTTONDOWN:
+                            y = ctypes.c_short((lp >> 16) & 0xFFFF).value
+                            tbuf = ctypes.create_unicode_buffer(32)
+                            user32.GetWindowTextW(ch, tbuf, 32)
+                            try:
+                                v0 = float(tbuf.value.strip())
+                            except ValueError:
+                                v0 = lo
+                            st["down"] = True
+                            st["drag"] = False
+                            st["y0"] = y
+                            st["v0"] = v0
+                            return user32.CallWindowProcW(orig, ch, msg, wp, lp)
+                        if msg == WM_MOUSEMOVE and st["down"] and (int(wp) & 0x0001):
+                            y = ctypes.c_short((lp >> 16) & 0xFFFF).value
+                            dy = st["y0"] - y
+                            if not st["drag"] and abs(dy) >= 4:
+                                st["drag"] = True
+                                user32.SetCapture(ch)
+                            if st["drag"]:
+                                user32.SetCursor(user32.LoadCursorW(None, ctypes.cast(32645, wt.LPCWSTR)))
+                                nv = max(lo, min(hi, st["v0"] + dy * step_val))
+                                txt = str(int(round(nv))) if as_int else f"{nv:.2f}"
+                                user32.SetWindowTextW(ch, txt)
+                                return 0
+                        if msg == WM_LBUTTONUP and st["down"]:
+                            was_drag = st["drag"]
+                            st["down"] = False
+                            st["drag"] = False
+                            if was_drag:
+                                user32.ReleaseCapture()
+                                if self._canvas_hwnd:
+                                    user32.SetFocus(self._canvas_hwnd)
+                                return 0
+                        return user32.CallWindowProcW(orig, ch, msg, wp, lp)
+                    return WNDPROC(_proc)
+
+                cb = _make_scrub_proc(key, step_v, vmin, vmax, is_int)
+                self._num_scrub_procs.append(cb)
+                cb_addr = ctypes.cast(cb, ctypes.c_void_p).value
+                orig_proc = user32.SetWindowLongPtrW(e_hwnd, -4, cb_addr)
+                self._num_scrub_state[key]["orig"] = orig_proc
+            self._cloth_status_x = r2x + 194
+            self._cloth_status_y = 9 + 2 * CLOTH_TOOLBAR_ROW_H
         self._sync_button_states()
         if self.mode != "cloth":
             self._vertex_pct = 100
@@ -754,7 +1031,7 @@ class NativeCudaViewport:
         )
         if self.mode == "cloth":
             status_x = self._cloth_status_x
-            status_y = 39
+            status_y = self._cloth_status_y
             status_w = max(120, width - status_x - 6)
             status_h = 20
         else:
@@ -770,6 +1047,14 @@ class NativeCudaViewport:
         )
         if self._status_hwnd:
             user32.SendMessageW(self._status_hwnd, WM_SETFONT, gui_font, 1)
+        self._last_status_text = default_status
+        if self.mode == "cloth":
+            self._prog_hwnd = user32.CreateWindowExW(
+                0, "msctls_progress32", "",
+                WS_CHILD | PBS_MARQUEE,
+                status_x, status_y + 1, 136, 18,
+                hwnd, None, hinst, None,
+            )
 
         # Create child D3D11 canvas HWND below toolbar
         crect = wt.RECT()
@@ -954,7 +1239,8 @@ class NativeCudaViewport:
         st = self._pending_status
         if st is not None:
             self._pending_status = None
-            if self._status_hwnd:
+            self._last_status_text = st
+            if self._status_hwnd and not self._busy_active:
                 user32.SetWindowTextW(self._status_hwnd, st)
         tg = self._pending_toggles
         tool_sync = self._pending_tool

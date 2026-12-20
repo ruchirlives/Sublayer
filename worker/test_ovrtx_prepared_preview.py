@@ -8,6 +8,107 @@ from unittest.mock import Mock, call
 
 @unittest.skipUnless(importlib.util.find_spec("ovrtx"), "Requires the isolated RTX Python runtime")
 class PreparedPreviewTests(unittest.TestCase):
+    def test_globalskin_makeup_updates_retained_material_without_graph_or_rig_evaluation(self):
+        from copy import deepcopy
+        from unittest.mock import patch
+        from pxr import Sdf, Usd, UsdGeom
+        from globalskin_node import apply_globalskin, globalskin_material_scope
+        from ovstage_sync import OvstageSyncEngine
+        from ovrtx_worker import OvrtxViewport
+
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        textures = folder / 'textures'
+        textures.mkdir()
+        (textures / 'MU_Makeup_MH.png').write_bytes(b'png')
+        cfg = {'pluginFolder': str(folder), 'slot': 'head', 'makeupStrength': 0.0}
+        source = Usd.Stage.CreateInMemory()
+        UsdGeom.Mesh.Define(source, '/Scene/head_mesh')
+        apply_globalskin(source, cfg, 'skin')
+        path = globalskin_material_scope('skin').AppendChild('GS_head').AppendChild('MtlxMakeup_Amt').AppendProperty('inputs:in2')
+        graph = {'targetNodeId': 'skin', 'nodes': [{'id': 'skin', 'operation': 'globalskin', 'globalSkin': cfg}]}
+        viewport = object.__new__(OvrtxViewport)
+        viewport.current_usd_stage = source
+        viewport._sync_engine = OvstageSyncEngine()
+        viewport._sync_engine.capture_baseline(source, 0)
+        old_delta = Sdf.Layer.CreateAnonymous()
+        old_stage = Usd.Stage.Open(old_delta)
+        light = old_stage.DefinePrim('/Scene/Key', 'DistantLight')
+        light.CreateAttribute('inputs:intensity', Sdf.ValueTypeNames.Float).Set(42.0)
+        light_path = Sdf.Path('/Scene/Key.inputs:intensity')
+        viewport.overlay_path = str(folder / 'initial.usda')
+        old_delta.Export(viewport.overlay_path)
+        viewport.stage_pool = {}
+        def replay(delta):
+            path = folder / f'delta-{viewport._apply_material_delta.call_count}.usda'
+            delta.Export(str(path))
+            viewport.overlay_path = str(path)
+        viewport._apply_material_delta = Mock(side_effect=replay)
+        for value in (0.8, 0.2, 0.0):
+            edited = deepcopy(graph)
+            edited['nodes'][0]['globalSkin']['makeupStrength'] = value
+            with patch('usd_graph.compile_graph') as compile_graph:
+                self.assertTrue(viewport._try_fast_globalskin_makeup(graph, edited, 0))
+                compile_graph.assert_not_called()
+            self.assertAlmostEqual(viewport.current_usd_stage.GetAttributeAtPath(path).Get(), value * 0.75)
+            delta = viewport._apply_material_delta.call_args.args[0]
+            self.assertAlmostEqual(delta.GetAttributeAtPath(path).default, value * 0.75)
+            self.assertEqual(delta.GetAttributeAtPath(light_path).default, 42.0)
+            self.assertAlmostEqual(source.GetAttributeAtPath(path).Get(), 0.0)
+            self.assertTrue(viewport._sync_engine.compute_diff(viewport.current_usd_stage, 0).is_noop)
+            graph = edited
+        edited = deepcopy(graph)
+        edited['nodes'][0]['globalSkin']['targetQuery'] = 'body'
+        self.assertFalse(viewport._try_fast_globalskin_makeup(graph, edited, 0))
+
+    def test_globalskin_match_feedback_reuses_prepared_stage(self):
+        import json
+        from copy import deepcopy
+        from unittest.mock import patch
+        from pxr import Usd, UsdGeom
+        from globalskin_node import apply_globalskin
+        from ovrtx_worker import OvrtxViewport
+
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (folder / 'textures').mkdir()
+        cfg = {'pluginFolder': str(folder), 'slot': 'head', 'makeupStrength': 0.0}
+        stage = Usd.Stage.CreateInMemory()
+        UsdGeom.Mesh.Define(stage, '/Scene/head_mesh')
+        apply_globalskin(stage, cfg, 'skin')
+        graph = {'targetNodeId': 'skin', 'nodes': [{'id': 'source', 'operation': 'source'},
+                 {'id': 'skin', 'operation': 'globalskin', 'globalSkin': cfg}],
+                 'edges': [{'id': 'e', 'source': 'source', 'target': 'skin'}]}
+        viewport = object.__new__(OvrtxViewport)
+        viewport.current_usd_stage = stage
+        viewport.last_graph = graph
+        viewport._population_sample = 0
+        edited = deepcopy(graph)
+        edited['nodes'][1]['globalSkin']['makeupStrength'] = 0.9
+        request = {'previewGraph': json.dumps(edited), 'graph': graph, 'frame': 0}
+        with patch('usd_graph.compile_graph') as compile_graph:
+            result = viewport.prepared_globalskin_matches(request)
+            compile_graph.assert_not_called()
+        self.assertTrue(result['available'])
+        self.assertTrue(result['matches'][0]['bound'])
+        edited['nodes'][1]['globalSkin']['targetQuery'] = 'other'
+        request['previewGraph'] = json.dumps(edited)
+        self.assertEqual(viewport.prepared_globalskin_matches(request), {'available': False})
+
+    def test_points_only_hair_delta_declines_spline_changes(self):
+        from ovrtx_worker import OvrtxViewport
+        from unittest.mock import patch
+        import usd_graph
+
+        viewport = object.__new__(OvrtxViewport)
+        viewport._write_hair_points_to_ovstage = Mock()
+        before = {"nodes": [{"id": "hair", "operation": "hair", "hair": {"hairLocks": []}}]}
+        after = {"nodes": [{"id": "hair", "operation": "hair", "hair": {"hairLocks": [
+            {"id": "new-lock", "points": [{"worldPos": [0, 1, 0]}, {"worldPos": [0, 0, 0]}]}
+        ]}}]}
+        with patch.object(usd_graph, "compile_graph") as compile_graph:
+            self.assertFalse(viewport._try_fast_hair_delta(before, after, 1, "hair"))
+            compile_graph.assert_not_called()
+            viewport._write_hair_points_to_ovstage.assert_not_called()
+
     def test_output_checks_dependencies_once_and_uses_output_render_settings(self):
         from ovrtx_worker import OvrtxViewport
 
@@ -15,6 +116,7 @@ class PreparedPreviewTests(unittest.TestCase):
         viewport.render = Mock(return_value={
             "encoding": "rgba", "width": 16, "height": 16,
             "_binary_bytes": bytes(16 * 16 * 4),
+            "converged": True, "raySamples": {"current": 8, "target": 8},
         })
         with tempfile.TemporaryDirectory() as folder:
             viewport.render_output({
@@ -35,6 +137,49 @@ class PreparedPreviewTests(unittest.TestCase):
             self.assertNotIn("reload", request)
             self.assertEqual(request["ovrtxMode"], "pathTracing")
             self.assertEqual(request["maxSamples"], 8)
+            self.assertEqual(request["samples"], 1)
+
+    def test_output_waits_for_requested_samples_before_writing_each_frame(self):
+        from PIL import Image
+        from ovrtx_worker import OvrtxViewport
+
+        viewport = object.__new__(OvrtxViewport)
+
+        def preview(value, current, converged):
+            return {
+                "encoding": "rgba", "width": 16, "height": 16,
+                "_binary_bytes": bytes([value, 0, 0, 255]) * (16 * 16),
+                "converged": converged, "raySamples": {"current": current, "target": 8},
+            }
+
+        viewport.render = Mock(side_effect=[
+            preview(10, 1, False), preview(20, 4, False), preview(30, 8, True),
+            preview(40, 1, False), preview(50, 8, True),
+        ])
+        with tempfile.TemporaryDirectory() as folder:
+            result = viewport.render_output({"outputSettings": {
+                "directory": folder, "name": "output", "mode": "sequence",
+                "frameStart": 3, "frameEnd": 4, "width": 16, "height": 16,
+                "rtxMode": "pathTracing", "samples": 8,
+            }})
+            for path, expected in zip(result["filesWritten"], (30, 50)):
+                with Image.open(path) as image:
+                    self.assertEqual(image.getpixel((0, 0))[0], expected)
+        requests = [item.args[0] for item in viewport.render.call_args_list]
+        self.assertEqual([request["frame"] for request in requests], [3, 3, 3, 4, 4])
+        self.assertEqual([request["checkOutputDependencies"] for request in requests], [True, False, False, False, False])
+
+    def test_output_does_not_write_an_unconverged_frame(self):
+        from ovrtx_worker import OvrtxViewport
+
+        viewport = object.__new__(OvrtxViewport)
+        viewport.render = Mock(return_value={"converged": False, "raySamples": {"current": 1}})
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaisesRegex(RuntimeError, "stalled at 1/8 samples"):
+                viewport.render_output({"outputSettings": {
+                    "directory": folder, "samples": 8, "rtxMode": "pathTracing",
+                }})
+            self.assertEqual(list(Path(folder).iterdir()), [])
 
     def test_output_dependency_check_detects_nested_project_edits(self):
         import json

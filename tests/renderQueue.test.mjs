@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { viewportGraphContext } from "../src/viewportGraph.ts";
-import { LatestRenderQueue, previewSize } from "../src/renderQueue.ts";
+import { isViewportRenderingPhase, LatestRenderQueue, previewSize } from "../src/renderQueue.ts";
 const settled = () => new Promise((resolve) => setImmediate(resolve));
 function fixture() {
   let next = 0;
@@ -69,6 +69,30 @@ test("release keeps the last full-quality request even with a preview in flight"
   await settled();
   assert.deepEqual(f.frames, ["preview", "full quality"]);
   assert.equal(f.busy.at(-1), false);
+});
+
+test("a Cache Sculptor dab runs before its release while RTX is busy", async () => {
+  const f = fixture();
+  f.queue.enqueue("stage", {});
+  f.tick();
+  f.queue.enqueueRequired("stage", { cacheBrush: { strokeId: 1, newStroke: true } });
+  f.queue.enqueue("stage", { cacheBrush: { strokeId: 1 } });
+  f.queue.updatePending((request) => ({ ...request, cacheBrush: undefined }));
+  f.queue.enqueueRequired("stage", { cacheBrush: { strokeId: 1, commitUsd: true } });
+
+  for (let index = 0; index < 3; index++) {
+    f.renders[index].resolve(index);
+    await settled();
+    f.tick();
+  }
+  assert.deepEqual(f.renders.map(({ request }) => request.cacheBrush), [
+    undefined,
+    { strokeId: 1, newStroke: true },
+    { strokeId: 1, commitUsd: true },
+    undefined,
+  ]);
+  f.renders[3].resolve(3);
+  await settled();
 });
 
 test("a settled frame can rebase a queued orbit before it is sent", async () => {
@@ -144,6 +168,23 @@ test("errors do not block subsequent camera updates", async () => {
   f.renders[1].resolve("recovered");
   await settled();
   assert.deepEqual(f.frames, ["recovered"]);
+});
+
+test("RTX first frame and material render phases preserve the active population on inspector switch", () => {
+  for (const phase of [
+    "NVIDIA RTX: rendering first frame after scene rebuild · no prepared preview",
+    "NVIDIA RTX: rendering from prepared preview",
+    "NVIDIA RTX: rendering updated materials",
+    "NVIDIA RTX: rendering updated MaterialX shaders",
+    "NVIDIA RTX: rendering NVIDIA frame",
+    "NVIDIA RTX: refining preview",
+    "Hydra Storm: Rendering scene...",
+  ]) assert.equal(isViewportRenderingPhase(phase), true, phase);
+  for (const phase of [
+    "NVIDIA RTX: compiling USD graph (GlobalSkin)",
+    "NVIDIA RTX: populating NVIDIA scene (GlobalSkin)",
+    "NVIDIA RTX: checking shader assets",
+  ]) assert.equal(isViewportRenderingPhase(phase), false, phase);
 });
 
 test("switching nodes cancels stale preview work even with the same pinned context", async () => {

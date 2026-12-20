@@ -53,6 +53,7 @@ import {
   defaultPostFx,
   defaultFog,
   registerFiles,
+  referencedBy,
   editNodeData,
   expandProject,
   storeProject,
@@ -93,7 +94,9 @@ import { SplineGroomPopup, type SplineGroomTab } from "./SplineGroomPopup";
 const CacheEditInspector = lazy(() => import("./CacheEditInspector").then((m) => ({ default: m.CacheEditInspector })));
 const PoseInspector = lazy(() => import("./PoseInspector").then((m) => ({ default: m.PoseInspector })));
 const MetahumanInspector = lazy(() => import("./MetahumanInspector").then(m => ({default:m.MetahumanInspector})));
+const GlobalSkinInspector = lazy(() => import("./GlobalSkinInspector").then(m => ({default:m.GlobalSkinInspector})));
 const CharacterInspector = lazy(() => import("./CharacterInspector").then((m) => ({ default: m.CharacterInspector })));
+import { CharacterExplodedOverlay } from "./CharacterExplodedOverlay";
 const BlenderInspector = lazy(() => import("./BlenderInspector").then((m) => ({ default: m.BlenderInspector })));
 import { TransformInspector } from "./TransformInspector";
 import { GroupInspector } from "./GroupInspector";
@@ -469,7 +472,7 @@ const Card = memo(function Card({ id, data, selected }: NodeProps<StageNode>) {
             ? data.magiFirstFramePath?.split(/[\\/]/).pop() || "Text to video"
             : data.operation === "comfyui"
             ? data.comfyWorkflowPath?.split(/[\\/]/).pop() || "No workflow linked"
-            : ["delete", "scatter", "instancer", "transform", "group", "output", "assetOverride", "materialx", "material_bind", "light", "hdri", "fog", "postfx", "hair", "fur", "cache_edit", "pose", "animation", "character"].includes(data.operation)
+            : ["delete", "scatter", "instancer", "transform", "group", "output", "assetOverride", "materialx", "material_bind", "globalskin", "light", "hdri", "fog", "postfx", "hair", "fur", "cache_edit", "pose", "animation", "character"].includes(data.operation)
             ? "Combined USD inputs"
             : data.operation === "blender"
               ? (data.nativeProject?.split(/[\\/]/).pop() || "No .blend linked")
@@ -667,6 +670,7 @@ function Workspace() {
   }, []);
   const [seekFrameRequest, setSeekFrameRequest] = useState<{ frame: number; seq: number } | null>(null);
   const [furPaint, setFurPaint] = useState<FurPaintState | null>(null);
+  const [warpMatcherOpen, setWarpMatcherOpen] = useState(false);
   const [hairSplineTool, setHairSplineTool] = useState<HairSplineTool>(null);
   const [splineGroomPopup, setSplineGroomPopup] = useState<{ nodeId: string; tab: SplineGroomTab } | null>(null);
   const [furRefreshSeq, setFurRefreshSeq] = useState(0);
@@ -775,6 +779,7 @@ function Workspace() {
     }
     applyProject(prepared, "Prepare Blender round trip");
     setApplicationPreviews(previous => ({ ...previous, [nodeId]: "handoff" }));
+    setViewportReloadRequest(previous => ({ seq: previous.seq + 1, nodeId }));
     return prepared;
   }
 
@@ -801,7 +806,7 @@ function Workspace() {
         if (data.kind !== "parameter_output" || !data.targetNodeId) return node;
         const target = sceneNodes.get(data.targetNodeId);
         const valid = target?.operation === "source"
-          ? data.parameter?.startsWith("global:") && isProjectSource(paths.get(target.inputDependencyId ?? "") ?? "")
+          ? data.parameter?.startsWith("global:") && isProjectSource(paths.get(target.sourceConversion?.originalDependencyId ?? target.inputDependencyId ?? "") ?? "")
           : proceduralParameters[target?.operation ?? ""]?.some((parameter) => parameter.value === data.parameter);
         return valid ? node : { ...node, data: { ...data, targetNodeId: undefined, parameter: undefined } };
       });
@@ -861,6 +866,23 @@ function Workspace() {
   }
   const keyHandlerRef = useRef<(event: KeyboardEvent) => void>(() => {});
   keyHandlerRef.current = (event: KeyboardEvent) => {
+    if (
+      (event.ctrlKey || event.metaKey) &&
+      !event.altKey &&
+      !event.shiftKey &&
+      event.key.toLowerCase() === "s"
+    ) {
+      event.preventDefault();
+      if (!busy) {
+        const activePath = projectPathRef.current;
+        if (activePath && /\.(sublayer|json)$/i.test(activePath)) {
+          void run(() => saveProjectAtPath(activePath));
+        } else {
+          void run(() => project(true));
+        }
+      }
+      return;
+    }
     const editing = event
       .composedPath()
       .some(
@@ -921,6 +943,8 @@ function Workspace() {
   }, [mediaSelected, previewId, target.path]);
   const comparisonHandoff=["application","substance_painter","marvelous_designer"].includes(previewNode?.data.operation ?? "") ? previewNode?.data.handoff : null;
   const comparisonPath=projectModel.dependencies.find(d=>d.id===comparisonHandoff?.dependencyId)?.path;
+  const handoffRoundTrip = activePreviewMode === "handoff" && comparisonHandoff
+    ? previewNode?.data.nativeImport?.report.roundTripId : undefined;
   const comparison = useMemo(
     () =>
       comparisonHandoff && comparisonPath
@@ -934,17 +958,37 @@ function Workspace() {
     [comparisonHandoff, comparisonPath, previewId, activePreviewMode],
   );
   const sceneKey = useMemo(
-    () => JSON.stringify([target.path, target.graph]),
-    [target.path, target.graph],
+    () => JSON.stringify([target.path, target.graph, handoffRoundTrip]),
+    [target.path, target.graph, handoffRoundTrip],
   );
   const hierarchyKey = useMemo(() => sceneHierarchyKey(target.graph), [target.graph]);
-  const hierarchyRequest = useMemo(() => ({ path: target.path, hierarchyKey, currentProjectSession }), [target.path, hierarchyKey, currentProjectSession]);
+  const hierarchyRequest = useMemo(() => ({ path: target.path, hierarchyKey, currentProjectSession, handoffRoundTrip }), [target.path, hierarchyKey, currentProjectSession, handoffRoundTrip]);
   const [readyHierarchy, setReadyHierarchy] = useState<typeof hierarchyRequest | null>(null);
   const hierarchyReady = viewportPrefs.renderer !== "OmniverseRTX" || readyHierarchy === hierarchyRequest;
   const [primSelection,setPrimSelection]=useState({key:"",path:""});
   const [isolatedPrim, setIsolatedPrim] = useState<string | null>(null);
   const [hiddenPrims, setHiddenPrims] = useState<string[]>([]);
   const [activeJointGizmo, setActiveJointGizmo] = useState<{ nodeId: string; ruleId: string } | null>(null);
+  const [explodedCharacterNodeId, setExplodedCharacterNodeId] = useState<string | null>(null);
+  const [frontOrthoRequest, setFrontOrthoRequest] = useState(0);
+  const [orthoViewRequest, setOrthoViewRequest] = useState<{ preset: "front" | "right" | "back"; seq: number } | null>(null);
+  const [perspRequest, setPerspRequest] = useState(0);
+  useEffect(() => {
+    if (!explodedCharacterNodeId) return;
+    if (!nodes.some((n) => n.id === explodedCharacterNodeId && n.data.operation === "character")) {
+      setExplodedCharacterNodeId(null);
+    }
+  }, [explodedCharacterNodeId, nodes]);
+  useEffect(() => {
+    if (!activeJointGizmo) return;
+    const charNode = nodes.find((n) => n.id === activeJointGizmo.nodeId && n.data.operation === "character");
+    const valid = charNode?.data.character?.jointAttachments?.some(
+      (ja) => ja.id === activeJointGizmo.ruleId && ja.enabled && ja.jointName.trim(),
+    );
+    if (!valid) {
+      setActiveJointGizmo(null);
+    }
+  }, [activeJointGizmo, nodes]);
   const [backdropGizmoId, setBackdropGizmoId] = useState<string | null>(null);
   const pendingJointPivotSnapRef = useRef<{ nodeId: string; ruleId: string } | null>(null);
   const applyJointPivotSnapToOrbit = useCallback((nodeId: string, ruleId: string, anchor: unknown): boolean => {
@@ -1450,7 +1494,7 @@ function Workspace() {
       const position=flowInstance.current?.screenToFlowPosition({x:event.clientX,y:event.clientY});
       if(!position)return;
       const id=crypto.randomUUID();
-      const label=operation === "backgroundPlane"?"Background Plane":operation === "magi2"?"MAGI-2":operation === "comfyui"?"ComfyUI":operation === "materialx"?"MaterialX":operation === "material_bind"?"Material Bind":operation === "light"?"Light":operation === "hdri"?"HDRI":operation === "postfx"?"PostFX":operation === "hair"?"Hair":operation === "fur"?"Fur":operation === "cache_edit"?"Cache Sculptor":operation === "character"?"Character":operation === "camera"?"Camera":operation === "metahuman"?"MetaHuman":operation === "blender"?"Blender":operation === "substance_painter"?"Substance Painter":operation === "marvelous_designer"?"Marvelous Designer":operation === "zbrush"?"ZBrush":operation === "assetOverride"?"Asset Override":operation === "source"?"Source stage":operation[0].toUpperCase()+operation.slice(1);
+      const label=operation === "backgroundPlane"?"Background Plane":operation === "magi2"?"MAGI-2":operation === "comfyui"?"ComfyUI":operation === "materialx"?"MaterialX":operation === "material_bind"?"Material Bind":operation === "globalskin"?"GlobalSkin":operation === "light"?"Light":operation === "hdri"?"HDRI":operation === "postfx"?"PostFX":operation === "hair"?"Hair":operation === "fur"?"Fur":operation === "cache_edit"?"Cache Sculptor":operation === "character"?"Character":operation === "camera"?"Camera":operation === "metahuman"?"MetaHuman":operation === "blender"?"Blender":operation === "substance_painter"?"Substance Painter":operation === "marvelous_designer"?"Marvelous Designer":operation === "zbrush"?"ZBrush":operation === "assetOverride"?"Asset Override":operation === "source"?"Source stage":operation[0].toUpperCase()+operation.slice(1);
       const defaultCamera = { yaw: 35, pitch: 20, zoom: 1, panX: 0, panY: 0, fov: 45, dofEnabled: false, focusDistance: 5, fStop: 5.6 };
       const initialCamera = { ...defaultCamera, ...(projectRef.current.viewport?.camera ?? {}) };
       const added=storeProject([{...seed[0],id,position,data:{...seed[0].data,label,operation,transform:structuredClone(identityTransform),...(operation === "application" ? defaultApplicationFields() : {}),...(operation === "substance_painter" ? { app: "Substance Painter", applicationProfileId: "substance-painter" } : {}),...(operation === "marvelous_designer" ? { app: "Marvelous Designer", applicationProfileId: "marvelous-designer" } : {}),...(operation === "fog" ? { fog: structuredClone(defaultFog) } : {}),...(operation === "postfx" ? { postFx: structuredClone(defaultPostFx) } : {}),...(operation === "fur" ? { fur: structuredClone(defaultFurSettings) } : {}),...(operation === "cache_edit" ? { cacheEdit: structuredClone(defaultCacheEditSettings) } : {}),...(operation === "character" ? { character: structuredClone(defaultCharacterSettings) } : {}),...(operation === "camera" ? { cameraViews: [{ id: crypto.randomUUID(), name: "Camera 1", camera: initialCamera }] } : {})}}],[],[]).nodes[0];
@@ -1578,7 +1622,7 @@ function Workspace() {
         data: {
           ...seed[0].data,
           label:
-            operation === "backgroundPlane" ? "Background Plane" : operation === "magi2" ? "MAGI-2" : operation === "comfyui" ? "ComfyUI" : operation === "materialx" ? "MaterialX" : operation === "material_bind" ? "Material Bind" : operation === "light" ? "Light" : operation === "hdri" ? "HDRI" : operation === "postfx" ? "PostFX" : operation === "hair" ? "Hair" : operation === "fur" ? "Fur" : operation === "cache_edit" ? "Cache Sculptor" : operation === "character" ? "Character" : operation === "camera" ? "Camera" : operation === "metahuman" ? "MetaHuman" : operation === "blender" ? "Blender" : operation === "substance_painter" ? "Substance Painter" : operation === "marvelous_designer" ? "Marvelous Designer" : operation === "zbrush" ? "ZBrush" : operation === "source"
+            operation === "backgroundPlane" ? "Background Plane" : operation === "magi2" ? "MAGI-2" : operation === "comfyui" ? "ComfyUI" : operation === "materialx" ? "MaterialX" : operation === "material_bind" ? "Material Bind" : operation === "globalskin" ? "GlobalSkin" : operation === "light" ? "Light" : operation === "hdri" ? "HDRI" : operation === "postfx" ? "PostFX" : operation === "hair" ? "Hair" : operation === "fur" ? "Fur" : operation === "cache_edit" ? "Cache Sculptor" : operation === "character" ? "Character" : operation === "camera" ? "Camera" : operation === "metahuman" ? "MetaHuman" : operation === "blender" ? "Blender" : operation === "substance_painter" ? "Substance Painter" : operation === "marvelous_designer" ? "Marvelous Designer" : operation === "zbrush" ? "ZBrush" : operation === "source"
               ? "Source stage"
               : operation === "transform"
                 ? "Transform"
@@ -1677,7 +1721,7 @@ function Workspace() {
     if (!targetNode || targetNode.data.operation === operation) return;
     const patch: Partial<Data> = {
       operation,
-      ...(operation !== "source" ? { sourceProjectFollowPin: undefined } : {}),
+      ...(operation !== "source" ? { sourceProjectFollowPin: undefined, sourceConversion: undefined } : {}),
       ...(operation === "application" && !targetNode.data.applicationProfileId
         ? defaultApplicationFields()
         : {}),
@@ -1829,9 +1873,10 @@ function Workspace() {
         if (n.data.inputDependencyId) rootIds.add(n.data.inputDependencyId);
         if (n.data.publishedDependencyId) rootIds.add(n.data.publishedDependencyId);
       }
+      const cachedOriginalIds = new Set(initial.nodes.map(n => n.data.sourceConversion?.originalDependencyId));
       for (const dependency of initial.dependencies) {
         if (
-          !dependency.usdReferences?.length && !comfyWorkflowIds.has(dependency.id) &&
+          !cachedOriginalIds.has(dependency.id) && !dependency.usdReferences?.length && !comfyWorkflowIds.has(dependency.id) &&
           /\.(usd|usda|usdc|usdz|json|fbx|gltf|glb|obj|goz)$/i.test(dependency.path)
         )
           rootIds.add(dependency.id);
@@ -1924,34 +1969,74 @@ function Workspace() {
   }
 
   async function convertSourceToUsd() {
-    if (!node || !node.data.path.trim()) return;
+    const initial = projectRef.current;
+    const source = initial.nodes.find(item => item.id === selected);
+    if (!source || source.data.operation !== "source") return;
+    const existing = source.data.sourceConversion;
+    const original = initial.dependencies.find(dep => dep.id === (existing?.originalDependencyId ?? source.data.inputDependencyId));
+    const active = initial.dependencies.find(dep => dep.id === source.data.inputDependencyId);
+    if (!original || !active) throw new Error("Source file link is missing");
     const { save } = await import("@tauri-apps/plugin-dialog");
-    const defaultName =
-      node.data.path.replace(/\.(abc|obj|vdb|goz|fbx|gltf|glb|json|sublayer|orchflow)$/i, "") + ".usdc";
-    const destination = await save({
-      defaultPath: defaultName,
-      filters: [
-        { name: "USD stage", extensions: ["usdc", "usda", "usd"] },
-      ],
+    const destination = existing ? active.path : await save({
+      defaultPath: original.path.replace(/\.(abc|obj|vdb|goz|fbx|gltf|glb|json|sublayer|orchflow)$/i, "") + ".usdc",
+      filters: [{ name: "USD stage", extensions: ["usdc", "usda", "usd"] }],
     });
     if (!destination) return;
-    const result = await invoke<{
-      destination: string;
-      primCount: number;
-      sourceFormat: string;
-    }>("usd_request", {
-      request: {
-        operation: "convert_source_to_usd",
-        path: node.data.path,
-        destination,
-      },
+    if (!existing && initial.dependencies.some(dep => fileKey(dep.path) === fileKey(destination))) throw new Error("Choose a new destination for the Source USD cache.");
+    const cache = existing ?? { originalDependencyId: original.id, cacheId: crypto.randomUUID(), revision: 0, followPin: !!source.data.sourceProjectFollowPin };
+    const session = mediaSession.current;
+    const result = await invoke<{ destination: string; primCount: number }>("usd_request", {
+      request: { operation: "convert_source_to_usd", path: original.path, destination,
+        cacheId: cache.cacheId, replace: !!existing, sourceProjectFollowPin: cache.followPin,
+        sourceVariableOverrides: source.data.sourceVariableOverrides,
+        megascansLod: source.data.megascansLod, megascansResolution: source.data.megascansResolution,
+        megascansNormalConvention: source.data.megascansNormalConvention },
     });
-    setStatus(
-      `Converted ${result.sourceFormat.toUpperCase()} (${result.primCount} prims) to ${result.destination}.`,
-    );
+    const current = projectRef.current;
+    const target = current.nodes.find(item => item.id === source.id);
+    if (session !== mediaSession.current || !target || target.data.inputDependencyId !== source.data.inputDependencyId || JSON.stringify(target.data.sourceConversion) !== JSON.stringify(existing)) {
+      throw new Error("The Source changed during conversion. The exported USD is available at " + result.destination);
+    }
+    const registered = registerFiles(current.dependencies, [result.destination], "usd");
+    applyProject({ ...current, dependencies: registered.dependencies, nodes: current.nodes.map(item => item.id === source.id
+      ? { ...item, data: { ...item.data, inputDependencyId: registered.ids[0], sourceProjectFollowPin: false,
+        sourceConversion: { ...cache, revision: cache.revision + 1 } } } : item) }, existing ? "Reconvert Source USD" : "Convert Source to USD cache");
+    setViewportReloadRequest(prev => ({ seq: prev.seq + 1, nodeId: source.id }));
+    await rescanUsdDependencies(false);
+    setStatus(`${existing ? "Refreshed" : "Activated"} Source USD cache (${result.primCount} prims).`);
   }
-  async function openProjectAtPath(path: string) {
-    setOperationProgress("Loading project...");
+
+  async function deleteSourceConversion() {
+    const initial = projectRef.current;
+    const source = initial.nodes.find(item => item.id === selected);
+    const cache = source?.data.sourceConversion;
+    if (!source || !cache) return;
+    const active = initial.dependencies.find(dep => dep.id === source.data.inputDependencyId);
+    const original = initial.dependencies.find(dep => dep.id === cache.originalDependencyId);
+    if (!active || !original) throw new Error("Source conversion links are missing");
+    const restored = { ...initial, nodes: initial.nodes.map(item => item.id === source.id ? { ...item,
+      data: { ...item.data, inputDependencyId: original.id, sourceProjectFollowPin: cache.followPin, sourceConversion: null } } : item) };
+    const shared = referencedBy(restored, active.id).length > 0;
+    const session = mediaSession.current;
+    const { confirm } = await import("@tauri-apps/plugin-dialog");
+    if (!await confirm(shared ? "Restore the original Source? The USD cache is linked by another node and will be kept." : `Delete the generated USD cache and restore the original Source?\n${active.path}`, { title: "Delete Source cache", kind: "warning" })) return;
+    if (session !== mediaSession.current || projectRef.current !== initial) throw new Error("The project changed while confirming cache deletion.");
+    if (!shared) await invoke("usd_request", { request: { operation: "delete_source_conversion", destination: active.path, cacheId: cache.cacheId } });
+    const current = projectRef.current;
+    const target = current.nodes.find(item => item.id === source.id);
+    if (session !== mediaSession.current || !target || target.data.sourceConversion?.cacheId !== cache.cacheId) throw new Error("The Source changed while deleting its cache.");
+    const dependencies = shared ? current.dependencies : current.dependencies.filter(dep => dep.id !== active.id)
+      .map(dep => dep.usdReferences ? { ...dep, usdReferences: dep.usdReferences.filter(ref => ref.sourceDependencyId !== active.id) } : dep);
+    applyProject({ ...current, dependencies, nodes: current.nodes.map(item => item.id === source.id ? { ...item,
+      data: { ...item.data, inputDependencyId: original.id, sourceProjectFollowPin: cache.followPin, sourceConversion: null } } : item)
+    }, "Delete Source USD cache");
+    setViewportReloadRequest(prev => ({ seq: prev.seq + 1, nodeId: source.id }));
+    await rescanUsdDependencies(false);
+    setStatus(shared ? "Restored the original Source. Shared USD cache kept." : "Deleted the USD cache and restored the original Source.");
+  }
+  async function openProjectAtPath(path: string, options?: { isBackup?: boolean }) {
+    const isBackup = options?.isBackup ?? /\.bak$/i.test(path);
+    setOperationProgress(isBackup ? "Recovering backup project..." : "Loading project...");
     const p = await invoke<StoredProject>("load_project", { path });
     desktopProjectId.current = crypto.randomUUID();
     mediaSession.current++;
@@ -1961,15 +2046,27 @@ function Workspace() {
     setCameraModeRequest(0);
     setLastScenePreviewId("");
     history.current.clear();historyChanged(v=>v+1);setMaterialXEditorId(null);setProceduralEditorOpen(false);
-    applyProject(p,"Open project",null,false);
+    applyProject(p, isBackup ? "Recover backup" : "Open project", null, false);
     select(p.nodes[0]?.id || "");
     setInspection(null);
     setOperationProgress("Discovering USD dependencies...");
     await rescanUsdDependencies(false);
-    projectPathRef.current = path;
-    recordLastProject(path);
-    setProjectName(path.split(/[\\/]/).pop()?.replace(/\.(sublayer|orchflow|json)$/i,"") || "Untitled");
-    setStatus(`Opened ${path}`);
+    if (isBackup) {
+      projectPathRef.current = null;
+      setProjectName(
+        path
+          .split(/[\\/]/)
+          .pop()
+          ?.replace(/(?:\.\d+)?\.sublayer\.bak$/i, "")
+          .replace(/\.bak$/i, "") || "Recovered",
+      );
+      setStatus(`Recovered backup ${path}. Press Ctrl+S or Save project to save as a .sublayer file.`);
+    } else {
+      projectPathRef.current = path;
+      recordLastProject(path);
+      setProjectName(path.split(/[\\/]/).pop()?.replace(/\.(sublayer|orchflow|json)$/i,"") || "Untitled");
+      setStatus(`Opened ${path}`);
+    }
   }
   const bridgeStateRef = useRef({
     selected,
@@ -2168,6 +2265,34 @@ function Workspace() {
       unlisten?.();
     };
   }, []);
+  async function saveProjectAtPath(path: string) {
+    setOperationProgress("Saving project and live adjustments...");
+    const latestProject = projectRef.current;
+    try {
+      await invoke("save_project", { path, project: latestProject });
+    } catch (error) {
+      const { message } = await import("@tauri-apps/plugin-dialog");
+      await message(String(error), { title: "Project could not be saved", kind: "error" });
+      throw error;
+    }
+    setDependencies(latestProject.dependencies);
+    projectPathRef.current = path;
+    recordLastProject(path);
+    setProjectName(path.split(/[\\/]/).pop()?.replace(/\.(sublayer|orchflow|json)$/i, "") || "Untitled");
+    setStatus(`Saved ${path}`);
+  }
+  async function recoverBackupProject() {
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const defaultDir = projectPathRef.current?.replace(/[\\/][^\\/]+$/, "") || undefined;
+    const path = await open({
+      title: "Recover Sublayer backup",
+      defaultPath: defaultDir,
+      filters: [{ name: "Sublayer backup (.sublayer.bak)", extensions: ["bak"] }],
+      multiple: false,
+    });
+    if (!path || Array.isArray(path)) return;
+    await openProjectAtPath(path, { isBackup: true });
+  }
   async function project(saveProject: boolean) {
     const { open, save } = await import("@tauri-apps/plugin-dialog");
     const path = saveProject
@@ -2179,21 +2304,9 @@ function Workspace() {
           ],
           multiple: false,
         });
-    if (!path) return;
+    if (!path || Array.isArray(path)) return;
     if (saveProject) {
-      setOperationProgress("Saving project and live adjustments...");
-      const latestProject=projectRef.current;
-      try {
-        await invoke("save_project", {path,project:latestProject});
-      }catch(error){
-        const {message}=await import("@tauri-apps/plugin-dialog");
-        await message(String(error),{title:"Project could not be saved",kind:"error"});
-        throw error;
-      }
-      setDependencies(latestProject.dependencies);
-      projectPathRef.current = path;
-      setProjectName(path.split(/[\\/]/).pop()?.replace(/\.(sublayer|orchflow|json)$/i,"") || "Untitled");
-      setStatus(`Saved ${path}`);
+      await saveProjectAtPath(path);
     } else {
       await openProjectAtPath(path);
     }
@@ -2335,7 +2448,20 @@ function Workspace() {
           >
             Last project
           </button>
-          <button className="nav-action" disabled={busy} onClick={() => run(() => project(true))}>
+          <button
+            className="nav-action"
+            disabled={busy}
+            title="Browse and recover a .sublayer.bak backup file"
+            onClick={() => run(() => recoverBackupProject())}
+          >
+            Recover backup
+          </button>
+          <button
+            className="nav-action"
+            disabled={busy}
+            title="Save project (Ctrl+S saves the active project)"
+            onClick={() => run(() => project(true))}
+          >
             Save project
           </button>
         </nav>
@@ -2361,7 +2487,7 @@ function Workspace() {
             onDragStart={e=>{setGraphModeRequest(n=>n+1);e.dataTransfer.setData("application/orchflow-node",operation);e.dataTransfer.effectAllowed="copy";}}
             onDragEnd={()=>setDropTarget(null)} onClick={()=>addNode(operation)}>
             <span className="drag-grip" aria-hidden="true" />
-            ＋ {operation === "backgroundPlane"?"Background Plane":operation === "magi2"?"MAGI-2":operation === "comfyui"?"ComfyUI":operation === "materialx"?"MaterialX":operation === "material_bind"?"Material Bind":operation === "light"?"Light":operation === "hdri"?"HDRI":operation === "postfx"?"PostFX":operation === "hair"?"Hair":operation === "fur"?"Fur":operation === "cache_edit"?"Cache Sculptor":operation === "character"?"Character":operation === "camera"?"Camera":operation === "metahuman"?"MetaHuman":operation === "blender"?"Blender":operation === "substance_painter"?"Substance Painter":operation === "marvelous_designer"?"Marvelous Designer":operation === "zbrush"?"ZBrush":operation === "assetOverride"?"Asset Override":operation[0].toUpperCase()+operation.slice(1)}
+            ＋ {operation === "backgroundPlane"?"Background Plane":operation === "magi2"?"MAGI-2":operation === "comfyui"?"ComfyUI":operation === "materialx"?"MaterialX":operation === "material_bind"?"Material Bind":operation === "globalskin"?"GlobalSkin":operation === "light"?"Light":operation === "hdri"?"HDRI":operation === "postfx"?"PostFX":operation === "hair"?"Hair":operation === "fur"?"Fur":operation === "cache_edit"?"Cache Sculptor":operation === "character"?"Character":operation === "camera"?"Camera":operation === "metahuman"?"MetaHuman":operation === "blender"?"Blender":operation === "substance_painter"?"Substance Painter":operation === "marvelous_designer"?"Marvelous Designer":operation === "zbrush"?"ZBrush":operation === "assetOverride"?"Asset Override":operation[0].toUpperCase()+operation.slice(1)}
           </button>)}
         </div>
       </header>
@@ -2439,6 +2565,94 @@ function Workspace() {
             if(isExternalAssetDrag(e.dataTransfer)){e.preventDefault();e.dataTransfer.dropEffect="copy";const target=targetAt(e.target);setDropTarget(previous=>JSON.stringify(previous)===JSON.stringify(target)?previous:target);}
           }} onDragLeave={e=>{if(!e.currentTarget.contains(e.relatedTarget as Node))setDropTarget(null);}}>
             <NativeViewport key={currentProjectSession}
+              frontOrthoRequest={frontOrthoRequest}
+              orthoViewRequest={orthoViewRequest}
+              perspRequest={perspRequest}
+              lockOrbit={!!explodedCharacterNodeId}
+              characterExplodedOverlay={explodedCharacterNodeId ? ({ viewProjection, explodedAnchors }) => {
+                const charNode = nodes.find((n) => n.id === explodedCharacterNodeId && n.data.operation === "character");
+                if (!charNode) return null;
+                const attachments = charNode.data.character?.jointAttachments || [];
+                return (
+                  <CharacterExplodedOverlay
+                    nodeLabel={charNode.data.label}
+                    attachments={attachments}
+                    headGrooms={charNode.data.character?.headGrooms || []}
+                    skinnedClothing={charNode.data.character?.skinnedClothing || []}
+                    clothCaches={charNode.data.character?.clothCaches || []}
+                    activeJointGizmoId={activeJointGizmo?.nodeId === charNode.id ? activeJointGizmo.ruleId : null}
+                    viewProjection={viewProjection}
+                    explodedAnchors={explodedAnchors}
+                    onToggleHeadGroom={(groomId, enabled) => {
+                      const currentChar = charNode.data.character || defaultCharacterSettings;
+                      const nextGrooms = (currentChar.headGrooms || []).map((g) =>
+                        g.id === groomId ? { ...g, enabled } : g,
+                      );
+                      applyProject(
+                        {
+                          ...projectModel,
+                          nodes: projectModel.nodes.map((n) =>
+                            n.id !== charNode.id
+                              ? n
+                              : { ...n, data: { ...n.data, character: { ...currentChar, headGrooms: nextGrooms } } },
+                          ),
+                        },
+                        "Toggle Character groom",
+                      );
+                    }}
+                    onToggleClothCache={(cacheId, enabled) => {
+                      const currentChar = charNode.data.character || defaultCharacterSettings;
+                      const nextCaches = (currentChar.clothCaches || []).map((c) =>
+                        c.id === cacheId ? { ...c, enabled } : c,
+                      );
+                      applyProject(
+                        {
+                          ...projectModel,
+                          nodes: projectModel.nodes.map((n) =>
+                            n.id !== charNode.id
+                              ? n
+                              : { ...n, data: { ...n.data, character: { ...currentChar, clothCaches: nextCaches } } },
+                          ),
+                        },
+                        "Toggle Character cloth cache",
+                      );
+                    }}
+                    onUpdateAttachment={(ruleId, patch) => {
+                      const currentChar = charNode.data.character || defaultCharacterSettings;
+                      const nextAttachments = (currentChar.jointAttachments || []).map((r) =>
+                        r.id === ruleId ? { ...r, ...patch } : r,
+                      );
+                      applyProject(
+                        {
+                          ...projectModel,
+                          nodes: projectModel.nodes.map((n) =>
+                            n.id !== charNode.id
+                              ? n
+                              : { ...n, data: { ...n.data, character: { ...currentChar, jointAttachments: nextAttachments } } },
+                          ),
+                        },
+                        "Update Character attachment",
+                      );
+                    }}
+                    onToggleJointGizmo={(ruleId) => {
+                      setActiveJointGizmo((cur) => {
+                        const turningOn = !(cur?.nodeId === charNode.id && cur.ruleId === ruleId);
+                        if (turningOn) setSceneMode(true);
+                        return turningOn ? { nodeId: charNode.id, ruleId } : null;
+                      });
+                    }}
+                    onReframeView={(preset) => {
+                      setSceneMode(true);
+                      setCameraModeRequest((n) => n + 1);
+                      setOrthoViewRequest((cur) => ({ preset, seq: (cur?.seq ?? 0) + 1 }));
+                    }}
+                    onClose={() => {
+                      setExplodedCharacterNodeId(null);
+                      setPerspRequest((n) => n + 1);
+                    }}
+                  />
+                );
+              } : undefined}
               confirmPreviewFlatten={confirmPreviewFlatten}
               onViewportError={(err) => { (bridgeStateRef.current as Record<string, unknown>).viewportError = err || null; }}
               onSceneReady={() => setReadyHierarchy(hierarchyRequest)}
@@ -2463,7 +2677,31 @@ function Workspace() {
               selectedPrim={selectedPrim}
               selectedNodeId={node?.id ?? null}
               path={target.path}
-              graph={target.graph}
+              graph={(() => {
+                if (!target.graph || !explodedCharacterNodeId) return target.graph;
+                try {
+                  const parsed = JSON.parse(target.graph) as { nodes?: Array<Record<string, unknown>> };
+                  if (!Array.isArray(parsed.nodes)) return target.graph;
+                  let touched = false;
+                  const nodes = parsed.nodes.map((n) => {
+                    if (n && n.id === explodedCharacterNodeId && n.character && typeof n.character === "object") {
+                      touched = true;
+                      return {
+                        ...n,
+                        character: {
+                          ...(n.character as Record<string, unknown>),
+                          explodedPreview: true,
+                          explodedAxis: orthoViewRequest?.preset === "right" ? "Z" : "X",
+                        },
+                      };
+                    }
+                    return n;
+                  });
+                  return touched ? JSON.stringify({ ...parsed, nodes }) : target.graph;
+                } catch {
+                  return target.graph;
+                }
+              })()}
               emptyTitle={target.title}
               emptyMessage={target.message}
               previewControls={["application", "substance_painter", "marvelous_designer"].includes(previewNode?.data.operation ?? "") ? (
@@ -2491,6 +2729,32 @@ function Workspace() {
                     onClick={() => setApplicationPreviews(p => ({ ...p, [previewId]: "published" }))}
                   >
                     Published USD
+                  </button>
+                </div>
+              ) : (node?.data.operation === "character" || explodedCharacterNodeId) ? (
+                <div className="application-preview-controls" role="group" aria-label="Character exploded view">
+                  <button
+                    type="button"
+                    className={explodedCharacterNodeId ? "active" : undefined}
+                    aria-pressed={!!explodedCharacterNodeId}
+                    title="Toggle flat orthographic exploded view for this Character node"
+                    onClick={() => {
+                      const targetCharId = explodedCharacterNodeId || (node?.data.operation === "character" ? node.id : null);
+                      if (!targetCharId) return;
+                      setExplodedCharacterNodeId((cur) => {
+                        const turningOn = cur !== targetCharId;
+                        if (turningOn) {
+                          setSceneMode(true);
+                          setCameraModeRequest((n) => n + 1);
+                          setFrontOrthoRequest((n) => n + 1);
+                        } else {
+                          setPerspRequest((n) => n + 1);
+                        }
+                        return turningOn ? targetCharId : null;
+                      });
+                    }}
+                  >
+                    {explodedCharacterNodeId ? "Exit Exploded View" : "Exploded View"}
                   </button>
                 </div>
               ) : undefined}
@@ -2730,6 +2994,16 @@ function Workspace() {
                 },
                 onCommit: () => history.current.endGroup(),
               } : null}
+              warpOverlay={
+                warpMatcherOpen &&
+                node?.data.operation === "metahuman" &&
+                (node.data.metahumanWarp?.pairs?.length ?? 0) > 0
+                  ? {
+                      settings: node.data.metahumanWarp!,
+                      onChange: (next) => update({ metahumanWarp: next }),
+                    }
+                  : null
+              }
               eyebrowOverlay={(() => {
                 if (node?.data.operation !== "hair" || !hairSplineTool) return null;
                 const hair = { ...defaultHairSettings, ...(node.data.hair || {}) };
@@ -2745,6 +3019,7 @@ function Workspace() {
                 const points = isBrow ? brow.points : isLock ? activeLock!.points : isUpper ? lash.upperPoints : lash.lowerPoints;
                 const updatePoints = (nextPts: typeof points, prim?: string | null, group?: string) => {
                   const curNode = projectRef.current.nodes.find((n) => n.id === node.id);
+                  if (!curNode || curNode.data.operation !== "hair") return;
                   const curHair = (curNode?.data.hair ? { ...curNode.data.hair } : {}) as typeof defaultHairSettings;
                   if (isBrow) {
                     const curBrow = { ...defaultEyebrowSettings, ...(curHair.eyebrow || {}) };
@@ -2756,7 +3031,9 @@ function Workspace() {
                     applyProject(editNodeData(projectRef.current, node.id, { hair: { ...curHair, eyebrow: nextBrow } }), "Edit eyebrow spline", group || null);
                   } else if (isLock) {
                     const curLocks = curHair.hairLocks || [];
-                    const nextLocks = curLocks.map((l) => (l.id === lockId ? { ...l, points: nextPts } : l));
+                    const nextLocks = curLocks.map((l) => (l.id === lockId ? {
+                      ...l, points: nextPts, targetPrim: l.targetPrim || prim || undefined,
+                    } : l));
                     applyProject(editNodeData(projectRef.current, node.id, { hair: { ...curHair, hairLocks: nextLocks } }), "Edit hair lock spline", group || null);
                   } else {
                     const curLash = { ...defaultEyelashSettings, ...(curHair.eyelash || {}) };
@@ -2810,7 +3087,6 @@ function Workspace() {
                     (ja) =>
                       ja.id === activeJointGizmo.ruleId &&
                       ja.enabled &&
-                      ja.targetQuery.trim() &&
                       ja.jointName.trim(),
                   );
                   if (charNode && jointRule) {
@@ -2837,10 +3113,12 @@ function Workspace() {
                           r5(nextTransform.translation[1] - curPivot[1]),
                           r5(nextTransform.translation[2] - curPivot[2]),
                         ];
+                        const clampNonZero = (v: number) =>
+                          Math.abs(v) < 0.0001 ? (v < 0 ? -0.0001 : 0.0001) : v;
                         const safeScale: [number, number, number] = [
-                          Math.max(0.0001, nextTransform.scale[0]),
-                          Math.max(0.0001, nextTransform.scale[1]),
-                          Math.max(0.0001, nextTransform.scale[2]),
+                          clampNonZero(nextTransform.scale[0]),
+                          clampNonZero(nextTransform.scale[1]),
+                          clampNonZero(nextTransform.scale[2]),
                         ];
                         const nextJointAttachments = (curChar.jointAttachments || []).map((ja) =>
                           ja.id === jointRule.id
@@ -3139,6 +3417,7 @@ function Workspace() {
                 ["assetOverride", "Asset Override"],
                 ["materialx", "MaterialX"],
                 ["material_bind", "Material Bind"],
+                ["globalskin", "GlobalSkin"],
                 ["light", "Light"],
                 ["hdri", "HDRI"],
                 ["fog", "Fog"],
@@ -3588,12 +3867,18 @@ function Workspace() {
                           </div>
                         );
                       })()}
-                      <label>Source file (USD / BVH / FBX / GLB / ABC / OBJ / Megascans JSON / VDB / GoZ)<input placeholder="I:\\EpicGames\\Megascans\\...\\asset.json" value={node.data.path} onChange={e=>update({path:e.target.value})}/></label>
+                      <label>Source file (USD / BVH / FBX / GLB / ABC / OBJ / Megascans JSON / VDB / GoZ)<input placeholder="I:\\EpicGames\\Megascans\\...\\asset.json" value={node.data.path} readOnly={!!node.data.sourceConversion} onChange={e=>update({path:e.target.value})}/></label>
                       <div style={{ display: "flex", gap: "6px" }}>
-                        <button style={{ flex: 1 }} disabled={busy || !isTauri()} onClick={()=>run(browse)}>Browse source...</button>
-                        <button type="button" onClick={() => setMegascansOpen(true)}>Megascans / Fab...</button>
+                        <button style={{ flex: 1 }} disabled={busy || !isTauri() || !!node.data.sourceConversion} onClick={()=>run(browse)}>Browse source...</button>
+                        <button type="button" disabled={!!node.data.sourceConversion} onClick={() => setMegascansOpen(true)}>Megascans / Fab...</button>
                       </div>
-                      {/\.(abc|obj|vdb|goz|fbx|gltf|glb|json|sublayer|orchflow)$/i.test(node.data.path.trim()) && (
+                      {node.data.sourceConversion ? <>
+                        <p className="hint">Using USD cache. Original: {projectModel.dependencies.find(dep => dep.id === node.data.sourceConversion?.originalDependencyId)?.path}</p>
+                        <div style={{ display: "flex", gap: 6 }}>
+                          <button disabled={busy || !isTauri()} onClick={()=>run(convertSourceToUsd)}>Reconvert to USD</button>
+                          <button disabled={busy || !isTauri()} className="danger" onClick={()=>run(deleteSourceConversion)}>Delete cache</button>
+                        </div>
+                      </> : /\.(abc|obj|vdb|goz|fbx|gltf|glb|json|sublayer|orchflow)$/i.test(node.data.path.trim()) && (
                         <button disabled={busy || !isTauri()} onClick={()=>run(convertSourceToUsd)}>Convert to USD...</button>
                       )}
                       {/\.bvh$/i.test(node.data.path.trim())
@@ -4347,6 +4632,7 @@ function Workspace() {
                       activeJointGizmoId={
                         activeJointGizmo?.nodeId === node.id ? activeJointGizmo.ruleId : null
                       }
+                      explodedViewActive={explodedCharacterNodeId === node.id}
                       onToggleJointGizmo={(ruleId) => {
                         setActiveJointGizmo((cur) => {
                           const turningOn = !(cur?.nodeId === node.id && cur.ruleId === ruleId);
@@ -4368,14 +4654,33 @@ function Workspace() {
                   </Suspense>
                 )}
 
+                {node.data.operation === "globalskin" && (
+                  <Suspense fallback={<p className="hint">Loading GlobalSkin inspector...</p>}>
+                    <GlobalSkinInspector
+                      key={node.id}
+                      project={projectModel}
+                      nodeId={node.id}
+                      frame={viewportFrame}
+                      value={node.data.globalSkin}
+                      onChange={update}
+                      onStatus={reportStatus}
+                    />
+                  </Suspense>
+                )}
                 {node.data.operation === "metahuman" && (
                   <Suspense fallback={<p>Loading MetaHuman inspector...</p>}>
                     <MetahumanInspector
                       key={node.id}
                       path={node.data.path}
                       bodyPath={node.data.metahumanBodyPath || ""}
+                      headBasecolorPath={node.data.metahumanHeadBasecolorPath || ""}
+                      warpPortraitPath={node.data.metahumanWarpPortraitPath || ""}
+                      warpSettings={node.data.metahumanWarp}
+                      warpMatcherOpen={warpMatcherOpen}
+                      onWarpMatcherOpenChange={setWarpMatcherOpen}
                       lod={node.data.metahumanLod ?? 0}
                       materials={node.data.metahumanMaterials !== false}
+                      eyelashes={node.data.metahumanEyelashes !== false}
                       onChange={update}
                       onStatus={reportStatus}
                     />

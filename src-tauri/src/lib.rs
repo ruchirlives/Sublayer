@@ -168,6 +168,22 @@ async fn materialx_rule_matches(
     .map_err(|e| e.to_string())?
 }
 #[tauri::command]
+async fn globalskin_matches(
+    project: Project,
+    node_id: String,
+    frame: Option<f64>,
+    preview_graph: Option<String>,
+    service: tauri::State<'_, std::sync::Arc<usd::UsdService>>,
+) -> Result<serde_json::Value, String> {
+    let graph = application::evaluation_graph(&project, &node_id, false)?;
+    let service = service.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        service.request(serde_json::json!({"operation":"globalskin_matches","graph":graph,"previewGraph":preview_graph,"frame":frame.unwrap_or(0.0)}))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+#[tauri::command]
 async fn inspect_stage_materials(
     project: Project,
     node_id: String,
@@ -405,7 +421,9 @@ async fn review_application_publication(
             destination,
             review_token,
         )?;
-        request["newPrimPaths"] = serde_json::json!(new_prim_paths.unwrap_or_default());
+        if let Some(paths) = new_prim_paths {
+            request["newPrimPaths"] = serde_json::json!(paths);
+        }
         request["liveReview"] = true.into();
         request["overwrite"] = serde_json::json!(overwrite.unwrap_or(false));
         service.request(request)
@@ -666,15 +684,11 @@ async fn create_handoff(
     node_id: String,
     path: String,
     overwrite: Option<bool>,
-    quickstart_native_path: Option<String>,
     service: tauri::State<'_, std::sync::Arc<usd::UsdService>>,
 ) -> Result<serde_json::Value, String> {
     let config = catalog_path(&app)?;
     let service = service.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        if let Some(native_path) = quickstart_native_path {
-            application::validate_quickstart_paths(&project, &native_path, &path)?;
-        }
         let mut request = application::handoff_request(
             &project,
             &node_id,
@@ -683,6 +697,49 @@ async fn create_handoff(
         )?;
         request["overwrite"] = serde_json::json!(overwrite.unwrap_or(false));
         service.request(request)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+async fn prepare_blender_quickstart(
+    app: tauri::AppHandle,
+    project: Project,
+    node_id: String,
+    path: String,
+    overwrite: bool,
+    service: tauri::State<'_, std::sync::Arc<usd::UsdService>>,
+) -> Result<serde_json::Value, String> {
+    let config = catalog_path(&app)?;
+    let service = service.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        application::prepare_blender_quickstart(
+            &project,
+            &node_id,
+            &path,
+            overwrite,
+            &application_profiles::load(&config)?,
+            |request| service.request(request),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+async fn fetch_blender_edits(
+    app: tauri::AppHandle,
+    project: Project,
+    node_id: String,
+    path: String,
+) -> Result<serde_json::Value, String> {
+    let config = catalog_path(&app)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        application::fetch_blender_edits(
+            &project,
+            &node_id,
+            &path,
+            &application_profiles::load(&config)?,
+        )
     })
     .await
     .map_err(|e| e.to_string())?
@@ -935,48 +992,296 @@ async fn open_zbrush_bridge_folder(dir: Option<String>) -> Result<(), String> {
     .await
     .map_err(|e| e.to_string())?
 }
+fn merge_goz_files(paths: &[std::path::PathBuf], dest: &std::path::Path) -> Result<(), String> {
+    if paths.is_empty() {
+        return Err("No GoZ files to merge".into());
+    }
+    let mut combined: Vec<u8> = Vec::new();
+    for (idx, path) in paths.iter().enumerate() {
+        let data = std::fs::read(path)
+            .map_err(|e| format!("Failed to read GoZ file {}: {e}", path.display()))?;
+        if data.len() < 32 || !data.starts_with(b"GoZb") {
+            return Err(format!("Not a valid GoZ binary file: {}", path.display()));
+        }
+        if idx == 0 {
+            combined.extend_from_slice(&data[..32]);
+        }
+        let mut pos = 32usize;
+        while pos + 16 <= data.len() {
+            let tag = u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);
+            let length =
+                u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]])
+                    as usize;
+            if tag == 0 {
+                break;
+            }
+            if length < 16 || pos + length > data.len() {
+                break;
+            }
+            combined.extend_from_slice(&data[pos..pos + length]);
+            pos += length;
+        }
+    }
+    // Append final GoZ end block (tag=0, length=16, count=0)
+    combined.extend_from_slice(&0u32.to_le_bytes());
+    combined.extend_from_slice(&16u32.to_le_bytes());
+    combined.extend_from_slice(&0u64.to_le_bytes());
+    if let Some(parent) = dest.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = dest.with_extension("tmp.goz");
+    std::fs::write(&tmp, &combined).map_err(|e| format!("Failed to write merged GoZ file: {e}"))?;
+    std::fs::rename(&tmp, dest).map_err(|e| format!("Failed to install merged GoZ file: {e}"))?;
+    Ok(())
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ZBrushSyncResult {
+    synced: bool,
+    synced_path: String,
+    matched_subtools: Vec<String>,
+    missing_subtools: Vec<String>,
+    warning: Option<String>,
+}
+
+fn is_zbrush_suffixed_match(file_stem_lower: &str, expected_lower: &str) -> bool {
+    if file_stem_lower == expected_lower {
+        return true;
+    }
+    if let Some(rest) = file_stem_lower.strip_prefix(expected_lower) {
+        if let Some(digits) = rest.strip_prefix('_') {
+            return !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+        }
+    }
+    false
+}
+
 #[tauri::command]
-async fn sync_zbrush_goz_from_default(dest_path: String) -> Result<bool, String> {
+async fn sync_zbrush_goz_from_default(
+    dest_path: String,
+    subtool_names: Option<Vec<String>>,
+) -> Result<ZBrushSyncResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let dest = std::path::PathBuf::from(&dest_path);
-        let stem = dest
+        let raw_dest = std::path::PathBuf::from(&dest_path);
+        let stem = raw_dest
             .file_stem()
             .and_then(|s| s.to_str())
-            .ok_or("Invalid GoZ destination path")?;
+            .ok_or("Invalid GoZ destination path")?
+            .to_string();
         let goz_default = std::path::Path::new(r"C:\Users\Public\Pixologic\GoZProjects\Default");
+        // Never overwrite files inside ZBrush's own GoZProjects\Default folder when merging SubTools.
+        let dest = if raw_dest
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .starts_with(&goz_default.to_string_lossy().to_ascii_lowercase())
+        {
+            let base = std::env::var_os("LOCALAPPDATA")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir);
+            base.join("Sublayer")
+                .join("zbrush_bridge")
+                .join(format!("{stem}_synced.goz"))
+        } else {
+            raw_dest
+        };
+        let synced_path = dest.to_string_lossy().to_string();
         if !goz_default.is_dir() {
-            return Ok(false);
+            return Ok(ZBrushSyncResult {
+                synced: false,
+                synced_path,
+                matched_subtools: Vec::new(),
+                missing_subtools: subtool_names.unwrap_or_default(),
+                warning: Some(
+                    "ZBrush GoZProjects\\Default folder not found. Reloaded existing local .goz."
+                        .into(),
+                ),
+            });
         }
-        let target_lower = format!("{}.goz", stem.to_ascii_lowercase());
-        let mut found: Option<std::path::PathBuf> = None;
+        let mut goz_entries: Vec<(String, std::path::PathBuf, Option<std::time::SystemTime>)> =
+            Vec::new();
         if let Ok(entries) = std::fs::read_dir(goz_default) {
             for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-                if name == target_lower {
-                    found = Some(entry.path());
-                    break;
+                let path = entry.path();
+                if path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("goz"))
+                    .unwrap_or(false)
+                {
+                    if let Some(s) = path.file_stem().and_then(|s| s.to_str()) {
+                        let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+                        goz_entries.push((s.to_ascii_lowercase(), path, mtime));
+                    }
                 }
             }
         }
-        let Some(src) = found else {
-            return Ok(false);
-        };
-        let src_mtime = std::fs::metadata(&src).and_then(|m| m.modified()).ok();
-        let dst_mtime = std::fs::metadata(&dest).and_then(|m| m.modified()).ok();
-        let should_copy = match (src_mtime, dst_mtime) {
-            (Some(s), Some(d)) => s > d,
-            (Some(_), None) => true,
-            _ => false,
-        };
-        if should_copy {
-            if let Some(parent) = dest.parent() {
-                let _ = std::fs::create_dir_all(parent);
+        // 1. Prefer ZBrush's GoZ_ObjectList.txt, which ZBrush writes on every GoZ / GoZ All
+        //    with the exact list of exported SubTools (including TPose-suffixed names).
+        let goz_list_path =
+            std::path::Path::new(r"C:\Users\Public\Pixologic\GoZBrush\GoZ_ObjectList.txt");
+        if let Ok(list_text) = std::fs::read_to_string(goz_list_path) {
+            let mut list_paths: Vec<(String, std::path::PathBuf, Option<std::time::SystemTime>)> =
+                Vec::new();
+            for raw_line in list_text.lines() {
+                let trimmed = raw_line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let candidate = std::path::PathBuf::from(format!("{trimmed}.GoZ"));
+                let resolved = if candidate.is_file() {
+                    Some(candidate)
+                } else {
+                    let alt = std::path::PathBuf::from(format!("{trimmed}.goz"));
+                    if alt.is_file() {
+                        Some(alt)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(p) = resolved {
+                    let s = p
+                        .file_stem()
+                        .and_then(|st| st.to_str())
+                        .unwrap_or("Mesh")
+                        .to_string();
+                    let mtime = std::fs::metadata(&p).and_then(|m| m.modified()).ok();
+                    list_paths.push((s, p, mtime));
+                }
             }
-            std::fs::copy(&src, &dest)
-                .map_err(|e| format!("Failed to copy GoZ from ZBrush default folder: {e}"))?;
-            return Ok(true);
+            if !list_paths.is_empty() {
+                let expected = subtool_names.as_deref().unwrap_or(&[]);
+                let matches_expected = expected.is_empty()
+                    || list_paths.iter().any(|(s, _, _)| {
+                        let sl = s.to_ascii_lowercase();
+                        expected
+                            .iter()
+                            .any(|e| is_zbrush_suffixed_match(&sl, &e.to_ascii_lowercase()))
+                    });
+                if matches_expected {
+                    let matched_subtools: Vec<String> =
+                        list_paths.iter().map(|(s, _, _)| s.clone()).collect();
+                    let paths: Vec<std::path::PathBuf> =
+                        list_paths.into_iter().map(|(_, p, _)| p).collect();
+                    if paths.len() == 1 {
+                        if let Some(parent) = dest.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        std::fs::copy(&paths[0], &dest).map_err(|e| {
+                            format!("Failed to copy GoZ from ZBrush default folder: {e}")
+                        })?;
+                    } else {
+                        merge_goz_files(&paths, &dest)?;
+                    }
+                    return Ok(ZBrushSyncResult {
+                        synced: true,
+                        synced_path,
+                        matched_subtools,
+                        missing_subtools: Vec::new(),
+                        warning: None,
+                    });
+                }
+            }
         }
-        Ok(false)
+
+        if let Some(names) = subtool_names.filter(|v| !v.is_empty()) {
+            let exact_set: std::collections::HashSet<String> =
+                names.iter().map(|n| n.to_ascii_lowercase()).collect();
+            let mut found_paths: Vec<std::path::PathBuf> = Vec::new();
+            let mut matched_subtools: Vec<String> = Vec::new();
+            let mut missing_subtools: Vec<String> = Vec::new();
+
+            for name in &names {
+                let expected_lower = name.to_ascii_lowercase();
+                // Match exact <name>.goz or ZBrush TPose-suffixed <name>_<digits>.goz
+                // (excluding stems that belong to another exact subtool name), picking the newest.
+                let best = goz_entries
+                    .iter()
+                    .filter(|(s, _, _)| {
+                        if s == &expected_lower {
+                            true
+                        } else {
+                            !exact_set.contains(s)
+                                && is_zbrush_suffixed_match(s, &expected_lower)
+                        }
+                    })
+                    .max_by_key(|(_, _, mtime)| *mtime);
+
+                if let Some((matched_stem, src, _)) = best {
+                    found_paths.push(src.clone());
+                    matched_subtools.push(matched_stem.clone());
+                } else {
+                    missing_subtools.push(name.clone());
+                }
+            }
+
+            if !found_paths.is_empty() {
+                if found_paths.len() == 1 {
+                    if let Some(parent) = dest.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    std::fs::copy(&found_paths[0], &dest).map_err(|e| {
+                        format!("Failed to copy GoZ from ZBrush default folder: {e}")
+                    })?;
+                } else {
+                    merge_goz_files(&found_paths, &dest)?;
+                }
+                let warning = if !missing_subtools.is_empty() {
+                    Some(format!(
+                        "Missing {} SubTool(s) in GoZProjects\\Default: {}",
+                        missing_subtools.len(),
+                        missing_subtools.join(", ")
+                    ))
+                } else {
+                    None
+                };
+                return Ok(ZBrushSyncResult {
+                    synced: true,
+                    synced_path,
+                    matched_subtools,
+                    missing_subtools,
+                    warning,
+                });
+            }
+
+            return Ok(ZBrushSyncResult {
+                synced: false,
+                synced_path,
+                matched_subtools,
+                missing_subtools,
+                warning: Some(format!(
+                    "None of the expected SubTools ({}) were found in GoZProjects\\Default. If ZBrush renamed them (e.g. TPoseMesh), transfer back with TPose|SubT and click GoZ All.",
+                    names.join(", ")
+                )),
+            });
+        }
+
+        let target_lower = stem.to_ascii_lowercase();
+        let Some((matched_stem, src, _)) =
+            goz_entries.iter().find(|(s, _, _)| s == &target_lower)
+        else {
+            return Ok(ZBrushSyncResult {
+                synced: false,
+                synced_path,
+                matched_subtools: Vec::new(),
+                missing_subtools: Vec::new(),
+                warning: Some(format!(
+                    "No matching {stem}.GoZ found in ZBrush GoZProjects\\Default."
+                )),
+            });
+        };
+        if let Some(parent) = dest.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::copy(src, &dest)
+            .map_err(|e| format!("Failed to copy GoZ from ZBrush default folder: {e}"))?;
+        Ok(ZBrushSyncResult {
+            synced: true,
+            synced_path,
+            matched_subtools: vec![matched_stem.clone()],
+            missing_subtools: Vec::new(),
+            warning: None,
+        })
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1008,26 +1313,48 @@ async fn send_to_zbrush_goz(
         let res = service.request(req)?;
         // Also stage into Pixologic GoZProjects\Default and trigger GoZBrushFromApp.exe
         // so ZBrush imports via native GoZ (avoiding Tool -> Import's iFlipY/iFlipZ).
-        if let Some(goz_path) = res.get("gozPath").and_then(|v| v.as_str()) {
-            let src = std::path::Path::new(goz_path);
-            let goz_default =
-                std::path::Path::new(r"C:\Users\Public\Pixologic\GoZProjects\Default");
-            let goz_app =
-                std::path::Path::new(r"C:\Users\Public\Pixologic\GoZBrush\GoZBrushFromApp.exe");
-            let goz_list =
-                std::path::Path::new(r"C:\Users\Public\Pixologic\GoZBrush\GoZ_ObjectList.txt");
-            if let Some(stem) = src.file_stem().and_then(|s| s.to_str()) {
-                if goz_default.is_dir() && goz_app.is_file() {
-                    let staged = goz_default.join(format!("{stem}.GoZ"));
-                    if std::fs::copy(src, &staged).is_ok() {
-                        let list_entry =
-                            format!("C:/Users/Public/Pixologic/GoZProjects/Default/{stem}\n");
-                        let _ = std::fs::write(goz_list, list_entry);
-                        #[cfg(windows)]
-                        {
-                            let _ = std::process::Command::new(goz_app).spawn();
+        // Each mesh is staged as its own .GoZ file and listed on its own line in
+        // GoZ_ObjectList.txt so ZBrush imports multiple meshes as separate SubTools.
+        let goz_default = std::path::Path::new(r"C:\Users\Public\Pixologic\GoZProjects\Default");
+        let goz_app =
+            std::path::Path::new(r"C:\Users\Public\Pixologic\GoZBrush\GoZBrushFromApp.exe");
+        let goz_list =
+            std::path::Path::new(r"C:\Users\Public\Pixologic\GoZBrush\GoZ_ObjectList.txt");
+        if goz_default.is_dir() && goz_app.is_file() {
+            let mut list_entries = String::new();
+            if let Some(subtools) = res.get("subtoolFiles").and_then(|v| v.as_array()) {
+                for item in subtools {
+                    if let (Some(name), Some(path)) = (
+                        item.get("name").and_then(|v| v.as_str()),
+                        item.get("path").and_then(|v| v.as_str()),
+                    ) {
+                        let staged = goz_default.join(format!("{name}.GoZ"));
+                        if std::fs::copy(path, &staged).is_ok() {
+                            list_entries.push_str(&format!(
+                                "C:/Users/Public/Pixologic/GoZProjects/Default/{name}\n"
+                            ));
                         }
                     }
+                }
+            }
+            if list_entries.is_empty() {
+                if let Some(goz_path) = res.get("gozPath").and_then(|v| v.as_str()) {
+                    let src = std::path::Path::new(goz_path);
+                    if let Some(stem) = src.file_stem().and_then(|s| s.to_str()) {
+                        let staged = goz_default.join(format!("{stem}.GoZ"));
+                        if std::fs::copy(src, &staged).is_ok() {
+                            list_entries.push_str(&format!(
+                                "C:/Users/Public/Pixologic/GoZProjects/Default/{stem}\n"
+                            ));
+                        }
+                    }
+                }
+            }
+            if !list_entries.is_empty() {
+                let _ = std::fs::write(goz_list, list_entries);
+                #[cfg(windows)]
+                {
+                    let _ = std::process::Command::new(goz_app).spawn();
                 }
             }
         }
@@ -1426,6 +1753,92 @@ fn find_unique_dna_in_dir(dir: &std::path::Path) -> Option<String> {
         }
     }
     found
+}
+
+#[tauri::command]
+fn find_metahuman_head_basecolor(dna_path: String) -> Option<String> {
+    let p = std::path::Path::new(dna_path.trim());
+    let parent = p.parent()?;
+    let candidates = [
+        parent.join("Maps"),
+        parent.join("maps"),
+        parent.join("Textures"),
+        parent.join("textures"),
+        parent.to_path_buf(),
+    ];
+    for dir in &candidates {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let is_img = name.ends_with(".png")
+                || name.ends_with(".jpg")
+                || name.ends_with(".jpeg")
+                || name.ends_with(".webp");
+            if is_img
+                && name.contains("head")
+                && (name.contains("basecolor")
+                    || name.contains("base_color")
+                    || name.contains("albedo"))
+                && !name.contains("animated")
+                && !name.contains("cm1")
+                && !name.contains("cm2")
+                && !name.contains("cm3")
+            {
+                return Some(path.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
+}
+
+#[tauri::command]
+fn read_image_data_url(path: String) -> Result<String, String> {
+    use base64::Engine;
+    let p = std::path::Path::new(path.trim());
+    let bytes = std::fs::read(p).map_err(|e| format!("Failed to read image: {e}"))?;
+    let ext = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("png")
+        .to_ascii_lowercase();
+    let mime = match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        _ => "image/png",
+    };
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    Ok(format!("data:{mime};base64,{encoded}"))
+}
+
+#[tauri::command]
+fn save_base64_png(path: String, data_base64: String) -> Result<(), String> {
+    use base64::Engine;
+    let raw = data_base64
+        .split_once(',')
+        .map(|(_, b)| b)
+        .unwrap_or(data_base64.as_str());
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(raw.trim())
+        .map_err(|e| format!("Invalid PNG base64 data: {e}"))?;
+    let p = std::path::Path::new(path.trim());
+    if let Some(parent) = p.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create output folder: {e}"))?;
+        }
+    }
+    std::fs::write(p, bytes).map_err(|e| format!("Failed to write PNG: {e}"))
 }
 
 #[tauri::command]
@@ -1974,7 +2387,14 @@ async fn ingest_dropped_local_file(
     let cfg_path = megascans_config_path(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
         let cfg = megascans::load_config(&cfg_path)?;
-        megascans::resolve_dropped_local_file(&file_name, file_size, &cfg, project_dir.as_deref())
+        let extra_dirs = megascans::collect_configured_search_dirs(&cfg_path);
+        megascans::resolve_dropped_local_file(
+            &file_name,
+            file_size,
+            &cfg,
+            project_dir.as_deref(),
+            &extra_dirs,
+        )
     })
     .await
     .map_err(|e| e.to_string())?
@@ -2030,6 +2450,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             export_materialx,
             materialx_rule_matches,
+            globalskin_matches,
             inspect_stage_materials,
             inspect_stage_lights,
             place_transform,
@@ -2055,6 +2476,8 @@ pub fn run() {
             load_application_profiles,
             save_application_profiles,
             create_blender_project,
+            prepare_blender_quickstart,
+            fetch_blender_edits,
             sp_bridge_status,
             install_sp_plugin,
             create_sp_project,
@@ -2091,6 +2514,9 @@ pub fn run() {
             get_window_hwnd,
             startup_launch_options,
             find_metahuman_companion_dna,
+            find_metahuman_head_basecolor,
+            read_image_data_url,
+            save_base64_png,
             load_megascans_config,
             open_fab_browser,
             scan_megascans_library,

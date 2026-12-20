@@ -446,6 +446,8 @@ pub fn evaluation_graph(
         }
         if !(n.id==node_id && application_input) {if let Some(live)=&n.data.live_adjustment {used.insert(&live.edited_dependency_id);used.insert(&live.baseline_dependency_id);used.insert(&live.handoff_dependency_id);}}
         if let Some(id) = &n.data.metahuman_body_dependency_id { used.insert(id); }
+        if let Some(id) = &n.data.metahuman_head_basecolor_dependency_id { used.insert(id); }
+        if let Some(id) = &n.data.metahuman_warp_portrait_dependency_id { used.insert(id); }
         let mut value=serde_json::json!({"id":n.id,"operation":operation,"inputDependencyId":n.data.input_dependency_id,"publishedDependencyId":published,"nativeProjectDependencyId":if n.id == node_id && application_input { None } else { n.data.native_project_dependency_id.as_ref() },"mdBridgeDependencyId":if n.id == node_id && application_input { None } else { n.data.md_bridge_dependency_id.as_ref() },"instanced":n.data.instanced.unwrap_or(false),"axis":n.data.axis,"frontAxis":n.data.front_axis,"scale":n.data.scale,"transform":n.data.transform,"assetOverrides":n.data.asset_overrides,"publication":if n.id == node_id && application_input {None} else {n.data.publication.as_ref().map(|p|serde_json::json!({"sourceRevisions":p.source_revisions}))}});
         if operation == "marvelous_designer"
             && n.data.md_bridge_dependency_id.is_some()
@@ -477,6 +479,10 @@ pub fn evaluation_graph(
             value["backgroundParallax"] = serde_json::json!(settings);
         }
         if n.data.operation == "source" {
+            if let Some(cache) = &n.data.source_conversion {
+                value["sourceConversionRevision"] = serde_json::json!(cache.revision);
+                value["sourceConversionPreserveRoot"] = serde_json::json!(cache.follow_pin);
+            }
             if n.data.source_project_follow_pin {
                 value["sourceProjectFollowPin"] = serde_json::json!(true);
             }
@@ -498,8 +504,17 @@ pub fn evaluation_graph(
         if n.data.operation == "metahuman" {
             value["metahumanLod"] = serde_json::json!(n.data.metahuman_lod);
             value["metahumanMaterials"] = serde_json::json!(n.data.metahuman_materials);
+            value["metahumanEyelashes"] = serde_json::json!(n.data.metahuman_eyelashes);
             if let Some(body_id) = &n.data.metahuman_body_dependency_id {
                 value["metahumanBodyDependencyId"] = serde_json::json!(body_id);
+            }
+            if let Some(head_bc_id) = &n.data.metahuman_head_basecolor_dependency_id {
+                value["metahumanHeadBasecolorDependencyId"] = serde_json::json!(head_bc_id);
+            }
+        }
+        if n.data.operation == "globalskin" {
+            if let Some(gs) = &n.data.global_skin {
+                value["globalSkin"] = serde_json::to_value(gs).unwrap();
             }
         }
         if n.data.operation=="blender"{if let Some(scene)=&n.data.blender_scene{value["blenderScene"]=serde_json::to_value(scene).unwrap();}if let Some(sel)=&n.data.blender_selections{value["blenderSelections"]=serde_json::to_value(sel).unwrap();}if let Some(mode)=&n.data.blender_material_mode{value["blenderMaterialMode"]=serde_json::to_value(mode).unwrap();}if let Some(cp)=n.data.blender_convert_procedurals{value["blenderConvertProcedurals"]=serde_json::to_value(cp).unwrap();}if let Some(es)=n.data.blender_export_skeletons{value["blenderExportSkeletons"]=serde_json::to_value(es).unwrap();}if let Some(gn_obj)=&n.data.blender_geometry_node_object{value["blenderGeometryNodeObject"]=serde_json::to_value(gn_obj).unwrap();}if let Some(gn_params)=&n.data.blender_geometry_node_params{value["blenderGeometryNodeParams"]=serde_json::to_value(gn_params).unwrap();}if let Some(secs)=n.data.last_extraction_seconds{value["lastExtractionSeconds"]=serde_json::to_value(secs).unwrap();}}
@@ -591,11 +606,21 @@ if n.data.operation=="camera"{if let Some(cam)=&n.data.camera{value["camera"]=se
 }
 
 /// Build the input graph from validated project data, never from a client-supplied output graph.
-pub fn validate_quickstart_paths(
+fn quickstart_project(
     project: &Project,
+    node_id: &str,
     native: &str,
     handoff: &str,
-) -> Result<(), String> {
+) -> Result<Project, String> {
+    project.validate()?;
+    let node = project
+        .nodes
+        .iter()
+        .find(|n| n.id == node_id)
+        .ok_or("Application node no longer exists")?;
+    if !is_application_op(&node.data.operation) || node.data.app != "Blender" {
+        return Err("Quickstart requires a Blender Application node".into());
+    }
     let native = Path::new(native);
     if !native.is_absolute()
         || !native
@@ -614,15 +639,51 @@ pub fn validate_quickstart_paths(
     if native == baseline || native == handoff || baseline == handoff {
         return Err("Quick start requires distinct output files".into());
     }
-    if project.dependencies.iter().any(|dependency| {
-        [&native, &baseline, &handoff].contains(&&crate::project::file_key(&dependency.path))
-    }) {
-        return Err(
-            "A Quick start destination is already registered. Choose a new .blend name or folder"
-                .into(),
-        );
+    let mut replaced_ids = std::collections::HashSet::new();
+    for dependency in &project.dependencies {
+        let key = crate::project::file_key(&dependency.path);
+        let id = &dependency.id;
+        if key != native && key != baseline && key != handoff {
+            continue;
+        }
+        if !dependency.usd_references.is_empty() {
+            return Err("Quickstart destination belongs to another registered input; choose another filename".into());
+        }
+        replaced_ids.insert(id.clone());
     }
-    Ok(())
+    // Validate a private snapshot with the old round trip removed. Any other
+    // use of a destination (including a Source or another application's link)
+    // must still resolve, so it cannot silently be overwritten.
+    let mut staged: Project =
+        serde_json::from_value(serde_json::to_value(project).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+    let data = &mut staged
+        .nodes
+        .iter_mut()
+        .find(|n| n.id == node_id)
+        .unwrap()
+        .data;
+    data.handoff = None;
+    data.native_project_dependency_id = None;
+    data.native_preparation = None;
+    data.native_import = None;
+    data.manual_baseline = None;
+    data.publication_policy = None;
+    data.publication = None;
+    data.published_dependency_id = None;
+    data.live_adjustment = None;
+    staged
+        .dependencies
+        .retain(|d| !replaced_ids.contains(&d.id));
+    for dependency in &mut staged.dependencies {
+        dependency
+            .usd_references
+            .retain(|r| !replaced_ids.contains(&r.source_dependency_id));
+    }
+    staged
+        .validate()
+        .map_err(|e| format!("Quickstart destination is still used by the project: {e}"))?;
+    Ok(staged)
 }
 
 pub fn handoff_request(
@@ -757,7 +818,90 @@ pub fn create_blender_project(
     overwrite_baseline: bool,
     catalog: &crate::application_profiles::Catalog,
 ) -> Result<serde_json::Value, String> {
-    use std::io::Write;
+    create_blender_project_impl(
+        project,
+        node_id,
+        destination,
+        overwrite,
+        capture_baseline,
+        overwrite_baseline,
+        catalog,
+        None,
+    )
+}
+
+pub fn prepare_blender_quickstart(
+    project: &Project,
+    node_id: &str,
+    destination: &str,
+    overwrite: bool,
+    catalog: &crate::application_profiles::Catalog,
+    export_handoff: impl FnOnce(serde_json::Value) -> Result<serde_json::Value, String>,
+) -> Result<serde_json::Value, String> {
+    let native = Path::new(destination);
+    let stem = native
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or("Choose a .blend filename")?;
+    let handoff = native.with_file_name(format!("{stem}_handoff.usd"));
+    let handoff_path = handoff.to_str().ok_or("Invalid handoff path")?;
+    let mut staged = quickstart_project(project, node_id, destination, handoff_path)?;
+    let mut request = handoff_request(&staged, node_id, handoff_path, catalog)?;
+    let temporary =
+        handoff.with_file_name(format!(".orchflow-quickstart-{}.usd", uuid::Uuid::new_v4()));
+    request["overwrite"] = overwrite.into();
+    request["stagedDestination"] = serde_json::json!(temporary);
+    request["quickstartTargets"] = serde_json::json!([
+        native,
+        native.with_extension("baseline.usdc").as_path(),
+        handoff.as_path()
+    ]);
+    let result = export_handoff(request)?;
+    let prepared = (|| {
+        let id = uuid::Uuid::new_v4().to_string();
+        staged.dependencies.push(crate::project::Dependency {
+            id: id.clone(),
+            kind: crate::project::DependencyKind::Usd,
+            path: temporary.to_string_lossy().into_owned(),
+            usd_references: vec![],
+        });
+        let data = &mut staged
+            .nodes
+            .iter_mut()
+            .find(|n| n.id == node_id)
+            .unwrap()
+            .data;
+        data.handoff = Some(serde_json::from_value(serde_json::json!({
+            "dependencyId": id, "layerDependencyIds": [], "selection": result["selection"],
+            "selectionRules": result["selectionRules"], "inputEdges": result.get("inputEdges").cloned().unwrap_or_else(|| serde_json::json!({})),
+            "conversion": result["draft"], "policy": result["policy"],
+        })).map_err(|e| e.to_string())?);
+        let native = create_blender_project_impl(
+            &staged,
+            node_id,
+            destination,
+            overwrite,
+            true,
+            overwrite,
+            catalog,
+            Some((handoff_path, overwrite, &result["replacementRevisions"])),
+        )?;
+        Ok(serde_json::json!({"handoff": result, "native": native}))
+    })();
+    let _ = std::fs::remove_file(&temporary);
+    prepared
+}
+
+fn create_blender_project_impl(
+    project: &Project,
+    node_id: &str,
+    destination: &str,
+    overwrite: bool,
+    capture_baseline: bool,
+    overwrite_baseline: bool,
+    catalog: &crate::application_profiles::Catalog,
+    quickstart_handoff: Option<(&str, bool, &serde_json::Value)>,
+) -> Result<serde_json::Value, String> {
     project.validate()?;
     let node = project
         .nodes
@@ -859,69 +1003,8 @@ pub fn create_blender_project(
         .map_err(|e| format!("Cannot reserve native project output: {e}"))?;
     drop(reserved);
     let result = (|| {
-        let mut command = Command::new(&executable);
-        command
-            .args([
-                "--background",
-                "--factory-startup",
-                "--disable-autoexec",
-                "--python-exit-code",
-                "11",
-                "--python-expr",
-                include_str!("../../worker/blender_create.py"),
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .current_dir(parent);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(0x08000000);
-        }
-        let mut child = command
-            .spawn()
-            .map_err(|e| format!("Cannot start Blender: {e}"))?;
-        let stdout = capture_tail(child.stdout.take().unwrap());
-        let stderr = capture_tail(child.stderr.take().unwrap());
-        let config = serde_json::json!({"handoff":source,"destination":destination,"temporary":temporary,"baseline":baseline,"baselineTemporary":baseline_temporary,"captureBaseline":capture_baseline,"overwrite":overwrite,"overwriteBaseline":overwrite_baseline,"conversion":handoff.conversion,"policy":policy});
-        let sent = child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(format!("{}\n", config).as_bytes());
-        if sent.is_err() {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("Could not send first-import request to Blender".into());
-        }
-        let started = std::time::Instant::now();
-        let status = loop {
-            if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-                break status;
-            }
-            if started.elapsed() > std::time::Duration::from_secs(900) {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(
-                    "Blender import timed out after 15 minutes; no native link was changed".into(),
-                );
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        };
-        let output = stdout.join().map_err(|_| "Blender output reader failed")?;
-        let errors = stderr.join().map_err(|_| "Blender error reader failed")?;
-        if !status.success() {
-            return Err(format!("Blender import failed. {errors} {output}"));
-        }
-        let report = output
-            .lines()
-            .find_map(|line| line.strip_prefix("ORCHFLOW_CREATE:"))
-            .ok_or_else(|| {
-                format!("Blender returned no completed import report. {output} {errors}")
-            })?;
-        let mut report: serde_json::Value =
-            serde_json::from_str(report).map_err(|e| e.to_string())?;
+        let config = serde_json::json!({"handoff":source,"destination":destination,"temporary":temporary,"baseline":baseline,"baselineTemporary":baseline_temporary,"captureBaseline":capture_baseline,"overwrite":overwrite,"overwriteBaseline":overwrite_baseline,"conversion":handoff.conversion,"policy":policy,"handoffDestination":quickstart_handoff.map(|(path, _, _)| path),"overwriteHandoff":quickstart_handoff.is_some_and(|(_, overwrite, _)| overwrite),"quickstartRevisions":quickstart_handoff.map(|(_, _, revisions)| revisions)});
+        let mut report = run_blender_round_trip(&executable, parent, config)?;
         let metadata = std::fs::metadata(destination)
             .map_err(|e| format!("Blender did not create the native project: {e}"))?;
         if metadata.len() < 12 {
@@ -947,6 +1030,147 @@ pub fn create_blender_project(
     if temporary.exists() {
         let _ = std::fs::remove_file(&temporary);
     }
+    result
+}
+
+fn run_blender_round_trip(
+    executable: &Path,
+    parent: &Path,
+    config: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    use std::io::Write;
+    let mut command = Command::new(executable);
+    command
+        .args([
+            "--background",
+            "--factory-startup",
+            "--disable-autoexec",
+            "--python-exit-code",
+            "11",
+            "--python-expr",
+            include_str!("../../worker/blender_create.py"),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .current_dir(parent);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("Cannot start Blender: {e}"))?;
+    let stdout = capture_tail(child.stdout.take().unwrap());
+    let stderr = capture_tail(child.stderr.take().unwrap());
+    let sent = child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{}\n", config).as_bytes());
+    if sent.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("Could not send round-trip request to Blender".into());
+    }
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            break status;
+        }
+        if started.elapsed() > std::time::Duration::from_secs(900) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Blender operation timed out after 15 minutes".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    let output = stdout.join().map_err(|_| "Blender output reader failed")?;
+    let errors = stderr.join().map_err(|_| "Blender error reader failed")?;
+    if !status.success() {
+        return Err(format!("Blender round trip failed. {errors} {output}"));
+    }
+    let report = output
+        .lines()
+        .find_map(|line| line.strip_prefix("ORCHFLOW_CREATE:"))
+        .ok_or_else(|| {
+            format!("Blender returned no completed round-trip report. {output} {errors}")
+        })?;
+    serde_json::from_str(report).map_err(|e| e.to_string())
+}
+
+pub fn fetch_blender_edits(
+    project: &Project,
+    node_id: &str,
+    destination: &str,
+    catalog: &crate::application_profiles::Catalog,
+) -> Result<serde_json::Value, String> {
+    project.validate()?;
+    let node = project
+        .nodes
+        .iter()
+        .find(|n| n.id == node_id)
+        .ok_or("Application node no longer exists")?;
+    if !is_application_op(&node.data.operation) || node.data.app != "Blender" {
+        return Err("Fetch Edits requires a Blender Application node".into());
+    }
+    let native = node
+        .data
+        .native_import
+        .as_ref()
+        .filter(|v| {
+            v.report["baselineOrigin"] == "quickstart" && node.data.manual_baseline.is_none()
+        })
+        .ok_or("Run Quickstart to capture the Blender export settings first")?;
+    if node.data.native_project_dependency_id != native.native_dependency_id {
+        return Err("The linked Blender project differs from its Quickstart preparation".into());
+    }
+    let launch = prepare_with_catalog(project, node_id, catalog)?;
+    let baseline = project
+        .dependencies
+        .iter()
+        .find(|d| d.id == native.baseline_dependency_id)
+        .ok_or("Baseline link missing")?;
+    let baseline = existing_file(&baseline.path, "Quickstart baseline")?;
+    let report = &native.report;
+    let options = report["exporterOptions"]
+        .as_object()
+        .filter(|v| !v.is_empty())
+        .ok_or("Quickstart export settings are missing")?;
+    for key in ["roundTripId", "blenderVersion", "baselineDigest"] {
+        if report[key].as_str().is_none_or(str::is_empty) {
+            return Err("Quickstart provenance is incomplete; rerun Quickstart".into());
+        }
+    }
+    let path = Path::new(destination);
+    if !path.is_absolute()
+        || !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("usdc"))
+    {
+        return Err("Choose an absolute .usdc edited export destination".into());
+    }
+    let parent = path
+        .parent()
+        .filter(|p| p.is_dir())
+        .ok_or("Edited export directory does not exist")?;
+    if path.symlink_metadata().is_ok()
+        || project
+            .dependencies
+            .iter()
+            .any(|d| crate::project::file_key(&d.path) == crate::project::file_key(destination))
+    {
+        return Err(
+            "Choose a new edited USD destination to preserve existing reviewed exports".into(),
+        );
+    }
+    let temporary = parent.join(format!(".orchflow-fetch-{}.usdc", uuid::Uuid::new_v4()));
+    let config = serde_json::json!({"operation":"fetchEdits", "native":launch.native_project, "baseline":baseline,
+        "destination":destination,"temporary":temporary, "blenderVersion":report["blenderVersion"],
+        "baselineDigest":report["baselineDigest"],"roundTripId":report["roundTripId"],"exporterOptions":options});
+    let result = run_blender_round_trip(&launch.executable, parent, config);
+    let _ = std::fs::remove_file(temporary);
     result
 }
 
@@ -1075,13 +1299,14 @@ mod tests {
     }
 
     #[test]
-    fn quickstart_rejects_registered_destinations_but_accepts_fresh_paths() {
+    fn quickstart_allows_orphaned_destinations_but_protects_used_links() {
         let dir = std::env::temp_dir();
         let native = dir.join("quickstart-old.blend");
         let baseline = dir.join("quickstart-old.baseline.usdc");
         let handoff = dir.join("quickstart-old_handoff.usd");
-        let project = Project::from_value(serde_json::json!({
-            "version": 2, "nodes": [], "edges": [],
+        let orphaned = Project::from_value(serde_json::json!({
+            "version": 2, "nodes": [{"id":"app","type":"stage","position":{"x":0,"y":0},"data":{
+                "label":"Blender","operation":"application","app":"Blender","axis":"Z","scale":1}}], "edges": [],
             "dependencies": [
                 {"id": "native", "kind": "nativeProject", "path": native},
                 {"id": "baseline", "kind": "usd", "path": baseline},
@@ -1089,41 +1314,81 @@ mod tests {
             ]
         }))
         .unwrap();
+        let staged = quickstart_project(
+            &orphaned,
+            "app",
+            native.to_str().unwrap(),
+            handoff.to_str().unwrap(),
+        )
+        .unwrap();
+        assert!(staged.dependencies.is_empty());
+
+        let in_use = Project::from_value(serde_json::json!({
+            "version": 2, "nodes": [
+                {"id":"app","type":"stage","position":{"x":0,"y":0},"data":{
+                    "label":"Blender","operation":"application","app":"Blender","axis":"Z","scale":1}},
+                {"id":"src","type":"stage","position":{"x":0,"y":0},"data":{
+                    "label":"Source","operation":"source","app":"USD","inputDependencyId":"handoff","axis":"Y","scale":1}}
+            ], "edges": [],
+            "dependencies": [
+                {"id": "handoff", "kind": "usd", "path": handoff},
+            ]
+        }))
+        .unwrap();
         let new_native = dir.join("quickstart-fresh.blend");
-        let new_handoff = dir.join("quickstart-fresh_handoff.usd");
         assert!(
-            validate_quickstart_paths(
-                &project,
-                new_native.to_str().unwrap(),
-                new_handoff.to_str().unwrap()
-            )
-            .is_ok()
-        );
-        assert!(
-            validate_quickstart_paths(
-                &project,
-                native.to_str().unwrap(),
-                new_handoff.to_str().unwrap()
-            )
-            .is_err()
-        );
-        assert!(
-            validate_quickstart_paths(
-                &project,
+            quickstart_project(
+                &in_use,
+                "app",
                 new_native.to_str().unwrap(),
                 handoff.to_str().unwrap()
             )
             .is_err()
         );
-        let mut baseline_only = project;
-        baseline_only
-            .dependencies
-            .retain(|dependency| dependency.id == "baseline");
+    }
+
+    #[test]
+    fn quickstart_can_replace_its_own_round_trip_but_protects_shared_links() {
+        let dir = std::env::temp_dir();
+        let native = dir.join("quickstart-owned.blend");
+        let baseline = native.with_extension("baseline.usdc");
+        let handoff = dir.join("quickstart-owned_handoff.usd");
+        let catalog = crate::application_profiles::Catalog::defaults();
+        let policy = serde_json::json!({"profile":catalog.applications[0],"editScope":[]});
+        let identity = [
+            [1., 0., 0., 0.],
+            [0., 1., 0., 0.],
+            [0., 0., 1., 0.],
+            [0., 0., 0., 1.],
+        ];
+        let conversion = serde_json::json!({"version":1,"app":"Blender","upAxis":"Y","metersPerUnit":1,"scale":1,"factor":1,
+            "forward":identity,"inverse":identity,"inputRevision":"a".repeat(64),"graphRevision":"b".repeat(64),"usdVersion":"25.8"});
+        let mut project = Project::from_value(serde_json::json!({
+            "version":2,"nodes":[{"id":"app","type":"stage","position":{"x":0,"y":0},"data":{
+                "label":"Blender","operation":"application","app":"Blender","axis":"Y","scale":1,"nativeProjectDependencyId":"native",
+                "handoff":{"dependencyId":"handoff","layerDependencyIds":[],"conversion":conversion,"policy":policy},
+                "nativeImport":{"nativeDependencyId":"native","baselineDependencyId":"baseline","handoffDependencyId":"handoff",
+                    "conversion":conversion,"policy":policy,"report":{"adapterVersion":2,"blenderVersion":"5.3.0","baselineOrigin":"quickstart"}}}}],
+            "edges":[],"dependencies":[{"id":"native","kind":"nativeProject","path":native},
+                {"id":"baseline","kind":"usd","path":baseline},{"id":"handoff","kind":"usd","path":handoff}]
+        })).unwrap();
+        let staged = quickstart_project(
+            &project,
+            "app",
+            native.to_str().unwrap(),
+            handoff.to_str().unwrap(),
+        )
+        .unwrap();
+        assert!(staged.nodes[0].data.native_project_dependency_id.is_none());
+        assert!(staged.dependencies.is_empty());
+        assert!(project.nodes[0].data.native_project_dependency_id.is_some());
+        project.nodes[0].data.input_dependency_id = Some("baseline".into());
         assert!(
-            validate_quickstart_paths(
-                &baseline_only,
+            quickstart_project(
+                &project,
+                "app",
                 native.to_str().unwrap(),
-                new_handoff.to_str().unwrap()
+                handoff.to_str().unwrap()
             )
             .is_err()
         );

@@ -7,6 +7,132 @@ from anatomy_brush import displacement, build_atlas, expression_protection, Face
 
 
 class AnatomyBrushTest(unittest.TestCase):
+    def test_tissue_solve_blends_over_multiple_edges_and_holds_the_boundary(self):
+        from anatomy_brush import _solve_influence
+
+        # A connected strip plus a separate strip inside the brush footprint.
+        radial = np.array([0., .25, .55, .8, 1., .1, .3])
+        weight = np.array([1., 0, 0, 0, 1, 1, 1])
+        adjacency = (np.array([0, 1, 3, 5, 7, 8, 9, 10]),
+                     np.array([1, 0, 2, 1, 3, 2, 4, 3, 6, 5]))
+        mobility = np.ones(len(weight))
+        solved = _solve_influence(weight, radial, mobility, 0, adjacency)
+        self.assertTrue(np.all(np.diff(solved[:5]) < 0))
+        np.testing.assert_array_equal(solved[4:], 0)
+        mobility[1] = 0
+        blocked = _solve_influence(weight, radial, mobility, 0, adjacency)
+        np.testing.assert_array_equal(blocked[1:], 0)
+
+    def test_feather_follows_mesh_edges_and_respects_brush_gates(self):
+        points = np.array([[0., 0, 0], [.1, 0, 0], [.2, 0, 0], [.1, .01, 0], [1, 0, 0]])
+        normals = np.tile([0., 0, 1], (5, 1))
+        regions = np.zeros((5, 3))
+        regions[0, 0] = 1
+        atlas = FaceAtlas(points.copy(), normals, regions, regions.copy(),
+                          np.zeros((3, 3)), np.ones(5))
+        adjacency = (np.array([0, 3, 4, 5, 5, 6]), np.array([1, 2, 4, 0, 0, 0]))
+        delta = displacement('muscle', atlas, points, normals, points[0], 1,
+                             1, np.array([0, 0, 1, 0, 0]), None, adjacency=adjacency)
+        self.assertGreater(delta[0, 2], delta[1, 2])
+        self.assertGreater(delta[1, 2], 0)
+        np.testing.assert_array_equal(delta[2:], 0)
+
+    def test_muscle_picks_weak_tissue_across_a_skin_weight_gap(self):
+        points = np.array([[0., 0, 0], [.008, 0, 0], [.004, .007, 0],
+                           [.002, 0, .001]])
+        normals = np.tile([0., 0, 1], (4, 1))
+        regions = np.zeros((4, 3))
+        regions[:, 0] = [0, .2, .25, 1]
+        atlas = FaceAtlas(points, normals, regions, regions.copy(), np.zeros((3, 3)),
+                          np.array([.004, .008, .008, .008]))
+        adjacency = (np.array([0, 2, 4, 6, 6]), np.array([1, 2, 0, 2, 0, 1]))
+        delta = displacement('muscle', atlas, points, normals, points[0], .04,
+                             1, np.zeros(4), None, adjacency=adjacency)
+        self.assertGreater(delta[0, 2], 0.00004)
+        self.assertGreater(delta[2, 2], 0.0002)
+        np.testing.assert_array_equal(delta[3], 0)
+
+    def test_fat_sags_along_surface_with_bounded_stroke_buildup(self):
+        rest = np.zeros((1, 3))
+        normals = np.array([[0., 0, 1]])
+        regions = np.array([[1., 0, 0]])
+        atlas = FaceAtlas(rest, normals, regions, regions.copy(), np.zeros((3, 3)), np.ones(1))
+        for gravity, expected in (((0, -1, 0), -.15), ((0, 0, -1), 0)):
+            points = rest.copy()
+            for _ in range(100):
+                points += displacement('fat', atlas, points, normals, points[0], 1,
+                                       1, np.zeros(1), None, stroke_start=rest, gravity=gravity)
+            self.assertGreater(points[0, 2], .15)
+            self.assertLessEqual(points[0, 2], .18)
+            self.assertAlmostEqual(points[0, 1] / points[0, 2], expected)
+
+    def test_neck_fat_deposits_more_volume_downhill_and_fades_at_the_edge(self):
+        from anatomy_brush import fit_atlas
+
+        points = np.array([[0., 0, 0], [0., .025, 0], [0., -.025, 0],
+                           [.03, 0, 0], [.1, 0, 0]])
+        normals = np.tile([0., 0, 1], (len(points), 1))
+        atlas = fit_atlas(points, normals, ["head", "FACIAL_C_12IPV_NeckB1"],
+                          np.array([[1], [1], [1], [1], [0]]), np.full((5, 1), .4))
+        adjacency = (np.array([0, 3, 4, 5, 6, 6]), np.array([1, 2, 3, 0, 0, 0]))
+        self.assertIsNotNone(atlas)
+        self.assertFalse(atlas.regions.any())
+        down = displacement("fat", atlas, points, normals, points[0], .05, 1,
+                            np.zeros(5), None, gravity=(0, -1, 0), adjacency=adjacency)
+        up = displacement("fat", atlas, points, normals, points[0], .05, 1,
+                          np.zeros(5), None, gravity=(0, 1, 0), adjacency=adjacency)
+        self.assertGreater(down[2, 2], 1.5 * down[1, 2])
+        self.assertLess(down[0, 1], -.35 * down[0, 2])
+        np.testing.assert_allclose(up[[2, 1], 2], down[[1, 2], 2])
+        np.testing.assert_array_equal(down[4], 0)
+
+    def test_viewport_muscle_crosses_weight_gap_and_wide_fat_stays_within_depth(self):
+        from cache_edit import reset_cache_sessions, step_cache_brush
+
+        self.addCleanup(reset_cache_sessions)
+        stage = Usd.Stage.CreateInMemory()
+        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.y)
+        mesh = UsdGeom.Mesh.Define(stage, "/Cheek")
+        mesh.CreatePointsAttr([(-.1, -.1, 0), (.1, -.1, 0), (.1, .1, 0),
+                               (-.1, .1, 0), (0, 0, 0)])
+        mesh.CreateFaceVertexCountsAttr([3, 3, 3, 3])
+        mesh.CreateFaceVertexIndicesAttr([0, 1, 4, 1, 2, 4, 2, 3, 4, 3, 0, 4])
+        binding = UsdSkel.BindingAPI.Apply(mesh.GetPrim())
+        binding.CreateJointsAttr(["FACIAL_L_Cheek"])
+        binding.CreateJointIndicesPrimvar(False, 1).Set([0] * 5)
+        binding.CreateJointWeightsPrimvar(False, 1).Set([1] * 5)
+        camera = {
+            "origin": (0, 0, 2), "forward": (0, 0, -1),
+            "right": (1, 0, 0), "up": (0, 1, 0), "aspect": 1, "tan_half_fov": .414,
+        }
+
+        def stroke(stroke_id, invert=False, tool="fat"):
+            return step_cache_brush(stage, {"targetQuery": "/Cheek"},
+                                    {"tool": tool, "radius": 3., "strength": 1.,
+                                     "newStroke": True, "strokeId": stroke_id,
+                                     "invert": invert}, camera)
+
+        original = mesh.GetPointsAttr().Get()
+        weights = binding.GetJointWeightsPrimvar()
+        weights.Set([1, 1, 1, 1, 0])
+        muscle = stroke(1, tool="muscle")
+        self.assertEqual(len(muscle), 1)
+        self.assertGreater(muscle[0][1][4, 2], 0)
+
+        reset_cache_sessions()
+        mesh.GetPointsAttr().Set(original)
+        weights.Set([1] * 5)
+        first = stroke(1)
+        self.assertEqual(len(first), 1)
+        self.assertGreater(first[0][1][4, 2], 0)
+        for stroke_id in range(2, 41):
+            stroke(stroke_id)
+        points = np.asarray(mesh.GetPointsAttr().Get())
+        depth = np.hypot(.2, .2) * (.025 + .055)
+        self.assertLessEqual(float(points[:, 2].max()), depth + 1e-6)
+        self.assertLess(points[4, 1], 0)
+        self.assertLess(stroke(41, invert=True)[0][1][4, 2], points[4, 2])
+
     def test_skin_regions(self):
         rest = np.array([[0., 0, 0], [1., 0, 0]])
         normals = np.tile([0., 0, 1], (2, 1))
@@ -40,7 +166,8 @@ class AnatomyBrushTest(unittest.TestCase):
             np.testing.assert_allclose(dab(-1), -results[tool])
             np.testing.assert_array_equal(results[tool][2:], 0)
         self.assertGreater(results['fat'][1, 0], results['muscle'][1, 0])
-        self.assertGreater(results['muscle'][1, 0], 0)
+        self.assertGreater(results['muscle'][1, 2], 0)
+        self.assertLess(results['muscle'][1, 0], 0)
         self.assertEqual(results['bone'][1, 0], 0)
         self.assertGreater(results['bone'][1, 2], 0)
 
@@ -57,9 +184,31 @@ class AnatomyBrushTest(unittest.TestCase):
         muscle = dab('muscle', 1)
         self.assertGreater(muscle[1, 2], muscle[2, 2])
         self.assertEqual(dab('fat', 1)[3, 2], 0)
-        points[:] += dab('fat', -4)
+        for _ in range(4):
+            points[:] += dab('fat', -4)
         np.testing.assert_allclose(points[:3, 2], -.02)
         np.testing.assert_allclose(dab('fat', -4), 0, atol=1e-15)
+
+    def test_muscle_resizes_cross_sections_and_keeps_attachments_fixed(self):
+        ring = np.array([[0., 1, 0], [0., 0, 1], [0., -1, 0], [0., 0, -1]])
+        normals = np.tile(ring, (5, 1))
+        points = normals * .04
+        points[:, 0] = np.repeat([-.2, -.1, 0., .1, .2], 4)
+        regions = np.tile([1., 0, 0], (len(points), 1))
+        attachments = np.repeat([0., .5, 1., .5, 0.], 4).reshape(-1, 1)
+        atlas = FaceAtlas(points, normals, regions, regions[:, :1],
+                          np.array([[1., 0, 0]]), np.full(len(points), .02),
+                          attachment_weights=attachments)
+        outward = displacement('muscle', atlas, points, normals, points[8], .3, 1,
+                               np.zeros(len(points)), None)
+        inward = displacement('muscle', atlas, points, normals, points[8], .3, -1,
+                              np.zeros(len(points)), None)
+        np.testing.assert_array_equal(outward[:, 0], 0)
+        np.testing.assert_array_equal(outward[np.r_[:4, 16:20]], 0)
+        np.testing.assert_allclose(inward, -outward)
+        radial_growth = np.sum(outward * normals, axis=1).reshape(5, 4)
+        self.assertTrue(np.all(radial_growth[2] > radial_growth[1]))
+        self.assertTrue(np.all(radial_growth[1] > 0))
 
     def test_expression_protection_uses_sparse_contact_targets(self):
         stage = Usd.Stage.CreateInMemory()

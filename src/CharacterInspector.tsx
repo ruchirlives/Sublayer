@@ -187,6 +187,7 @@ export function CharacterInspector({
   activeJointGizmoId,
   onToggleJointGizmo,
   onSnapJointPivotToOrbit,
+  explodedViewActive,
 }: {
   value: CharacterSettings | null | undefined;
   graph: string | null;
@@ -198,6 +199,7 @@ export function CharacterInspector({
   activeJointGizmoId?: string | null;
   onToggleJointGizmo?: (ruleId: string) => void;
   onSnapJointPivotToOrbit?: (ruleId: string) => void;
+  explodedViewActive?: boolean;
 }) {
   const cfg: CharacterSettings = {
     ...defaultCharacterSettings,
@@ -211,6 +213,8 @@ export function CharacterInspector({
   };
 
   const [draft, setDraft] = useState<CharacterSettings>(cfg);
+  const draftRef = useRef<CharacterSettings>(cfg);
+  const pendingDebouncedRef = useRef(false);
   const skeletonMerges = draft.skeletonMerges ?? [];
   const [skinningPicker, setSkinningPicker] = useState<"body" | "clothing" | null>(null);
   const [skinningPicks, setSkinningPicks] = useState<string[]>([]);
@@ -235,6 +239,12 @@ export function CharacterInspector({
   onChangeRef.current = onChange;
 
   useEffect(() => {
+    draftRef.current = cfg;
+    pendingDebouncedRef.current = false;
+    if (debounceRef.current !== null) {
+      window.clearTimeout(debounceRef.current);
+      debounceRef.current = null;
+    }
     setDraft(cfg);
   }, [value]);
 
@@ -243,6 +253,11 @@ export function CharacterInspector({
       scanSeqRef.current += 1;
       if (debounceRef.current !== null) {
         window.clearTimeout(debounceRef.current);
+        debounceRef.current = null;
+        if (pendingDebouncedRef.current) {
+          pendingDebouncedRef.current = false;
+          onChangeRef.current(draftRef.current);
+        }
       }
     };
   }, []);
@@ -252,18 +267,23 @@ export function CharacterInspector({
       window.clearTimeout(debounceRef.current);
       debounceRef.current = null;
     }
-    const next = { ...draft, ...patch };
+    pendingDebouncedRef.current = false;
+    const next = { ...draftRef.current, ...patch };
+    draftRef.current = next;
     setDraft(next);
     onChangeRef.current(next, nextDeps);
   };
 
   const commitDebounced = (patch: Partial<CharacterSettings>) => {
-    const next = { ...draft, ...patch };
+    const next = { ...draftRef.current, ...patch };
+    draftRef.current = next;
+    pendingDebouncedRef.current = true;
     setDraft(next);
     if (debounceRef.current !== null) window.clearTimeout(debounceRef.current);
     debounceRef.current = window.setTimeout(() => {
       debounceRef.current = null;
-      onChangeRef.current(next);
+      pendingDebouncedRef.current = false;
+      onChangeRef.current(draftRef.current);
     }, 250);
   };
 
@@ -920,7 +940,7 @@ export function CharacterInspector({
         />}
       </section>
 
-      <CharacterOptions title="Joint attachments" count={draft.jointAttachments.length} active={!!activeJointGizmoId}>
+      <CharacterOptions title="Joint attachments" count={draft.jointAttachments.length} active={!!activeJointGizmoId || !!explodedViewActive}>
         <div className="inspector-section-toolbar">
           <button type="button" onClick={addJointAttachment}>Add attachment</button>
         </div>

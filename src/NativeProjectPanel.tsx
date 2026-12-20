@@ -273,7 +273,7 @@ export function NativeProjectPanel({
                     .replace(/[. ]+$/g, "");
                   const blendPath = await save({
                     title: "Save Blender project with handoff USD and baseline USDC",
-                    defaultPath: rerunQuickstart ? `${safeBase}_new.blend` : `${safeBase}.blend`,
+                    defaultPath: data.nativeProject || `${safeBase}.blend`,
                     filters: [{ name: "Blender project", extensions: ["blend"] }],
                   });
                   if (!blendPath) {
@@ -286,16 +286,10 @@ export function NativeProjectPanel({
                   const handoffPath = blendPath.replace(/\.blend$/i, "_handoff.usd");
                   const baselinePath = blendPath.replace(/\.blend$/i, ".baseline.usdc");
                   const targets = [handoffPath, blendPath, baselinePath];
-                  const linked = await Promise.all(targets.map(path =>
-                    invoke<string | null>("find_dependency", { path, dependencies: project.dependencies }),
-                  ));
-                  if (linked.some(Boolean)) {
-                    throw new Error("A Quick start destination is already registered. Choose a new .blend name or folder.");
-                  }
                   const existing = await existingTargetPaths(targets);
-                  if (existing.length > 0) {
+                  if (existing.length > 0 || rerunQuickstart) {
                     const overwrite = await confirm(
-                      `Replace existing file(s)?\n${existing.join("\n")}\nBackups of replaced Blender project and baseline files will be retained. Close the target project in Blender first.`,
+                      `Prepare a fresh round trip?\n${targets.join("\n")}\nExisting eligible files will be replaced with backups. Previous applied edits will be cleared. Close the target project in Blender first.`,
                       {
                         title: "Replace existing project files",
                         kind: "warning",
@@ -306,41 +300,27 @@ export function NativeProjectPanel({
                       return;
                     }
                   }
-                  setQuickstartMessage("Creating handoff USD...");
-                  onStatus("Creating handoff USD...");
-                  const createdHandoff = await invoke<HandoffResult>(
-                    "create_handoff",
-                    {
-                      project,
-                      nodeId,
-                      path: handoffPath,
-                      quickstartNativePath: blendPath,
-                      overwrite: existing.includes(handoffPath),
-                    },
-                  );
-                  const projectAfterHandoff = prepareQuickstart(project, nodeId, createdHandoff);
-
                   setQuickstartMessage(
-                    "Importing the handoff and saving the unedited baseline and Blender project. This may take several minutes.",
+                    "Creating the handoff, Blender project and unedited baseline. This may take several minutes.",
                   );
                   onStatus(
                     "Importing the handoff and capturing an unedited baseline in Blender…",
                   );
-                  const createdNative = await invoke<NativeCreationResult>(
-                    "create_blender_project",
+                  const { handoff: createdHandoff, native: createdNative } = await invoke<{handoff: HandoffResult; native: NativeCreationResult}>(
+                    "prepare_blender_quickstart",
                     {
-                      project: projectAfterHandoff,
+                      project,
                       nodeId,
                       path: blendPath,
-                      overwrite: existing.includes(blendPath),
-                      captureBaseline: true,
-                      overwriteBaseline: existing.includes(baselinePath),
+                      overwrite: existing.length > 0 || rerunQuickstart,
                     },
                   );
                   if (!createdNative.baselinePath) {
                     throw new Error("Quick start did not return a validated baseline.");
                   }
-                  const prepared = recordNativeCreation(projectAfterHandoff, nodeId, createdNative);
+                  const projectAfterHandoff = prepareQuickstart(project, nodeId, createdHandoff);
+                  const handoffDependencyId = projectAfterHandoff.nodes.find(n => n.id === nodeId)!.data.handoff!.dependencyId;
+                  const prepared = recordNativeCreation(projectAfterHandoff, nodeId, {...createdNative, handoffDependencyId});
                   const projectAfterNative = onQuickstartCreated(project, prepared);
                   setRevision((r) => r + 1);
                   setQuickstartMessage(
@@ -374,7 +354,7 @@ export function NativeProjectPanel({
             {busy ? "Preparing…" : rerunQuickstart ? "Rerun Quickstart…" : "Prepare & Open in Blender…"}
           </button>
           {rerunQuickstart && (
-            <p className="hint">Choose a new destination to prepare a fresh Blender project and baseline. Your current links stay active until preparation succeeds.</p>
+            <p className="hint">Reuse the current filename or choose another. Rerunning prepares a fresh handoff and baseline and clears previous applied edits.</p>
           )}
           {quickstartMessage && (
             <p className="hint" role="status">
@@ -604,7 +584,7 @@ export function NativeProjectPanel({
       </section>
 
       <PublicationPanel
-        key={data.nativeImport?.baselineDependencyId}
+        key={String(data.nativeImport?.report.roundTripId ?? data.nativeImport?.baselineDependencyId ?? "")}
         onLive={onLive}
         onBaseline={onBaseline}
         project={project}

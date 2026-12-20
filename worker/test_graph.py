@@ -440,6 +440,11 @@ class GraphTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'already exists'): export_handoff(request)
             self.assertEqual(destination.read_bytes(),output_before)
             request['overwrite']=True
+            staged=pathlib.Path(folder)/'staged-handoff.usda'
+            staged_result=export_handoff({**request,'stagedDestination':str(staged)})
+            self.assertEqual(destination.read_bytes(),output_before)
+            self.assertEqual(staged_result['path'],str(destination))
+            self.assertTrue(Usd.Stage.Open(str(staged)))
             replacement=export_handoff(request)
             self.assertNotEqual(destination.read_bytes(),output_before)
             self.assertEqual(replacement['layerPaths'], [])

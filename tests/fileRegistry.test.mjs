@@ -14,6 +14,26 @@ import {
   garmentCacheTargetGraph,
 } from "../src/fileRegistry.ts";
 
+test("Source USD cache keeps original provenance and changes preview identity on refresh", () => {
+  const original = node("source");
+  original.data.path = "I:/original.sublayer";
+  const project = storeProject([original], [], [], () => "original");
+  const registered = registerFiles(project.dependencies, ["I:/snapshot.usdc"], "usd", () => "snapshot");
+  project.dependencies = registered.dependencies;
+  project.nodes[0].data.inputDependencyId = "snapshot";
+  project.nodes[0].data.sourceConversion = { originalDependencyId: "original", cacheId: "cache", revision: 1, followPin: true };
+  assert.equal(expandProject(project).nodes[0].data.path, "I:/snapshot.usdc");
+  assert.equal(referencedBy(project, "original")[0].id, "source");
+  const initial = graphPreview(project, "source");
+  const graph = JSON.parse(initial);
+  assert.equal(graph.nodes[0].inputDependencyId, "snapshot");
+  assert.equal(graph.nodes[0].sourceConversionPreserveRoot, true);
+  assert.equal(graph.dependencies.some(d => d.id === "original"), false);
+  project.nodes[0].data.sourceConversion.revision = 2;
+  assert.notEqual(graphPreview(project, "source"), initial);
+  assert.equal(editNodeData(project, "source", { path: "I:/other.usd" }).nodes[0].data.sourceConversion, undefined);
+});
+
 test("Marvelous Designer unifies the linked OBJ material only on output", () => {
   const entry = node("md");
   entry.data.operation = "marvelous_designer";
@@ -539,7 +559,7 @@ test("first import links native project and freezes actual handoff provenance wi
  assert.equal(p.nodes[0].data.nativeProjectDependencyId,null);
 });
 
-test("rerunning Quickstart stages a fresh round trip without touching the active links or output", async () => {
+test("rerunning Quickstart stages a fresh round trip and clears the previous output only on commit", async () => {
   const {prepareQuickstart, recordHandoff, recordNativeCreation, recordManualBaseline} = await import("../src/fileRegistry.ts");
   const app = node("app", "I:/source.usd", "", "I:/published.usd");
   app.data.operation = "application";
@@ -559,20 +579,20 @@ test("rerunning Quickstart stages a fresh round trip without touching the active
   });
   const before = JSON.stringify(active);
   const staged = prepareQuickstart(active, "app", {
-    path:"I:/new_handoff.usd", layerPaths:[], draft:conversion, policy,
+    path:"I:/old_handoff.usd", layerPaths:[], draft:conversion, policy,
   });
   assert.equal(JSON.stringify(active), before);
   assert.equal(staged.nodes[0].data.nativeProjectDependencyId, null);
   assert.equal(staged.nodes[0].data.manualBaseline, null);
   const next = recordNativeCreation(staged, "app", {
-    path:"I:/new.blend", baselinePath:"I:/new.baseline.usdc",
+    path:"I:/old.blend", baselinePath:"I:/old.baseline.usdc",
     handoffDependencyId:staged.nodes[0].data.handoff.dependencyId, conversion, policy, report:{},
   });
   const view = expandProject(next).nodes[0].data;
-  assert.equal(view.nativeProject, "I:/new.blend");
-  assert.equal(view.publishedPath, "I:/published.usd");
+  assert.equal(view.nativeProject, "I:/old.blend");
+  assert.equal(view.publishedPath, "");
   assert.equal(view.nativeImport.handoffDependencyId, view.handoff.dependencyId);
-  assert.notEqual(view.nativeImport.baselineDependencyId, active.nodes[0].data.nativeImport.baselineDependencyId);
+  assert.equal(view.nativeImport.baselineDependencyId, active.nodes[0].data.nativeImport.baselineDependencyId);
   for (const dependency of active.dependencies) assert.ok(next.dependencies.some(d => d.id === dependency.id));
 });
 

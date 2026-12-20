@@ -433,7 +433,7 @@ def _ray_hits_aabb(ro, rd, bmin, bmax, max_t: float) -> bool:
 def _raycast_single_mesh_prim(p, ro_w, rd_w, time_code, xform_cache, *, check_visibility: bool = False):
     """Raycast a single UsdGeom.Mesh prim; returns (t_world, hit_dict) or None."""
     import numpy as np
-    from pxr import Gf, UsdGeom
+    from pxr import Gf, UsdGeom, UsdSkel
 
     if not p or not p.IsValid() or not p.IsActive() or not p.IsA(UsdGeom.Mesh):
         return None
@@ -455,6 +455,16 @@ def _raycast_single_mesh_prim(p, ro_w, rd_w, time_code, xform_cache, *, check_vi
         return None
 
     l2w = xform_cache.GetLocalToWorldTransform(p)
+    mirror_mat = np.asarray(l2w, dtype=np.float64)
+    if UsdSkel.BindingAPI(p).GetInheritedSkeleton():
+        # The rendered mesh is skinned. Intersect its evaluated vertices
+        # instead of its authored rest-space mesh.
+        from eyebrow_node import _extract_world_mesh
+        evaluated = _extract_world_mesh(p, time_code)
+        if evaluated is not None:
+            pts = evaluated["verts"]
+            mirror_mat = evaluated["mirror_local_to_world"]
+            l2w = Gf.Matrix4d(1)
     w2l = l2w.GetInverse()
     ro_l = w2l.Transform(ro_w)
     rd_l = w2l.TransformDir(rd_w)
@@ -514,10 +524,18 @@ def _raycast_single_mesh_prim(p, ro_w, rd_w, time_code, xform_cache, *, check_vi
     t_world = float(Gf.Dot(hit_w - ro_w, rd_w))
     if t_world <= 1e-5:
         return None
+    mirror_frame = None
+    try:
+        normals = np.linalg.inv(mirror_mat)[:3, :3].T
+        normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-12)
+        mirror_frame = {"origin": mirror_mat[3, :3].tolist(), "axes": normals.tolist()}
+    except np.linalg.LinAlgError:
+        pass
     return t_world, {
         "point": [float(hit_w[0]), float(hit_w[1]), float(hit_w[2])],
         "meshPath": str(p.GetPath()),
         "faceIndex": int(tri_faces[best_local]),
+        "mirrorFrame": mirror_frame,
     }
 
 

@@ -84,6 +84,41 @@ def validate_baseline(source, baseline, round_trip, unit):
         raise RuntimeError('Blender did not preserve usable handoff object identities')
 
 
+def fetch_edits(config):
+    import bpy
+    native, baseline = config['native'], config['baseline']
+    temporary, destination = config['temporary'], config['destination']
+    if bpy.app.version_string != config['blenderVersion']:
+        raise RuntimeError('Open the prepared project with the Blender version recorded at Quickstart')
+    before = revision([native, baseline])
+    expected = revision([destination])
+    if os.path.lexists(destination):
+        raise RuntimeError('Choose a new edited USD destination to preserve existing reviewed exports')
+    with open(baseline, 'rb') as stream:
+        digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+    if digest != config['baselineDigest']:
+        raise RuntimeError('The immutable Quickstart baseline changed; rerun Quickstart')
+    if 'FINISHED' not in bpy.ops.wm.open_mainfile(filepath=native, load_ui=False, use_scripts=False):
+        raise RuntimeError('Could not open the saved Blender project')
+    options = dict(config['exporterOptions'], filepath=temporary, check_existing=False)
+    if options.get('export_textures_mode') != 'KEEP' or not options.get('export_custom_properties'):
+        raise RuntimeError('Recorded settings must preserve texture links and round-trip identities; rerun Quickstart')
+    if 'FINISHED' not in bpy.ops.wm.usd_export(**options):
+        raise RuntimeError('Blender USD export failed')
+    exported = Usd.Stage.Open(temporary)
+    if not exported:
+        raise RuntimeError('Edited USD could not be reopened')
+    ids = {value for prim in exported.Traverse(Usd.TraverseInstanceProxies())
+           if (value := stable_identity(prim, 'orchflowRoundTripId'))}
+    if ids != {config['roundTripId']}:
+        raise RuntimeError('The saved Blender project does not match the Quickstart baseline')
+    if revision([native, baseline]) != before:
+        raise RuntimeError('Blender project or baseline changed during export; save and retry')
+    exported = None
+    publish_pair([(temporary, destination)], set(), expected)
+    return {'path': destination}
+
+
 def create(config):
     import bpy
 
@@ -91,10 +126,17 @@ def create(config):
     overwrite = config.get("overwrite", False)
     capture_baseline=config.get("captureBaseline", False)
     targets = [destination, config["baseline"]] if capture_baseline else [destination]
-    expected_outputs = revision(targets)
+    handoff_destination = config.get('handoffDestination')
+    if handoff_destination:
+        targets.append(handoff_destination)
+    expected_outputs = config.get('quickstartRevisions') if handoff_destination else revision(targets)
+    if revision(targets) != expected_outputs:
+        raise RuntimeError('Destination changed while preparing Quickstart; retry after saving or closing the target project')
     allowed_replacements = {destination} if overwrite else set()
     if capture_baseline and config.get("overwriteBaseline", False):
         allowed_replacements.add(config["baseline"])
+    if handoff_destination and config.get('overwriteHandoff', False):
+        allowed_replacements.add(handoff_destination)
     for target in targets:
         if os.path.islink(target) or (os.path.lexists(target) and
                 (not os.path.isfile(target) or target not in allowed_replacements)):
@@ -191,7 +233,20 @@ def create(config):
     # Exclusive publication: no existing destination can be replaced, including
     # a file created by another process while Blender was importing.
     if revision(paths)!=before:raise RuntimeError('Preserved inputs changed during preparation; retry after saving them.')
-    report["replacementBackups"] = publish_pair(([(baseline_temp,baseline)] if capture_baseline else [])+[(temporary,destination)], allowed_replacements, expected_outputs)
+    pairs = ([(baseline_temp,baseline)] if capture_baseline else [])+[(temporary,destination)]
+    if handoff_destination:
+        pairs.insert(0, (source, handoff_destination))
+        # The staged handoff is installed unchanged in the same directory.
+        # Persist its final path and original fingerprint for later reviews.
+        source_key = os.path.normcase(os.path.realpath(source))
+        records = [{**record, 'path': handoff_destination} if os.path.normcase(os.path.realpath(record['path'])) == source_key else record for record in before]
+        records = sorted({record['path']: record for record in records}.values(), key=lambda record: record['path'])
+        report['sourceRevisions'] = records
+        report['sourceRevisionDigest'] = hashlib.sha256(json.dumps(records,sort_keys=True).encode()).hexdigest()
+        stage = None
+        root = None
+        layers = None
+    report["replacementBackups"] = publish_pair(pairs, allowed_replacements, expected_outputs)
     report['baselineCaptured']=capture_baseline
     if capture_baseline:
         report['baselineOrigin']='quickstart'
@@ -201,8 +256,8 @@ def create(config):
 if __name__ == '__main__':
     config = json.loads(sys.stdin.readline())
     try:
-        report = create(config)
+        report = fetch_edits(config) if config.get('operation') == 'fetchEdits' else create(config)
         print('ORCHFLOW_CREATE:' + json.dumps(report), flush=True)
     finally:
         for key in ['temporary','baselineTemporary']:
-            if os.path.isfile(config[key]): os.unlink(config[key])
+            if config.get(key) and os.path.isfile(config[key]): os.unlink(config[key])

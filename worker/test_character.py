@@ -1854,6 +1854,147 @@ class CharacterNodeTests(unittest.TestCase):
                 },
             )
 
+    def test_joint_attachment_live_grooms_tracks_downstream_pose_unmatched_gizmo_and_unattach_sync(self):
+        import json
+        from dataclasses import replace
+        from ovstage_sync import OvstageSyncEngine, _xform_tuple
+        from usd_graph import apply_live_groom_xforms, groom_xform_only_changes
+        from viewport_bounds import transform_gizmo_offset
+
+        with tempfile.TemporaryDirectory() as folder:
+            source_path = os.path.join(folder, "character.usda")
+            self._create_head_character(source_path)
+            source = Usd.Stage.Open(source_path)
+            UsdGeom.Cube.Define(source, "/CharRoot/Pendant")
+            source.GetRootLayer().Save()
+
+            base_graph = {
+                "dependencies": [{"id": "asset", "kind": "usd", "path": source_path}],
+                "nodes": [
+                    {"id": "src", "operation": "source", "inputDependencyId": "asset"},
+                    {"id": "char", "operation": "character", "character": {"jointAttachments": []}},
+                ],
+                "edges": [{"id": "e1", "source": "src", "target": "char"}],
+                "targetNodeId": "char",
+            }
+            unattached_stage, _alive0, _ = compile_graph(base_graph)
+            skel_path = str(next(p.GetPath() for p in unattached_stage.Traverse() if p.IsA(UsdSkel.Skeleton)))
+            anim_path = str(next(p.GetPath() for p in unattached_stage.Traverse() if p.IsA(UsdSkel.Animation)))
+            pendant_path = str(next(p.GetPath() for p in unattached_stage.Traverse() if p.GetName() == "Pendant"))
+
+            # 1. Baseline sync engine on unattached stage
+            sync = OvstageSyncEngine()
+            sync.capture_baseline(unattached_stage, 0.0)
+
+            # 2. Attach Pendant + an unmatched rule; add downstream Pose at poseTime=2.0
+            posed_graph = {
+                "dependencies": [{"id": "asset", "kind": "usd", "path": source_path}],
+                "nodes": [
+                    {"id": "src", "operation": "source", "inputDependencyId": "asset"},
+                    {
+                        "id": "char",
+                        "operation": "character",
+                        "character": {
+                            "jointAttachments": [
+                                {
+                                    "id": "ja-pendant",
+                                    "enabled": True,
+                                    "targetQuery": "Pendant",
+                                    "jointName": "head",
+                                    "offsetTranslation": [0.0, 0.0, 0.0],
+                                    "offsetRotation": [0.0, 0.0, 0.0],
+                                    "offsetScale": [1.0, 1.0, 1.0],
+                                },
+                                {
+                                    "id": "ja-unmatched",
+                                    "enabled": True,
+                                    "targetQuery": "/Scene/Branch_nonexistent/GLTF",
+                                    "jointName": "head",
+                                    "offsetTranslation": [0.0, 0.0, 0.0],
+                                    "offsetRotation": [0.0, 0.0, 0.0],
+                                    "offsetScale": [1.0, 1.0, 1.0],
+                                },
+                            ]
+                        },
+                    },
+                    {
+                        "id": "pose",
+                        "operation": "pose",
+                        "pose": {
+                            "entries": [
+                                {
+                                    "id": "pe1",
+                                    "animationPath": anim_path,
+                                    "mode": "pose",
+                                    "poseTime": 2.0,
+                                }
+                            ],
+                            "mappings": [{"id": "m1", "skeletonPath": skel_path, "entryId": "pe1"}],
+                        },
+                    },
+                ],
+                "edges": [
+                    {"id": "e1", "source": "src", "target": "char"},
+                    {"id": "e2", "source": "char", "target": "pose"},
+                ],
+                "targetNodeId": "pose",
+            }
+            live_grooms = {}
+            posed_stage, _alive1, _ = compile_graph(posed_graph, live_grooms=live_grooms)
+
+            # Both matched AND unmatched rules must have posed joint_world_samples matching Pendant's posed world origin, never None (pelvis fallback)
+            pendant_posed_origin = UsdGeom.XformCache(0.0).GetLocalToWorldTransform(
+                posed_stage.GetPrimAtPath(pendant_path)
+            ).ExtractTranslation()
+            off_matched = transform_gizmo_offset(
+                posed_stage, posed_graph, "joint:char:ja-pendant", None, live_grooms, Gf.Vec3d(0, 0, 0)
+            )
+            off_unmatched = transform_gizmo_offset(
+                posed_stage, posed_graph, "joint:char:ja-unmatched", None, live_grooms, Gf.Vec3d(0, 0, 0)
+            )
+            self.assertIsNotNone(off_matched)
+            self.assertIsNotNone(off_unmatched)
+            for axis in range(3):
+                self.assertAlmostEqual(off_matched[axis], pendant_posed_origin[axis], places=4)
+                self.assertAlmostEqual(off_unmatched[axis], pendant_posed_origin[axis], places=4)
+            # Verify Pose actually shifted the joint away from rest X=0
+            self.assertGreater(abs(pendant_posed_origin[0]), 0.1)
+
+            # 3. Simulate attach -> fast live gizmo drag -> unattach via OvstageSyncEngine
+            attached_only_graph = {
+                **base_graph,
+                "nodes": [
+                    base_graph["nodes"][0],
+                    posed_graph["nodes"][1],
+                ],
+            }
+            lg_char = {}
+            attached_stage, _alive2, _ = compile_graph(attached_only_graph, live_grooms=lg_char)
+            diff_attach = sync.compute_diff(attached_stage, 0.0)
+            sync.commit_diff(diff_attach)
+
+            # Simulate fast gizmo drag updating Pendant in-place + updating sync.live_prims xform_sig
+            dragged_graph = json.loads(json.dumps(attached_only_graph))
+            dragged_graph["nodes"][1]["character"]["jointAttachments"][0]["offsetTranslation"] = [0.5, 0.25, -0.1]
+            changed = groom_xform_only_changes(attached_only_graph, dragged_graph, lg_char)
+            self.assertIsNotNone(changed)
+            prim_updates = apply_live_groom_xforms(changed, lg_char)
+            self.assertEqual(len(prim_updates), 1)
+            p_prim = attached_stage.GetPrimAtPath(pendant_path)
+            xf = UsdGeom.Xformable(p_prim)
+            local_mat = xf.GetLocalTransformation(Usd.TimeCode(0.0))
+            sync.live_prims[pendant_path] = replace(
+                sync.live_prims[pendant_path],
+                xform_sig=_xform_tuple(local_mat, bool(xf.GetResetXformStack())),
+            )
+
+            # Now unattach completely -> sync.compute_diff MUST detect xform reset back to unattached!
+            unattached_again, _alive3, _ = compile_graph(base_graph)
+            diff_unattach = sync.compute_diff(unattached_again, 0.0)
+            self.assertFalse(diff_unattach.is_noop)
+            changed_xform_paths = [p for p, _, _ in diff_unattach.xform_changed]
+            self.assertIn(pendant_path, changed_xform_paths)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2157,7 +2157,7 @@ def step_cloth_simulation(
     Starting a new simulation session at `origin_frame` replaces the cache from `origin_frame`
     onwards (clearing any stale cached frames > `origin_frame` while preserving frames < `origin_frame`).
     """
-    from pxr import Usd, UsdGeom, Vt
+    from pxr import Sdf, Usd, UsdGeom, Vt
 
     if not isinstance(cfg, dict) or stage is None:
         return []
@@ -2302,7 +2302,7 @@ def step_cloth_live_physics(
     commit: bool = False,
 ):
     """Step live cloth physics in-place at `frame` without advancing the timeline (MD-style live drape & pull)."""
-    from pxr import Usd, UsdGeom, Vt
+    from pxr import Sdf, Usd, UsdGeom, Vt
 
     if stage is None or not isinstance(cfg, dict):
         return []
@@ -3110,7 +3110,7 @@ class CacheMeshSession:
         self._recompute_normals_gpu()
 
     def _ensure_fine_adj(self):
-        """Lazily build fine-mesh 1-ring CSR adjacency only when Smooth brush is used on a dense mesh."""
+        """Lazily build fine-mesh 1-ring CSR adjacency for sculpt brushes."""
         if self.adj_offsets is not None and self.adj_neighbors is not None:
             return
         topo = _extract_mesh_topology(self.pos_world, self.tris)
@@ -3278,7 +3278,7 @@ class CacheMeshSession:
         return np.ascontiguousarray(self.pos_world @ m[:3, :3] + m[3, :3], dtype=np.float32)
 
     def apply_mirrored_brush(self, brush, cam_basis, cfg, stage):
-        from pxr import Usd, UsdGeom, Vt
+        from pxr import Sdf, Usd, UsdGeom, Vt
         from cache_symmetry import mirror_delta, mirror_pairs
 
         if not hasattr(self, 'mirror_geometry'):
@@ -3328,6 +3328,10 @@ class CacheMeshSession:
             if brush.get('tool') == 'grab':
                 pos = self.stroke_start_world
             delta = mirror_delta(self.pos_world - pos, pairs, frames, inverse, mask)
+            if brush.get('tool') in ('bone', 'cartilage') and not brush.get('invert'):
+                from anatomy_brush import limit_outward_displacement
+
+                limit_outward_displacement(self.anatomy_atlas, pos, delta, soften=False)
             self.pos_world = np.asarray(pos + delta, dtype=np.float32)
             if self._gpu_ready:
                 self._wp_pos.assign(self.pos_world)
@@ -3405,7 +3409,7 @@ class CacheMeshSession:
             return (-hit_n).astype(np.float32)
 
         radius = fallback_radius
-        if tool in ("muscle", "fat", "bone", "cartilage"):
+        if tool in ("muscle", "fat", "bone", "cartilage", "skinStretch") or brush.get("anatomyRelax") or brush.get("anatomyGlobal") or brush.get("anatomyPrepare") or brush.get("anatomyReset"):
             import anatomy_brush
 
             if not hasattr(self, "anatomy_atlas"):
@@ -3416,7 +3420,155 @@ class CacheMeshSession:
                 )
             if self.anatomy_atlas is None:
                 return False
-        if new_stroke or stroke_id != self.stroke_id:
+        if brush.get("anatomyReset"):
+            self.push_undo()
+            self.sync_pos_from_gpu()
+            if hasattr(self, "newton_tissue") and self.newton_tissue is not None:
+                new_skin = self.newton_tissue.reset_to_rest()
+            else:
+                new_skin = self.anatomy_atlas.rest.astype(np.float32).copy()
+            self.pos_world[:] = new_skin
+            self.sync_pos_to_gpu()
+            self.dirty = True
+            return True
+        if brush.get("anatomyPrepare"):
+            gravity = (0, 0, -1) if UsdGeom.GetStageUpAxis(stage) == UsdGeom.Tokens.z else (0, -1, 0)
+            sag_gravity = float(
+                brush.get("anatomyGravity")
+                if brush.get("anatomyGravity") is not None
+                else (cfg.get("anatomyGravity", 0.65) if isinstance(cfg, dict) else 0.65)
+            )
+            try:
+                ecorche_p = (cfg.get("ecorchePath") if isinstance(cfg, dict) else None) or None
+                ecorche_off = tuple(cfg.get("ecorcheOffset") or (0.0, 0.0, 0.0)) if isinstance(cfg, dict) else (0.0, 0.0, 0.0)
+                ecorche_scl = tuple(cfg.get("ecorcheScale") or (1.0, 1.0, 1.0)) if isinstance(cfg, dict) else (1.0, 1.0, 1.0)
+                ecorche_sig = (ecorche_p, ecorche_off, ecorche_scl)
+                if getattr(self, "_ecorche_sig", None) != ecorche_sig:
+                    self.newton_tissue = None
+                    self._cached_ecorche_bodies = None
+                    self._ecorche_path = ecorche_p
+                    self._ecorche_offset = ecorche_off
+                    self._ecorche_scale = ecorche_scl
+                    self._ecorche_sig = ecorche_sig
+                if not hasattr(self, "newton_tissue") or self.newton_tissue is None:
+                    self.sync_pos_from_gpu()
+                    from newton_tissue import NewtonTissueSession
+                    self.newton_tissue = NewtonTissueSession(
+                        self.anatomy_atlas,
+                        tris=self.tris,
+                        initial_skin=self.pos_world,
+                        ecorche_path=ecorche_p,
+                        ecorche_offset=ecorche_off,
+                        ecorche_scale=ecorche_scl,
+                        gravity=gravity,
+                        gravity_strength=sag_gravity,
+                    )
+                if brush.get("skinTension") is not None:
+                    self.newton_tissue.set_skin_tension(float(brush["skinTension"]))
+                # Warm up the CUDA VBD kernel with 1 zero-gravity step without modifying skin
+                self.newton_tissue.set_gravity_strength(0.0)
+                self.newton_tissue.relax_and_solve(substeps=1)
+                self.newton_tissue.set_gravity_strength(sag_gravity)
+            except Exception as exc:
+                sys.stderr.write(f"Anatomy solver prepare failed: {exc}\n")
+            return False
+        if brush.get("anatomyRelax") or brush.get("anatomyGlobal"):
+            if brush.get("anatomyGlobal") or brush.get("commitUsd"):
+                self.push_undo()
+            self.sync_pos_from_gpu()
+            self.sync_mask_from_gpu()
+            self._ensure_fine_adj()
+            gravity = (0, 0, -1) if UsdGeom.GetStageUpAxis(stage) == UsdGeom.Tokens.z else (0, -1, 0)
+            sag_gravity = float(
+                brush.get("anatomyGravity")
+                if brush.get("anatomyGravity") is not None
+                else (cfg.get("anatomyGravity", 0.65) if isinstance(cfg, dict) else 0.65)
+            )
+            anatomy_intensity = float(
+                brush.get("anatomyIntensity")
+                if brush.get("anatomyIntensity") is not None
+                else (cfg.get("anatomyIntensity", 1.0) if isinstance(cfg, dict) else 1.0)
+            )
+            try:
+                ecorche_p = (cfg.get("ecorchePath") if isinstance(cfg, dict) else None) or None
+                ecorche_off = tuple(cfg.get("ecorcheOffset") or (0.0, 0.0, 0.0)) if isinstance(cfg, dict) else (0.0, 0.0, 0.0)
+                ecorche_scl = tuple(cfg.get("ecorcheScale") or (1.0, 1.0, 1.0)) if isinstance(cfg, dict) else (1.0, 1.0, 1.0)
+                ecorche_sig = (ecorche_p, ecorche_off, ecorche_scl)
+                if getattr(self, "_ecorche_sig", None) != ecorche_sig:
+                    self.newton_tissue = None
+                    self._cached_ecorche_bodies = None
+                    self._ecorche_path = ecorche_p
+                    self._ecorche_offset = ecorche_off
+                    self._ecorche_scale = ecorche_scl
+                    self._ecorche_sig = ecorche_sig
+                if not hasattr(self, "newton_tissue") or self.newton_tissue is None:
+                    from newton_tissue import NewtonTissueSession
+                    self.newton_tissue = NewtonTissueSession(
+                        self.anatomy_atlas,
+                        tris=self.tris,
+                        initial_skin=self.pos_world,
+                        ecorche_path=ecorche_p,
+                        ecorche_offset=ecorche_off,
+                        ecorche_scale=ecorche_scl,
+                        gravity=gravity,
+                        gravity_strength=sag_gravity,
+                    )
+                if self.newton_tissue is None:
+                    return False
+                self.newton_tissue.set_gravity_strength(sag_gravity)
+                if brush.get("skinTension") is not None:
+                    self.newton_tissue.set_skin_tension(float(brush["skinTension"]))
+                if brush.get("simIterations") is not None and hasattr(self.newton_tissue, "solver"):
+                    self.newton_tissue.solver.iterations = max(1, min(32, int(brush["simIterations"])))
+                n_sub = max(1, min(32, int(brush.get("simSubsteps") or (10 if brush.get("anatomyGlobal") else 16))))
+                if brush.get("anatomyGlobal"):
+                    global_amt = float(brush.get("anatomyGlobalAmount", 5.0))
+                    if invert:
+                        global_amt = -global_amt
+                    g_tool = tool if tool in ("fat", "muscle", "skinStretch") else "fat"
+                    new_skin = self.newton_tissue.apply_global_and_solve(
+                        g_tool, global_amt, intensity=anatomy_intensity, substeps=n_sub
+                    )
+                else:
+                    relax_sub = 2 if not brush.get("commitUsd") else min(n_sub, 6)
+                    new_skin = self.newton_tissue.relax_and_solve(substeps=relax_sub)
+                mobility = np.clip(1.0 - self.mask, 0.0, 1.0)
+                if getattr(self.newton_tissue, "boundary_pin", None) is not None:
+                    mobility = np.where(self.newton_tissue.boundary_pin, 0.0, mobility)
+                if self.anatomy_atlas.protection is not None:
+                    mobility *= (1.0 - self.anatomy_atlas.protection) ** 2
+                delta = (new_skin - self.pos_world) * mobility[:, None]
+                hard_pin = np.zeros(len(delta), dtype=bool)
+                if getattr(self.newton_tissue, "boundary_pin", None) is not None:
+                    hard_pin |= self.newton_tissue.boundary_pin
+                if self.anatomy_atlas.protection is not None:
+                    hard_pin |= self.anatomy_atlas.protection > 0.85
+                hard_pin |= self.mask > 0.95
+                offsets_a = self.adj_offsets
+                neighbors_a = self.adj_neighbors
+                if offsets_a is not None and neighbors_a is not None and len(neighbors_a) > 0:
+                    counts_a = offsets_a[1:] - offsets_a[:-1]
+                    rows_a = np.repeat(np.arange(len(delta), dtype=np.int32), counts_a)
+                    deg_a = np.maximum(counts_a, 1).astype(np.float32)
+                    for _ in range(12):
+                        avg = np.column_stack([
+                            np.bincount(rows_a, weights=delta[neighbors_a, c], minlength=len(delta)) / deg_a
+                            for c in range(3)
+                        ]).astype(np.float32)
+                        delta = 0.35 * delta + 0.65 * avg
+                        delta[hard_pin] = 0.0
+                if not delta.any():
+                    return False
+                self.pos_world += delta
+                if self._gpu_ready:
+                    self._wp_pos.assign(self.pos_world)
+                self.dirty = True
+                return True
+            except Exception as exc:
+                sys.stderr.write(f"AnatomyPhys relaxation failed: {exc}\n")
+                return False
+        is_new_stroke = bool(new_stroke or stroke_id != self.stroke_id)
+        if is_new_stroke:
             self.sync_pos_from_gpu()
             hit_pos, hit_dist, hit_normal = _pick_surface(origin, ray_dir)
             if hit_pos is None and (abs(nx - prev_nx) > 1.0e-5 or abs(ny - prev_ny) > 1.0e-5):
@@ -3521,6 +3673,168 @@ class CacheMeshSession:
             self.dirty = True
             return True
 
+        if tool in ("muscle", "fat", "bone", "cartilage", "skinStretch"):
+            if self.stroke_hit_pos is None:
+                return False
+            # Click locks onto the anatomical compartment under the crosshair;
+            # drag right/left previews the expected size change via the coloured
+            # dots overlay, and mouse release (commitUsd) runs one clean VBD solve.
+            commit_now = bool(brush.get("commitUsd", False))
+            if is_new_stroke and not commit_now:
+                self._anatomy_scrub_start_nx = nx
+                self._anatomy_scrub_accum = 0.0
+                self._anatomy_scrub_active = True
+                # Lock the exact rest-space vertex under the clicked world-space hit
+                d2_lock = np.einsum("ij,ij->i", self.pos_world - self.stroke_hit_pos[None, :], self.pos_world - self.stroke_hit_pos[None, :])
+                self.stroke_hit_rest = self.anatomy_atlas.rest[int(d2_lock.argmin())].copy()
+                return False
+            if not commit_now:
+                start_nx = getattr(self, "_anatomy_scrub_start_nx", nx)
+                accum = float(np.clip((nx - start_nx) * 4.0 * strength, -1.5, 1.5))
+                if invert:
+                    accum = -accum
+                self._anatomy_scrub_accum = accum
+                inten_live = float(
+                    brush.get("anatomyIntensity")
+                    if brush.get("anatomyIntensity") is not None
+                    else (cfg.get("anatomyIntensity", 1.0) if isinstance(cfg, dict) else 1.0)
+                )
+                self._anatomy_scrub_intensity = inten_live
+                self._anatomy_scrub_delta_g = float(np.clip(accum * 0.22 * max(0.1, min(100.0, inten_live)), -1.2, 2.2))
+                self._anatomy_scrub_gravity = float(
+                    brush.get("anatomyGravity")
+                    if brush.get("anatomyGravity") is not None
+                    else (cfg.get("anatomyGravity", 0.65) if isinstance(cfg, dict) else 0.65)
+                )
+                self._anatomy_scrub_g_dir = (
+                    (0.0, 0.0, -1.0) if UsdGeom.GetStageUpAxis(stage) == UsdGeom.Tokens.z else (0.0, -1.0, 0.0)
+                )
+                self._anatomy_scrub_active = True
+                return False
+            # On release (commitUsd): always recompute scrub_strength directly from
+            # the release nx so coalesced/dropped mousemove events never zero out fast drags.
+            start_nx = getattr(self, "_anatomy_scrub_start_nx", nx)
+            accum_now = float(np.clip((nx - start_nx) * 4.0 * strength, -1.5, 1.5))
+            if invert:
+                accum_now = -accum_now
+            prev_accum = float(getattr(self, "_anatomy_scrub_accum", 0.0))
+            scrub_strength = accum_now if abs(accum_now) >= abs(prev_accum) else prev_accum
+            self._anatomy_scrub_active = False
+            self._anatomy_scrub_accum = 0.0
+            if abs(scrub_strength) < 1e-3:
+                return False
+            locked_hit = getattr(self, "stroke_hit_rest", None)
+            if locked_hit is None:
+                locked_hit = self.stroke_hit_pos
+            radius = _world_radius_at_depth(self.stroke_hit_depth)
+            import anatomy_brush
+
+            self.sync_pos_from_gpu()
+            self.sync_mask_from_gpu()
+            self._ensure_fine_adj()
+            normals = _recompute_normals_cpu(self.pos_world, self.tris)
+            gravity = (0, 0, -1) if UsdGeom.GetStageUpAxis(stage) == UsdGeom.Tokens.z else (0, -1, 0)
+            sag_gravity = float(
+                brush.get("anatomyGravity")
+                if brush.get("anatomyGravity") is not None
+                else (cfg.get("anatomyGravity", 0.65) if isinstance(cfg, dict) else 0.65)
+            )
+            anatomy_intensity = float(
+                brush.get("anatomyIntensity")
+                if brush.get("anatomyIntensity") is not None
+                else (cfg.get("anatomyIntensity", 1.0) if isinstance(cfg, dict) else 1.0)
+            )
+            if tool in ("fat", "muscle", "skinStretch"):
+                try:
+                    ecorche_p = (cfg.get("ecorchePath") if isinstance(cfg, dict) else None) or None
+                    if getattr(self, "_ecorche_path", None) != ecorche_p:
+                        self.newton_tissue = None
+                        self._cached_ecorche_bodies = None
+                        self._ecorche_path = ecorche_p
+                    if not hasattr(self, "newton_tissue") or self.newton_tissue is None:
+                        from newton_tissue import NewtonTissueSession
+                        self.newton_tissue = NewtonTissueSession(
+                            self.anatomy_atlas,
+                            tris=self.tris,
+                            initial_skin=self.pos_world,
+                            ecorche_path=ecorche_p,
+                            gravity=gravity,
+                            gravity_strength=sag_gravity,
+                        )
+                    if self.newton_tissue is not None:
+                        self.newton_tissue.set_gravity_strength(sag_gravity)
+                        if brush.get("skinTension") is not None:
+                            self.newton_tissue.set_skin_tension(float(brush["skinTension"]))
+                        mirror_on = bool(brush.get("mirror", False))
+                        if tool == "fat":
+                            new_skin = self.newton_tissue.paint_fat_and_solve(
+                                locked_hit, radius, scrub_strength, intensity=anatomy_intensity, mirror=mirror_on, substeps=10
+                            )
+                        elif tool == "skinStretch":
+                            new_skin = self.newton_tissue.paint_skin_stretch_and_solve(
+                                locked_hit, radius, scrub_strength, intensity=anatomy_intensity, mirror=mirror_on, substeps=8
+                            )
+                        else:
+                            new_skin = self.newton_tissue.paint_muscle_and_solve(
+                                locked_hit, radius, scrub_strength, intensity=anatomy_intensity, mirror=mirror_on, substeps=10
+                            )
+                        mobility = np.clip(1.0 - self.mask, 0.0, 1.0)
+                        if getattr(self.newton_tissue, "boundary_pin", None) is not None:
+                            mobility = np.where(self.newton_tissue.boundary_pin, 0.0, mobility)
+                        if self.anatomy_atlas.protection is not None:
+                            mobility *= (1.0 - self.anatomy_atlas.protection) ** 2
+                        if tool == "muscle" and self.anatomy_atlas.attachment_weights is not None and self.anatomy_atlas.attachment_weights.size > 0:
+                            extent_m = float(np.max(self.anatomy_atlas.rest.max(axis=0) - self.anatomy_atlas.rest.min(axis=0)))
+                            if extent_m > 0.6:
+                                attach_free = np.clip(np.max(self.anatomy_atlas.attachment_weights, axis=1), 0.0, 1.0)
+                                mobility *= attach_free ** 2 * (3.0 - 2.0 * attach_free)
+                        delta = (new_skin - self.pos_world) * mobility[:, None]
+                        # Hard-pin only open seams and strict lip/eyelid contact rims during
+                        # smoothing so the chin/lower-lip transition stays organic and smooth.
+                        hard_pin = np.zeros(len(delta), dtype=bool)
+                        if getattr(self.newton_tissue, "boundary_pin", None) is not None:
+                            hard_pin |= self.newton_tissue.boundary_pin
+                        if self.anatomy_atlas.protection is not None:
+                            hard_pin |= self.anatomy_atlas.protection > 0.85
+                        hard_pin |= self.mask > 0.95
+                        offsets_a = self.adj_offsets
+                        neighbors_a = self.adj_neighbors
+                        if offsets_a is not None and neighbors_a is not None and len(neighbors_a) > 0:
+                            counts_a = offsets_a[1:] - offsets_a[:-1]
+                            rows_a = np.repeat(np.arange(len(delta), dtype=np.int32), counts_a)
+                            deg_a = np.maximum(counts_a, 1).astype(np.float32)
+                            for _ in range(12):
+                                avg = np.column_stack([
+                                    np.bincount(rows_a, weights=delta[neighbors_a, c], minlength=len(delta)) / deg_a
+                                    for c in range(3)
+                                ]).astype(np.float32)
+                                delta = 0.35 * delta + 0.65 * avg
+                                delta[hard_pin] = 0.0
+                        if not delta.any():
+                            return False
+                        self.pos_world += delta
+                        if self._gpu_ready:
+                            self._wp_pos.assign(self.pos_world)
+                        self.dirty = True
+                        return True
+                except Exception as exc:
+                    sys.stderr.write(f"Newton tissue solver unavailable, falling back: {exc}\n")
+                    self.newton_tissue = None
+            delta = anatomy_brush.displacement(
+                tool, self.anatomy_atlas, self.pos_world, normals, locked_hit, radius,
+                scrub_strength * anatomy_intensity, self.mask, None,
+                adjacency=(self.adj_offsets, self.adj_neighbors),
+                stroke_start=self.stroke_start_world, gravity=gravity, tris=self.tris,
+                whole_compartment=True,
+            )
+            if not delta.any():
+                return False
+            self.pos_world += delta
+            if self._gpu_ready:
+                self._wp_pos.assign(self.pos_world)
+            self.dirty = True
+            return True
+
         # Surface-following brushes: raycast current cursor position on live mesh
         self.sync_pos_from_gpu()
         hit_pos, _, hit_normal = _pick_surface(origin, ray_dir)
@@ -3597,23 +3911,6 @@ class CacheMeshSession:
                 blend = np.clip(strength * w, 0.0, 1.0)
                 self.mask = np.clip(self.mask + (target_val - self.mask) * blend, 0.0, 1.0)
             self.mask_dirty = True
-            return True
-
-        if tool in ("muscle", "fat", "bone", "cartilage"):
-            import anatomy_brush
-
-            self.sync_mask_from_gpu()
-            normals = _recompute_normals_cpu(self.pos_world, self.tris)
-            delta = anatomy_brush.displacement(
-                tool, self.anatomy_atlas, self.pos_world, normals, hit_pos, radius,
-                -strength if invert else strength, self.mask, bf_dir if backface_mask else None,
-            )
-            if not delta.any():
-                return False
-            self.pos_world += delta
-            if self._gpu_ready:
-                self._wp_pos.assign(self.pos_world)
-            self.dirty = True
             return True
 
         if tool == "inflate":
@@ -4329,7 +4626,7 @@ def step_cache_brush(
     return_gpu: bool = False,
 ):
     """Execute one interactive sculpt/cloth brush step on `stage` and return `[(prim_path, pts)]`."""
-    from pxr import Usd, UsdGeom, Vt
+    from pxr import Sdf, Usd, UsdGeom, Vt
 
     sessions = _get_or_create_sessions(stage, cfg, frame)
     if not sessions:
@@ -4344,6 +4641,15 @@ def step_cache_brush(
                     local_np = pts_out.numpy() if hasattr(pts_out, "numpy") else pts_out
                     tc = Usd.TimeCode(sess.frame) if sess.is_animated else Usd.TimeCode.Default()
                     UsdGeom.Mesh(prim).GetPointsAttr().Set(Vt.Vec3fArray.FromNumpy(local_np), tc)
+                    nt = getattr(sess, "newton_tissue", None)
+                    strain = getattr(nt, "skin_compression_strain", None) if nt is not None else None
+                    if strain is not None and len(strain) == len(local_np):
+                        pv = UsdGeom.PrimvarsAPI(prim).CreatePrimvar(
+                            "sublayerWrinkleStrain",
+                            Sdf.ValueTypeNames.FloatArray,
+                            UsdGeom.Tokens.vertex,
+                        )
+                        pv.Set(Vt.FloatArray.FromNumpy(np.asarray(strain, dtype=np.float32)), tc)
                 updates.append((sess.prim_path, pts_out))
         return updates
 
@@ -4365,6 +4671,15 @@ def step_cache_brush(
                     local_np = pts_out.numpy() if hasattr(pts_out, "numpy") else pts_out
                     tc = Usd.TimeCode(sess.frame) if sess.is_animated else Usd.TimeCode.Default()
                     UsdGeom.Mesh(prim).GetPointsAttr().Set(Vt.Vec3fArray.FromNumpy(local_np), tc)
+                    nt = getattr(sess, "newton_tissue", None)
+                    strain = getattr(nt, "skin_compression_strain", None) if nt is not None else None
+                    if strain is not None and len(strain) == len(local_np):
+                        pv = UsdGeom.PrimvarsAPI(prim).CreatePrimvar(
+                            "sublayerWrinkleStrain",
+                            Sdf.ValueTypeNames.FloatArray,
+                            UsdGeom.Tokens.vertex,
+                        )
+                        pv.Set(Vt.FloatArray.FromNumpy(np.asarray(strain, dtype=np.float32)), tc)
                 updates.append((sess.prim_path, pts_out))
         return updates
 
@@ -4378,6 +4693,15 @@ def step_cache_brush(
                 local_np = pts_out.numpy() if hasattr(pts_out, "numpy") else pts_out
                 tc = Usd.TimeCode(sess.frame) if sess.is_animated else Usd.TimeCode.Default()
                 UsdGeom.Mesh(prim).GetPointsAttr().Set(Vt.Vec3fArray.FromNumpy(local_np), tc)
+                nt = getattr(sess, "newton_tissue", None)
+                strain = getattr(nt, "skin_compression_strain", None) if nt is not None else None
+                if strain is not None and len(strain) == len(local_np):
+                    pv = UsdGeom.PrimvarsAPI(prim).CreatePrimvar(
+                        "sublayerWrinkleStrain",
+                        Sdf.ValueTypeNames.FloatArray,
+                        UsdGeom.Tokens.vertex,
+                    )
+                    pv.Set(Vt.FloatArray.FromNumpy(np.asarray(strain, dtype=np.float32)), tc)
             updates.append((sess.prim_path, pts_out))
     return updates
 

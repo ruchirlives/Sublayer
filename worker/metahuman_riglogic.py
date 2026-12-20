@@ -16,6 +16,7 @@ import numpy as np
 from pxr import Gf
 
 _SOLVER_CACHE: dict[tuple[str, int, int], "BodyRigLogicSolver | None"] = {}
+_FACIAL_SOLVER_CACHE: dict[tuple[str, int, int], "FacialRigLogicSolver | None"] = {}
 
 
 def _mat4_to_quat_xyzw(mat: Gf.Matrix4d) -> tuple[float, float, float, float]:
@@ -620,4 +621,296 @@ def get_body_riglogic_solver(dna_path: str) -> BodyRigLogicSolver | None:
         return result
     except Exception:
         _SOLVER_CACHE[key] = None
+        return None
+
+
+def _normalize_ctrl_key(name: str) -> str:
+    return name.strip().replace('.', '_').lower()
+
+
+class FacialRigLogicSolver:
+    """Pure-NumPy MetaHuman Facial RigLogic evaluator (GUI->Raw, PSD, JointGroups, BlendShapes)."""
+
+    _PROTECTED_ANCHOR_JOINTS = frozenset({
+        'root', 'pelvis',
+        'spine_01', 'spine_02', 'spine_03', 'spine_04', 'spine_05',
+        'neck_01', 'neck_02', 'head',
+    })
+
+    def __init__(self, reader: Any, dna: Any):
+        self.joint_count = int(reader.getJointCount())
+        self.joint_names = [str(reader.getJointName(i)) for i in range(self.joint_count)]
+
+        self.gui_control_count = int(reader.getGUIControlCount()) if hasattr(reader, 'getGUIControlCount') else 0
+        self.gui_control_names = [str(reader.getGUIControlName(i)) for i in range(self.gui_control_count)]
+        self.gui_name_to_idx: dict[str, int] = {}
+        for i, name in enumerate(self.gui_control_names):
+            self.gui_name_to_idx[name] = i
+            self.gui_name_to_idx[_normalize_ctrl_key(name)] = i
+
+        self.raw_control_count = int(reader.getRawControlCount()) if hasattr(reader, 'getRawControlCount') else 0
+        self.raw_control_names = [str(reader.getRawControlName(i)) for i in range(self.raw_control_count)]
+        self.raw_name_to_idx: dict[str, int] = {}
+        for i, name in enumerate(self.raw_control_names):
+            self.raw_name_to_idx[name] = i
+            self.raw_name_to_idx[_normalize_ctrl_key(name)] = i
+
+        # Rotation unit & Euler sequence
+        self.rot_is_rad = (reader.getRotationUnit() == dna.RotationUnit_radians)
+        self.sequence = 'xyz'
+        self.signs = (1.0, 1.0, 1.0)
+        if hasattr(reader, 'getRotationSequence'):
+            seq_map = {getattr(dna, 'RotationSequence_' + s): s for s in ('xyz', 'xzy', 'yxz', 'yzx', 'zxy', 'zyx')}
+            self.sequence = seq_map.get(reader.getRotationSequence(), 'xyz')
+        if hasattr(reader, 'getRotationOrientation') and reader.getRotationOrientation() == dna.RotationOrientation_leftHanded:
+            self.signs = (-1.0, -1.0, -1.0)
+
+        # Neutral local joint transforms
+        self.neutral_t = np.zeros((self.joint_count, 3), dtype=np.float64)
+        self.neutral_r_deg = np.zeros((self.joint_count, 3), dtype=np.float64)
+        self.neutral_q: list[tuple[float, float, float, float]] = []
+        axes = (Gf.Vec3d.XAxis(), Gf.Vec3d.YAxis(), Gf.Vec3d.ZAxis())
+        for i in range(self.joint_count):
+            t = reader.getNeutralJointTranslation(i)
+            r = reader.getNeutralJointRotation(i)
+            self.neutral_t[i] = (float(t[0]), float(t[1]), float(t[2]))
+            rx, ry, rz = float(r[0]), float(r[1]), float(r[2])
+            if self.rot_is_rad:
+                rx, ry, rz = math.degrees(rx), math.degrees(ry), math.degrees(rz)
+            self.neutral_r_deg[i] = (rx, ry, rz)
+            rot = Gf.Matrix4d(1)
+            for token in self.sequence:
+                j = 'xyz'.index(token)
+                rot = rot * Gf.Matrix4d().SetRotate(Gf.Rotation(axes[j], self.neutral_r_deg[i, j] * self.signs[j]))
+            self.neutral_q.append(_mat4_to_quat_xyzw(rot))
+
+        # GUI -> Raw piecewise-linear mapping
+        self.gui_in_idx = np.asarray(
+            list(reader.getGUIToRawInputIndices()) if hasattr(reader, 'getGUIToRawInputIndices') else [],
+            dtype=np.int32,
+        )
+        self.gui_out_idx = np.asarray(
+            list(reader.getGUIToRawOutputIndices()) if hasattr(reader, 'getGUIToRawOutputIndices') else [],
+            dtype=np.int32,
+        )
+        self.gui_from = np.asarray(
+            list(reader.getGUIToRawFromValues()) if hasattr(reader, 'getGUIToRawFromValues') else [],
+            dtype=np.float64,
+        )
+        self.gui_to = np.asarray(
+            list(reader.getGUIToRawToValues()) if hasattr(reader, 'getGUIToRawToValues') else [],
+            dtype=np.float64,
+        )
+        self.gui_slope = np.asarray(
+            list(reader.getGUIToRawSlopeValues()) if hasattr(reader, 'getGUIToRawSlopeValues') else [],
+            dtype=np.float64,
+        )
+        self.gui_cut = np.asarray(
+            list(reader.getGUIToRawCutValues()) if hasattr(reader, 'getGUIToRawCutValues') else [],
+            dtype=np.float64,
+        )
+
+        # PSD (Pose-Space Deformation) sparse multiplicative rows
+        self.psd_rows: list[tuple[int, np.ndarray, np.ndarray]] = []
+        psd_rows_raw = list(reader.getPSDRowIndices()) if hasattr(reader, 'getPSDRowIndices') else []
+        psd_cols_raw = list(reader.getPSDColumnIndices()) if hasattr(reader, 'getPSDColumnIndices') else []
+        psd_vals_raw = list(reader.getPSDValues()) if hasattr(reader, 'getPSDValues') else []
+        max_ctrl = max(self.raw_control_count - 1, 0)
+        if psd_rows_raw and len(psd_rows_raw) == len(psd_cols_raw) == len(psd_vals_raw):
+            grouped: dict[int, tuple[list[int], list[float]]] = {}
+            for r_i, c_i, v in zip(psd_rows_raw, psd_cols_raw, psd_vals_raw):
+                ri, ci, vf = int(r_i), int(c_i), float(v)
+                max_ctrl = max(max_ctrl, ri, ci)
+                cols, vals = grouped.setdefault(ri, ([], []))
+                cols.append(ci)
+                vals.append(vf)
+            for ri, (cols, vals) in grouped.items():
+                self.psd_rows.append((ri, np.asarray(cols, dtype=np.int32), np.asarray(vals, dtype=np.float64)))
+
+        # JointGroups (linear map from [raw + PSD] controls -> joint attribute deltas)
+        self.joint_attr_stride = 9
+        self.joint_groups: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+        self.driven_joints: set[int] = set()
+        jg_count = int(reader.getJointGroupCount()) if hasattr(reader, 'getJointGroupCount') else 0
+        max_out_idx = 0
+        for gi in range(jg_count):
+            in_idx = np.asarray(list(reader.getJointGroupInputIndices(gi)), dtype=np.int32)
+            out_idx = np.asarray(list(reader.getJointGroupOutputIndices(gi)), dtype=np.int32)
+            vals = np.asarray(list(reader.getJointGroupValues(gi)), dtype=np.float64)
+            if len(in_idx) == 0 or len(out_idx) == 0:
+                continue
+            mat = vals.reshape(len(out_idx), len(in_idx))
+            self.joint_groups.append((in_idx, out_idx, mat))
+            max_out_idx = max(max_out_idx, int(np.max(out_idx)))
+            max_ctrl = max(max_ctrl, int(np.max(in_idx)))
+            for j in reader.getJointGroupJointIndices(gi):
+                ji = int(j)
+                if 0 <= ji < self.joint_count and self.joint_names[ji].lower() not in self._PROTECTED_ANCHOR_JOINTS:
+                    self.driven_joints.add(ji)
+
+        if self.joint_count > 0 and max_out_idx >= self.joint_count * 9:
+            self.joint_attr_stride = 10
+        self.joint_deltas_len = max(self.joint_count * self.joint_attr_stride, max_out_idx + 1)
+
+        # BlendShapeChannel mappings (input control index -> blend shape channel index)
+        self.bs_channel_count = int(reader.getBlendShapeChannelCount()) if hasattr(reader, 'getBlendShapeChannelCount') else 0
+        self.bs_channel_names = [str(reader.getBlendShapeChannelName(i)) for i in range(self.bs_channel_count)]
+        self.bs_in_idx = np.asarray(
+            list(reader.getBlendShapeChannelInputIndices()) if hasattr(reader, 'getBlendShapeChannelInputIndices') else [],
+            dtype=np.int32,
+        )
+        self.bs_out_idx = np.asarray(
+            list(reader.getBlendShapeChannelOutputIndices()) if hasattr(reader, 'getBlendShapeChannelOutputIndices') else [],
+            dtype=np.int32,
+        )
+        if len(self.bs_in_idx):
+            max_ctrl = max(max_ctrl, int(np.max(self.bs_in_idx)))
+
+        self.control_buffer_len = max(self.raw_control_count, max_ctrl + 1)
+        self.has_behavior = bool(self.raw_control_count > 0 and (self.joint_groups or len(self.bs_in_idx) > 0))
+
+    def evaluate(
+        self,
+        usd_joint_names: list[str],
+        control_values: dict[str, float],
+    ) -> tuple[dict[int, Gf.Matrix4d], dict[str, float]]:
+        """Evaluate facial RigLogic from GUI and/or raw control values.
+
+        Returns (joint_updates_by_usd_idx, blend_shape_weights_by_name).
+        """
+        if not self.has_behavior:
+            return {}, {}
+
+        controls = np.zeros(self.control_buffer_len, dtype=np.float64)
+
+        # 1. Optional GUI -> Raw piecewise-linear mapping
+        if self.gui_control_count > 0 and len(self.gui_in_idx) > 0:
+            gui_vals = np.zeros(self.gui_control_count, dtype=np.float64)
+            any_gui = False
+            for k, v in (control_values or {}).items():
+                gi = self.gui_name_to_idx.get(k)
+                if gi is None:
+                    gi = self.gui_name_to_idx.get(_normalize_ctrl_key(k))
+                if gi is not None:
+                    vf = float(v)
+                    if math.isfinite(vf) and vf != 0.0:
+                        gui_vals[gi] = vf
+                        any_gui = True
+            if any_gui:
+                gv = gui_vals[self.gui_in_idx]
+                active = (gv >= self.gui_from) & (gv <= self.gui_to)
+                if np.any(active):
+                    contrib = self.gui_slope[active] * gv[active] + self.gui_cut[active]
+                    np.add.at(controls, self.gui_out_idx[active], contrib)
+                    controls[:self.raw_control_count] = np.clip(controls[:self.raw_control_count], 0.0, 1.0)
+
+        # 2. Direct Raw control values (e.g. CTRL_expressions_mouthSmileL in [0, 1])
+        for k, v in (control_values or {}).items():
+            ri = self.raw_name_to_idx.get(k)
+            if ri is None:
+                ri = self.raw_name_to_idx.get(_normalize_ctrl_key(k))
+            if ri is not None:
+                vf = float(v)
+                if math.isfinite(vf):
+                    controls[ri] = max(0.0, min(1.0, vf))
+
+        # 3. Evaluate PSD corrective combinations
+        for row_i, cols, vals in self.psd_rows:
+            c_vals = controls[cols]
+            if np.all(c_vals > 0.0):
+                prod = float(np.prod(c_vals * vals))
+                controls[row_i] = max(0.0, min(1.0, prod))
+
+        # 4. Evaluate JointGroups
+        joint_deltas = np.zeros(self.joint_deltas_len, dtype=np.float64)
+        for in_idx, out_idx, mat in self.joint_groups:
+            c_in = controls[in_idx]
+            if np.any(c_in != 0.0):
+                joint_deltas[out_idx] += mat @ c_in
+
+        # 5. Assemble updated local matrices for driven facial joints
+        usd_name_to_idx: dict[str, int] = {}
+        for idx, path in enumerate(usd_joint_names):
+            leaf = str(path).rsplit('/', 1)[-1]
+            usd_name_to_idx[leaf] = idx
+
+        updates: dict[int, Gf.Matrix4d] = {}
+        stride = self.joint_attr_stride
+        axes = (Gf.Vec3d.XAxis(), Gf.Vec3d.YAxis(), Gf.Vec3d.ZAxis())
+        identity = (0.0, 0.0, 0.0, 1.0)
+        for dna_i in self.driven_joints:
+            jname = self.joint_names[dna_i]
+            usd_i = usd_name_to_idx.get(jname)
+            if usd_i is None:
+                continue
+            base_off = dna_i * stride
+            dt = joint_deltas[base_off:base_off + 3]
+            if stride == 9:
+                dr = joint_deltas[base_off + 3:base_off + 6]
+                ds = joint_deltas[base_off + 6:base_off + 9]
+                if self.rot_is_rad:
+                    dr = np.degrees(dr)
+                angles = self.neutral_r_deg[dna_i] + dr
+                rot = Gf.Matrix4d(1)
+                for token in self.sequence:
+                    j = 'xyz'.index(token)
+                    rot = rot * Gf.Matrix4d().SetRotate(Gf.Rotation(axes[j], float(angles[j]) * self.signs[j]))
+                q_final = _mat4_to_quat_xyzw(rot)
+            else:
+                dq = joint_deltas[base_off + 3:base_off + 7]
+                ds = joint_deltas[base_off + 7:base_off + 10]
+                q_delta = (float(dq[0]), float(dq[1]), float(dq[2]), float(dq[3]) + 1.0)
+                qn = math.sqrt(sum(c * c for c in q_delta))
+                q_delta = tuple(c / qn for c in q_delta) if qn > 1e-12 else identity
+                q_final = _quat_mul(self.neutral_q[dna_i], q_delta)
+
+            sx = max(1e-4, 1.0 + float(ds[0]))
+            sy = max(1e-4, 1.0 + float(ds[1]))
+            sz = max(1e-4, 1.0 + float(ds[2]))
+            t_final = self.neutral_t[dna_i] + dt
+            out_mat = Gf.Matrix4d().SetScale(Gf.Vec3d(sx, sy, sz)) * Gf.Matrix4d().SetRotate(
+                Gf.Quatd(q_final[3], Gf.Vec3d(q_final[0], q_final[1], q_final[2]))
+            )
+            out_mat.SetTranslateOnly(Gf.Vec3d(float(t_final[0]), float(t_final[1]), float(t_final[2])))
+            updates[usd_i] = out_mat
+
+        # 6. Evaluate BlendShapeChannels
+        bs_weights: dict[str, float] = {}
+        if self.bs_channel_count > 0 and len(self.bs_in_idx) > 0:
+            bs_arr = np.zeros(self.bs_channel_count, dtype=np.float64)
+            valid = (self.bs_in_idx >= 0) & (self.bs_in_idx < self.control_buffer_len) & (self.bs_out_idx >= 0) & (self.bs_out_idx < self.bs_channel_count)
+            if np.any(valid):
+                bs_arr[self.bs_out_idx[valid]] = np.clip(controls[self.bs_in_idx[valid]], 0.0, 1.0)
+            for idx, name in enumerate(self.bs_channel_names):
+                bs_weights[name] = float(bs_arr[idx])
+
+        return updates, bs_weights
+
+
+def get_facial_riglogic_solver(dna_path: str) -> FacialRigLogicSolver | None:
+    """Load and cache a FacialRigLogicSolver for a head .dna file, or None if unavailable."""
+    if not dna_path or not os.path.isfile(dna_path):
+        return None
+    try:
+        st = os.stat(dna_path)
+        key = (os.path.normcase(os.path.abspath(dna_path)), st.st_size, st.st_mtime_ns)
+    except OSError:
+        return None
+    if key in _FACIAL_SOLVER_CACHE:
+        return _FACIAL_SOLVER_CACHE[key]
+    try:
+        from metahuman import _sdk
+        dna = _sdk()
+        stream = dna.FileStream(dna_path, dna.FileStream.AccessMode_Read, dna.FileStream.OpenMode_Binary)
+        reader = dna.BinaryStreamReader(stream, dna.DataLayer_All)
+        reader.read()
+        if not dna.Status.isOk():
+            _FACIAL_SOLVER_CACHE[key] = None
+            return None
+        solver = FacialRigLogicSolver(reader, dna)
+        result = solver if solver.has_behavior else None
+        _FACIAL_SOLVER_CACHE[key] = result
+        return result
+    except Exception:
+        _FACIAL_SOLVER_CACHE[key] = None
         return None

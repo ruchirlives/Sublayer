@@ -189,12 +189,16 @@ def _decode_topology_override(entry, np):
 
 
 def _decode_groom_delta(entry, expected_verts, expected_curves, np):
-    """Decode a groom delta dict if its topology matches; returns (N, 3) float32 or None."""
+    """Decode a groom delta dict if its topology matches (or is a prefix when new hair locks are appended); returns (N, 3) float32 or None."""
     if not isinstance(entry, dict):
         return None
-    if int(entry.get("pointCount", -1)) != int(expected_verts):
+    stored_verts = int(entry.get("pointCount", -1))
+    stored_curves = int(entry.get("curveCount", -1))
+    exp_v = int(expected_verts)
+    exp_c = int(expected_curves)
+    if stored_verts <= 0 or stored_curves <= 0:
         return None
-    if int(entry.get("curveCount", -1)) != int(expected_curves):
+    if stored_verts > exp_v or stored_curves > exp_c:
         return None
     b64 = entry.get("deltasZB64")
     if not isinstance(b64, str) or not b64:
@@ -207,16 +211,20 @@ def _decode_groom_delta(entry, expected_verts, expected_curves, np):
             indices = np.frombuffer(index_raw, dtype="<u4")
             if (
                 not indices.size or arr.size != indices.size * 3
-                or int(indices[-1]) >= int(expected_verts)
+                or int(indices[-1]) >= stored_verts
                 or np.any(indices[1:] <= indices[:-1])
             ):
                 return None
-            restored = np.zeros((int(expected_verts), 3), dtype=np.float32)
+            restored = np.zeros((exp_v, 3), dtype=np.float32)
             restored[indices] = arr.reshape((-1, 3))
             return restored
-        if arr.size != int(expected_verts) * 3:
+        if arr.size != stored_verts * 3:
             return None
-        return np.ascontiguousarray(arr.reshape((int(expected_verts), 3)), dtype=np.float32)
+        if stored_verts == exp_v:
+            return np.ascontiguousarray(arr.reshape((exp_v, 3)), dtype=np.float32)
+        restored = np.zeros((exp_v, 3), dtype=np.float32)
+        restored[:stored_verts] = arr.reshape((stored_verts, 3))
+        return restored
     except Exception:
         return None
 

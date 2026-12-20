@@ -687,6 +687,15 @@ pub struct ComfyInputTarget {
     pub input: String,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SourceConversion {
+    pub original_dependency_id: String,
+    pub cache_id: String,
+    pub revision: u64,
+    pub follow_pin: bool,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NodeData {
@@ -787,6 +796,8 @@ pub struct NodeData {
     pub source_variable_overrides: BTreeMap<String, f64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub source_project_follow_pin: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_conversion: Option<SourceConversion>,
     #[serde(default)]
     pub native_project_dependency_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -857,8 +868,18 @@ pub struct NodeData {
     pub metahuman_lod: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metahuman_body_dependency_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metahuman_head_basecolor_dependency_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metahuman_warp_portrait_dependency_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metahuman_warp: Option<serde_json::Value>,
     #[serde(default = "default_true")]
     pub metahuman_materials: bool,
+    #[serde(default = "default_true")]
+    pub metahuman_eyelashes: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global_skin: Option<GlobalSkinSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub megascans_lod: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1187,6 +1208,166 @@ pub struct CharacterSettings {
     pub head_grooms: Vec<CharacterHeadGroom>,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GlobalSkinSettings {
+    #[serde(default)]
+    pub plugin_folder: String,
+    #[serde(default = "default_globalskin_slot")]
+    pub slot: String,
+    #[serde(default)]
+    pub target_query: String,
+    #[serde(default)]
+    pub head_target_query: String,
+    #[serde(default)]
+    pub body_target_query: String,
+    #[serde(default)]
+    pub use_upstream_base_color: bool,
+    #[serde(default = "default_one_u32")]
+    pub skin_tone: u32,
+    #[serde(default = "default_unit_scale")]
+    pub skin_tint: [f64; 3],
+    #[serde(default = "default_globalskin_ao")]
+    pub ao_strength: f64,
+    #[serde(default = "default_one_u32")]
+    pub pore_preset: u32,
+    #[serde(default = "default_globalskin_pore")]
+    pub pore_strength: f64,
+    #[serde(default = "default_globalskin_micropore")]
+    pub micro_pore_strength: f64,
+    #[serde(default = "default_globalskin_micropore_scale")]
+    pub micro_pore_scale: f64,
+    #[serde(default)]
+    pub freckles_strength: f64,
+    #[serde(default)]
+    pub acne_strength: f64,
+    #[serde(default)]
+    pub blemish_strength: f64,
+    #[serde(default)]
+    pub veins_strength: f64,
+    #[serde(default)]
+    pub vitiligo_strength: f64,
+    #[serde(default)]
+    pub makeup_strength: f64,
+    #[serde(default = "default_globalskin_makeup_color")]
+    pub makeup_color: [f64; 3],
+    #[serde(default)]
+    pub lip_strength: f64,
+    #[serde(default = "default_globalskin_lip_color")]
+    pub lip_color: [f64; 3],
+    #[serde(default)]
+    pub eyeliner_style: u32,
+    #[serde(default = "default_globalskin_eyeliner")]
+    pub eyeliner_strength: f64,
+    #[serde(default = "default_globalskin_roughness")]
+    pub roughness: f64,
+    #[serde(default = "default_globalskin_specular")]
+    pub specular: f64,
+    #[serde(default = "default_globalskin_ior")]
+    pub specular_ior: f64,
+    #[serde(default = "default_globalskin_coat")]
+    pub coat: f64,
+    #[serde(default = "default_globalskin_coat_roughness")]
+    pub coat_roughness: f64,
+    #[serde(default = "default_globalskin_sss")]
+    pub subsurface: f64,
+    #[serde(default = "default_globalskin_sss_scale")]
+    pub subsurface_scale: f64,
+    #[serde(default = "default_globalskin_sss_radius")]
+    pub subsurface_radius: [f64; 3],
+}
+
+fn default_globalskin_slot() -> String {
+    "auto".into()
+}
+fn default_one_u32() -> u32 {
+    1
+}
+fn default_globalskin_ao() -> f64 {
+    0.35
+}
+fn default_globalskin_pore() -> f64 {
+    0.65
+}
+fn default_globalskin_micropore() -> f64 {
+    0.25
+}
+fn default_globalskin_micropore_scale() -> f64 {
+    12.0
+}
+fn default_globalskin_makeup_color() -> [f64; 3] {
+    [0.55, 0.22, 0.28]
+}
+fn default_globalskin_lip_color() -> [f64; 3] {
+    [0.52, 0.16, 0.18]
+}
+fn default_globalskin_eyeliner() -> f64 {
+    0.85
+}
+fn default_globalskin_roughness() -> f64 {
+    0.45
+}
+fn default_globalskin_specular() -> f64 {
+    0.55
+}
+fn default_globalskin_ior() -> f64 {
+    1.44
+}
+fn default_globalskin_coat() -> f64 {
+    0.15
+}
+fn default_globalskin_coat_roughness() -> f64 {
+    0.22
+}
+fn default_globalskin_sss() -> f64 {
+    0.45
+}
+fn default_globalskin_sss_scale() -> f64 {
+    0.01
+}
+fn default_globalskin_sss_radius() -> [f64; 3] {
+    [1.0, 0.25, 0.2]
+}
+
+impl Default for GlobalSkinSettings {
+    fn default() -> Self {
+        Self {
+            plugin_folder: String::new(),
+            slot: default_globalskin_slot(),
+            target_query: String::new(),
+            head_target_query: String::new(),
+            body_target_query: String::new(),
+            use_upstream_base_color: false,
+            skin_tone: 1,
+            skin_tint: default_unit_scale(),
+            ao_strength: default_globalskin_ao(),
+            pore_preset: 1,
+            pore_strength: default_globalskin_pore(),
+            micro_pore_strength: default_globalskin_micropore(),
+            micro_pore_scale: default_globalskin_micropore_scale(),
+            freckles_strength: 0.0,
+            acne_strength: 0.0,
+            blemish_strength: 0.0,
+            veins_strength: 0.0,
+            vitiligo_strength: 0.0,
+            makeup_strength: 0.0,
+            makeup_color: default_globalskin_makeup_color(),
+            lip_strength: 0.0,
+            lip_color: default_globalskin_lip_color(),
+            eyeliner_style: 0,
+            eyeliner_strength: default_globalskin_eyeliner(),
+            roughness: default_globalskin_roughness(),
+            specular: default_globalskin_specular(),
+            specular_ior: default_globalskin_ior(),
+            coat: default_globalskin_coat(),
+            coat_roughness: default_globalskin_coat_roughness(),
+            subsurface: default_globalskin_sss(),
+            subsurface_scale: default_globalskin_sss_scale(),
+            subsurface_radius: default_globalskin_sss_radius(),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PoseSettings {
@@ -1213,6 +1394,8 @@ pub struct PoseEntry {
     pub blend_shapes: Vec<String>,
     #[serde(default)]
     pub blend_shape_weights: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facial_controls: Option<BTreeMap<String, f64>>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -1832,6 +2015,8 @@ fn default_eyelash_roughness() -> f64 {
 #[serde(rename_all = "camelCase")]
 pub struct HairLockEntry {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_prim: Option<String>,
     #[serde(default)]
     pub name: String,
     #[serde(default = "default_true")]
@@ -2080,6 +2265,16 @@ pub struct CacheEditSettings {
     pub cloth_friction: f64,
     #[serde(default = "default_cache_cloth_patch_falloff")]
     pub cloth_drag_pin_falloff: f64,
+    #[serde(default = "default_anatomy_gravity")]
+    pub anatomy_gravity: f64,
+    #[serde(default = "default_anatomy_intensity")]
+    pub anatomy_intensity: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ecorche_path: Option<String>,
+    #[serde(default)]
+    pub ecorche_offset: [f64; 3],
+    #[serde(default = "default_ecorche_scale")]
+    pub ecorche_scale: [f64; 3],
     #[serde(default = "default_cache_sim_scale")]
     pub cloth_sim_scale: f64,
     #[serde(default = "default_cache_cloth_solver")]
@@ -2167,6 +2362,18 @@ fn default_cache_cloth_friction() -> f64 {
 }
 fn default_cache_cloth_patch_falloff() -> f64 {
     1.4
+}
+
+fn default_anatomy_gravity() -> f64 {
+    0.65
+}
+
+fn default_ecorche_scale() -> [f64; 3] {
+    [1.0, 1.0, 1.0]
+}
+
+fn default_anatomy_intensity() -> f64 {
+    1.0
 }
 fn default_cache_sim_scale() -> f64 {
     1.0
@@ -2333,6 +2540,41 @@ fn default_fog_volumetric_size() -> [f64; 3] {
     [20.0, 10.0, 20.0]
 }
 
+fn default_smoke_tendril_count() -> u32 {
+    3
+}
+fn default_smoke_filaments() -> u32 {
+    4
+}
+fn default_smoke_resolution() -> u32 {
+    256
+}
+fn default_smoke_swirl() -> f64 {
+    0.65
+}
+fn default_smoke_thickness() -> f64 {
+    0.018
+}
+fn default_smoke_turbulence() -> f64 {
+    0.65
+}
+
+fn default_silk_ribbon_width() -> f64 {
+    0.13
+}
+fn default_silk_twist() -> f64 {
+    0.8
+}
+fn default_silk_feather() -> f64 {
+    0.28
+}
+fn default_silk_secondary_color() -> [f64; 3] {
+    [0.24, 0.78, 0.82]
+}
+fn default_silk_secondary_density() -> f64 {
+    0.7
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FogSettings {
@@ -2380,6 +2622,30 @@ pub struct FogSettings {
     pub volumetric_center: [f64; 3],
     #[serde(default = "default_fog_volumetric_size")]
     pub volumetric_size: [f64; 3],
+    #[serde(default = "default_smoke_tendril_count")]
+    pub smoke_tendril_count: u32,
+    #[serde(default = "default_smoke_filaments")]
+    pub smoke_filaments: u32,
+    #[serde(default = "default_smoke_resolution")]
+    pub smoke_resolution: u32,
+    #[serde(default)]
+    pub smoke_seed: u32,
+    #[serde(default = "default_smoke_swirl")]
+    pub smoke_swirl: f64,
+    #[serde(default = "default_smoke_thickness")]
+    pub smoke_thickness: f64,
+    #[serde(default = "default_smoke_turbulence")]
+    pub smoke_turbulence: f64,
+    #[serde(default = "default_silk_ribbon_width")]
+    pub silk_ribbon_width: f64,
+    #[serde(default = "default_silk_twist")]
+    pub silk_twist: f64,
+    #[serde(default = "default_silk_feather")]
+    pub silk_feather: f64,
+    #[serde(default = "default_silk_secondary_color")]
+    pub silk_secondary_color: [f64; 3],
+    #[serde(default = "default_silk_secondary_density")]
+    pub silk_secondary_density: f64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -3213,6 +3479,7 @@ impl Project {
                     "marvelous_designer",
                     "zbrush",
                     "metahuman",
+                    "globalskin",
                     "application",
                     "transform",
                     "output",
@@ -3329,6 +3596,30 @@ impl Project {
                     return Err("MetaHuman input must be a .dna asset".into());
                 }
             }
+            if let Some(cache) = &n.data.source_conversion {
+                check(&cache.original_dependency_id, &DependencyKind::Usd)?;
+                if n.data.operation != "source"
+                    || n.data.input_dependency_id.as_ref() == Some(&cache.original_dependency_id)
+                    || n.data.input_dependency_id.is_none()
+                    || cache.cache_id.is_empty()
+                    || cache.cache_id.len() > 128
+                    || cache.revision == 0
+                    || n.data.source_project_follow_pin
+                    || !self.dependencies.iter().any(|dep| {
+                        Some(&dep.id) == n.data.input_dependency_id.as_ref()
+                            && matches!(
+                                std::path::Path::new(&dep.path)
+                                    .extension()
+                                    .and_then(|ext| ext.to_str())
+                                    .map(str::to_ascii_lowercase)
+                                    .as_deref(),
+                                Some("usd" | "usda" | "usdc")
+                            )
+                    })
+                {
+                    return Err("Invalid Source conversion cache".into());
+                }
+            }
             if n.data.source_project_follow_pin {
                 let linked_project = self.dependencies.iter().any(|dep| {
                     n.data.input_dependency_id.as_ref() == Some(&dep.id)
@@ -3361,6 +3652,20 @@ impl Project {
                     .ends_with(".dna")
                 {
                     return Err("MetaHuman body input must be a .dna asset".into());
+                }
+            }
+            if let Some(id) = &n.data.metahuman_warp_portrait_dependency_id {
+                check(id, &DependencyKind::Asset)?;
+                if dependencies[id.as_str()] != &DependencyKind::Asset {
+                    return Err("MetaHuman warp portrait must be registered as an asset".into());
+                }
+            }
+            if let Some(id) = &n.data.metahuman_head_basecolor_dependency_id {
+                check(id, &DependencyKind::Asset)?;
+                if dependencies[id.as_str()] != &DependencyKind::Asset {
+                    return Err(
+                        "MetaHuman head basecolor texture must be registered as an asset".into(),
+                    );
                 }
             }
             if let Some(settings) = &n.data.background_parallax {
@@ -3882,6 +4187,42 @@ impl Project {
                     return Err("Invalid Source replacement rule".into());
                 }
             }
+            if let Some(gs) = &n.data.global_skin {
+                if !matches!(gs.slot.as_str(), "auto" | "head" | "body")
+                    || !(1..=5).contains(&gs.skin_tone)
+                    || !(1..=4).contains(&gs.pore_preset)
+                    || gs.eyeliner_style > 2
+                    || gs.plugin_folder.len() > 1024
+                    || gs.target_query.len() > 16384
+                    || gs.head_target_query.len() > 16384
+                    || gs.body_target_query.len() > 16384
+                    || ![
+                        gs.ao_strength,
+                        gs.pore_strength,
+                        gs.micro_pore_strength,
+                        gs.micro_pore_scale,
+                        gs.freckles_strength,
+                        gs.acne_strength,
+                        gs.blemish_strength,
+                        gs.veins_strength,
+                        gs.vitiligo_strength,
+                        gs.makeup_strength,
+                        gs.lip_strength,
+                        gs.eyeliner_strength,
+                        gs.roughness,
+                        gs.specular,
+                        gs.specular_ior,
+                        gs.coat,
+                        gs.coat_roughness,
+                        gs.subsurface,
+                        gs.subsurface_scale,
+                    ]
+                    .iter()
+                    .all(|v| v.is_finite())
+                {
+                    return Err("Invalid GlobalSkin node settings".into());
+                }
+            }
             if let Some(pose) = &n.data.pose {
                 let mut entry_ids = HashSet::new();
                 let mut mapping_ids = HashSet::new();
@@ -3924,6 +4265,15 @@ impl Project {
                         let mut names = HashSet::new();
                         if entry.blend_shapes.len() != entry.blend_shape_weights.len()
                             || entry.blend_shape_weights.iter().any(|v| !v.is_finite())
+                            || entry.facial_controls.as_ref().is_some_and(|fc| {
+                                fc.len() > 2048
+                                    || fc.iter().any(|(k, v)| {
+                                        k.is_empty()
+                                            || k.len() > 256
+                                            || !v.is_finite()
+                                            || !(-1.0..=1.0).contains(v)
+                                    })
+                            })
                             || entry.mode != "pose"
                             || entry.dependency_id.is_some()
                             || joints.is_empty()
@@ -4213,7 +4563,21 @@ impl Project {
                     || f.end_distance <= f.start_distance
                     || !f.anisotropy.is_finite()
                     || f.anisotropy.abs() > 0.99
-                    || !matches!(f.volumetric_mode.as_str(), "uniform" | "perlin" | "worley")
+                    || !matches!(
+                        f.volumetric_mode.as_str(),
+                        "uniform" | "perlin" | "worley" | "wisps" | "tendrils" | "silk"
+                    )
+                    || !(1..=12).contains(&f.smoke_tendril_count)
+                    || f.smoke_filaments > 8
+                    || !matches!(f.smoke_resolution, 64 | 128 | 256 | 512)
+                    || f.smoke_seed > 2147483647
+                    || !(-3.0..=3.0).contains(&f.smoke_swirl)
+                    || !(0.005..=0.12).contains(&f.smoke_thickness)
+                    || !(0.0..=1.0).contains(&f.smoke_turbulence)
+                    || !(0.025..=0.24).contains(&f.silk_ribbon_width)
+                    || !(-3.0..=3.0).contains(&f.silk_twist)
+                    || !(0.05..=1.0).contains(&f.silk_feather)
+                    || !(0.0..=2.0).contains(&f.silk_secondary_density)
                     || !f.volumetric_anisotropy.is_finite()
                     || f.volumetric_anisotropy.abs() > 0.99
                     || !f.volumetric_noise_scale.is_finite()
@@ -4229,6 +4593,7 @@ impl Project {
                         .iter()
                         .chain(f.volume_color.iter())
                         .chain(f.volumetric_color.iter())
+                        .chain(f.silk_secondary_color.iter())
                         .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
                     || !f
                         .volume_center
@@ -4770,7 +5135,12 @@ impl Project {
                                 .strip_prefix("global:")
                                 .is_some_and(|id| !id.is_empty())
                                 && target_data
-                                    .and_then(|node| node.input_dependency_id.as_deref())
+                                    .and_then(|node| {
+                                        node.source_conversion
+                                            .as_ref()
+                                            .map(|cache| cache.original_dependency_id.as_str())
+                                            .or(node.input_dependency_id.as_deref())
+                                    })
                                     .is_some_and(|id| project_sources.contains(id))
                         }
                         _ => false,
@@ -4928,6 +5298,52 @@ fn validate_procedural_graph(pg: &ProceduralGraph) -> Result<(), String> {
     }
     Ok(())
 }
+const MAX_PROJECT_BACKUPS: usize = 3;
+
+fn backup_path(path: &std::path::Path, slot: usize) -> Option<std::path::PathBuf> {
+    let stem = path.file_stem()?.to_str()?;
+    if stem.is_empty() {
+        return None;
+    }
+    let name = format!("{stem}.{slot}.sublayer.bak");
+    Some(match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
+        _ => std::path::PathBuf::from(name),
+    })
+}
+
+fn rotate_project_backups(path: &std::path::Path) -> Result<(), String> {
+    if !path.is_file() {
+        return Ok(());
+    }
+    for slot in (1..MAX_PROJECT_BACKUPS).rev() {
+        let Some(from) = backup_path(path, slot) else {
+            return Ok(());
+        };
+        let Some(to) = backup_path(path, slot + 1) else {
+            return Ok(());
+        };
+        if from.is_file() {
+            if to.exists() {
+                std::fs::remove_file(&to)
+                    .map_err(|e| format!("Could not rotate backup {}: {e}", to.display()))?;
+            }
+            std::fs::rename(&from, &to).map_err(|e| {
+                format!(
+                    "Could not rotate backup {} to {}: {e}",
+                    from.display(),
+                    to.display()
+                )
+            })?;
+        }
+    }
+    if let Some(newest) = backup_path(path, 1) {
+        std::fs::copy(path, &newest)
+            .map_err(|e| format!("Could not create project backup {}: {e}", newest.display()))?;
+    }
+    Ok(())
+}
+
 pub fn save(path: &str, project: &Project) -> Result<(), String> {
     save_with_mode(path, project, false)
 }
@@ -4967,6 +5383,7 @@ pub fn save_with_mode(path: &str, project: &Project, create_only: bool) -> Resul
             .persist_noclobber(path)
             .map_err(|e| e.error.to_string())?;
     } else {
+        rotate_project_backups(path)?;
         staged.persist(path).map_err(|e| e.error.to_string())?;
     }
     Ok(())
@@ -5104,16 +5521,22 @@ mod tests {
     fn fog_validates_and_round_trips_to_domain_graph() {
         let mut p = project();
         p.nodes[0].data.operation = "fog".into();
-        let config = serde_json::json!({"enabled":true,"atmosphereEnabled":true,"volumesEnabled":true,
+        let mut config = serde_json::json!({"enabled":true,"atmosphereEnabled":true,"volumesEnabled":true,
             "color":[0.75,0.75,0.75],"intensity":1.0,"distanceDensity":0.1,
             "startDistance":0.0,"endDistance":100.0,"height":0.0,"heightDensity":0.0,"heightFalloff":1.0,
             "volumePaths":["/Scene/Volume"],"volumeAutoBounds":true,"volumeCenter":[0.0,0.0,0.0],"volumeSize":[2.0,2.0,2.0],
             "densityScale":2.0,"volumeColor":[0.9,0.9,0.9],"anisotropy":0.0,
-            "volumetricEnabled":false,"volumetricMode":"perlin","volumetricDensity":0.25,
+            "volumetricEnabled":true,"volumetricMode":"silk","volumetricDensity":0.25,
+            "smokeTendrilCount":3,"smokeFilaments":4,"smokeResolution":256,"smokeSeed":0,"smokeSwirl":0.65,"smokeThickness":0.018,"smokeTurbulence":0.65,
             "volumetricColor":[0.85,0.88,0.92],"volumetricAnisotropy":0.5,
             "volumetricNoiseScale":4.0,"volumetricNoiseOctaves":3,"volumetricNoiseContrast":0.7,
             "volumetricNoisePhase":0.0,"volumetricBillowing":false,
             "volumetricAutoBounds":true,"volumetricCenter":[0.0,2.0,0.0],"volumetricSize":[20.0,10.0,20.0]});
+        let silk = serde_json::json!({"silkRibbonWidth":0.13,"silkTwist":0.8,"silkFeather":0.28,"silkSecondaryColor":[0.24,0.78,0.82],"silkSecondaryDensity":0.7});
+        config
+            .as_object_mut()
+            .unwrap()
+            .extend(silk.as_object().unwrap().clone());
         p.nodes[0].data.fog = Some(serde_json::from_value(config.clone()).unwrap());
         let restored = Project::from_value(serde_json::to_value(&p).unwrap()).unwrap();
         let graph = crate::application::evaluation_graph(&restored, &p.nodes[0].id, false).unwrap();
@@ -5127,6 +5550,13 @@ mod tests {
             ("volumePaths", serde_json::json!(["/Scene/../Volume"])),
             ("volumetricMode", serde_json::json!("bogus")),
             ("volumetricNoiseOctaves", serde_json::json!(9)),
+            ("smokeResolution", serde_json::json!(17)),
+            ("smokeTendrilCount", serde_json::json!(0)),
+            ("smokeFilaments", serde_json::json!(9)),
+            ("silkRibbonWidth", serde_json::json!(0)),
+            ("silkFeather", serde_json::json!(2)),
+            ("silkSecondaryColor", serde_json::json!([2, 0, 0])),
+            ("smokeThickness", serde_json::json!(0.5)),
         ] {
             let mut bad = config.clone();
             bad[key] = value;
@@ -5443,6 +5873,40 @@ mod tests {
         assert!(Project::from_value(v).is_err());
     }
     #[test]
+    fn source_conversion_cache_validates_and_round_trips() {
+        let mut p = project();
+        let original = p.nodes[0].data.input_dependency_id.clone().unwrap();
+        p.dependencies[0].path = "I:/original.sublayer".into();
+        p.dependencies.push(Dependency {
+            id: "snapshot".into(),
+            kind: DependencyKind::Usd,
+            path: "I:/snapshot.usdc".into(),
+            usd_references: vec![],
+        });
+        p.nodes[0].data.input_dependency_id = Some("snapshot".into());
+        p.nodes[0].data.source_conversion = Some(SourceConversion {
+            original_dependency_id: original,
+            cache_id: "cache".into(),
+            revision: 2,
+            follow_pin: true,
+        });
+        let node_id = p.nodes[0].id.clone();
+        let saved = serde_json::to_value(&p).unwrap();
+        let restored = Project::from_value(saved).unwrap();
+        let graph = crate::application::evaluation_graph(&restored, &node_id, false).unwrap();
+        assert_eq!(graph["nodes"][0]["inputDependencyId"], "snapshot");
+        assert_eq!(graph["nodes"][0]["sourceConversionRevision"], 2);
+        assert_eq!(graph["nodes"][0]["sourceConversionPreserveRoot"], true);
+        p.nodes[0]
+            .data
+            .source_conversion
+            .as_mut()
+            .unwrap()
+            .original_dependency_id = "invalid".into();
+        assert!(p.validate().is_err());
+    }
+
+    #[test]
     fn source_replacements_validate_and_round_trip() {
         let mut p = project();
         let node_id = p.nodes[0].id.clone();
@@ -5647,6 +6111,7 @@ mod tests {
                 joints: None,
                 blend_shapes: vec![],
                 blend_shape_weights: vec![],
+                facial_controls: None,
                 dependency_id: p.nodes[0].data.input_dependency_id.clone(),
                 animation_path: "/Rig/Animation".into(),
                 mode: "clip".into(),
@@ -5923,5 +6388,187 @@ mod tests {
         p.nodes[0].data.character.as_mut().unwrap().skeleton_merges[0].attached_skeleton_path =
             "/Scene/Body/Skeleton".into();
         assert!(p.validate().is_err());
+    }
+
+    #[test]
+    fn pose_facial_controls_validate_and_round_trip() {
+        let mut p = project();
+        p.nodes[0].data.operation = "pose".into();
+        let mut fc = BTreeMap::new();
+        fc.insert("CTRL_expressions_mouthSmileL".into(), 0.75);
+        fc.insert("CTRL_expressions_mouthSmileR".into(), 0.75);
+        p.nodes[0].data.pose = Some(PoseSettings {
+            mappings: vec![PoseMapping {
+                id: "m1".into(),
+                enabled: true,
+                skeleton_path: "/Scene/MetaHuman/Skeleton".into(),
+                entry_id: Some("e1".into()),
+                retarget: None,
+            }],
+            entries: vec![PoseEntry {
+                id: "e1".into(),
+                name: "Smile".into(),
+                dependency_id: None,
+                animation_path: String::new(),
+                mode: "pose".into(),
+                pose_time: 0.0,
+                bvh: None,
+                joints: Some(vec![PoseJoint {
+                    name: "root".into(),
+                    translation: [0.0, 0.0, 0.0],
+                    rotation: [1.0, 0.0, 0.0, 0.0],
+                    scale: [1.0, 1.0, 1.0],
+                    rotation_offset: [0.0, 0.0, 0.0],
+                    translation_offset: [0.0, 0.0, 0.0],
+                }]),
+                blend_shapes: vec![],
+                blend_shape_weights: vec![],
+                facial_controls: Some(fc),
+            }],
+        });
+        p.validate().unwrap();
+        let saved = serde_json::to_value(&p).unwrap();
+        let restored = Project::from_value(saved).unwrap();
+        assert_eq!(restored.nodes[0].data.pose, p.nodes[0].data.pose);
+
+        // Reject out-of-range facial control value
+        p.nodes[0].data.pose.as_mut().unwrap().entries[0]
+            .facial_controls
+            .as_mut()
+            .unwrap()
+            .insert("CTRL_expressions_jawOpen".into(), 2.5);
+        assert!(p.validate().is_err());
+    }
+
+    #[test]
+    fn globalskin_settings_validate_and_round_trip() {
+        let mut p = project();
+        p.nodes[0].data.operation = "globalskin".into();
+        p.nodes[0].data.global_skin = Some(GlobalSkinSettings {
+            plugin_folder: r"C:\Users\Test\global_skin".into(),
+            head_target_query: "/Scene/Character/MeshA, /Scene/Character/MeshC".into(),
+            body_target_query: "/Scene/Character/MeshB".into(),
+            skin_tone: 3,
+            pore_preset: 2,
+            freckles_strength: 0.4,
+            eyeliner_style: 1,
+            ..GlobalSkinSettings::default()
+        });
+        p.validate().unwrap();
+        let saved = serde_json::to_value(&p).unwrap();
+        let restored = Project::from_value(saved).unwrap();
+        assert_eq!(
+            restored.nodes[0].data.global_skin,
+            p.nodes[0].data.global_skin
+        );
+
+        // Reject invalid skin tone
+        p.nodes[0].data.global_skin.as_mut().unwrap().skin_tone = 9;
+        assert!(p.validate().is_err());
+    }
+
+    #[test]
+    fn save_rotates_up_to_three_sublayer_backups_and_loads_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("scene.sublayer");
+        let file_str = file.to_string_lossy().to_string();
+
+        let save_version = |label: &str| {
+            let mut p = project();
+            p.nodes[0].data.label = label.into();
+            save(&file_str, &p).unwrap();
+        };
+
+        // Initial save: no backup created yet
+        save_version("v1");
+        assert!(!dir.path().join("scene.1.sublayer.bak").exists());
+
+        // Second save: v1 moves to .1.sublayer.bak
+        save_version("v2");
+        assert_eq!(
+            load(&dir.path().join("scene.1.sublayer.bak").to_string_lossy())
+                .unwrap()
+                .nodes[0]
+                .data
+                .label,
+            "v1"
+        );
+        assert!(!dir.path().join("scene.2.sublayer.bak").exists());
+
+        // Third save: v2 -> .1, v1 -> .2
+        save_version("v3");
+        assert_eq!(
+            load(&dir.path().join("scene.1.sublayer.bak").to_string_lossy())
+                .unwrap()
+                .nodes[0]
+                .data
+                .label,
+            "v2"
+        );
+        assert_eq!(
+            load(&dir.path().join("scene.2.sublayer.bak").to_string_lossy())
+                .unwrap()
+                .nodes[0]
+                .data
+                .label,
+            "v1"
+        );
+        assert!(!dir.path().join("scene.3.sublayer.bak").exists());
+
+        // Fourth save: v3 -> .1, v2 -> .2, v1 -> .3
+        save_version("v4");
+        assert_eq!(
+            load(&dir.path().join("scene.1.sublayer.bak").to_string_lossy())
+                .unwrap()
+                .nodes[0]
+                .data
+                .label,
+            "v3"
+        );
+        assert_eq!(
+            load(&dir.path().join("scene.2.sublayer.bak").to_string_lossy())
+                .unwrap()
+                .nodes[0]
+                .data
+                .label,
+            "v2"
+        );
+        assert_eq!(
+            load(&dir.path().join("scene.3.sublayer.bak").to_string_lossy())
+                .unwrap()
+                .nodes[0]
+                .data
+                .label,
+            "v1"
+        );
+
+        // Fifth save: v4 -> .1, v3 -> .2, v2 -> .3 (v1 evicted; no .4 created)
+        save_version("v5");
+        assert_eq!(load(&file_str).unwrap().nodes[0].data.label, "v5");
+        assert_eq!(
+            load(&dir.path().join("scene.1.sublayer.bak").to_string_lossy())
+                .unwrap()
+                .nodes[0]
+                .data
+                .label,
+            "v4"
+        );
+        assert_eq!(
+            load(&dir.path().join("scene.2.sublayer.bak").to_string_lossy())
+                .unwrap()
+                .nodes[0]
+                .data
+                .label,
+            "v3"
+        );
+        assert_eq!(
+            load(&dir.path().join("scene.3.sublayer.bak").to_string_lossy())
+                .unwrap()
+                .nodes[0]
+                .data
+                .label,
+            "v2"
+        );
+        assert!(!dir.path().join("scene.4.sublayer.bak").exists());
     }
 }

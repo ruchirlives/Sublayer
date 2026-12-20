@@ -78,7 +78,10 @@ export function ZBrushInspector({
       setLastExportedPath(res.gozPath);
       onChange({ zbrushPrimMap: res.primMap });
       const file = res.gozPath.split(/[\\/]/).pop();
-      const msg = `Exported ${file} (${res.meshCount} mesh(es)). Open or GoZ in ZBrush, then click Pull sculpted .goz.`;
+      const msg =
+        res.meshCount > 1
+          ? `Exported ${res.meshCount} SubTools to ZBrush (${file}). Use GoZ All in ZBrush to send them back, then click Pull sculpted .goz.`
+          : `Exported ${file} (1 mesh). Sculpt in ZBrush, then click Pull sculpted .goz.`;
       setFeedback(msg);
       onStatus(msg);
     }, "Exporting GoZ for ZBrush...");
@@ -105,15 +108,32 @@ export function ZBrushInspector({
   async function pullExportedGoz() {
     if (!exportPath) return;
     await run(async () => {
-      const synced = await invoke<boolean>("sync_zbrush_goz_from_default", {
+      const res = await invoke<{
+        synced: boolean;
+        syncedPath: string;
+        matchedSubtools: string[];
+        missingSubtools: string[];
+        warning: string | null;
+      }>("sync_zbrush_goz_from_default", {
         destPath: exportPath,
+        subtoolNames: Object.keys(data.zbrushPrimMap || {}),
       });
-      onChange({ zbrushGozPath: exportPath });
+      const finalPath = res.syncedPath || exportPath;
+      setLastExportedPath(finalPath);
+      onChange({ zbrushGozPath: finalPath });
       onSculptPreview?.(true);
-      const file = exportPath.split(/[\\/]/).pop();
-      const msg = synced
-        ? `Synced latest GoZ from ZBrush into project folder (${file}) and reloaded overlay.`
-        : `Reloaded sculpted mesh overlay from ${file}.`;
+      const file = finalPath.split(/[\\/]/).pop();
+      const namesPreview =
+        res.matchedSubtools.length > 0
+          ? ` [${res.matchedSubtools.join(", ")}]`
+          : "";
+      const msg = res.synced
+        ? res.warning
+          ? `Synced ${res.matchedSubtools.length} SubTool(s)${namesPreview} into ${file}. Warning: ${res.warning}`
+          : `Synced ${res.matchedSubtools.length} SubTool(s)${namesPreview} from ZBrush into ${file} and reloaded overlay.`
+        : res.warning
+          ? `Warning: ${res.warning}`
+          : `Reloaded sculpted mesh overlay from ${file}.`;
       setFeedback(msg);
       onStatus(msg);
     }, "Pulling sculpted GoZ from ZBrush...");

@@ -5,11 +5,12 @@ import type { PoseEntry, PoseJoint, PoseMapping, PoseSettings, Dependency } from
 import { NumberInput } from "./NumberInput";
 import type { PoseEditing, PoseRigUiState } from "./PoseViewportEditor";
 import { PoseRigControls } from "./PoseRigControls";
+import { PoseFacialControls } from "./PoseFacialControls";
 import type { RestJoint } from "./poseRigSolver";
 import { BvhSourceSettings, PoseRetargetEditor, type BvhInfo } from "./PoseRetargetEditor";
 import "./PoseInspector.css";
 
-type Skeleton = {path:string; joints:string[]; parents?:number[]; poseJoints:PoseJoint[]; restJoints?:RestJoint[]; blendShapes:string[];blendShapeWeights:number[]; bvhSource?:boolean; instanceProxy?:boolean};
+type Skeleton = {path:string; joints:string[]; parents?:number[]; poseJoints:PoseJoint[]; restJoints?:RestJoint[]; blendShapes:string[];blendShapeWeights:number[]; bvhSource?:boolean; instanceProxy?:boolean; hasFacialRig?:boolean; facialControls?:string[]};
 type Scan = {skeletons:Skeleton[]; animations:{path:string;startTime:number; name:string; bvh?:BvhInfo}[]};
 const leaf = (path:string) => path.split(/[\\/]/).filter(Boolean).pop() || path;
 const readable = (name:string) => name.replace(/_/g," ");
@@ -159,6 +160,20 @@ export function PoseInspector({value,graph,dependencies,onChange,onStatus,curren
           {!entry.joints && <div className="pose-fields"><label>Playback<select value={entry.mode} onChange={e=>updateEntry(entry.id,{mode:e.target.value as "pose"|"clip"})}><option value="clip">Animation clip</option><option value="pose">Pose at frame</option></select></label>{entry.mode==="pose"&&<label>{entry.bvh?"BVH frame (zero-based)":"Frame"}<NumberInput min={entry.bvh?0:undefined} max={entry.bvh?9999:undefined} step={entry.bvh?1:undefined} value={entry.poseTime} onChange={e=>{const n=Number(e.target.value);if(!entry.bvh || (Number.isInteger(n)&&n>=0&&n<10000))updateEntry(entry.id,{poseTime:n});}}/></label>}</div>}
           {entry.bvh&&<BvhSourceSettings value={entry.bvh} onChange={bvh=>updateEntry(entry.id,{bvh})}/>}
           {entry.joints && <button onClick={()=>editing?.entryId===entry.id?onEdit(null):editPose(entry)}>{editing?.entryId===entry.id?"Finish editing":"Edit rig / bones in viewport"}</button>}
+          {entry.joints && (() => {
+            const mappedRow = cfg.mappings.find(r => r.entryId === entry.id);
+            const skelInfo = mappedRow ? skeletons.find(s => s.path === mappedRow.skeletonPath) : undefined;
+            const hasFaceJoints = entry.joints.some(j => j.name.includes("FACIAL_"));
+            if (!skelInfo?.hasFacialRig && !hasFaceJoints && !entry.facialControls) return null;
+            return (
+              <PoseFacialControls
+                value={entry.facialControls}
+                availableControls={skelInfo?.facialControls}
+                onChange={facialControls => updateEntry(entry.id, { facialControls })}
+                onStatus={onStatus}
+              />
+            );
+          })()}
           {entry.joints && editing?.entryId===entry.id && (
            <PoseRigControls
             joints={entry.joints}

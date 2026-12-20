@@ -5,14 +5,15 @@ import { PoseViewportEditor, type LivePoseOverride, type PoseViewportProps } fro
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent, type ReactNode, type RefObject } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { LatestRenderQueue, previewSize } from "./renderQueue";
+import { isViewportRenderingPhase, LatestRenderQueue, previewSize } from "./renderQueue";
 import { paintViewportBitmap } from "./viewportImage";
 import { viewportGraphContext } from "./viewportGraph";
 import { NumberInput } from "./NumberInput";
 import type { CacheEditDelta, CacheEditMask, HairGroomDelta, Transform, ViewportCamera, ViewportSettings } from "./fileRegistry";
 import { alignTransformToWorldPose, TransformGizmo } from "./TransformGizmo";
 import { LightViewportOverlay, type LightOverlayConfig } from "./LightViewportOverlay";
-import { EyebrowViewportOverlay, type EyebrowOverlayConfig } from "./EyebrowViewportOverlay";
+import { EyebrowViewportOverlay, type EyebrowOverlayConfig, type SplineMirrorFrame } from "./EyebrowViewportOverlay";
+import { WarpViewportOverlay, type WarpOverlayConfig } from "./WarpViewportOverlay";
 
 type Delegate = { id: string; name: string; support: string };
 type OvrtxMode = "realtime" | "pathTracing";
@@ -20,7 +21,7 @@ type CameraAnchor = { session: string; fit: number; center: [number, number, num
 type OrbitPick = { prim: string; point?: [number, number, number] | null };
 export type TransformEditScope = { key: string; prim?: string; rowIds?: string[]; editRowId?: string };
 type TransformEditFrame = { key: string; paths: string[]; pivot?: [number, number, number]; translation?: [number, number, number]; parentBasis?: CameraAnchor["gizmoParentBasis"] };
-type PickResult = { sourcePrim?: string; origin?: [number, number, number]; error?: string; prim: string; material?: string | null; point: Frame["pickedPoint"]; distance?: number | null; orbit?: OrbitPick | null };
+type PickResult = { sourcePrim?: string; origin?: [number, number, number]; error?: string; prim: string; material?: string | null; point: Frame["pickedPoint"]; mirrorFrame?: SplineMirrorFrame | null; distance?: number | null; orbit?: OrbitPick | null };
 type GizmoStrokeResult = {
   center: [number, number, number];
   basis: [[number, number, number], [number, number, number], [number, number, number]];
@@ -37,6 +38,7 @@ type Capabilities = {
 type Frame = {
   instancerHandles?: InstancerHandle[];
   viewProjection?:number[][];
+  explodedAnchors?: Array<{ ruleId: string; jointWorld: [number, number, number]; explodedWorld?: [number, number, number] | null }>;
   poseBones?: { worldPoints: number[][]; worldAxes: number[][][] } | null;
   image: string;
   imageBitmap?: ImageBitmap;
@@ -70,6 +72,7 @@ type Frame = {
   pickedObject?: {sourcePrim?: string; origin?: [number,number,number];error?:string} | null;
   pickedPrim?: string | null;
   pickedMaterial?: string | null;
+  pickedMirrorFrame?: SplineMirrorFrame | null;
   pickedPoint?: [number, number, number] | null;
   pickedOrbit?: OrbitPick | null;
   pickedDistance?: number | null;
@@ -201,6 +204,12 @@ export function NativeViewport({
   transformGizmo,
   lightOverlay,
   eyebrowOverlay,
+  warpOverlay,
+  characterExplodedOverlay,
+  frontOrthoRequest,
+  orthoViewRequest,
+  perspRequest,
+  lockOrbit = false,
   poseEditor,
   onRuntime,
   onMode,
@@ -260,6 +269,12 @@ export function NativeViewport({
   } | null;
   lightOverlay?: LightOverlayConfig | null;
   eyebrowOverlay?: EyebrowOverlayConfig | null;
+  warpOverlay?: WarpOverlayConfig | null;
+  characterExplodedOverlay?: ReactNode | ((ctx: { viewProjection?: number[][]; explodedAnchors?: Array<{ ruleId: string; jointWorld: [number, number, number]; explodedWorld?: [number, number, number] | null }> }) => ReactNode);
+  frontOrthoRequest?: number;
+  orthoViewRequest?: { preset: "front" | "right" | "back"; seq: number } | null;
+  perspRequest?: number;
+  lockOrbit?: boolean;
   onRuntime: (text: string) => void;
   onMode: (scene: boolean) => void;
   canvasModeHeld?: boolean;
@@ -450,11 +465,26 @@ export function NativeViewport({
   const [combMode, setCombMode] = useState(false);
   const [cacheSculptMode, setCacheSculptMode] = useState(false);
   const [cacheBrushTool, setCacheBrushTool] = useState<
-    "clothDrag" | "clothRelax" | "clothInflate" | "grab" | "smooth" | "inflate" | "muscle" | "fat" | "bone" | "cartilage" | "pinch" | "flatten" | "mask" | "unmask"
+    "clothDrag" | "clothRelax" | "clothInflate" | "grab" | "smooth" | "inflate" | "muscle" | "fat" | "bone" | "cartilage" | "skinStretch" | "pinch" | "flatten" | "mask" | "unmask"
   >("clothDrag");
   const [cacheBrushRadius, setCacheBrushRadius] = useState(0.08);
   const [cacheBrushRadiusText, setCacheBrushRadiusText] = useState("0.08");
   const [cacheBrushStrength, setCacheBrushStrength] = useState(0.75);
+  const [anatomyGravity, setAnatomyGravity] = useState(0.65);
+  const [anatomyIntensity, setAnatomyIntensity] = useState(1.0);
+  const [anatomyGlobalAmount, setAnatomyGlobalAmount] = useState(5.0);
+  const [anatomySimSubsteps, setAnatomySimSubsteps] = useState(10);
+  const [anatomySimIterations, setAnatomySimIterations] = useState(8);
+  const [anatomySkinTension, setAnatomySkinTension] = useState(1.0);
+  const [anatomyLivePhysics, setAnatomyLivePhysics] = useState(false);
+  const [showEcorcheBone, setShowEcorcheBone] = useState(false);
+  const [showEcorcheMuscle, setShowEcorcheMuscle] = useState(false);
+  const [showEcorcheFat, setShowEcorcheFat] = useState(false);
+  const [showEcorcheCart, setShowEcorcheCart] = useState(false);
+  const [anatomyBusyMsg, setAnatomyBusyMsg] = useState<string | null>(null);
+  const anatomyInitializedRef = useRef(false);
+  const applyAllTimerRef = useRef<number | null>(null);
+  const applyAllAccumRef = useRef<{ amount: number; clicks: number; tool: string }>({ amount: 0, clicks: 0, tool: "fat" });
   const [cacheBrushStrengthText, setCacheBrushStrengthText] = useState("0.75");
   const [cacheBrushMirror, setCacheBrushMirror] = useState(false);
   const [cacheBrushInvert, setCacheBrushInvert] = useState(false);
@@ -479,7 +509,7 @@ export function NativeViewport({
     strokeId?: number;
     seq: number;
   } | null>(null);
-  const cacheDragRef = useRef<{ nx: number; ny: number; strokeId: number } | null>(null);
+  const cacheDragRef = useRef<{ nx: number; ny: number; strokeId: number; moved: boolean } | null>(null);
   const lastCacheCursor = useRef<{ strokeId: number; nx: number; ny: number } | null>(null);
   const cacheStrokeIdRef = useRef(0);
   const cacheSeqRef = useRef(0);
@@ -493,9 +523,9 @@ export function NativeViewport({
   const clothDragIdRef = useRef(0);
   const clothMousePullRef = useRef<{ active: boolean; dragId: number; nx: number; ny: number } | null>(null);
   const [clothPopupTool, setClothPopupTool] = useState<
-    "orbit" | "pull" | "clothDrag" | "clothRelax" | "clothInflate" | "grab" | "smooth" | "inflate" | "muscle" | "fat" | "bone" | "cartilage" | "pinch" | "flatten" | "mask" | "unmask"
+    "orbit" | "pull" | "clothDrag" | "clothRelax" | "clothInflate" | "grab" | "smooth" | "inflate" | "muscle" | "fat" | "bone" | "cartilage" | "skinStretch" | "pinch" | "flatten" | "mask" | "unmask"
   >("pull");
-  const popupCacheBrushRef = useRef<{ nx: number; ny: number; strokeId: number } | null>(null);
+  const popupCacheBrushRef = useRef<{ nx: number; ny: number; strokeId: number; moved: boolean } | null>(null);
   const cacheSculptDirtyRef = useRef(false);
   const [popupCamera, setPopupCamera] = useState<ViewportCamera>(home);
   const [popupSize, setPopupSize] = useState<{ width: number; height: number }>({ width: 1480, height: 780 });
@@ -641,6 +671,21 @@ export function NativeViewport({
       projection: preset.projection,
     }));
   }, []);
+
+  useEffect(() => {
+    if (!frontOrthoRequest) return;
+    applyViewPreset("front");
+  }, [frontOrthoRequest, applyViewPreset]);
+
+  useEffect(() => {
+    if (!orthoViewRequest) return;
+    applyViewPreset(orthoViewRequest.preset);
+  }, [orthoViewRequest, applyViewPreset]);
+
+  useEffect(() => {
+    if (!perspRequest) return;
+    applyViewPreset("persp");
+  }, [perspRequest, applyViewPreset]);
 
   const toggleProjection = useCallback(() => {
     setCamera((c) => ({
@@ -864,6 +909,7 @@ export function NativeViewport({
                 prim: result.pickedPrim,
                 material: result.pickedMaterial,
                 point: result.pickedPoint,
+                mirrorFrame: result.pickedMirrorFrame,
                 distance: result.pickedDistance ?? null,
                 orbit: result.pickedOrbit,
               }
@@ -1244,11 +1290,12 @@ export function NativeViewport({
   useEffect(() => {
     if (!isTauri()) return;
     let unlisten: (() => void) | undefined;
-    listen<{ phase?: string; details?: string }>("renderer-status", (event) => {
+    listen<{ phase?: string; details?: string; source?: string }>("renderer-status", (event) => {
+      if (event.payload?.source === "inspection") return;
       const phase = event.payload?.phase;
       if (!phase) return;
       const preview = activePreviewRequest.current;
-      if (preview && /(?:refining preview|rendering NVIDIA frame|Rendering scene\.\.\.)$/i.test(phase)) {
+      if (preview && isViewportRenderingPhase(phase)) {
         preview.rendering = true;
       }
       if (busyRef.current && !gizmoDraggingRef.current) {
@@ -1452,6 +1499,17 @@ export function NativeViewport({
     cacheBrushTool,
     cacheBrushRadius,
     cacheBrushStrength,
+    anatomyGravity,
+    anatomyIntensity,
+    anatomyGlobalAmount,
+    anatomySimSubsteps,
+    anatomySimIterations,
+    anatomySkinTension,
+    anatomyLivePhysics,
+    showEcorcheBone,
+    showEcorcheMuscle,
+    showEcorcheFat,
+    showEcorcheCart,
     cacheBrushInvert,
     cacheBrushMirror,
     showCacheMask,
@@ -1480,6 +1538,17 @@ export function NativeViewport({
     cacheBrushTool,
     cacheBrushRadius,
     cacheBrushStrength,
+    anatomyGravity,
+    anatomyIntensity,
+    anatomyGlobalAmount,
+    anatomySimSubsteps,
+    anatomySimIterations,
+    anatomySkinTension,
+    anatomyLivePhysics,
+    showEcorcheBone,
+    showEcorcheMuscle,
+    showEcorcheFat,
+    showEcorcheCart,
     cacheBrushInvert,
     cacheBrushMirror,
     showCacheMask,
@@ -1594,6 +1663,14 @@ export function NativeViewport({
             setCacheBrushInvert((v) => !v);
           } else if (cmd === "toggle:showMask") {
             setShowCacheMask((v) => !v);
+          } else if (cmd === "toggle:showEcorcheBone") {
+            setShowEcorcheBone((v) => !v);
+          } else if (cmd === "toggle:showEcorcheMuscle") {
+            setShowEcorcheMuscle((v) => !v);
+          } else if (cmd === "toggle:showEcorcheFat") {
+            setShowEcorcheFat((v) => !v);
+          } else if (cmd === "toggle:showEcorcheCart") {
+            setShowEcorcheCart((v) => !v);
           } else if (cmd === "action:radiusDown" || cmd === "action:radiusUp") {
             setCacheBrushRadius((prev) => {
               const next = Math.min(100, Math.max(0.002, Number((prev * (cmd === "action:radiusDown" ? 0.85 : 1.18)).toFixed(3))));
@@ -1606,6 +1683,90 @@ export function NativeViewport({
               setCacheBrushStrengthText(String(next));
               return next;
             });
+          } else if (cmd === "set:anatomyGravity" && typeof (e as Record<string, unknown>).anatomyGravity === "number" && Number.isFinite((e as Record<string, unknown>).anatomyGravity as number)) {
+            setAnatomyGravity(Math.min(10.0, Math.max(0.0, Number(((e as Record<string, unknown>).anatomyGravity as number).toFixed(2)))));
+          } else if (cmd === "set:anatomyIntensity" && typeof (e as Record<string, unknown>).anatomyIntensity === "number" && Number.isFinite((e as Record<string, unknown>).anatomyIntensity as number)) {
+            setAnatomyIntensity(Math.min(100.0, Math.max(0.1, Number(((e as Record<string, unknown>).anatomyIntensity as number).toFixed(2)))));
+          } else if (cmd === "action:gravDown" || cmd === "action:gravUp") {
+            setAnatomyGravity((prev) =>
+              Math.min(2.0, Math.max(0.0, Number((prev + (cmd === "action:gravDown" ? -0.15 : 0.15)).toFixed(2)))),
+            );
+          } else if (cmd === "action:intDown" || cmd === "action:intUp") {
+            setAnatomyIntensity((prev) =>
+              Math.min(5.0, Math.max(0.1, Number((prev + (cmd === "action:intDown" ? -0.25 : 0.25)).toFixed(2)))),
+            );
+          } else if (cmd === "set:anatomyGlobalAmount" && typeof (e as Record<string, unknown>).anatomyGlobalAmount === "number" && Number.isFinite((e as Record<string, unknown>).anatomyGlobalAmount as number)) {
+            setAnatomyGlobalAmount(Math.min(100.0, Math.max(-100.0, Number(((e as Record<string, unknown>).anatomyGlobalAmount as number).toFixed(2)))));
+          } else if (cmd === "set:simSubsteps" && typeof (e as Record<string, unknown>).simSubsteps === "number") {
+            setAnatomySimSubsteps(Math.min(32, Math.max(1, Math.round((e as Record<string, unknown>).simSubsteps as number))));
+          } else if (cmd === "set:simIterations" && typeof (e as Record<string, unknown>).simIterations === "number") {
+            setAnatomySimIterations(Math.min(32, Math.max(1, Math.round((e as Record<string, unknown>).simIterations as number))));
+          } else if (cmd === "set:skinTension" && typeof (e as Record<string, unknown>).skinTension === "number" && Number.isFinite((e as Record<string, unknown>).skinTension as number)) {
+            setAnatomySkinTension(Math.min(10.0, Math.max(0.1, Number(((e as Record<string, unknown>).skinTension as number).toFixed(2)))));
+          } else if (cmd === "action:anatomyApplyAll") {
+            const gTool = ["fat", "muscle", "skinStretch"].includes(st.cacheBrushTool) ? st.cacheBrushTool : "fat";
+            const acc = applyAllAccumRef.current;
+            if (acc.tool !== gTool) {
+              acc.amount = 0;
+              acc.clicks = 0;
+              acc.tool = gTool;
+            }
+            acc.amount += st.anatomyGlobalAmount;
+            acc.clicks += 1;
+            setAnatomyBusyMsg(`Queued ${acc.clicks}× ${gTool} (Amt ${acc.amount.toFixed(2)})...`);
+            if (applyAllTimerRef.current !== null) window.clearTimeout(applyAllTimerRef.current);
+            applyAllTimerRef.current = window.setTimeout(() => {
+              applyAllTimerRef.current = null;
+              const totalAmt = applyAllAccumRef.current.amount;
+              const toolToRun = applyAllAccumRef.current.tool;
+              applyAllAccumRef.current = { amount: 0, clicks: 0, tool: toolToRun };
+              const cur = popupStateRef.current;
+              setAnatomyBusyMsg(`Applying ${toolToRun} (Amt ${totalAmt.toFixed(2)}) to all groups...`);
+              commitCacheBrush({
+                nx: 0.5, ny: 0.5, prevNx: 0.5, prevNy: 0.5,
+                radius: cur.cacheBrushRadius, strength: cur.cacheBrushStrength,
+                tool: toolToRun as typeof cacheBrushTool, anatomyGlobal: true, anatomyGlobalAmount: totalAmt,
+                invert: cur.cacheBrushInvert, mirror: cur.cacheBrushMirror, commitUsd: true,
+                seq: ++cacheSeqRef.current,
+              } as unknown as NonNullable<typeof cacheBrush>);
+            }, 350);
+          } else if (cmd === "toggle:anatomyPhysics") {
+            const nextAnat = !st.anatomyLivePhysics;
+            if (nextAnat && !anatomyInitializedRef.current) {
+              setAnatomyBusyMsg("Initializing soft-body anatomy solver...");
+            }
+            if (nextAnat && st.clothLivePhysics) {
+              clothLiveCommitRef.current = true;
+              setClothLivePhysics(false);
+              clothMousePullRef.current = null;
+            }
+            if (!nextAnat && st.anatomyLivePhysics) {
+              // Commit settled soft-body result once when toggling AnatomyPhys off
+              commitCacheBrush({
+                nx: 0.5, ny: 0.5, prevNx: 0.5, prevNy: 0.5,
+                radius: st.cacheBrushRadius, strength: st.cacheBrushStrength,
+                tool: "fat", anatomyRelax: true, commitUsd: true,
+                mirror: st.cacheBrushMirror,
+                seq: ++cacheSeqRef.current,
+              } as unknown as NonNullable<typeof cacheBrush>);
+            }
+            setAnatomyLivePhysics(nextAnat);
+          } else if (cmd === "action:anatomyReset") {
+            if (st.anatomyLivePhysics) setAnatomyLivePhysics(false);
+            commitCacheBrush({
+              nx: 0.5, ny: 0.5, prevNx: 0.5, prevNy: 0.5,
+              radius: st.cacheBrushRadius, strength: st.cacheBrushStrength,
+              tool: "fat", anatomyReset: true, commitUsd: true,
+              seq: ++cacheSeqRef.current,
+            } as unknown as NonNullable<typeof cacheBrush>);
+          } else if (cmd === "action:anatomyPrepare") {
+            setAnatomyBusyMsg("Preparing soft-body anatomy solver...");
+            commitCacheBrush({
+              nx: 0.5, ny: 0.5, prevNx: 0.5, prevNy: 0.5,
+              radius: st.cacheBrushRadius, strength: st.cacheBrushStrength,
+              tool: "fat", anatomyPrepare: true, commitUsd: false,
+              seq: ++cacheSeqRef.current,
+            } as unknown as NonNullable<typeof cacheBrush>);
           } else if (cmd === "action:undo") {
             commitCacheBrush({
               nx: 0.5, ny: 0.5, prevNx: 0.5, prevNy: 0.5,
@@ -1806,7 +1967,7 @@ export function NativeViewport({
       if (e.type === "mousedown") {
         const btn = e.button ?? 0;
         if (st.clothPopupOpen) {
-          const pulling = st.clothLivePhysics && st.clothPopupTool !== "orbit" && btn === 0 && !e.altKey;
+          const pulling = st.clothLivePhysics && st.clothPopupTool === "pull" && btn === 0 && !e.altKey;
           if (pulling) {
             setSimulating(false);
             setPlaying(false);
@@ -1819,11 +1980,12 @@ export function NativeViewport({
             setSimulating(false);
             setPlaying(false);
             const sid = ++cacheStrokeIdRef.current;
-            popupCacheBrushRef.current = { nx, ny, strokeId: sid };
+            popupCacheBrushRef.current = { nx, ny, strokeId: sid, moved: false };
             cacheSculptDirtyRef.current = true;
-            setCacheBrush({
+            startCacheBrush({
               nx, ny, prevNx: nx, prevNy: ny,
               radius: st.cacheBrushRadius,
+              screenRadiusFrac: getCacheBrushPxRad(w, h, st.popupCamera, st.cacheBrushRadius) / (h * .5),
               strength: st.cacheBrushStrength,
               tool: st.clothPopupTool,
               mirror: st.cacheBrushMirror,
@@ -1900,18 +2062,23 @@ export function NativeViewport({
           }
           if (popupCacheBrushRef.current) {
             const prev = popupCacheBrushRef.current;
-            popupCacheBrushRef.current = { nx, ny, strokeId: prev.strokeId };
+            popupCacheBrushRef.current = {
+              nx, ny, strokeId: prev.strokeId, moved: prev.moved || nx !== prev.nx || ny !== prev.ny,
+            };
             cacheSculptDirtyRef.current = true;
             setCacheBrush({
               nx, ny, prevNx: prev.nx, prevNy: prev.ny,
               radius: st.cacheBrushRadius,
+              screenRadiusFrac: getCacheBrushPxRad(w, h, st.popupCamera, st.cacheBrushRadius) / (h * .5),
               strength: st.cacheBrushStrength,
               tool: (st.clothPopupTool === "orbit" || st.clothPopupTool === "pull") ? st.cacheBrushTool : st.clothPopupTool,
               mirror: st.cacheBrushMirror,
               invert: st.cacheBrushInvert !== Boolean(e.shiftKey),
+              anatomyGravity: st.anatomyGravity,
+              anatomyIntensity: st.anatomyIntensity,
               strokeId: prev.strokeId,
               seq: ++cacheSeqRef.current,
-            });
+            } as unknown as NonNullable<typeof cacheBrush>);
           } else if (st.clothPopupTool !== "orbit" && st.clothPopupTool !== "pull" && !st.simulating && !st.playing && !st.clothLivePhysics) {
             popupHoverPendingRef.current = true;
             setPopupHoverSeq((v) => v + 1);
@@ -1961,12 +2128,13 @@ export function NativeViewport({
             commitCacheBrush({
               nx, ny, prevNx: prev.nx, prevNy: prev.ny,
               radius: st.cacheBrushRadius,
+              screenRadiusFrac: getCacheBrushPxRad(w, h, st.popupCamera, st.cacheBrushRadius) / (h * .5),
               strength: st.cacheBrushStrength,
               tool: (st.clothPopupTool === "orbit" || st.clothPopupTool === "pull") ? st.cacheBrushTool : st.clothPopupTool,
               mirror: st.cacheBrushMirror,
               invert: st.cacheBrushInvert !== Boolean(e.shiftKey),
               commitUsd: true,
-              commitOnly: Math.hypot(nx - prev.nx, ny - prev.ny) < 1e-4,
+              commitOnly: !prev.moved && Math.hypot(nx - prev.nx, ny - prev.ny) < 1e-4,
               strokeId: prev.strokeId,
               seq: ++cacheSeqRef.current,
             });
@@ -2114,23 +2282,31 @@ export function NativeViewport({
       popupToggles: clothPopupOpen
         ? {
             livePhysics: clothLivePhysics,
+            anatomyPhysics: anatomyLivePhysics,
             simRunning: simulating,
             playing,
             playLoop,
             mirror: cacheBrushMirror,
             invert: cacheBrushInvert,
             showMask: effectiveShowCacheMask,
+            showEcorcheBone,
+            showEcorcheMuscle,
+            showEcorcheFat,
+            showEcorcheCart,
             realtime: ovrtxMode === "realtime",
           }
         : undefined,
+      ecorcheVis: clothPopupOpen && (showEcorcheBone || showEcorcheMuscle || showEcorcheFat || showEcorcheCart)
+        ? { bone: showEcorcheBone, muscle: showEcorcheMuscle, fat: showEcorcheFat, cartilage: showEcorcheCart }
+        : undefined,
       popupStatus: clothPopupOpen
-        ? `F ${time}/${playEnd} | ${clothLivePhysics ? "LivePhys (LMB Pull)" : simulating ? "Sim" : playing ? "Play" : clothPopupTool === "orbit" ? "Nav" : clothPopupTool === "pull" ? "Pull" : clothPopupTool} | Rad ${cacheBrushRadius.toFixed(3)}`
+        ? `F ${time}/${playEnd} | ${anatomyLivePhysics ? "AnatomyPhys (Live)" : clothLivePhysics ? "ClothPhys (LMB Pull)" : simulating ? "Sim" : playing ? "Play" : clothPopupTool === "orbit" ? "Nav" : clothPopupTool === "pull" ? "Pull" : clothPopupTool}${["muscle", "fat", "bone", "cartilage", "skinStretch"].includes(clothPopupTool) ? ` | Grav ${anatomyGravity.toFixed(2)} | Int ${anatomyIntensity.toFixed(2)}${anatomyBusyMsg ? ` | ${anatomyBusyMsg}` : ""}` : ` | Rad ${cacheBrushRadius.toFixed(3)}`}`
         : hairPopupOpen
           ? `Rad: ${brushRadius.toFixed(3)} | Str: ${brushStrength.toFixed(2)} | Tip: ${drawTipPct}% | Den: ${drawDensity} | ${brushTool}`
           : undefined,
-      popupBrushRadiusPx: (hairPopupOpen || (clothPopupOpen && clothPopupTool !== "orbit" && clothPopupTool !== "pull" && !clothLivePhysics))
+      popupBrushRadiusPx: (hairPopupOpen || (clothPopupOpen && clothPopupTool !== "orbit" && clothPopupTool !== "pull" && !clothLivePhysics && !["muscle", "fat", "bone", "cartilage", "skinStretch"].includes(clothPopupTool)))
         ? (() => {
-            const activeRad = clothPopupOpen ? cacheBrushRadius : brushRadius;
+            if (clothPopupOpen) return getCacheBrushPxRad(popupSize.width, popupSize.height, popupCamera, cacheBrushRadius);
             const anchorRadius = Math.max(0.05, cameraAnchor.current?.radius ?? 0.5);
             const unitScale = Math.max(1e-4, cameraAnchor.current?.unitScale ?? 1.0);
             const aspectMin = Math.min(popupSize.width / Math.max(1, popupSize.height), 1);
@@ -2145,7 +2321,7 @@ export function NativeViewport({
               6,
               Math.min(
                 popupSize.height * 0.45,
-                ((activeRad * unitScale) / Math.max(1e-4, camDist * tanHalfFov)) * (popupSize.height * 0.5),
+                ((brushRadius * unitScale) / Math.max(1e-4, camDist * tanHalfFov)) * (popupSize.height * 0.5),
               ),
             );
           })()
@@ -2155,7 +2331,7 @@ export function NativeViewport({
         ? { ...hairBrush, vertexPct: brushVertexPct, nodeId: activeHairNodeId || undefined }
         : undefined,
       cacheBrush: cacheBrush
-        ? { ...cacheBrush, nodeId: activeCacheEditNodeId || undefined }
+        ? { ...cacheBrush, nodeId: activeCacheEditNodeId || undefined, anatomyGravity, anatomyIntensity }
         : undefined,
       clothSimStep:
         (simulating || simSingleStepFrame === time) && simSession
@@ -2227,6 +2403,17 @@ export function NativeViewport({
       cacheBrushMirror,
       cacheBrushRadius,
       cacheBrushStrength,
+    anatomyGravity,
+    anatomyIntensity,
+    anatomyGlobalAmount,
+    anatomySimSubsteps,
+    anatomySimIterations,
+    anatomySkinTension,
+    anatomyLivePhysics,
+    showEcorcheBone,
+    showEcorcheMuscle,
+    showEcorcheFat,
+    showEcorcheCart,
       playEnd,
       popupCamera,
       popupSize,
@@ -2333,6 +2520,19 @@ export function NativeViewport({
     setInteracting(false);
   }
 
+  function startCacheBrush(brush: NonNullable<typeof cacheBrush>) {
+    const source = previousViewportRequest.current;
+    const nodeId = source?.request.activeCacheEditNodeId;
+    if (!source || !nodeId || !queue.current) return;
+    // The first dab must run before a release, even when the view already
+    // has a frame in flight and ordinary preview requests are replaceable.
+    queue.current.enqueueRequired(source.context, {
+      ...source.request,
+      interactive: true,
+      cacheBrush: { ...brush, nodeId },
+    });
+  }
+
   function commitCacheBrush(
     brush: NonNullable<typeof cacheBrush>,
     source = previousViewportRequest.current,
@@ -2343,9 +2543,33 @@ export function NativeViewport({
       setInteracting(false);
       return;
     }
+    if (brush.strokeId !== undefined) {
+      queue.current.updatePending((pending) => {
+        const pendingBrush = pending.cacheBrush as typeof cacheBrush;
+        return pendingBrush?.strokeId === brush.strokeId ? { ...pending, cacheBrush: undefined } : pending;
+      });
+    }
+    if ((brush.tool === "fat" || brush.tool === "muscle" || brush.tool === "skinStretch") && !brush.undoStroke && !(brush as Record<string, unknown>).anatomyRelax) {
+      setAnatomyBusyMsg(
+        anatomyInitializedRef.current
+          ? "Solving soft-body tissue..."
+          : "Building soft-body tissue cage & GPU solver (first time)...",
+      );
+    }
     queue.current.enqueueRequired(source.context, {
       ...source.request,
-      cacheBrush: { ...brush, nodeId, commitUsd: true },
+      popupHoverOnly: false,
+      popupSkipImage: popupStateRef.current.clothPopupOpen ? true : source.request.popupSkipImage,
+      cacheBrush: {
+        ...brush,
+        nodeId,
+        anatomyGravity: popupStateRef.current.anatomyGravity,
+        anatomyIntensity: popupStateRef.current.anatomyIntensity,
+        simSubsteps: popupStateRef.current.anatomySimSubsteps,
+        simIterations: popupStateRef.current.anatomySimIterations,
+        skinTension: popupStateRef.current.anatomySkinTension,
+        commitUsd: brush.commitUsd !== undefined ? brush.commitUsd : true,
+      },
     });
     setCacheBrush(null);
     setInteracting(false);
@@ -2369,6 +2593,32 @@ export function NativeViewport({
   const showBusyStatus =
     busy && !gizmoDragging && !hairBrush && !playing && !simulating && (!frame || presentedContext !== currentContextKey || activeStatus !== null);
   const [busyElapsedSec, setBusyElapsedSec] = useState(0);
+  useEffect(() => {
+    if (!anatomyLivePhysics || !clothPopupOpen) return;
+    const id = window.setInterval(() => {
+      if (busyRef.current) return;
+      const st = popupStateRef.current;
+      commitCacheBrush({
+        nx: 0.5, ny: 0.5, prevNx: 0.5, prevNy: 0.5,
+        radius: st.cacheBrushRadius, strength: st.cacheBrushStrength,
+        tool: "fat", anatomyRelax: true, commitUsd: false,
+        mirror: st.cacheBrushMirror,
+        seq: ++cacheSeqRef.current,
+      } as unknown as NonNullable<typeof cacheBrush>);
+    }, 120);
+    return () => window.clearInterval(id);
+  }, [anatomyLivePhysics, clothPopupOpen]);
+
+  useEffect(() => {
+    anatomyInitializedRef.current = false;
+    setAnatomyLivePhysics(false);
+  }, [activeCacheEditNodeId]);
+  useEffect(() => {
+    if (!busy && anatomyBusyMsg) {
+      anatomyInitializedRef.current = true;
+      setAnatomyBusyMsg(null);
+    }
+  }, [busy, anatomyBusyMsg]);
   useEffect(() => {
     if (!showBusyStatus) {
       setBusyElapsedSec(0);
@@ -2647,18 +2897,18 @@ export function NativeViewport({
     };
   }, []);
 
-  function getCacheBrushPxRad(viewWidth: number, viewHeight: number): number {
+  function getCacheBrushPxRad(viewWidth: number, viewHeight: number, viewCamera = camera, radius = cacheBrushRadius): number {
     const anchorRadius = Math.max(0.05, cameraAnchor.current?.radius ?? 0.5);
     const aspectMin = Math.min(viewWidth / Math.max(1, viewHeight), 1);
     const fitTan = Math.tan((22.5 * Math.PI) / 180);
     const baseFovRad = Math.atan(fitTan * aspectMin);
-    const camDist = (anchorRadius / Math.sin(baseFovRad)) * 1.15 * Math.max(0.002, camera.zoom);
+    const camDist = (anchorRadius / Math.sin(baseFovRad)) * 1.15 * Math.max(0.002, viewCamera.zoom);
     const tanHalfFov =
-      camera.projection === "orthographic"
+      viewCamera.projection === "orthographic"
         ? fitTan
-        : Math.tan((((camera.fov ?? 45) * 0.5) * Math.PI) / 180);
+        : Math.tan((((viewCamera.fov ?? 45) * 0.5) * Math.PI) / 180);
     // Scale brush radius relative to scene anchor so cursor is always intuitive regardless of asset units
-    const worldRad = cacheBrushRadius * Math.max(0.1, anchorRadius);
+    const worldRad = radius * Math.max(0.1, anchorRadius);
     return Math.max(
       8,
       Math.min(viewHeight * 0.45, (worldRad / Math.max(1e-4, camDist * tanHalfFov)) * (viewHeight * 0.5)),
@@ -2744,12 +2994,12 @@ export function NativeViewport({
         const nx = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
         const ny = Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height));
         const strokeId = ++cacheStrokeIdRef.current;
-        cacheDragRef.current = { nx, ny, strokeId };
+        cacheDragRef.current = { nx, ny, strokeId, moved: false };
         lastCacheCursor.current = { strokeId, nx, ny };
         const pxRad = getCacheBrushPxRad(rect.width, rect.height);
         const screenRadiusFrac = pxRad / Math.max(1, rect.height * 0.5);
         setInteracting(true);
-        setCacheBrush({
+        startCacheBrush({
           nx,
           ny,
           prevNx: nx,
@@ -2833,7 +3083,7 @@ export function NativeViewport({
     drag.current = {
       x: event.clientX,
       y: event.clientY,
-      pan: !isDolly && ((!canvasModeHeld && event.shiftKey) || event.button === 2),
+      pan: !isDolly && (lockOrbit || (!canvasModeHeld && event.shiftKey) || event.button === 2),
       dolly: isDolly,
       camera,
     };
@@ -2985,12 +3235,15 @@ export function NativeViewport({
         prevNx: prev.nx,
         prevNy: prev.ny,
         radius: cacheBrushRadius,
+        screenRadiusFrac: rect && rect.height > 0
+          ? getCacheBrushPxRad(rect.width, rect.height) / (rect.height * .5)
+          : undefined,
         strength: cacheBrushStrength,
         tool: cacheBrushTool,
         mirror: cacheBrushMirror,
           invert: cacheBrushInvert || (!canvasModeHeld && event.shiftKey),
         commitUsd: true,
-        commitOnly: true,
+        commitOnly: !prev.moved && Math.hypot(nx - prev.nx, ny - prev.ny) < 1e-4,
         strokeId: prev.strokeId,
         seq: ++cacheSeqRef.current,
       });
@@ -3165,7 +3418,9 @@ export function NativeViewport({
       const nx = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
       const ny = Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height));
       const prev = cacheDragRef.current;
-      cacheDragRef.current = { nx, ny, strokeId: prev.strokeId };
+      cacheDragRef.current = {
+        nx, ny, strokeId: prev.strokeId, moved: prev.moved || nx !== prev.nx || ny !== prev.ny,
+      };
       const pxRad = getCacheBrushPxRad(rect.width, rect.height);
       const screenRadiusFrac = pxRad / Math.max(1, rect.height * 0.5);
       setCacheBrush({
@@ -3527,7 +3782,7 @@ export function NativeViewport({
             </>
           );
         })()}
-        {cacheSculptMode && hasCacheEdit && brushCursor && (() => {
+        {sceneMode && cacheSculptMode && hasCacheEdit && brushCursor && (() => {
           let patchFalloff = 1.4;
           if (graph && activeCacheEditNodeId) {
             try {
@@ -3550,6 +3805,7 @@ export function NativeViewport({
             fat: "250, 204, 80",
             bone: "230, 230, 255",
             cartilage: "45, 212, 191",
+            skinStretch: "244, 168, 212",
           };
           const anatomyColour = anatomyColours[cacheBrushTool];
           const rgb = anatomyColour ?? (
@@ -3560,16 +3816,40 @@ export function NativeViewport({
                 : isCloth
                   ? "56, 189, 248"
                   : "168, 85, 247");
+          if (anatomyColour) {
+            return (
+              <>
+                <div
+                  style={{
+                    position: "absolute",
+                    left: brushCursor.x - 10,
+                    top: brushCursor.y - 1,
+                    width: 20,
+                    height: 2,
+                    background: `rgba(${rgb}, 0.95)`,
+                    boxShadow: "0 0 2px rgba(0, 0, 0, 0.85)",
+                    pointerEvents: "none",
+                    zIndex: 8,
+                  }}
+                />
+                <div
+                  style={{
+                    position: "absolute",
+                    left: brushCursor.x - 1,
+                    top: brushCursor.y - 10,
+                    width: 2,
+                    height: 20,
+                    background: `rgba(${rgb}, 0.95)`,
+                    boxShadow: "0 0 2px rgba(0, 0, 0, 0.85)",
+                    pointerEvents: "none",
+                    zIndex: 8,
+                  }}
+                />
+              </>
+            );
+          }
           return (
             <>
-              {anatomyColour && (
-                <div style={{
-                  position: "absolute", pointerEvents: "none",
-                  left: brushCursor.x - pxRad, top: brushCursor.y - pxRad,
-                  width: pxRad * 2, height: pxRad * 2, borderRadius: "50%",
-                  background: `radial-gradient(circle, rgba(${rgb}, 0.24), rgba(${rgb}, 0) 72%)`,
-                }} />
-              )}
               {isCloth && (
                 <div
                   style={{
@@ -3773,6 +4053,23 @@ export function NativeViewport({
             pick={(x, y, opts) => pickPrimAtClientPoint(x, y, false, undefined, { meshOnly: true, targetPrim: opts?.targetPrim })}
           />
         )}
+        {warpOverlay && frame?.viewProjection && (
+          <WarpViewportOverlay
+            overlay={warpOverlay}
+            graph={graph}
+            upAxis={upAxis}
+            matrix={frame.viewProjection}
+            width={size.width}
+            height={size.height}
+            pick={(x, y, opts) => pickPrimAtClientPoint(x, y, false, undefined, { meshOnly: true, targetPrim: opts?.targetPrim })}
+          />
+        )}
+        {typeof characterExplodedOverlay === "function"
+          ? characterExplodedOverlay({
+              viewProjection: frame?.viewProjection,
+              explodedAnchors: frame?.explodedAnchors,
+            })
+          : characterExplodedOverlay}
         {sceneMode && contextMenu && (
           <div
             className="scene-context-menu"
@@ -3889,6 +4186,53 @@ export function NativeViewport({
             >
               Set orbit pivot
             </button>
+          </div>
+        )}
+        {anatomyBusyMsg && (
+          <div
+            style={{
+              position: "absolute",
+              left: "50%",
+              bottom: 52,
+              transform: "translateX(-50%)",
+              zIndex: 30,
+              minWidth: 260,
+              padding: "10px 16px",
+              borderRadius: 10,
+              background: "rgba(18, 20, 26, 0.90)",
+              border: "1px solid rgba(250, 204, 80, 0.45)",
+              boxShadow: "0 8px 24px rgba(0, 0, 0, 0.45)",
+              color: "#f4f4f6",
+              fontSize: 12,
+              pointerEvents: "none",
+              display: "flex",
+              flexDirection: "column",
+              gap: 6,
+            }}
+          >
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
+              <span>{anatomyBusyMsg}</span>
+              {busyElapsedSec > 0 && <span style={{ opacity: 0.7 }}>{busyElapsedSec}s</span>}
+            </div>
+            <div
+              style={{
+                width: "100%",
+                height: 4,
+                borderRadius: 2,
+                background: "rgba(255, 255, 255, 0.14)",
+                overflow: "hidden",
+              }}
+            >
+              <div
+                style={{
+                  width: "45%",
+                  height: "100%",
+                  borderRadius: 2,
+                  background: "linear-gradient(90deg, #facc15, #f97316)",
+                  animation: "pulse 1.1s ease-in-out infinite",
+                }}
+              />
+            </div>
           </div>
         )}
         {showBusyStatus && (
@@ -4087,7 +4431,8 @@ export function NativeViewport({
                 className={cacheSculptMode ? "chosen" : ""}
                 title="Toggle Cache Sculptor Mesh Sculpting & Cloth Physics Brushes on the main viewport"
                 onClick={() => {
-                  setCacheSculptMode((prev) => !prev);
+                  if (!cacheSculptMode) switchToSceneMode();
+                  setCacheSculptMode(!cacheSculptMode);
                 }}
               >
                 {cacheSculptMode ? "Sculpt / Cloth (Active)" : "Sculpt / Cloth"}
@@ -4096,7 +4441,7 @@ export function NativeViewport({
                 <button
                   type="button"
                   className={clothPopupOpen ? "chosen" : ""}
-                  title="Open or close the dedicated RTX Cloth Sculpt & Live Physics window"
+                  title="Open or close the dedicated RTX Sculpt & Simulation window"
                   onClick={() => {
                     const next = !clothPopupOpen;
                     if (next) {
@@ -4104,7 +4449,7 @@ export function NativeViewport({
                       setSimulating(false);
                       setPlaying(false);
                       setPopupCamera({ ...camera });
-                      setClothPopupTool(cacheSculptMode ? cacheBrushTool : "pull");
+                      setClothPopupTool(cacheSculptMode ? cacheBrushTool : "grab");
                     } else {
                       setClothLivePhysics(false);
                       clothMousePullRef.current = null;
@@ -4115,7 +4460,7 @@ export function NativeViewport({
                     setClothPopupOpen(next);
                   }}
                 >
-                  {clothPopupOpen ? "RTX Cloth (Open)" : "RTX Cloth"}
+                  {clothPopupOpen ? "RTX Sculpt (Open)" : "RTX Sculpt"}
                 </button>
               )}
               {cacheSculptMode && (
@@ -4127,10 +4472,11 @@ export function NativeViewport({
                     ["grab", "Grab", "Screen-plane sculpt grab brush"],
                     ["smooth", "Smooth", "Volume-preserving Taubin surface smooth brush"],
                     ["inflate", "Inflate", "Displace along surface normals (Shift to push in)"],
-                    ["muscle", "Muscle", "Sculpt along the fitted face or body region. Shift or Invert reduces bulk."],
-                    ["fat", "Fat", "Fill a fitted tissue region. Shift or Invert hollows it."],
+                    ["muscle", "Muscle", "Shape the resting muscle beneath the skin. Shift or Invert narrows its cross-section."],
+                    ["fat", "Fat", "Add soft tissue volume. On the neck, volume gathers below the stroke and sags downward. Shift or Invert reduces volume."],
                     ["bone", "Bone", "Project a face or joint contour. Shift or Invert recesses it."],
                     ["cartilage", "Cartilage", "Shape a supported nose or joint contour. Shift or Invert recesses it."],
+                    ["skinStretch", "Skin Stretch", "Drag right to loosen/stretch skin between pinned areas; drag left to tighten/retract sagged skin."],
                     ["pinch", "Pinch", "Sharpen folds and creases toward cursor"],
                     ["flatten", "Flatten", "Flatten surface toward local average plane"],
                     ["mask", "Mask", "Paint vertex mask / pin weights to lock cloth or mesh regions"],
@@ -4140,7 +4486,22 @@ export function NativeViewport({
                       key={id}
                       type="button"
                       className={cacheBrushTool === id ? "chosen" : ""}
-                      onClick={() => setCacheBrushTool(id)}
+                      onClick={() => {
+                        setCacheBrushTool(id);
+                        if (clothPopupOpen) {
+                          setClothPopupTool(id);
+                          if (clothLivePhysics) {
+                            clothLiveCommitRef.current = true;
+                            clothMousePullRef.current = null;
+                            setClothLivePhysics(false);
+                            setClothLiveTick((t) => t + 1);
+                          }
+                          setSimulating(false);
+                          setPlaying(false);
+                        } else {
+                          switchToSceneMode();
+                        }
+                      }}
                       title={title}
                     >
                       {label}
@@ -4192,6 +4553,69 @@ export function NativeViewport({
                       style={{ width: "42px" }}
                     />
                   </label>
+                  {["muscle", "fat", "bone", "cartilage", "skinStretch"].includes(cacheBrushTool) && (
+                    <>
+                      <label title="Anatomy sag gravity (drag dot or type 0–2)">
+                        Grav
+                        <NumberInput
+                          value={anatomyGravity}
+                          min={0}
+                          max={2}
+                          step={0.05}
+                          onChange={(e) => {
+                            const v = Number(e.target.value);
+                            if (Number.isFinite(v)) setAnatomyGravity(Math.min(2, Math.max(0, v)));
+                          }}
+                          style={{ width: "48px" }}
+                        />
+                      </label>
+                      <label title="Anatomy intensity multiplier (drag dot or type 0.1–100)">
+                        Int
+                        <NumberInput
+                          value={anatomyIntensity}
+                          min={0.1}
+                          max={100}
+                          step={0.5}
+                          onChange={(e) => {
+                            const v = Number(e.target.value);
+                            if (Number.isFinite(v)) setAnatomyIntensity(Math.min(100, Math.max(0.1, v)));
+                          }}
+                          style={{ width: "48px" }}
+                        />
+                      </label>
+                      <label title="Global amount to apply to all anatomical groups (-5 to 5)">
+                        Amt
+                        <NumberInput
+                          value={anatomyGlobalAmount}
+                          min={-5}
+                          max={5}
+                          step={0.1}
+                          onChange={(e) => {
+                            const v = Number(e.target.value);
+                            if (Number.isFinite(v)) setAnatomyGlobalAmount(Math.min(5, Math.max(-5, v)));
+                          }}
+                          style={{ width: "48px" }}
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const gTool = ["fat", "muscle", "skinStretch"].includes(cacheBrushTool) ? cacheBrushTool : "fat";
+                          setAnatomyBusyMsg(`Applying ${gTool} to all groups...`);
+                          commitCacheBrush({
+                            nx: 0.5, ny: 0.5, prevNx: 0.5, prevNy: 0.5,
+                            radius: cacheBrushRadius, strength: cacheBrushStrength,
+                            tool: gTool, anatomyGlobal: true, anatomyGlobalAmount,
+                            invert: cacheBrushInvert, mirror: cacheBrushMirror, commitUsd: true,
+                            seq: ++cacheSeqRef.current,
+                          } as unknown as NonNullable<typeof cacheBrush>);
+                        }}
+                        title="Apply the selected anatomy brush to all groups at once"
+                      >
+                        Apply All
+                      </button>
+                    </>
+                  )}
                   <button
                     type="button"
                     className={cacheBrushInvert ? "chosen" : ""}
@@ -4869,7 +5293,7 @@ export function NativeViewport({
             </p>
           </details>
         )}
-        {error && renderer === "OmniverseRTX" && (
+        {error && renderer === "OmniverseRTX" && !clothPopupOpen && !hairPopupOpen && (
           <div className="viewport-render-error">
             <span role="alert">
               {error.includes("NVIDIA RTX timed out") ? "RTX preview timed out." : "RTX preview failed."}

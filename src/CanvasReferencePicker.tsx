@@ -1,7 +1,7 @@
 import { createContext, useContext, useEffect, useId, useRef, useState, type ComponentPropsWithoutRef } from "react";
 import { createPortal } from "react-dom";
 import { isTauri } from "@tauri-apps/api/core";
-import { PrimSelectionPicker } from "./PrimSelectionPicker";
+import { PrimSelectionPicker, type PrimSelectType } from "./PrimSelectionPicker";
 
 type ReferenceKind = "prim" | "material" | "node";
 type Pick = { id: string; kind: ReferenceKind; accept: (value: string) => boolean };
@@ -45,10 +45,11 @@ export function useCanvasReferencePicker(scope: string) {
 export const CanvasReferenceContext = createContext<ReturnType<typeof useCanvasReferencePicker> | null>(null);
 export const PrimBrowserGraphContext = createContext<(() => string) | null>(null);
 
-export function PrimBrowseButton({ value = "", multiple, material, disabled, accepts, getBrowseGraph, onApply }: {
+export function PrimBrowseButton({ value = "", multiple, material, selectType, disabled, accepts, getBrowseGraph, onApply }: {
   value?: string;
   multiple?: boolean;
   material?: boolean;
+  selectType?: PrimSelectType;
   disabled?: boolean;
   accepts?: (path: string) => boolean;
   getBrowseGraph?: () => string;
@@ -59,6 +60,7 @@ export function PrimBrowseButton({ value = "", multiple, material, disabled, acc
   const [graph, setGraph] = useState("");
   const [draft, setDraft] = useState<string[]>([]);
   const [initial, setInitial] = useState<string[]>([]);
+  const resolvedSelectType: PrimSelectType = selectType ?? (material ? "Material" : "Any");
   if (!getGraph || !isTauri()) return null;
   return <>
     <button type="button" className="canvas-reference-button" disabled={disabled} onClick={() => {
@@ -75,11 +77,15 @@ export function PrimBrowseButton({ value = "", multiple, material, disabled, acc
         setGraph("");
       }}
       title={material ? "Choose a material" : "Choose prims"} single={!multiple}
-      selectType={material ? "Material" : "Any"} accepts={accepts}
+      selectType={resolvedSelectType} accepts={accepts}
       description="Browse the stage or search for prims by name, path, or wildcard."
-      selectionHint={multiple ? "Add paths or patterns to this field." : "Choose one prim."}
+      selectionHint={multiple
+        ? (resolvedSelectType === "BasisCurves"
+          ? "Tick curve prims or add wildcard patterns (e.g. *, *Eyebrow*)."
+          : "Add paths or patterns to this field.")
+        : (resolvedSelectType === "Mesh" ? "Choose one mesh prim." : "Choose one prim.")}
       validate={multiple ? value => value.includes(",") ? "Enter one path or pattern per row." : undefined : undefined}
-      isPattern={multiple ? value => !value.startsWith("/") || value.includes("*") : undefined} />}
+      isPattern={multiple ? value => !value.startsWith("/") || /[*?[\]]/.test(value) || value.startsWith("!") : undefined} />}
   </>;
 }
 
@@ -139,9 +145,10 @@ export function appendPrimReference(current: string, path: string) {
   return terms.includes(path) ? current : [...terms, path].join(", ");
 }
 
-export function CanvasReferenceInput({ pickMaterial, multiplePrims, getBrowseGraph, onValueChange, ...input }: Omit<ComponentPropsWithoutRef<"input">, "onChange"> & {
+export function CanvasReferenceInput({ pickMaterial, multiplePrims, selectType, getBrowseGraph, onValueChange, ...input }: Omit<ComponentPropsWithoutRef<"input">, "onChange"> & {
   pickMaterial?: boolean;
   multiplePrims?: boolean;
+  selectType?: PrimSelectType;
   getBrowseGraph?: () => string;
   onValueChange: (value: string) => void;
 }) {
@@ -154,7 +161,7 @@ export function CanvasReferenceInput({ pickMaterial, multiplePrims, getBrowseGra
   return <span className="canvas-reference-field">
     <input {...input} title={current || input.title} onChange={event => onValueChange(event.target.value)} />
     {!input.disabled && !input.readOnly && <PrimBrowseButton value={current} multiple={multiplePrims}
-      material={pickMaterial} getBrowseGraph={getBrowseGraph} onApply={choose} />}
+      material={pickMaterial} selectType={selectType} getBrowseGraph={getBrowseGraph} onApply={choose} />}
     {!input.disabled && !input.readOnly && <CanvasPickButton kind={pickMaterial ? "material" : "prim"} onPick={path => {
       if (multiplePrims && current && current !== "*") setPicked(path);
       else choose(path);

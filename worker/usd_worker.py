@@ -795,8 +795,10 @@ class Viewport:
                             nh = n.get('hair') or {}
                             if oh.get('eyebrow') != nh.get('eyebrow') or oh.get('eyelash') != nh.get('eyelash') or oh.get('hairLocks') != nh.get('hairLocks'):
                                 changed_h.append(nh)
-                    if changed_h:
-                        facial_only = changed_h
+                    if changed_h and sum(n.get('operation') == 'hair' for n in graph.get('nodes', []) if isinstance(n, dict)) == 1:
+                        root = self.stage.GetPrimAtPath('/Scene')
+                        if (not root or not any(c.GetName().startswith('HairLocks_Groom_') for c in root.GetChildren())) and not __import__('usd_graph').has_foreign_hair_lock_scope(self.stage, self.current_graph):
+                            facial_only = changed_h
         if groom_committed:
             self.path = path
             self.current_graph = graph
@@ -863,7 +865,7 @@ class Viewport:
                         apply_eyelash(self.stage, lash_cfg)
                     locks_cfg = nh.get('hairLocks')
                     if isinstance(locks_cfg, list) and locks_cfg:
-                        apply_hair_locks(self.stage, locks_cfg)
+                        apply_hair_locks(self.stage, locks_cfg, time_code=Usd.TimeCode(float(request.get('frame', 0))))
             if self.auto_preview is not None and self.auto_preview[0] != self.stage:
                 self.auto_preview = None
             self.path = path
@@ -1717,6 +1719,7 @@ class Viewport:
             except Exception:
                 gizmo_stroke_result = None
         picked_point = None
+        picked_mirror_frame = None
         picked_distance = None
         picked_orbit = None
         pick = request.get('pick')
@@ -1773,6 +1776,12 @@ class Viewport:
                     hit_s = hit["point"]
                     hit_v = view_conversion.Transform(Gf.Vec3d(*hit_s))
                     picked_point = [float(hit_v[0]), float(hit_v[1]), float(hit_v[2])]
+                    mirror_frame = hit.get("mirrorFrame")
+                    if mirror_frame:
+                        picked_mirror_frame = {
+                            "origin": list(view_conversion.Transform(Gf.Vec3d(*mirror_frame["origin"]))),
+                            "axes": [list(view_conversion.TransformDir(Gf.Vec3d(*axis)).GetNormalized()) for axis in mirror_frame["axes"]],
+                        }
                     hit_mesh_path = hit.get("meshPath")
                     hit_face_index = hit.get("faceIndex")
                     delta_v = hit_v - eye
@@ -1827,6 +1836,7 @@ class Viewport:
                 'pickedPrim': picked_prim,
                 'pickedMaterial': picked_material,
                 'pickedPoint': picked_point,
+                'pickedMirrorFrame': picked_mirror_frame,
                 'pickedOrbit': picked_orbit,
                 'pickedDistance': picked_distance,
                 'cameraSync': camera_sync,
@@ -1858,17 +1868,17 @@ class Viewport:
                     'stop': engine.IsStopRendererSupported(),
                     'featureParity': 'not inferred; renderer-specific schema/material support requires verification'},
                 'gpu': self.gpu, 'converged': converged, 'frame': frame,
-                'cameraAnchor': {
+                'cameraAnchor': (lambda _active_gizmo: {
                     'session': str(request.get('cameraSession') or ''),
                     'fit': int(request.get('frameFit', 0)),
                     'center': [float(self.camera_anchor[0][0]), float(self.camera_anchor[0][1]), float(self.camera_anchor[0][2])],
                     'radius': float(self.camera_anchor[1]),
                     'translation': list(self.camera_anchor_translation or [0.0, 0.0, 0.0]),
-                    'transformTarget': self.camera_anchor_target,
+                    'transformTarget': _active_gizmo,
                     'gizmoOffset': __import__('viewport_bounds').transform_gizmo_offset(
                         stage,
                         graph,
-                        self.camera_anchor_target,
+                        _active_gizmo,
                         getattr(self, 'live_transforms', None),
                         getattr(self, 'live_grooms', None),
                         self.camera_anchor[0],
@@ -1876,12 +1886,12 @@ class Viewport:
                         frame=frame,
                     ),
                     'gizmoParentBasis': __import__('viewport_bounds').transform_gizmo_parent_basis(
-                        self.camera_anchor_target,
+                        _active_gizmo,
                         getattr(self, 'live_grooms', None),
                         view_conversion=view_conversion,
                         frame=frame,
                     ),
-                },
+                })(__import__('viewport_bounds').transform_gizmo_translation(graph, request.get('transformGizmoNodeId'), request.get('transformEdit'))[0] or self.camera_anchor_target),
                 'renderMs': round(render_ms, 2), 'captureMs': round(capture_ms, 2),
                 'totalMs': round((time.perf_counter() - started) * 1000, 2),
                 'pngBytes': len(encoded) if encoding == 'png' else 0,
@@ -2049,6 +2059,9 @@ def dispatch(request):
         return {'reset': True}
     if operation == 'scene_children':
         return scene_children(request)
+    if operation == 'globalskin_matches':
+        from usd_graph import globalskin_matches
+        return globalskin_matches(request)
     if operation == 'materialx_rule_matches':
         return materialx_rule_matches(request)
     if operation == 'asset_override_inputs':
@@ -2079,12 +2092,109 @@ def dispatch(request):
                 "skippedCount": value.get("skippedCount", 0),
                 "regions": {key: {field: list(vector) for field, vector in region.items()}
                             for key, region in value.get("regions", {}).items()}}
+    if operation == 'resolve_head_uv':
+        import numpy as np
+        from pxr import Gf, UsdGeom
+        graph = request.get('graph')
+        graph = json.loads(graph) if isinstance(graph, str) else graph
+        with usd_graph._skip_non_mesh_simulation(skip_hair=True):
+            stage, alive, _ = compile_graph(graph)
+        mesh_prim = None
+        for prim in stage.Traverse():
+            if prim.IsA(UsdGeom.Mesh):
+                pname = prim.GetName().lower()
+                if 'head_lod0_mesh' in pname or (mesh_prim is None and 'head' in pname):
+                    mesh_prim = prim
+                    if 'head_lod0_mesh' in pname:
+                        break
+        if mesh_prim is None:
+            return {'worldPoints': [], 'uvs': []}
+        mesh = UsdGeom.Mesh(mesh_prim)
+        pts_attr = mesh.GetPointsAttr().Get()
+        if not pts_attr:
+            return {'worldPoints': [], 'uvs': []}
+        from pxr import Gf, UsdGeom, UsdSkel, Vt
+        xform_cache = UsdGeom.XformCache()
+        xf = xform_cache.GetLocalToWorldTransform(mesh_prim)
+        skinned_pts = pts_attr
+        try:
+            skel_cache = UsdSkel.Cache()
+            skel_root = UsdSkel.Root.Find(mesh_prim)
+            if skel_root:
+                skel_cache.Populate(skel_root, Usd.TraverseInstanceProxies())
+                skin_query = skel_cache.GetSkinningQuery(mesh_prim)
+                binding = UsdSkel.BindingAPI(mesh_prim)
+                skel_prim = binding.GetInheritedSkeleton()
+                if skin_query and skin_query.IsValid() and skel_prim:
+                    skel_query = skel_cache.GetSkelQuery(skel_prim)
+                    if skel_query and skel_query.IsValid():
+                        xforms = skel_query.ComputeSkinningTransforms(Usd.TimeCode.Default())
+                        if xforms:
+                            pts_copy = Vt.Vec3fArray(pts_attr)
+                            if skin_query.ComputeSkinnedPoints(xforms, pts_copy, Usd.TimeCode.Default()):
+                                skinned_pts = pts_copy
+                                # ComputeSkinnedPoints returns points in skeleton space, not mesh space!
+                                xf = xform_cache.GetLocalToWorldTransform(skel_prim)
+        except Exception:
+            pass
+        world_verts = np.array([tuple(xf.Transform(Gf.Vec3d(p))) for p in skinned_pts], dtype=np.float64)
+        stage_up = str(UsdGeom.GetStageUpAxis(stage) or 'Y').upper()
+        view_up = str(request.get('upAxis') or 'Y').upper()
+        if stage_up == 'Z' and view_up == 'Y':
+            # Rotate Z-up -> Y-up (-90 deg around X): (x, y, z) -> (x, z, -y)
+            world_verts = np.stack([world_verts[:, 0], world_verts[:, 2], -world_verts[:, 1]], axis=1)
+        elif stage_up == 'Y' and view_up == 'Z':
+            # Rotate Y-up -> Z-up (+90 deg around X): (x, y, z) -> (x, -z, y)
+            world_verts = np.stack([world_verts[:, 0], -world_verts[:, 2], world_verts[:, 1]], axis=1)
+        st_pv = UsdGeom.PrimvarsAPI(mesh_prim).GetPrimvar('st')
+        if not st_pv or not st_pv.HasValue():
+            return {'worldPoints': [], 'uvs': []}
+        st_vals = np.array(st_pv.Get(), dtype=np.float64)
+        st_interp = st_pv.GetInterpolation()
+        # Build per-corner (world_pos, uv) arrays for exact UV <-> 3D world lookup
+        fvi = np.array(mesh.GetFaceVertexIndicesAttr().Get() or [], dtype=np.int32)
+        if st_interp == UsdGeom.Tokens.faceVarying:
+            st_idx = st_pv.GetIndices()
+            corner_uvs = st_vals[np.array(st_idx, dtype=np.int32)] if st_idx else st_vals[:len(fvi)]
+            corner_pts = world_verts[fvi]
+        else:
+            corner_uvs = st_vals
+            corner_pts = world_verts
+        # Convert USD st (V=0 bottom) to image UV (V=0 top)
+        img_uvs = np.stack([corner_uvs[:, 0], 1.0 - corner_uvs[:, 1]], axis=1)
+        if request.get('returnMesh'):
+            # Return a lightweight decimated skinned head mesh (pts + img_uvs) for 60fps client-side 3D marker dragging
+            step = max(1, len(corner_pts) // 4500)
+            pts_sub = corner_pts[::step]
+            uvs_sub = img_uvs[::step]
+            return {
+                'meshPts': [[round(float(p[0]), 4), round(float(p[1]), 4), round(float(p[2]), 4)] for p in pts_sub],
+                'meshUvs': [[round(float(u[0]), 5), round(float(u[1]), 5)] for u in uvs_sub],
+            }
+        out_world = []
+        for uv in (request.get('uvs') or []):
+            q = np.array([float(uv[0]), float(uv[1])], dtype=np.float64)
+            d2 = np.sum((img_uvs - q) ** 2, axis=1)
+            idx = int(np.argmin(d2))
+            p = corner_pts[idx]
+            out_world.append([float(p[0]), float(p[1]), float(p[2])])
+        out_uvs = []
+        for wp in (request.get('worldPoints') or []):
+            q = np.array([float(wp[0]), float(wp[1]), float(wp[2])], dtype=np.float64)
+            d2 = np.sum((corner_pts - q) ** 2, axis=1)
+            idx = int(np.argmin(d2))
+            u, v = img_uvs[idx]
+            out_uvs.append([float(u), float(v)])
+        return {'worldPoints': out_world, 'uvs': out_uvs}
     if operation == 'inspect_stage_skeletons':
         return inspect_stage_skeletons(request)
     if operation == 'export_character_body':
         return export_character_body(request)
     if operation == 'export_md_bridge_handoff':
         return export_md_bridge_handoff(request)
+    if operation == 'delete_source_conversion':
+        from usd_graph import delete_source_conversion
+        return delete_source_conversion(request)
     if operation == 'convert_source_to_usd':
         return convert_source_to_usd(request)
     if operation == 'materialx_document':

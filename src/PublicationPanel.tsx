@@ -32,6 +32,7 @@ type Review = {
   inputPrims: { path: string; type: string }[];
   baselinePrims: { path: string; type: string }[];
   editedPrims: { path: string; type: string }[];
+  newPrimCandidates: { path: string; type: string }[];
 };
 
 type BaselineMapping = {
@@ -87,7 +88,7 @@ export function PublicationPanel({
   const [analysisRequest, setAnalysisRequest] = useState(0);
   const handledAnalysis = useRef(0);
   const analysisAlignment = useRef(false);
-  const [newPrimPaths, setNewPrimPaths] = useState<string[]>([]);
+  const [newPrimPaths, setNewPrimPaths] = useState<string[] | null>(null);
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const liveForBaseline = live && live.baselineDependencyId === native?.baselineDependencyId &&
@@ -99,6 +100,7 @@ export function PublicationPanel({
   const [review, setReview] = useState<Review | null>(null);
   const [inventory, setInventory] = useState<Review | null>(null);
   const [query, setQuery] = useState("");
+  const [showAllMatches, setShowAllMatches] = useState(false);
   const [page, setPage] = useState(0);
   const [message, setMessage] = useState("");
 
@@ -172,6 +174,16 @@ export function PublicationPanel({
         );
         return;
       }
+      const candidates = result.newPrimCandidates.map(prim => prim.path);
+      const previousCandidates = new Set(inventory?.newPrimCandidates.map(prim => prim.path) ?? []);
+      const selected = candidates.filter(path => newPrimPaths === null || newPrimPaths.includes(path) || !previousCandidates.has(path));
+      if (JSON.stringify(selected) !== JSON.stringify(newPrimPaths ?? [])) {
+        setInventory(result);
+        setNewPrimPaths(selected);
+        analysisAlignment.current = false;
+        setAnalysisRequest(value => value + 1);
+        return;
+      }
       const unresolved = result.report.conflicts.find(
         (c) => c.property === "correspondence",
       );
@@ -187,7 +199,9 @@ export function PublicationPanel({
           ? `Resolve ${result.report.conflicts.length} issue(s) below, then analyse again.`
           : result.report.applied.length
             ? `Ready to apply ${result.report.applied.length} change(s).`
-            : "No allowed changes found. Check the node’s Allowed edits if you expected changes.",
+            : liveForBaseline
+              ? "No changes selected. Apply to clear the previous adjustment."
+              : "No changes selected. Apply to pass through upstream unchanged.",
       );
     } catch (error) {
       setReview(null);
@@ -263,7 +277,7 @@ export function PublicationPanel({
         seeded.set(m.baselinePath, m);
       }
     }
-    setNewPrimPaths([]);
+    setNewPrimPaths(null);
     setMapping([...seeded.values()]);
     setDeletions([]);
     setReview(null);
@@ -305,6 +319,33 @@ export function PublicationPanel({
     }
   }
 
+  async function fetchBlenderEdits() {
+    try {
+      const { save } = await import("@tauri-apps/plugin-dialog");
+      const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+      const path = await save({
+        title: "Save fetched Blender edits",
+        defaultPath: data.nativeProject.replace(/\.blend$/i, `.edited-${stamp}.usdc`),
+        filters: [{ name: "Binary USD", extensions: ["usdc"] }],
+      });
+      if (!path) return;
+      setBusy(true);
+      setProgress("Exporting saved Blender edits with Quickstart settings…");
+      setMessage("Fetching edits from the saved Blender project…");
+      const result = await invoke<{ path: string }>("fetch_blender_edits", { project, nodeId, path });
+      if (latest.current !== key) {
+        setMessage("Project changed during export. Browse the fetched USD to review it.");
+        return;
+      }
+      setEdited(result.path);
+      openAnalysis();
+    } catch (error) {
+      setMessage(String(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   function changeMapping(path: string, patch: Partial<Correspondence>) {
     const automatic = inventory?.correspondence.find(
       (m) => m.baselinePath === path,
@@ -324,8 +365,20 @@ export function PublicationPanel({
     ]);
   }
 
-  const rows = (inventory?.baselinePrims || []).filter((p) =>
-    p.path.toLowerCase().includes(query.toLowerCase()),
+  const relevantMatchPaths = new Set<string>([
+    ...(inventory?.report.conflicts.map((row) => row.prim) || []),
+    ...(inventory?.report.applied.map((row) => row.prim) || []),
+    ...(inventory?.report.preserved.map((row) => row.prim) || []),
+    ...mapping.map((m) => m.baselinePath),
+  ]);
+  const relevantBaselineCount = (inventory?.baselinePrims || []).filter((p) =>
+    relevantMatchPaths.has(p.path),
+  ).length;
+  const allBaselineCount = inventory?.baselinePrims.length || 0;
+  const rows = (inventory?.baselinePrims || []).filter(
+    (p) =>
+      (showAllMatches || relevantMatchPaths.has(p.path)) &&
+      p.path.toLowerCase().includes(query.toLowerCase()),
   );
   const permissionsChanged =
     !!native &&
@@ -464,6 +517,14 @@ export function PublicationPanel({
           {edited.split(/[\\/]/).pop() || "No edited export selected"}
         </strong>
       </div>
+      {quickstartExporter && data.app === "Blender" && (
+        <>
+          <button className="primary" disabled={busy || !isTauri() || !data.nativeProject} onClick={() => void fetchBlenderEdits()}>
+            Fetch Edits from Blender…
+          </button>
+          <p className="hint">Save your Blend in Blender first. Fetch exports with the recorded baseline settings and opens change analysis.</p>
+        </>
+      )}
       {live && editedPath && editedPath !== edited && (
         <p className="hint" title={editedPath}>
           Currently applied: {editedPath.split(/[\\/]/).pop()}
@@ -633,7 +694,7 @@ export function PublicationPanel({
             </p>
             {busy && <OperationProgress label={progress} />}
             <p role="status" aria-live="polite">
-              {!busy && inventory && !review
+              {!busy && inventory && !review && !message
                 ? "Matches or options changed. Analyse again to refresh the results."
                 : message}
             </p>
@@ -646,27 +707,72 @@ export function PublicationPanel({
             )}
             {inventory && (
               <>
+                {!!inventory.newPrimCandidates.length && (
+                  <details open className="review-results">
+                    <summary>New objects ({newPrimPaths?.length ?? 0}/{inventory.newPrimCandidates.length} selected)</summary>
+                    <div className="dependency-grid">
+                      <table>
+                        <thead><tr><th>Include</th><th>New object</th><th>Type</th></tr></thead>
+                        <tbody>
+                          {inventory.newPrimCandidates.map(prim => (
+                            <tr key={prim.path}>
+                              <td><input type="checkbox" aria-label={`Include ${prim.path}`} disabled={busy} checked={newPrimPaths?.includes(prim.path) ?? true} onChange={event => {
+                                const checked = event.target.checked;
+                                setNewPrimPaths(previous => {
+                                  const selected = new Set(previous ?? inventory.newPrimCandidates.map(p => p.path));
+                                  if (checked) selected.add(prim.path); else selected.delete(prim.path);
+                                  return inventory.newPrimCandidates.map(p => p.path).filter(path => selected.has(path));
+                                });
+                                analysisAlignment.current = false;
+                                setAnalysisRequest(value => value + 1);
+                              }} /></td>
+                              <td title={prim.path}>{prim.path}</td><td>{prim.type}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                    <p className="hint">Uncheck objects to omit them from the applied edits.</p>
+                  </details>
+                )}
                 <details
                   open={correspondenceOpen}
                   onToggle={(e) =>
                     setCorrespondenceOpen(e.currentTarget.open)
                   }
                 >
-                  <summary>Object matches</summary>
+                  <summary>
+                    Object matches
+                    {relevantBaselineCount > 0
+                      ? ` (${relevantBaselineCount} changed / needs attention)`
+                      : ""}
+                  </summary>
                   <p className="hint">
-                    Match each exported object to its input and edited
-                    counterpart. Full paths identify objects with the same
-                    name.
+                    Only baseline objects with changes or issues need matching.
+                    Full paths identify objects with the same name.
                   </p>
-                  <input
-                    aria-label="Filter baseline prims"
-                    placeholder="Filter baseline paths…"
-                    value={query}
-                    onChange={(e) => {
-                      setQuery(e.target.value);
-                      setPage(0);
-                    }}
-                  />
+                  <div className="field-row">
+                    <input
+                      aria-label="Filter baseline prims"
+                      placeholder="Filter baseline paths…"
+                      value={query}
+                      onChange={(e) => {
+                        setQuery(e.target.value);
+                        setPage(0);
+                      }}
+                    />
+                    <label className="checkbox-inline">
+                      <input
+                        type="checkbox"
+                        checked={showAllMatches}
+                        onChange={(e) => {
+                          setShowAllMatches(e.target.checked);
+                          setPage(0);
+                        }}
+                      />
+                      Show all ({allBaselineCount})
+                    </label>
+                  </div>
                   <div className="dependency-grid">
                     <table>
                       <thead>
@@ -678,7 +784,15 @@ export function PublicationPanel({
                         </tr>
                       </thead>
                       <tbody>
-                        {rows.slice(page * 50, (page + 1) * 50).map((p) => {
+                        {rows.length === 0 ? (
+                          <tr>
+                            <td colSpan={4} className="hint">
+                              {showAllMatches || query
+                                ? "No matching baseline objects."
+                                : "No changed baseline objects require matching."}
+                            </td>
+                          </tr>
+                        ) : rows.slice(page * 50, (page + 1) * 50).map((p) => {
                           const automatic = inventory.correspondence.find(
                             (m) => m.baselinePath === p.path,
                           );
@@ -686,6 +800,15 @@ export function PublicationPanel({
                             (m) => m.baselinePath === p.path,
                           );
                           const value = explicit || automatic;
+                          const matchedInput = value?.inputPath
+                            ? inventory.inputPrims.find(
+                                (q) => q.path === value.inputPath,
+                              )
+                            : undefined;
+                          const editedTarget = value?.editedPath || p.path;
+                          const matchedEdited = inventory.editedPrims.find(
+                            (q) => q.path === editedTarget,
+                          );
                           return (
                             <tr key={p.path}>
                               <td title={p.path}>
@@ -705,12 +828,15 @@ export function PublicationPanel({
                                   }
                                 >
                                   <option value="">Choose input prim</option>
-                                  {value?.inputPath &&
-                                    !inventory.inputPrims.some(
-                                      (q) => q.path === value.inputPath,
-                                    ) && (
-                                      <option value={value.inputPath}>
-                                        Missing: {value.inputPath}
+                                  {value?.inputPath && !matchedInput && (
+                                    <option value={value.inputPath}>
+                                      Missing: {value.inputPath}
+                                    </option>
+                                  )}
+                                  {matchedInput &&
+                                    matchedInput.type !== p.type && (
+                                      <option value={matchedInput.path}>
+                                        {matchedInput.path} ({matchedInput.type})
                                       </option>
                                     )}
                                   {inventory.inputPrims
@@ -726,7 +852,7 @@ export function PublicationPanel({
                                 <select
                                   aria-label={`Edited for ${p.path}`}
                                   disabled={busy}
-                                  value={value?.editedPath || p.path}
+                                  value={editedTarget}
                                   onChange={(e) =>
                                     changeMapping(p.path, {
                                       editedPath: e.target.value,
@@ -734,16 +860,18 @@ export function PublicationPanel({
                                     })
                                   }
                                 >
-                                  {!inventory.editedPrims.some(
-                                    (q) =>
-                                      q.path === (value?.editedPath || p.path),
-                                  ) && (
-                                    <option
-                                      value={value?.editedPath || p.path}
-                                    >
+                                  {!matchedEdited && (
+                                    <option value={editedTarget}>
                                       Choose edited prim (current path missing)
                                     </option>
                                   )}
+                                  {matchedEdited &&
+                                    matchedEdited.type !== p.type && (
+                                      <option value={matchedEdited.path}>
+                                        {matchedEdited.path} (
+                                        {matchedEdited.type})
+                                      </option>
+                                    )}
                                   {inventory.editedPrims
                                     .filter((q) => q.type === p.type)
                                     .map((q) => (
@@ -907,30 +1035,6 @@ export function PublicationPanel({
                   )}
                 </pre>
               </details>
-              {inventory && (
-                <details>
-                  <summary>Approve new prims</summary>
-                  <p>
-                    Enter one new exported prim root per line. Existing objects
-                    cannot be added again. New meshes require geometry points,
-                    topology and transforms; unsupported schemas and external
-                    bindings are blocked.
-                  </p>
-                  <textarea
-                    aria-label="New prim roots"
-                    disabled={busy}
-                    value={newPrimPaths.join("\n")}
-                    onChange={(e) =>
-                      setNewPrimPaths(
-                        e.target.value
-                          .split("\n")
-                          .map((p) => p.trim())
-                          .filter(Boolean),
-                      )
-                    }
-                  />
-                </details>
-              )}
               <p className="hint">
                 Tables show up to 500 rows. Filter Object matches to inspect a
                 specific path. Original files stay unchanged.
@@ -949,7 +1053,6 @@ export function PublicationPanel({
                 disabled={
                   busy ||
                   !review ||
-                  !review.report.applied.length ||
                   !!review.report.conflicts.length
                 }
                 onClick={async () => {
@@ -967,7 +1070,7 @@ export function PublicationPanel({
                         project,
                         nodeId,
                         edited,
-                        newPrimPaths,
+                        newPrimPaths: newPrimPaths ?? [],
                         correspondence: mapping,
                         reviewToken: review.token,
                       },

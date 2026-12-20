@@ -103,6 +103,40 @@ export function MarvelousDesignerInspector({
 
   useEffect(() => setCacheError(""), [cachePath, cacheTargets, cacheMaterial, cacheStart, cacheTransferMode, cacheSubdivide, cacheSmoothNormals, staticGarment]);
 
+  // Auto-select upstream /Scene/MD_Garment mesh(es) when an Alembic cache is chosen and no target is set yet
+  useEffect(() => {
+    if (!cachePath || cacheTargets.length > 0 || !hasCacheTargetScene || !isTauri()) return;
+    let cancelled = false;
+    const graphObj = JSON.parse(garmentCacheTargetGraph(project, nodeId));
+    async function findMdGarmentMeshes(parent: string, depth: number): Promise<string[]> {
+      if (depth > 4) return [];
+      try {
+        const res = await invoke<{ children?: Array<{ path: string; type?: string; hasChildren?: boolean }> }>("usd_request", {
+          request: { operation: "scene_children", graph: graphObj, parent },
+        });
+        const meshes: string[] = [];
+        for (const child of res.children ?? []) {
+          if (child.type === "Mesh") {
+            meshes.push(child.path);
+          } else if (child.hasChildren) {
+            meshes.push(...(await findMdGarmentMeshes(child.path, depth + 1)));
+          }
+        }
+        return meshes;
+      } catch {
+        return [];
+      }
+    }
+    void findMdGarmentMeshes("/Scene/MD_Garment", 0).then((found) => {
+      if (!cancelled && found.length > 0) {
+        setCacheTargets((prev) => (prev.length === 0 ? found : prev));
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [cachePath, cacheTargets.length, hasCacheTargetScene, nodeId]);
+
   function changeCacheShading(patch: { subdivide?: boolean; smoothNormals?: boolean }) {
     const nextSubdivide = patch.subdivide ?? cacheSubdivide;
     const nextSmooth = patch.smoothNormals ?? cacheSmoothNormals;
@@ -226,10 +260,15 @@ export function MarvelousDesignerInspector({
   }
 
   function linkGarment(path: string, nativeProject?: string) {
-    const patch: Partial<Data> = { mdBridgePath: path };
+    const patch: Partial<Data> = {
+      mdBridgePath: path,
+      mdGarmentCachePath: "",
+      mdGarmentCache: undefined,
+    };
     if (!data.nativeProject && nativeProject && /\.(zprj|zpac)$/i.test(nativeProject)) {
       patch.nativeProject = nativeProject;
     }
+    setChosenCache("");
     onChange(patch);
     onGarmentPreview?.(path === data.mdBridgePath);
     const msg = `Linked ${path.split(/[\\/]/).pop()} as this node's garment.`;
@@ -245,8 +284,14 @@ export function MarvelousDesignerInspector({
       filters: [{ name: "Garment files", extensions: ["obj", "abc", "usd", "usda", "usdc"] }],
     });
     if (typeof selected === "string" && selected) {
-      if (/\.abc$/i.test(selected)) setChosenCache(selected);
-      else linkGarment(selected);
+      if (/\.abc$/i.test(selected)) {
+        setChosenCache(selected);
+        if (staticGarment) {
+          setCacheMaterial("");
+        }
+      } else {
+        linkGarment(selected);
+      }
     }
   }
 
@@ -277,7 +322,7 @@ export function MarvelousDesignerInspector({
           ...(cacheSubdivide ? { subdivide: true } : {}),
           ...(cacheSmoothNormals ? { smoothNormals: true } : {}),
         },
-        ...(legacyAlembic ? { mdBridgePath: "" } : {}),
+        ...(staticGarment || legacyAlembic ? { mdBridgePath: "" } : {}),
       };
       const nativeProject = mdBridge?.alembicProjectPath;
       if (!data.nativeProject && cachePath === detectedCache && nativeProject && /\.(zprj|zpac)$/i.test(nativeProject))

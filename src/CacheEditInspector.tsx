@@ -1,6 +1,7 @@
 import { CanvasReferenceInput, CanvasReferenceSelect } from "./CanvasReferencePicker";
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import {
   type CacheEditClothProxyTarget,
   type CacheEditClothSolver,
@@ -188,917 +189,492 @@ export function CacheEditInspector({
 
   const maskCount = Object.keys(settings.maskWeights || {}).length;
 
+  const layer = settings.layers.find((item) => item.id === activeLayerId);
+  const animated = (settings.simMode ?? "animated") === "animated";
+  const hasTarget = Boolean(settings.targetQuery.trim() && settings.targetQuery.trim() !== "*");
+  const hasCollider = Boolean(settings.colliderQuery.trim() && settings.colliderQuery.trim() !== "__none__");
+  const frame = Math.round(currentFrame);
+  const wind = settings.simWind ?? [0, 0, 0];
+
   return (
-    <div
-      className="hair-inspector"
-      style={{
-        display: "flex",
-        flexDirection: "column",
-        gap: 14,
-        padding: "10px 12px 18px",
-      }}
-    >
-      <div
-        className="field-row"
-        style={{ alignItems: "center", justifyContent: "space-between", gap: 8 }}
-      >
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <strong>Cache Sculptor</strong>
-          <span
-            style={{
-              fontSize: 11,
-              padding: "1px 6px",
-              borderRadius: 4,
-              background: "rgba(59,130,246,0.18)",
-              border: "1px solid rgba(96,165,250,0.4)",
-            }}
-          >
-            Frame {Math.round(currentFrame)}
-          </span>
-        </div>
-        <button
-          type="button"
-          className="mini-btn"
-          onClick={scanUpstreamMeshes}
-          disabled={scanning}
-          title="Rescan upstream USD meshes"
-        >
-          {scanning ? "Scanning..." : "Scan Meshes"}
-        </button>
-      </div>
-      {stageRange && (
-        <p className="hint" style={{ margin: 0, lineHeight: 1.45 }}>
-          Stage frames: {stageRange[0]}–{stageRange[1]} · Use <strong>Sculpt / Cloth</strong> in the viewport toolbar to sculpt meshes directly.
-        </p>
-      )}
-
-      <div
-        style={{
-          display: "flex",
-          flexDirection: "column",
-          gap: 10,
-          padding: "10px 12px",
-          borderRadius: 8,
-          border: "1px solid rgba(255,255,255,0.08)",
-          background: "rgba(255,255,255,0.02)",
-        }}
-      >
-        <label className="field">
-          <span>Target Mesh</span>
-          <select
-            value={
-              meshes.some((m) => m.path === settings.targetQuery)
-                ? settings.targetQuery
-                : settings.targetQuery
-                  ? "__custom__"
-                  : ""
-            }
-            onChange={(e) => {
-              if (e.target.value !== "__custom__") {
-                patch({ targetQuery: e.target.value });
-              }
-            }}
-          >
-            <option value="">All editable meshes (*)</option>
-            {meshes.map((m) => (
-              <option key={m.path} value={m.path}>
-                {m.name} ({m.vertexCount.toLocaleString()} verts
-                {m.timeSampleCount ? `, ${m.timeSampleCount} frames` : ", static"})
-              </option>
-            ))}
-            {settings.targetQuery && !meshes.some((m) => m.path === settings.targetQuery) && (
-              <option value="__custom__">Custom: {settings.targetQuery}</option>
-            )}
-          </select>
-        </label>
-
-        <label className="field">
-          <span>Target Query / Prim Path</span>
-          <CanvasReferenceInput multiplePrims
-            type="text"
-            value={settings.targetQuery}
-            placeholder="* or /Scene/Cloth/Dress"
-            onValueChange={path => patch({ targetQuery: path })}
-          />
-        </label>
-      </div>
-
-      {/* Sculpting Layers Stack */}
-      <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-        <div
-          className="field-row"
-          style={{ alignItems: "center", justifyContent: "space-between", gap: 8 }}
-        >
-          <strong>Sculpt Layers ({settings.layers.length})</strong>
-          <button type="button" className="mini-btn" onClick={addLayer}>
-            + Add Layer (F{Math.round(currentFrame)})
+    <div className="cache-edit-inspector inspector-stack">
+      <section className="inspector-section inspector-stack" aria-label="Sculpt target">
+        <div className="inspector-section-toolbar">
+          <strong>Sculpt target</strong>
+          <button type="button" onClick={scanUpstreamMeshes} disabled={scanning}>
+            {scanning ? "Scanning…" : "Scan meshes"}
           </button>
         </div>
+        <p className="hint">
+          Use <strong>Sculpt / Cloth</strong> in the viewport or <strong>RTX Cloth</strong> with Omniverse RTX.
+          New strokes go into the active sculpt layer.
+          {stageRange && ` Stage range ${stageRange[0]}–${stageRange[1]}.`}
+        </p>
+        <SettingsTable name="Sculpt target">
+          <Setting label="Target mesh" description="Choose which upstream mesh receives strokes and cloth simulation.">
+            <select
+              aria-label="Target mesh"
+              value={meshes.some((mesh) => mesh.path === settings.targetQuery)
+                ? settings.targetQuery : settings.targetQuery ? "__custom__" : ""}
+              onChange={(e) => {
+                if (e.target.value !== "__custom__") patch({ targetQuery: e.target.value });
+              }}
+            >
+              <option value="">All editable meshes</option>
+              {meshes.map((mesh) => (
+                <option key={mesh.path} value={mesh.path}>
+                  {mesh.name} ({mesh.vertexCount.toLocaleString()} verts
+                  {mesh.timeSampleCount ? `, ${mesh.timeSampleCount} samples` : ", static"})
+                </option>
+              ))}
+              {settings.targetQuery && !meshes.some((mesh) => mesh.path === settings.targetQuery) && (
+                <option value="__custom__">Custom query</option>
+              )}
+            </select>
+          </Setting>
+          <Setting label="Prim path or query" description="Enter USD prim paths or a pattern. Use * for all editable meshes.">
+            <CanvasReferenceInput multiplePrims
+              aria-label="Prim path or query"
+              value={settings.targetQuery}
+              placeholder="* or /Scene/Cloth/Dress"
+              onValueChange={(path) => patch({ targetQuery: path })}
+            />
+          </Setting>
+        </SettingsTable>
+      </section>
 
-        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          {settings.layers.map((layer, idx) => {
-            const isActive = layer.id === activeLayerId;
-            const sculptedPrims = Object.keys(layer.deltas || {}).length;
-            const rangeBadge =
-              layer.mode === "allFrames"
-                ? "All frames"
-                : layer.mode === "singleFrame"
-                  ? `F${layer.centerFrame}`
-                  : `F${layer.centerFrame - layer.fadeIn}–F${layer.centerFrame + layer.fadeOut} (peak F${layer.centerFrame})`;
-
-            return (
-              <div
-                key={layer.id}
-                onClick={() => {
-                  patch({ activeLayerId: layer.id });
-                  if (layer.mode !== "allFrames" && onJumpToFrame) {
-                    onJumpToFrame(layer.centerFrame);
-                  }
-                }}
-                style={{
-                  border: isActive ? "1px solid #60a5fa" : "1px solid rgba(255,255,255,0.12)",
-                  background: isActive ? "rgba(59,130,246,0.12)" : "rgba(255,255,255,0.03)",
-                  borderRadius: 8,
-                  padding: "10px 12px",
-                  cursor: "pointer",
-                }}
-              >
-                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  <input
-                    type="checkbox"
-                    checked={layer.enabled}
-                    onClick={(e) => e.stopPropagation()}
-                    onChange={(e) => updateLayer(layer.id, { enabled: e.target.checked })}
-                    title="Enable/mute layer"
-                  />
-                  <input
-                    type="text"
-                    value={layer.name}
-                    onClick={(e) => e.stopPropagation()}
-                    onChange={(e) => updateLayer(layer.id, { name: e.target.value })}
-                    style={{ flex: 1, minWidth: 0, fontWeight: isActive ? 600 : 400 }}
-                  />
-                  <button
-                    type="button"
-                    className="mini-btn"
-                    title="Move up"
-                    disabled={idx === 0}
-                    onClick={(e) => { e.stopPropagation(); moveLayer(idx, -1); }}
-                  >
-                    ↑
-                  </button>
-                  <button
-                    type="button"
-                    className="mini-btn"
-                    title="Move down"
-                    disabled={idx === settings.layers.length - 1}
-                    onClick={(e) => { e.stopPropagation(); moveLayer(idx, 1); }}
-                  >
-                    ↓
-                  </button>
-                  <button
-                    type="button"
-                    className="mini-btn"
-                    title="Delete layer"
-                    onClick={(e) => { e.stopPropagation(); removeLayer(layer.id); }}
-                  >
-                    ✕
-                  </button>
-                </div>
-
-                <div
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    fontSize: 11,
-                    opacity: 0.78,
-                    marginTop: 6,
-                  }}
-                >
-                  <span>{rangeBadge}</span>
-                  <span>{sculptedPrims > 0 ? `${sculptedPrims} mesh edited` : "Empty"}</span>
-                </div>
-
-                {isActive && (
-                  <div
-                    onClick={(e) => e.stopPropagation()}
-                    style={{
-                      marginTop: 10,
-                      paddingTop: 10,
-                      borderTop: "1px solid rgba(255,255,255,0.08)",
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 10,
-                    }}
-                  >
-                    <label className="field">
-                      <span>Weight ({layer.weight.toFixed(2)})</span>
-                      <input
-                        type="range"
-                        min={-2}
-                        max={2}
-                        step={0.05}
-                        value={layer.weight}
-                        onChange={(e) => updateLayer(layer.id, { weight: Number(e.target.value) })}
-                      />
-                    </label>
-
-                    <div className="field-row" style={{ gap: 6 }}>
-                      <label className="field" style={{ flex: 1 }}>
-                        <span>Temporal Mode</span>
-                        <select
-                          value={layer.mode}
-                          onChange={(e) =>
-                            updateLayer(layer.id, { mode: e.target.value as CacheEditLayerMode })
-                          }
-                        >
-                          <option value="frameRange">Frame Range</option>
-                          <option value="singleFrame">Single Frame</option>
-                          <option value="allFrames">All Frames</option>
-                        </select>
-                      </label>
-                      {layer.mode === "frameRange" && (
-                        <label className="field" style={{ flex: 1 }}>
-                          <span>Falloff</span>
-                          <select
-                            value={layer.falloff}
-                            onChange={(e) =>
-                              updateLayer(layer.id, { falloff: e.target.value as CacheEditFalloff })
-                            }
-                          >
-                            <option value="smoothstep">Smoothstep</option>
-                            <option value="gaussian">Gaussian</option>
-                            <option value="linear">Linear</option>
-                            <option value="constant">Constant</option>
-                          </select>
-                        </label>
-                      )}
-                    </div>
-
-                    {layer.mode !== "allFrames" && (
-                      <div className="field-row" style={{ gap: 6, alignItems: "flex-end" }}>
-                        <label className="field" style={{ flex: 1 }}>
-                          <span>Center Frame</span>
-                          <NumberInput
-                            value={layer.centerFrame}
-                            step={1}
-                            onChange={(e) => {
-                              const v = Number(e.target.value);
-                              if (Number.isFinite(v)) {
-                                updateLayer(layer.id, { centerFrame: v });
-                                onJumpToFrame?.(v);
-                              }
-                            }}
-                          />
-                        </label>
-                        <button
-                          type="button"
-                          className="mini-btn"
-                          onClick={() => updateLayer(layer.id, { centerFrame: Math.round(currentFrame) })}
-                          title="Set center frame to current timeline frame"
-                        >
-                          Use F{Math.round(currentFrame)}
-                        </button>
-                      </div>
-                    )}
-
-                    {layer.mode === "frameRange" && (
-                      <div className="field-row" style={{ gap: 6 }}>
-                        <label className="field" style={{ flex: 1 }}>
-                          <span>Fade In (frames)</span>
-                          <NumberInput
-                            value={layer.fadeIn}
-                            min={0}
-                            step={1}
-                            onChange={(e) => {
-                              const v = Number(e.target.value);
-                              if (Number.isFinite(v)) updateLayer(layer.id, { fadeIn: Math.max(0, v) });
-                            }}
-                          />
-                        </label>
-                        <label className="field" style={{ flex: 1 }}>
-                          <span>Fade Out (frames)</span>
-                          <NumberInput
-                            value={layer.fadeOut}
-                            min={0}
-                            step={1}
-                            onChange={(e) => {
-                              const v = Number(e.target.value);
-                              if (Number.isFinite(v)) updateLayer(layer.id, { fadeOut: Math.max(0, v) });
-                            }}
-                          />
-                        </label>
-                      </div>
-                    )}
-
-                    {sculptedPrims > 0 && (
-                      <button
-                        type="button"
-                        className="mini-btn"
-                        onClick={() => updateLayer(layer.id, { deltas: undefined })}
-                      >
-                        Clear Layer Deltas
-                      </button>
-                    )}
-                  </div>
-                )}
-              </div>
-            );
-          })}
+      <section className="inspector-section inspector-stack" aria-label="Sculpt layers">
+        <div className="inspector-section-toolbar">
+          <strong>Sculpt layers</strong>
+          <button type="button" onClick={addLayer}>Add layer at F{frame}</button>
         </div>
-      </div>
+        <p className="hint">Layers store vertex offsets over the input mesh or simulated cloth. Select Edit to make a layer active and jump to its center frame when it has one.</p>
+        <div className="inspector-table-scroll inspector-table-panel">
+          <table className="inspector-table cache-layer-table" aria-label="Sculpt layers">
+            <thead><tr>
+              <th scope="col">On</th><th scope="col">Name</th><th scope="col">Frames / meshes</th>
+              <th scope="col">Actions</th>
+            </tr></thead>
+            <tbody>
+              {settings.layers.map((item, index) => {
+                const count = Object.keys(item.deltas || {}).length;
+                const frames = item.mode === "allFrames" ? "All frames"
+                  : item.mode === "singleFrame" ? `F${item.centerFrame}`
+                  : `F${item.centerFrame - item.fadeIn}–F${item.centerFrame + item.fadeOut}`;
+                return (
+                  <tr key={item.id}>
+                    <td><input type="checkbox" aria-label={`Enable ${item.name}`} checked={item.enabled}
+                      onChange={(e) => updateLayer(item.id, { enabled: e.target.checked })} /></td>
+                    <td><input aria-label={`Name of layer ${index + 1}`} value={item.name}
+                      onChange={(e) => updateLayer(item.id, { name: e.target.value })} /></td>
+                    <td>{frames}<br /><small>{count ? `${count} edited` : "Empty"}</small></td>
+                    <td><div className="cache-inspector-actions">
+                      <button type="button" aria-pressed={item.id === activeLayerId}
+                        onClick={() => {
+                          patch({ activeLayerId: item.id });
+                          if (item.mode !== "allFrames") onJumpToFrame?.(item.centerFrame);
+                        }}>{item.id === activeLayerId ? "Active" : "Edit"}</button>
+                      <button type="button" aria-label={`Move ${item.name} up`} disabled={index === 0}
+                        onClick={() => moveLayer(index, -1)}>↑</button>
+                      <button type="button" aria-label={`Move ${item.name} down`} disabled={index === settings.layers.length - 1}
+                        onClick={() => moveLayer(index, 1)}>↓</button>
+                      <button type="button" className="inspector-remove-row"
+                        aria-label={settings.layers.length === 1 ? "Clear last layer offsets" : `Delete ${item.name}`}
+                        title={settings.layers.length === 1 ? "Clear offsets and keep the layer" : "Delete layer"}
+                        onClick={() => removeLayer(item.id)}>×</button>
+                    </div></td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+        {layer && (
+          <SettingsTable name={`Active layer settings for ${layer.name}`}>
+            <Setting label="Layer weight" description="1 applies the stored offsets at full strength. 0 mutes them. Negative values reverse them.">
+              <input type="range" aria-label="Layer weight" min={-2} max={2} step={0.05} value={layer.weight}
+                onChange={(e) => updateLayer(layer.id, { weight: Number(e.target.value) })} />
+              <span>{layer.weight.toFixed(2)}</span>
+            </Setting>
+            <Setting label="Applies to" description="Choose a frame range with fades, one frame only, or the full timeline.">
+              <select aria-label="Applies to" value={layer.mode}
+                onChange={(e) => updateLayer(layer.id, { mode: e.target.value as CacheEditLayerMode })}>
+                <option value="frameRange">Frame range</option>
+                <option value="singleFrame">Single frame</option>
+                <option value="allFrames">All frames</option>
+              </select>
+            </Setting>
+            {layer.mode !== "allFrames" && (
+              <Setting label="Center frame" description="The frame where the layer reaches its full weight.">
+                <Numeric label="Center frame" value={layer.centerFrame} step={1}
+                  onValue={(v) => { updateLayer(layer.id, { centerFrame: v }); onJumpToFrame?.(v); }} />
+                <button type="button" onClick={() => updateLayer(layer.id, { centerFrame: frame })}>Use F{frame}</button>
+              </Setting>
+            )}
+            {layer.mode === "frameRange" && <>
+              <Setting label="Fade in (frames)" description="How many frames before the center frame the layer starts to take effect.">
+                <Numeric label="Fade in" value={layer.fadeIn} min={0} step={1}
+                  onValue={(v) => updateLayer(layer.id, { fadeIn: Math.max(0, v) })} />
+              </Setting>
+              <Setting label="Fade out (frames)" description="How many frames after the center frame the layer takes to fade away.">
+                <Numeric label="Fade out" value={layer.fadeOut} min={0} step={1}
+                  onValue={(v) => updateLayer(layer.id, { fadeOut: Math.max(0, v) })} />
+              </Setting>
+              <Setting label="Fade curve" description="Shapes the blend in and out. Constant holds the same weight throughout the range.">
+                <select aria-label="Fade curve" value={layer.falloff}
+                  onChange={(e) => updateLayer(layer.id, { falloff: e.target.value as CacheEditFalloff })}>
+                  <option value="smoothstep">Smoothstep</option>
+                  <option value="gaussian">Gaussian</option>
+                  <option value="linear">Linear</option>
+                  <option value="constant">Constant</option>
+                </select>
+              </Setting>
+            </>}
+            {Object.keys(layer.deltas || {}).length > 0 && (
+              <Setting label="Stored offsets" description="Remove this layer’s strokes and keep its timing and weight.">
+                <button type="button" onClick={() => updateLayer(layer.id, { deltas: undefined })}>Clear offsets</button>
+              </Setting>
+            )}
+          </SettingsTable>
+        )}
+      </section>
 
-      {/* Full-Garment Cloth Simulation ("Simulate in Sublayer") */}
-      <details
-        className="inspector-section"
-        open
-        style={{
-          border: settings.simEnabled
-            ? "1px solid rgba(52,211,153,0.45)"
-            : "1px solid rgba(255,255,255,0.08)",
-          background: settings.simEnabled
-            ? "rgba(16,185,129,0.06)"
-            : "rgba(255,255,255,0.02)",
-        }}
-      >
-        <summary style={{ cursor: "pointer", fontWeight: 600, fontSize: 12 }}>
-          Cloth Simulation (Simulate in Sublayer)
-        </summary>
+      <details className="inspector-section" open>
+        <summary>Cloth simulation</summary>
         <div className="inspector-section-body">
-          <div className="field-row" style={{ alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-            <label
-              style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer", fontSize: 12 }}
-              title="When checked, cached simulation frames are included in graph evaluation and USD export (and auto-simulated in headless export). Uncheck to bypass simulation and keep only Sculpt Layers."
-            >
-              <input
-                type="checkbox"
-                checked={Boolean(settings.simEnabled)}
-                onChange={(e) => patch({ simEnabled: e.target.checked })}
-              />
-              <span>Include Simulation in Output</span>
-            </label>
-            <button
-              type="button"
-              className="mini-btn"
-              onClick={() => patch({ simCacheVersion: (settings.simCacheVersion ?? 0) + 1 })}
-              title="Clear cached simulation frames and restore base mesh"
-            >
-              Clear Cache
-            </button>
-          </div>
-          <div className="field-row" style={{ gap: 6, alignItems: "flex-end" }}>
-            <button
-              type="button"
-              style={{ flex: 1 }}
-              onClick={onDrapeToPose}
-              disabled={drapeBusy || !settings.targetQuery.trim() || settings.targetQuery.trim() === "*" ||
-                !settings.colliderQuery.trim() || settings.colliderQuery.trim() === "__none__"}
-              title={`Simulate ${settings.drapeTransitionFrames ?? 30} frames from the pose used to bind the garment to the current pose and save the final drape as a sculpt layer`}
-            >
-              Drape to Pose
-            </button>
-            <label className="field" style={{ width: 96 }} title="Number of frames used to transition the skeleton from the garment binding pose to the current pose during Drape to Pose">
-              <span>Transition Frames</span>
-              <input
-                type="number"
-                min={1}
-                max={300}
-                step={5}
+          <p className="hint">Use timeline <strong>Sim</strong> to calculate frames and <strong>Play</strong> to replay them. In <strong>RTX Cloth</strong>, use <strong>LivePhys</strong> to drape and pull cloth at the current frame.</p>
+          {!hasTarget && <p className="hint">Choose a garment as the target to limit cloth simulation to that mesh.</p>}
+          <SettingsTable name="Cloth simulation">
+            <Setting label="Include in output" description="Include simulation in graph output and USD export. Sculpt layers apply on top.">
+              <input type="checkbox" aria-label="Include simulation in output" checked={Boolean(settings.simEnabled)}
+                onChange={(e) => patch({ simEnabled: e.target.checked })} />
+            </Setting>
+            <Setting label="Simulation cache" description="Discard calculated cloth frames so the next simulation starts fresh.">
+              <button type="button" onClick={() => patch({ simCacheVersion: (settings.simCacheVersion ?? 0) + 1 })}>Clear cache</button>
+            </Setting>
+            <Setting label="Simulation mode" description="Animated follows the timeline. Static settles a single drape.">
+              <select aria-label="Simulation mode" value={settings.simMode ?? "animated"}
+                onChange={(e) => patch({ simMode: e.target.value as CacheEditSimMode })}>
+                <option value="animated">Animated timeline</option>
+                <option value="static">Static drape</option>
+              </select>
+            </Setting>
+            {animated && <>
+              <Setting label="Start frame" description="First frame to simulate.">
+                <Numeric label="Start frame" value={settings.simStartFrame ?? 0} step={1}
+                  onValue={(v) => patch({ simStartFrame: v, simEndFrame: Math.max(v, settings.simEndFrame ?? 48) })} />
+              </Setting>
+              <Setting label="End frame" description="Last frame to simulate, inclusive.">
+                <Numeric label="End frame" value={settings.simEndFrame ?? 48} step={1}
+                  onValue={(v) => patch({ simEndFrame: Math.max(settings.simStartFrame ?? 0, v) })} />
+                {stageRange && (
+                  <button type="button" onClick={() => patch({ simStartFrame: stageRange[0], simEndFrame: stageRange[1] })}>
+                    Use stage range
+                  </button>
+                )}
+              </Setting>
+              <Setting label="Simulation FPS" description="Sets the amount of simulated time between consecutive frames.">
+                <Numeric label="Simulation FPS" value={settings.simFps ?? 24} min={1} max={240} step={1}
+                  onValue={(v) => { if (v > 0) patch({ simFps: clamp(v, 1, 240) }); }} />
+              </Setting>
+            </>}
+            <Setting label="Settle steps" description="Let the cloth settle before recording the first frame, or to form the static drape.">
+              <Numeric label="Settle steps" value={settings.simSettleSteps ?? 12} min={0} max={500} step={1}
+                onValue={(v) => patch({ simSettleSteps: clamp(Math.round(v), 0, 500) })} />
+            </Setting>
+          </SettingsTable>
+          <SettingsTable name="Drape to pose" showHeading>
+            <Setting label="Drape to pose" description="Move a bound garment from its bind pose into the current pose and save the final drape as a sculpt layer. Choose a target garment and a body collider.">
+              <button type="button" disabled={drapeBusy || !hasTarget || !hasCollider} onClick={onDrapeToPose}>
+                {drapeBusy ? "Draping…" : "Drape to pose"}
+              </button>
+            </Setting>
+            <Setting label="Transition frames" description="How gradually the body moves from the bind pose to the current pose during Drape to Pose.">
+              <input type="number" aria-label="Transition frames" min={1} max={300} step={5}
                 value={settings.drapeTransitionFrames ?? 30}
                 onChange={(e) => {
                   const v = Math.round(Number(e.target.value));
-                  if (Number.isFinite(v)) patch({ drapeTransitionFrames: Math.min(300, Math.max(1, v)) });
-                }}
-              />
-            </label>
-          </div>
-          <p className="hint" style={{ margin: 0, lineHeight: 1.4 }}>
-            Use <strong>Sim</strong> on the timeline to simulate frames, <strong>Play (▶)</strong> to play cached frames, or{" "}
-            <strong>Sculpt / Cloth → LivePhys</strong> for live interactive drape &amp; pull.
-          </p>
+                  if (Number.isFinite(v)) patch({ drapeTransitionFrames: clamp(v, 1, 300) });
+                }} />
+            </Setting>
+          </SettingsTable>
+        </div>
+      </details>
 
-          <>
-              {(!settings.targetQuery.trim() || settings.targetQuery.trim() === "*") && (
-                <p
-                  className="hint"
-                  style={{
-                    margin: 0,
-                    padding: "6px 8px",
-                    borderRadius: 6,
-                    background: "rgba(245,158,11,0.12)",
-                    border: "1px solid rgba(245,158,11,0.35)",
-                    color: "#fcd34d",
-                    lineHeight: 1.4,
+      <details className="inspector-section" open>
+        <summary>Physics, soft body, and collision</summary>
+        <div className="inspector-section-body">
+          <SettingsTable name="Cloth & soft-body solver" showHeading>
+            <Setting label="Solver" description="Style3D uses garment UV panels when compatible. VBD and Warp XPBD solve using the 3D mesh.">
+              <select aria-label="Physics solver" value={settings.clothSolver ?? "style3d"}
+                onChange={(e) => patch({ clothSolver: e.target.value as CacheEditClothSolver })}>
+                <option value="style3d">Newton Style3D</option>
+                <option value="newton">Newton VBD</option>
+                <option value="xpbd">Warp XPBD (legacy)</option>
+              </select>
+            </Setting>
+            <Setting label="Proxy resolution" description="Vertex target for dense garments. Higher targets retain more detail and take longer to solve.">
+              <select aria-label="Proxy resolution" value={settings.clothProxyTarget ?? 4000}
+                onChange={(e) => patch({
+                  clothProxyTarget: Number(e.target.value) as CacheEditClothProxyTarget,
+                  simCacheVersion: (settings.simCacheVersion ?? 0) + 1,
+                })}>
+                <option value={4000}>Standard · 4,000</option>
+                <option value={8000}>High · 8,000</option>
+                <option value={16000}>Very high · 16,000</option>
+              </select>
+            </Setting>
+            <Setting label="Simulation scale" description="Adjust the scale used to convert physical distances and forces into scene units.">
+              <Numeric label="Simulation scale" value={settings.clothSimScale ?? 1} min={0.001} max={1000} step={0.1}
+                onValue={(v) => { if (v > 0) patch({ clothSimScale: clamp(v, 0.001, 1000) }); }} />
+            </Setting>
+            <Setting label="Cloth patch radius" description="Size of the cloth brush’s simulated patch as a multiple of the brush radius.">
+              <Numeric label="Cloth patch radius" value={settings.clothDragPinFalloff} min={1.1} max={5} step={0.1}
+                onValue={(v) => patch({ clothDragPinFalloff: clamp(v, 1.1, 5) })} />
+            </Setting>
+            <Setting label="Anatomy sag gravity" description="Downward gravity pull on soft-body fat and muscle tissue (0 = no sag, 0.65 = natural, up to 2.0 = heavy sag).">
+              <Numeric label="Anatomy sag gravity" value={settings.anatomyGravity ?? 0.65} min={0} max={10} step={0.05}
+                onValue={(v) => patch({ anatomyGravity: clamp(v, 0, 10) })} />
+            </Setting>
+            <Setting label="Anatomy intensity" description="Multiplier for anatomy brush volume growth/shrinkage (0.1–100; higher values allow massive fat pads and muscle volume).">
+              <Numeric label="Anatomy intensity" value={settings.anatomyIntensity ?? 1.0} min={0.1} max={100} step={0.5}
+                onValue={(v) => patch({ anatomyIntensity: clamp(v, 0.1, 100) })} />
+            </Setting>
+            <Setting label="Écorché asset (USD / OBJ / Blend)" description="Optional external anatomical écorché file (e.g. Blender Human Base Meshes skull/skeleton .blend, Z-Anatomy, or USD/OBJ) loaded from its original location.">
+              <div style={{ display: "flex", gap: 6, alignItems: "center", width: "100%" }}>
+                <span style={{ flex: 1, fontSize: 11, opacity: 0.85, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={settings.ecorchePath || "Built-in procedural écorché"}>
+                  {settings.ecorchePath ? settings.ecorchePath.split(/[\\/]/).pop() : "Built-in procedural"}
+                </span>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const picked = await openFileDialog({
+                      multiple: false,
+                      filters: [{ name: "Écorché (USD / OBJ / Blend)", extensions: ["usd", "usda", "usdc", "obj", "blend"] }],
+                    });
+                    if (typeof picked === "string" && picked) {
+                      patch({ ecorchePath: picked });
+                    }
                   }}
                 >
-                  Select a specific <strong>Target Mesh</strong> above so cloth simulation only runs on your garment instead of every mesh in the scene.
-                </p>
-              )}
-              <div className="field-row" style={{ gap: 6 }}>
-                <label className="field" style={{ flex: 1 }}>
-                  <span>Mode</span>
-                  <select
-                    value={settings.simMode ?? "animated"}
-                    onChange={(e) => patch({ simMode: e.target.value as CacheEditSimMode })}
-                  >
-                    <option value="animated">Animated Timeline</option>
-                    <option value="static">Static Drape</option>
-                  </select>
-                </label>
-                <label className="field" style={{ flex: 1 }}>
-                  <span>Fabric Preset</span>
-                  <select
-                    value={settings.simFabricPreset ?? "custom"}
-                    onChange={(e) => {
-                      const preset = e.target.value as CacheEditFabricPreset;
-                      if (preset === "custom") {
-                        patch({ simFabricPreset: "custom" });
-                      } else {
-                        const p = FABRIC_PRESETS[preset];
-                        patch({
-                          simFabricPreset: preset,
-                          clothStretchStiffness: p.clothStretchStiffness,
-                          clothBendStiffness: p.clothBendStiffness,
-                          clothDamping: p.clothDamping,
-                          clothFriction: p.clothFriction,
-                          simAirDrag: p.simAirDrag,
-                        });
-                      }
-                    }}
-                  >
-                    <option value="custom">Custom</option>
-                    {(Object.keys(FABRIC_PRESETS) as Exclude<CacheEditFabricPreset, "custom">[]).map((k) => (
-                      <option key={k} value={k}>
-                        {FABRIC_PRESETS[k].label}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              </div>
-
-              {(settings.simMode ?? "animated") === "animated" && (
-                <>
-                  <div className="field-row" style={{ gap: 6, alignItems: "flex-end" }}>
-                    <label className="field" style={{ flex: 1 }}>
-                      <span>Start</span>
-                      <NumberInput
-                        value={settings.simStartFrame ?? 0}
-                        step={1}
-                        onChange={(e) => {
-                          const v = Number(e.target.value);
-                          if (Number.isFinite(v)) {
-                            const end = Math.max(v, settings.simEndFrame ?? 48);
-                            patch({ simStartFrame: v, simEndFrame: end });
-                          }
-                        }}
-                      />
-                    </label>
-                    <label className="field" style={{ flex: 1 }}>
-                      <span>End</span>
-                      <NumberInput
-                        value={settings.simEndFrame ?? 48}
-                        step={1}
-                        onChange={(e) => {
-                          const v = Number(e.target.value);
-                          if (Number.isFinite(v)) {
-                            patch({ simEndFrame: Math.max(settings.simStartFrame ?? 0, v) });
-                          }
-                        }}
-                      />
-                    </label>
-                    <label className="field" style={{ width: 64 }}>
-                      <span>FPS</span>
-                      <NumberInput
-                        value={settings.simFps ?? 24}
-                        min={1}
-                        max={240}
-                        step={1}
-                        onChange={(e) => {
-                          const v = Number(e.target.value);
-                          if (Number.isFinite(v) && v > 0) patch({ simFps: Math.min(240, Math.max(1, v)) });
-                        }}
-                      />
-                    </label>
-                  </div>
-                  {stageRange && (
-                    <button
-                      type="button"
-                      className="mini-btn"
-                      onClick={() => patch({ simStartFrame: stageRange[0], simEndFrame: stageRange[1] })}
-                      title="Match simulation start/end to upstream USD stage time range"
-                    >
-                      Use Stage Range ({stageRange[0]}–{stageRange[1]})
-                    </button>
-                  )}
-                </>
-              )}
-
-              <div className="field-row" style={{ gap: 6 }}>
-                <label className="field" style={{ flex: 1 }}>
-                  <span>Settle / Preroll</span>
-                  <NumberInput
-                    value={settings.simSettleSteps ?? 12}
-                    min={0}
-                    max={500}
-                    step={1}
-                    onChange={(e) => {
-                      const v = Number(e.target.value);
-                      if (Number.isFinite(v)) patch({ simSettleSteps: Math.min(500, Math.max(0, Math.round(v))) });
-                    }}
-                  />
-                </label>
-                <label className="field" style={{ flex: 1 }}>
-                  <span>Air Drag</span>
-                  <NumberInput
-                    value={settings.simAirDrag ?? 0.05}
-                    min={0}
-                    max={5}
-                    step={0.02}
-                    onChange={(e) => {
-                      const v = Number(e.target.value);
-                      if (Number.isFinite(v)) patch({ simAirDrag: Math.min(5, Math.max(0, v)), simFabricPreset: "custom" });
-                    }}
-                  />
-                </label>
-              </div>
-
-              <div className="field-row" style={{ gap: 6 }}>
-                <label className="field" style={{ flex: 1 }}>
-                  <span>Wind X</span>
-                  <NumberInput
-                    value={(settings.simWind ?? [0, 0, 0])[0]}
-                    step={0.5}
-                    onChange={(e) => {
-                      const v = Number(e.target.value);
-                      if (Number.isFinite(v)) {
-                        const w = settings.simWind ?? [0, 0, 0];
-                        patch({ simWind: [v, w[1], w[2]] });
-                      }
-                    }}
-                  />
-                </label>
-                <label className="field" style={{ flex: 1 }}>
-                  <span>Wind Y</span>
-                  <NumberInput
-                    value={(settings.simWind ?? [0, 0, 0])[1]}
-                    step={0.5}
-                    onChange={(e) => {
-                      const v = Number(e.target.value);
-                      if (Number.isFinite(v)) {
-                        const w = settings.simWind ?? [0, 0, 0];
-                        patch({ simWind: [w[0], v, w[2]] });
-                      }
-                    }}
-                  />
-                </label>
-                <label className="field" style={{ flex: 1 }}>
-                  <span>Wind Z</span>
-                  <NumberInput
-                    value={(settings.simWind ?? [0, 0, 0])[2]}
-                    step={0.5}
-                    onChange={(e) => {
-                      const v = Number(e.target.value);
-                      if (Number.isFinite(v)) {
-                        const w = settings.simWind ?? [0, 0, 0];
-                        patch({ simWind: [w[0], w[1], v] });
-                      }
-                    }}
-                  />
-                </label>
-              </div>
-
-              <div className="field-row" style={{ alignItems: "center", gap: 8 }}>
-                <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer", fontSize: 12, flex: 1 }}>
-                  <input
-                    type="checkbox"
-                    checked={settings.simSelfCollision ?? true}
-                    onChange={(e) => patch({ simSelfCollision: e.target.checked })}
-                  />
-                  <span>Self-Collision</span>
-                </label>
-                {(settings.simSelfCollision ?? true) && (
-                  <label className="field" style={{ width: 96 }}>
-                    <span>Thickness (m)</span>
-                    <NumberInput
-                      value={settings.simSelfThickness ?? 0.004}
-                      min={0}
-                      max={1}
-                      step={0.001}
-                      onChange={(e) => {
-                        const v = Number(e.target.value);
-                        if (Number.isFinite(v)) patch({ simSelfThickness: Math.min(1, Math.max(0, v)) });
-                      }}
-                    />
-                  </label>
+                  Browse
+                </button>
+                {settings.ecorchePath && (
+                  <button type="button" onClick={() => patch({ ecorchePath: undefined })}>
+                    Clear
+                  </button>
                 )}
               </div>
-
-              <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer", fontSize: 12 }}>
-                <input
-                  type="checkbox"
-                  checked={settings.simPinToCollider ?? true}
-                  onChange={(e) => patch({ simPinToCollider: e.target.checked })}
-                />
-                <span>Pin Masked Vertices to Animated Body</span>
-              </label>
-
-              <p className="hint" style={{ margin: 0, lineHeight: 1.4 }}>
-                Paint with the <strong>Mask</strong> brush to pin waistbands, collars, or straps. Sculpt Layers stack non-destructively on top of the simulation.
-              </p>
-          </>
-        </div>
-      </details>
-
-      {/* Cloth Physics & Collider Settings */}
-      <details
-        className="inspector-section"
-        open
-        style={{
-          border: "1px solid rgba(255,255,255,0.08)",
-          background: "rgba(255,255,255,0.02)",
-        }}
-      >
-        <summary style={{ cursor: "pointer", fontWeight: 600, fontSize: 12 }}>
-          Cloth Physics &amp; Collider ({
-            (settings.clothSolver ?? "style3d") === "style3d"
-              ? "Newton Style3D · UV Patterns"
-              : (settings.clothSolver ?? "style3d") === "newton"
-                ? "Newton VBD"
-                : "GPU XPBD"
-          })
-        </summary>
-        <div className="inspector-section-body">
-          <label className="field">
-            <span>Physics Solver</span>
-            <select
-              value={settings.clothSolver ?? "style3d"}
-              onChange={(e) => patch({ clothSolver: e.target.value as CacheEditClothSolver })}
-            >
-              <option value="style3d">Newton Style3D (MD-class UV Pattern, Global PCG)</option>
-              <option value="newton">Newton VBD (Local Gauss-Seidel + Strain Limit)</option>
-              <option value="xpbd">Legacy Warp (XPBD)</option>
-            </select>
-          </label>
-
-          <label className="field">
-            <span>Proxy resolution</span>
-            <select
-              value={settings.clothProxyTarget ?? 4000}
-              onChange={(e) => patch({
-                clothProxyTarget: Number(e.target.value) as CacheEditClothProxyTarget,
-                simCacheVersion: (settings.simCacheVersion ?? 0) + 1,
-              })}
-              title="Targets for dense meshes. The actual vertex count depends on the garment topology."
-            >
-              <option value={4000}>Standard · 4,000 target</option>
-              <option value={8000}>High · 8,000 target</option>
-              <option value={16000}>Very high · 16,000 target</option>
-            </select>
-          </label>
-
-          <label className="field">
-            <span>Body / Collider Mesh</span>
-            <CanvasReferenceSelect
-              value={
-                settings.colliderQuery === "__none__"
-                  ? "__none__"
-                  : meshes.some((m) => m.path === settings.colliderQuery)
-                    ? settings.colliderQuery
-                    : "__custom__"
-              }
-              title={settings.colliderQuery}
-              onValueChange={path => {
-                if (path !== "__custom__") {
-                  patch({ colliderQuery: path });
-                }
-              }}
-            >
-              <option value="__none__">None (No Collision)</option>
-              {meshes.map((m) => (
-                <option key={m.path} value={m.path}>
-                  {m.name} ({m.vertexCount.toLocaleString()} verts)
-                </option>
-              ))}
-              {settings.colliderQuery !== "__none__" &&
-                !meshes.some((m) => m.path === settings.colliderQuery) && (
+            </Setting>
+            <Setting label="Écorché offset (X, Y, Z)" description="Fine-tune écorché position (meters) relative to the character while inspecting with vBone/vMusc.">
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 4 }}>
+                {(["X", "Y", "Z"] as const).map((axis, idx) => {
+                  const cur = settings.ecorcheOffset ?? [0, 0, 0];
+                  return (
+                    <Numeric key={axis} label={`Offset ${axis}`} value={cur[idx] ?? 0} min={-0.5} max={0.5} step={0.002}
+                      onValue={(v) => {
+                        const next: [number, number, number] = [cur[0] ?? 0, cur[1] ?? 0, cur[2] ?? 0];
+                        next[idx] = clamp(v, -0.5, 0.5);
+                        patch({ ecorcheOffset: next });
+                      }} />
+                  );
+                })}
+              </div>
+            </Setting>
+            <Setting label="Écorché scale (X, Y, Z)" description="Fine-tune écorché scale multipliers along X, Y, Z.">
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 4 }}>
+                {(["X", "Y", "Z"] as const).map((axis, idx) => {
+                  const cur = settings.ecorcheScale ?? [1, 1, 1];
+                  return (
+                    <Numeric key={axis} label={`Scale ${axis}`} value={cur[idx] ?? 1} min={0.2} max={3.0} step={0.01}
+                      onValue={(v) => {
+                        const next: [number, number, number] = [cur[0] ?? 1, cur[1] ?? 1, cur[2] ?? 1];
+                        next[idx] = clamp(v, 0.2, 3.0);
+                        patch({ ecorcheScale: next });
+                      }} />
+                  );
+                })}
+              </div>
+            </Setting>
+            <Setting label="Substeps" description="Divide each step into smaller updates for more stable motion and collisions.">
+              <Numeric label="Substeps" value={settings.clothSubsteps} min={1} max={16} step={1}
+                onValue={(v) => patch({ clothSubsteps: clamp(Math.round(v), 1, 16) })} />
+            </Setting>
+            <Setting label="Solver iterations" description="How many passes the solver uses to satisfy constraints within a substep.">
+              <Numeric label="Solver iterations" value={settings.clothIterations} min={1} max={32} step={1}
+                onValue={(v) => patch({ clothIterations: clamp(Math.round(v), 1, 32) })} />
+            </Setting>
+          </SettingsTable>
+          <SettingsTable name="Collision" showHeading>
+            <Setting label="Body collider" description="Mesh the cloth collides with. Choose the animated body for a worn garment.">
+              <CanvasReferenceSelect aria-label="Body collider"
+                value={settings.colliderQuery === "__none__" || meshes.some((mesh) => mesh.path === settings.colliderQuery)
+                  ? settings.colliderQuery : "__custom__"}
+                title={settings.colliderQuery}
+                onValueChange={(path) => { if (path !== "__custom__") patch({ colliderQuery: path }); }}>
+                <option value="__none__">None</option>
+                {meshes.map((mesh) => (
+                  <option key={mesh.path} value={mesh.path}>{mesh.name} ({mesh.vertexCount.toLocaleString()} verts)</option>
+                ))}
+                {settings.colliderQuery !== "__none__" && !meshes.some((mesh) => mesh.path === settings.colliderQuery) && (
                   <option value="__custom__">Custom: {settings.colliderQuery}</option>
                 )}
-            </CanvasReferenceSelect>
-          </label>
+              </CanvasReferenceSelect>
+            </Setting>
+            <Setting label="Collision margin (m)" description="Clearance between the cloth and the body collider.">
+              <Numeric label="Collision margin" value={settings.clothCollisionMargin} min={0} max={0.2} step={0.001}
+                onValue={(v) => patch({ clothCollisionMargin: Math.max(0, v) })} />
+            </Setting>
+            <Setting label="Self-collision" description="Keep separate folds of the garment from passing through one another.">
+              <input type="checkbox" aria-label="Self-collision" checked={settings.simSelfCollision ?? true}
+                onChange={(e) => patch({ simSelfCollision: e.target.checked })} />
+            </Setting>
+            {(settings.simSelfCollision ?? true) && (
+              <Setting label="Self-collision thickness (m)" description="Contact distance between surfaces of the same garment.">
+                <Numeric label="Self-collision thickness" value={settings.simSelfThickness ?? 0.004}
+                  min={0} max={1} step={0.001}
+                  onValue={(v) => patch({ simSelfThickness: clamp(v, 0, 1) })} />
+              </Setting>
+            )}
+            <Setting label="Pins follow body" description="Attach masked cloth vertices to the moving collider so waistbands, collars and straps follow the body.">
+              <input type="checkbox" aria-label="Pins follow body" checked={settings.simPinToCollider ?? true}
+                onChange={(e) => patch({ simPinToCollider: e.target.checked })} />
+            </Setting>
+          </SettingsTable>
+        </div>
+      </details>
 
-          <div className="field-row" style={{ gap: 6 }}>
-            <label
-              className="field"
-              style={{ flex: 1 }}
-              title="World scale multiplier for gravity, collision margin, and brush radius (e.g. 1.0 = meters, 100 = cm mesh, 0.01 = 100x oversized)"
-            >
-              <span>Sim Scale</span>
-              <NumberInput
-                value={settings.clothSimScale ?? 1.0}
-                min={0.001}
-                max={1000}
-                step={0.1}
+      <details className="inspector-section">
+        <summary>Fabric and forces</summary>
+        <div className="inspector-section-body">
+          <SettingsTable name="Fabric and forces">
+            <Setting label="Fabric preset" description="Sets stretch, bend, damping, friction and air drag together.">
+              <select aria-label="Fabric preset" value={settings.simFabricPreset ?? "custom"}
                 onChange={(e) => {
-                  const v = Number(e.target.value);
-                  if (Number.isFinite(v) && v > 0) patch({ clothSimScale: Math.min(1000, Math.max(0.001, v)) });
-                }}
-              />
-            </label>
-            <label className="field" style={{ flex: 1 }}>
-              <span>Patch Falloff ×R</span>
-              <NumberInput
-                value={settings.clothDragPinFalloff}
-                min={1.1}
-                max={5}
-                step={0.1}
-                onChange={(e) => {
-                  const v = Number(e.target.value);
-                  if (Number.isFinite(v)) patch({ clothDragPinFalloff: Math.min(5, Math.max(1.1, v)) });
-                }}
-              />
-            </label>
-          </div>
-
-          <div className="field-row" style={{ gap: 6 }}>
-            <label className="field" style={{ flex: 1 }}>
-              <span>Stretch Stiffness</span>
-              <NumberInput
-                value={settings.clothStretchStiffness}
-                min={0}
-                max={1}
-                step={0.05}
-                onChange={(e) => {
-                  const v = Number(e.target.value);
-                  if (Number.isFinite(v)) patch({ clothStretchStiffness: Math.min(1, Math.max(0, v)) });
-                }}
-              />
-            </label>
-            <label className="field" style={{ flex: 1 }}>
-              <span>Bend Stiffness</span>
-              <NumberInput
-                value={settings.clothBendStiffness}
-                min={0}
-                max={1}
-                step={0.05}
-                onChange={(e) => {
-                  const v = Number(e.target.value);
-                  if (Number.isFinite(v)) patch({ clothBendStiffness: Math.min(1, Math.max(0, v)) });
-                }}
-              />
-            </label>
-          </div>
-
-          <div className="field-row" style={{ gap: 6 }}>
-            <label className="field" style={{ flex: 1 }}>
-              <span>Collision Margin (m)</span>
-              <NumberInput
-                value={settings.clothCollisionMargin}
-                min={0}
-                max={0.2}
-                step={0.001}
-                onChange={(e) => {
-                  const v = Number(e.target.value);
-                  if (Number.isFinite(v)) patch({ clothCollisionMargin: Math.max(0, v) });
-                }}
-              />
-            </label>
-            <label className="field" style={{ flex: 1 }}>
-              <span>Friction</span>
-              <NumberInput
-                value={settings.clothFriction}
-                min={0}
-                max={1}
-                step={0.05}
-                onChange={(e) => {
-                  const v = Number(e.target.value);
-                  if (Number.isFinite(v)) patch({ clothFriction: Math.min(1, Math.max(0, v)) });
-                }}
-              />
-            </label>
-          </div>
-
-          <div className="field-row" style={{ gap: 6 }}>
-            <label className="field" style={{ flex: 1 }}>
-              <span>Gravity (m/s²)</span>
-              <NumberInput
-                value={settings.clothGravity}
-                step={0.5}
-                onChange={(e) => {
-                  const v = Number(e.target.value);
-                  if (Number.isFinite(v)) patch({ clothGravity: v });
-                }}
-              />
-            </label>
-            <label className="field" style={{ flex: 1 }}>
-              <span>Damping</span>
-              <NumberInput
-                value={settings.clothDamping}
-                min={0}
-                max={0.95}
-                step={0.02}
-                onChange={(e) => {
-                  const v = Number(e.target.value);
-                  if (Number.isFinite(v)) patch({ clothDamping: Math.min(0.95, Math.max(0, v)) });
-                }}
-              />
-            </label>
-          </div>
-
-          <div className="field-row" style={{ gap: 6 }}>
-            <label className="field" style={{ flex: 1 }}>
-              <span>Substeps / Iters</span>
-              <div style={{ display: "flex", gap: 4 }}>
-                <NumberInput
-                  value={settings.clothSubsteps}
-                  min={1}
-                  max={16}
-                  step={1}
-                  onChange={(e) => {
-                    const v = Number(e.target.value);
-                    if (Number.isFinite(v)) patch({ clothSubsteps: Math.min(16, Math.max(1, Math.round(v))) });
-                  }}
-                />
-                <NumberInput
-                  value={settings.clothIterations}
-                  min={1}
-                  max={32}
-                  step={1}
-                  onChange={(e) => {
-                    const v = Number(e.target.value);
-                    if (Number.isFinite(v)) patch({ clothIterations: Math.min(32, Math.max(1, Math.round(v))) });
-                  }}
-                />
+                  const preset = e.target.value as CacheEditFabricPreset;
+                  if (preset === "custom") {
+                    patch({ simFabricPreset: preset });
+                  } else {
+                    const { label: _label, ...fabric } = FABRIC_PRESETS[preset];
+                    patch({ ...fabric, simFabricPreset: preset });
+                  }
+                }}>
+                <option value="custom">Custom</option>
+                {Object.entries(FABRIC_PRESETS).map(([key, preset]) => (
+                  <option key={key} value={key}>{preset.label}</option>
+                ))}
+              </select>
+            </Setting>
+            <Setting label="Stretch stiffness" description="Resistance to stretching along the garment surface.">
+              <Numeric label="Stretch stiffness" value={settings.clothStretchStiffness} min={0} max={1} step={0.05}
+                onValue={(v) => patch({ clothStretchStiffness: clamp(v, 0, 1) })} />
+            </Setting>
+            <Setting label="Bend stiffness" description="Resistance to folding. Higher values make folds broader and stiffer.">
+              <Numeric label="Bend stiffness" value={settings.clothBendStiffness} min={0} max={1} step={0.05}
+                onValue={(v) => patch({ clothBendStiffness: clamp(v, 0, 1) })} />
+            </Setting>
+            <Setting label="Friction" description="Resistance to sliding on contact.">
+              <Numeric label="Friction" value={settings.clothFriction} min={0} max={1} step={0.05}
+                onValue={(v) => patch({ clothFriction: clamp(v, 0, 1) })} />
+            </Setting>
+            <Setting label="Damping" description="Reduces motion and oscillation as the cloth settles.">
+              <Numeric label="Damping" value={settings.clothDamping} min={0} max={0.95} step={0.02}
+                onValue={(v) => patch({ clothDamping: clamp(v, 0, 0.95) })} />
+            </Setting>
+            <Setting label="Air drag" description="Slows cloth motion relative to the surrounding air.">
+              <Numeric label="Air drag" value={settings.simAirDrag ?? 0.05} min={0} max={5} step={0.02}
+                onValue={(v) => patch({ simAirDrag: clamp(v, 0, 5), simFabricPreset: "custom" })} />
+            </Setting>
+            <Setting label="Cloth gravity (m/s²)" description="Acceleration along the stage’s down axis during cloth simulation.">
+              <Numeric label="Cloth gravity" value={settings.clothGravity} step={0.5}
+                onValue={(v) => patch({ clothGravity: v })} />
+            </Setting>
+            <Setting label="Wind" description="World-axis components of the wind that pushes the cloth.">
+              <div className="inspector-vector">
+                {(["X", "Y", "Z"] as const).map((axis, index) => (
+                  <label key={axis}>
+                    {axis}
+                    <Numeric label={`Wind ${axis}`} value={wind[index]} step={0.5}
+                      onValue={(v) => {
+                        const next: [number, number, number] = [...wind];
+                        next[index] = v;
+                        patch({ simWind: next });
+                      }} />
+                  </label>
+                ))}
               </div>
-            </label>
-          </div>
+            </Setting>
+          </SettingsTable>
         </div>
       </details>
 
-      {/* Temporal Filter */}
-      <details
-        className="inspector-section"
-        style={{
-          border: "1px solid rgba(255,255,255,0.08)",
-          background: "rgba(255,255,255,0.02)",
-        }}
-      >
-        <summary style={{ cursor: "pointer", fontWeight: 600, fontSize: 12 }}>
-          Temporal Smooth Filter
-        </summary>
-        <div className="field-row" style={{ gap: 10, marginTop: 10 }}>
-          <label className="field" style={{ flex: 1 }}>
-            <span>Window (±frames)</span>
-            <NumberInput
-              value={settings.temporalSmoothFrames}
-              min={0}
-              max={15}
-              step={1}
-              onChange={(e) => {
-                const v = Number(e.target.value);
-                if (Number.isFinite(v)) patch({ temporalSmoothFrames: Math.min(15, Math.max(0, Math.round(v))) });
-              }}
-            />
-          </label>
-          <label className="field" style={{ flex: 1 }}>
-            <span>Strength</span>
-            <NumberInput
-              value={settings.temporalSmoothStrength}
-              min={0}
-              max={1}
-              step={0.05}
-              onChange={(e) => {
-                const v = Number(e.target.value);
-                if (Number.isFinite(v)) patch({ temporalSmoothStrength: Math.min(1, Math.max(0, v)) });
-              }}
-            />
-          </label>
+      <details className="inspector-section">
+        <summary>Motion smoothing</summary>
+        <div className="inspector-section-body">
+          <p className="hint">Blend neighboring mesh samples to reduce jitter over time.</p>
+          <SettingsTable name="Motion smoothing">
+            <Setting label="Window (± samples)" description="How many nearby samples on each side contribute to the average. 0 turns smoothing off.">
+              <Numeric label="Smoothing window" value={settings.temporalSmoothFrames} min={0} max={15} step={1}
+                onValue={(v) => patch({ temporalSmoothFrames: clamp(Math.round(v), 0, 15) })} />
+            </Setting>
+            <Setting label="Blend strength" description="0 keeps the original motion. 1 uses the full weighted average.">
+              <Numeric label="Smoothing strength" value={settings.temporalSmoothStrength} min={0} max={1} step={0.05}
+                onValue={(v) => patch({ temporalSmoothStrength: clamp(v, 0, 1) })} />
+            </Setting>
+          </SettingsTable>
         </div>
       </details>
 
-      {/* Mask summary */}
-      {maskCount > 0 && (
-        <div
-          className="field-row"
-          style={{
-            padding: "8px 12px",
-            borderRadius: 8,
-            border: "1px solid rgba(255,255,255,0.08)",
-            background: "rgba(255,255,255,0.02)",
-            alignItems: "center",
-            justifyContent: "space-between",
-          }}
-        >
-          <span className="hint">Vertex mask active on {maskCount} mesh(es)</span>
-          <button
-            type="button"
-            className="mini-btn"
-            onClick={() => patch({ maskWeights: undefined })}
-          >
-            Clear Mask
-          </button>
+      <details className="inspector-section" open={maskCount > 0}>
+        <summary>Masks and pins</summary>
+        <div className="inspector-section-body">
+          <p className="hint">Paint with Mask and Unmask in the viewport. Masks protect vertices from sculpt strokes and pin them during cloth simulation.</p>
+          <SettingsTable name="Masks and pins">
+            <Setting label="Masked meshes" description={maskCount ? `Saved mask weights on ${maskCount} ${maskCount === 1 ? "mesh" : "meshes"}.` : "No saved mask weights."}>
+              <button type="button" disabled={!maskCount} onClick={() => patch({ maskWeights: undefined })}>Clear masks</button>
+            </Setting>
+          </SettingsTable>
         </div>
-      )}
+      </details>
     </div>
   );
+}
+
+function SettingsTable({ name, showHeading, children }: { name: string; showHeading?: boolean; children: ReactNode }) {
+  return (
+    <div className="inspector-table-scroll inspector-table-panel">
+      <table className="inspector-table cache-settings-table" aria-label={name}>
+        {showHeading && <caption>{name}</caption>}
+        <thead><tr><th scope="col">Setting</th><th scope="col">Value</th></tr></thead>
+        <tbody>{children}</tbody>
+      </table>
+    </div>
+  );
+}
+
+function Setting({ label, description, children }: { label: string; description: string; children: ReactNode }) {
+  return (
+    <tr>
+      <th scope="row"><span>{label}</span><small>{description}</small></th>
+      <td><div className="cache-setting-value">{children}</div></td>
+    </tr>
+  );
+}
+
+function Numeric({ label, onValue, ...input }: {
+  label: string;
+  value: number;
+  step: number;
+  min?: number;
+  max?: number;
+  onValue: (value: number) => void;
+}) {
+  return <NumberInput {...input} aria-label={label} onChange={(event) => {
+    const value = Number(event.target.value);
+    if (Number.isFinite(value)) onValue(value);
+  }} />;
+}
+
+function clamp(value: number, minimum: number, maximum: number) {
+  return Math.min(maximum, Math.max(minimum, value));
 }

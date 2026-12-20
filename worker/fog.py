@@ -12,6 +12,10 @@ DEFAULTS = dict(
     volumetricColor=[.85, .88, .92], volumetricAnisotropy=.5,
     volumetricNoiseScale=4., volumetricNoiseOctaves=3, volumetricNoiseContrast=.7,
     volumetricNoisePhase=0., volumetricBillowing=False,
+    smokeTendrilCount=3, smokeFilaments=4, smokeResolution=256, smokeSeed=0, smokeSwirl=.65,
+    smokeThickness=.018, smokeTurbulence=.65,
+    silkRibbonWidth=.13, silkTwist=.8, silkFeather=.28,
+    silkSecondaryColor=[.24, .78, .82], silkSecondaryDensity=.7,
     volumetricAutoBounds=True, volumetricCenter=[0., 2., 0.], volumetricSize=[20., 10., 20.],
 )
 
@@ -25,8 +29,16 @@ def settings(raw=None):
                 'volumetricEnabled', 'volumetricBillowing', 'volumetricAutoBounds'):
         if not isinstance(c[key], bool):
             raise ValueError('Fog enable flags must be booleans')
-    if c['volumetricMode'] not in ('uniform', 'perlin', 'worley'):
-        raise ValueError('Volumetric fog mode must be uniform, perlin, or worley')
+    if c['volumetricMode'] not in ('uniform', 'perlin', 'worley', 'wisps', 'tendrils', 'silk'):
+        raise ValueError('Volumetric fog mode must be uniform, perlin, worley, wisps, tendrils, or silk')
+    for key, lo, hi in [('smokeTendrilCount', 1, 12), ('smokeFilaments', 0, 8), ('smokeResolution', 64, 512), ('smokeSeed', 0, 2147483647)]:
+        if type(c[key]) is not int or not lo <= c[key] <= hi:
+            raise ValueError(f'Invalid {key}')
+    if c['smokeResolution'] not in (64, 128, 256, 512):
+        raise ValueError('Smoke resolution must be 64, 128, 256, or 512')
+    for key, lo, hi in [('smokeSwirl', -3, 3), ('smokeThickness', .005, .12), ('smokeTurbulence', 0, 1), ('silkRibbonWidth', .025, .24), ('silkTwist', -3, 3), ('silkFeather', .05, 1), ('silkSecondaryDensity', 0, 2)]:
+        if type(c[key]) not in (int, float) or not lo <= c[key] <= hi:
+            raise ValueError(f'Invalid {key}')
     if isinstance(c['volumetricNoiseOctaves'], bool) or not isinstance(c['volumetricNoiseOctaves'], int) or not 1 <= c['volumetricNoiseOctaves'] <= 6:
         raise ValueError('Volumetric fog noise octaves must be an integer between 1 and 6')
     for key in ('intensity', 'distanceDensity', 'startDistance', 'endDistance', 'heightDensity', 'heightFalloff',
@@ -41,7 +53,7 @@ def settings(raw=None):
         raise ValueError('Volumetric noise scale must be positive and contrast between 0 and 1')
     if c['endDistance'] <= c['startDistance'] or abs(c['anisotropy']) > .99 or abs(c['volumetricAnisotropy']) > .99:
         raise ValueError('Fog end distance must exceed start; anisotropy must be between -0.99 and 0.99')
-    for key in ('color', 'volumeColor', 'volumetricColor'):
+    for key in ('color', 'volumeColor', 'volumetricColor', 'silkSecondaryColor'):
         if not isinstance(c[key], (list, tuple)) or len(c[key]) != 3 or any(isinstance(v, bool) or not isinstance(v, (float, int)) or not math.isfinite(v) or not 0 <= v <= 1 for v in c[key]):
             raise ValueError('Fog colors must be three finite linear values between zero and one')
     for key in ('volumeCenter', 'volumeSize', 'volumetricCenter', 'volumetricSize'):
@@ -85,6 +97,10 @@ def atmosphere(graph):
     return result
 
 
+def localized_smoke(c):
+    return c['volumetricEnabled'] and c['volumetricMode'] in ('wisps', 'tendrils', 'silk')
+
+
 def apply_atmosphere(product, cfg, up_axis, volumes_enabled=None):
     """Names/types verified against the standalone SDK's rtx_settings schema."""
     from pxr import Gf, Sdf
@@ -103,7 +119,7 @@ def apply_atmosphere(product, cfg, up_axis, volumes_enabled=None):
     }
     for suffix, (kind, value) in specs.items():
         product.CreateAttribute('omni:rtx:fog:' + suffix, kind, custom=False).Set(value)
-    vol_on = cfg is not None and c['enabled'] and c['volumetricEnabled']
+    vol_on = cfg is not None and c['enabled'] and c['volumetricEnabled'] and not localized_smoke(c)
     render_volumes = volumes_enabled if volumes_enabled is not None else (cfg is not None and c['enabled'] and c['volumesEnabled'])
     product.CreateAttribute('omni:rtx:rt:globalVolumetricEffects:enabled', Sdf.ValueTypeNames.Bool, custom=False).Set(vol_on)
     product.CreateAttribute('omni:rtx:pt:ptvol:enabled', Sdf.ValueTypeNames.Bool, custom=False).Set(bool(vol_on or render_volumes))
@@ -131,15 +147,17 @@ def apply_atmosphere(product, cfg, up_axis, volumes_enabled=None):
         product.CreateAttribute('omni:rtx:rt:inscattering:noiseScaleRangeMax', Sdf.ValueTypeNames.Float, custom=False).Set(1.0)
 
 
-def apply_volumes(stage, node):
-    from pxr import Gf, Sdf, Usd, UsdShade, UsdVol
+def apply_volumes(stage, node, frame=0):
+    from pxr import Gf, Sdf, Usd, UsdGeom, UsdShade, UsdVol
     c = settings(node.get('fog'))
-    if not c['enabled'] or not c['volumesEnabled']:
+    if not c['enabled']:
         return
-    if c['volumePaths']:
+    if not c['volumesEnabled']:
+        volumes = []
+    elif c['volumePaths']:
         volumes = [stage.GetPrimAtPath(p) for p in dict.fromkeys(c['volumePaths'])]
     else:
-        volumes = [p for p in Usd.PrimRange.Stage(stage, Usd.TraverseInstanceProxies()) if p.IsA(UsdVol.Volume)]
+        volumes = [p for p in Usd.PrimRange.Stage(stage, Usd.TraverseInstanceProxies()) if p.IsA(UsdVol.Volume) and not p.HasAttribute('sublayer:fog:proceduralVolume')]
     # Validate all targets before authoring any opinions. Never de-instance assets.
     targets = []
     for prim in volumes:
@@ -167,27 +185,43 @@ def apply_volumes(stage, node):
                     break
         targets.append((prim, path or asset.path))
     for prim, path in targets:
-        ident = hashlib.sha256((node['id'] + str(prim.GetPath())).encode()).hexdigest()[:20]
-        root = stage.GetDefaultPrim().GetPath()
-        mat_path = root.AppendChild('__Fog_' + ident)
-        if stage.GetPrimAtPath(mat_path):
-            raise ValueError(f'Fog material namespace collision: {mat_path}')
-        material = UsdShade.Material.Define(stage, mat_path)
-        shader = UsdShade.Shader.Define(stage, mat_path.AppendChild('Shader'))
-        shader.SetSourceAsset(Sdf.AssetPath('Volume/OmniVolumeDensity.mdl'), 'mdl')
-        shader.SetSourceAssetSubIdentifier('OmniVolumeDensity', 'mdl')
-        shader.CreateInput('volume_density_texture', Sdf.ValueTypeNames.Asset).Set(Sdf.AssetPath(path))
-        shader.CreateInput('volume_density_scale', Sdf.ValueTypeNames.Float).Set(c['densityScale'])
-        shader.CreateInput('volume_albedo', Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(*c['volumeColor']))
-        shader.CreateInput('directional_bias', Sdf.ValueTypeNames.Float).Set(c['anisotropy'])
-        output = shader.CreateOutput('out', Sdf.ValueTypeNames.Token)
-        material.CreateVolumeOutput('mdl').ConnectToSource(output)
-        material.CreateSurfaceOutput('mdl').ConnectToSource(output)
-        UsdShade.MaterialBindingAPI.Apply(prim).Bind(material, UsdShade.Tokens.strongerThanDescendants)
-        prim.CreateAttribute('sublayer:fog:autoBounds', Sdf.ValueTypeNames.Bool).Set(c['volumeAutoBounds'])
-        prim.CreateAttribute('sublayer:fog:boundaryCenter', Sdf.ValueTypeNames.Float3).Set(Gf.Vec3f(*c['volumeCenter']))
-        prim.CreateAttribute('sublayer:fog:boundarySize', Sdf.ValueTypeNames.Float3).Set(Gf.Vec3f(*c['volumeSize']))
+        bind_density(stage, node, prim, path, c)
+    if localized_smoke(c):
+        from smoke_volume import add_smoke
+        layers = [False, True] if c['volumetricMode'] == 'silk' else [False]
+        for secondary in layers:
+            prim, path = add_smoke(stage, node, c, frame, secondary=secondary)
+            extent = UsdGeom.Boundable(prim).GetExtentAttr().Get()
+            multiplier = c['silkSecondaryDensity'] if secondary else 1.0
+            color = c['silkSecondaryColor'] if secondary else c['volumetricColor']
+            smoke = dict(c, densityScale=2000 * c['volumetricDensity'] * multiplier, volumeColor=color,
+                         anisotropy=c['volumetricAnisotropy'], volumeAutoBounds=True,
+                         volumeCenter=[0, 0, 0], volumeSize=[float(v) for v in extent[1] - extent[0]])
+            bind_density(stage, node, prim, path, smoke)
 
+
+def bind_density(stage, node, prim, path, c):
+    from pxr import Gf, Sdf, UsdShade
+    ident = hashlib.sha256((node['id'] + str(prim.GetPath())).encode()).hexdigest()[:20]
+    root = stage.GetDefaultPrim().GetPath()
+    mat_path = root.AppendChild('__Fog_' + ident)
+    if stage.GetPrimAtPath(mat_path):
+        raise ValueError(f'Fog material namespace collision: {mat_path}')
+    material = UsdShade.Material.Define(stage, mat_path)
+    shader = UsdShade.Shader.Define(stage, mat_path.AppendChild('Shader'))
+    shader.SetSourceAsset(Sdf.AssetPath('Volume/OmniVolumeDensity.mdl'), 'mdl')
+    shader.SetSourceAssetSubIdentifier('OmniVolumeDensity', 'mdl')
+    shader.CreateInput('volume_density_texture', Sdf.ValueTypeNames.Asset).Set(Sdf.AssetPath(path))
+    shader.CreateInput('volume_density_scale', Sdf.ValueTypeNames.Float).Set(c['densityScale'])
+    shader.CreateInput('volume_albedo', Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(*c['volumeColor']))
+    shader.CreateInput('directional_bias', Sdf.ValueTypeNames.Float).Set(c['anisotropy'])
+    output = shader.CreateOutput('out', Sdf.ValueTypeNames.Token)
+    material.CreateVolumeOutput('mdl').ConnectToSource(output)
+    material.CreateSurfaceOutput('mdl').ConnectToSource(output)
+    UsdShade.MaterialBindingAPI.Apply(prim).Bind(material, UsdShade.Tokens.strongerThanDescendants)
+    prim.CreateAttribute('sublayer:fog:autoBounds', Sdf.ValueTypeNames.Bool).Set(c['volumeAutoBounds'])
+    prim.CreateAttribute('sublayer:fog:boundaryCenter', Sdf.ValueTypeNames.Float3).Set(Gf.Vec3f(*c['volumeCenter']))
+    prim.CreateAttribute('sublayer:fog:boundarySize', Sdf.ValueTypeNames.Float3).Set(Gf.Vec3f(*c['volumeSize']))
 
 def warnings(graph, renderer, render_mode=None):
     configs = [settings(n.get('fog')) for n in active_nodes(graph)]
@@ -195,7 +229,7 @@ def warnings(graph, renderer, render_mode=None):
         return []
     if renderer != 'OmniverseRTX':
         return ['Fog atmosphere and MDL VDB shading require NVIDIA RTX; this renderer does not preview Fog effects.']
-    if render_mode != 'pathTracing' and any(c['enabled'] and c['volumesEnabled'] for c in configs):
+    if render_mode != 'pathTracing' and any(c['enabled'] and (c['volumesEnabled'] or localized_smoke(c)) for c in configs):
         return ['Fog VDB shading requires RTX Path Tracing and a static density grid.']
     return []
 

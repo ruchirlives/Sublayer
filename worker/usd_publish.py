@@ -156,15 +156,14 @@ def publication_context(request):
     if source.GetRootLayer().customLayerData.get('orchflowNamespaceVersion')!=2:raise ValueError('This handoff uses the previous scene hierarchy. Create a new handoff and capture a matching baseline before reviewing edits. Existing files were preserved.')
     source_identity=stable_custom_string(source.GetDefaultPrim(),'userProperties:orchflowRoundTripId') if source.GetDefaultPrim() else None
     if request.get('manualBaseline'):
-        # Validate baseline ownership here. Edited paths can change when an
-        # exporter derives its root from the filename; surface these as review
-        # conflicts with inventory so the user can explicitly map the edited path.
+        # Validate any explicit baseline mappings here. Unchanged baseline prims
+        # do not require a handoff match; changed prims without a match are
+        # surfaced as conflicts during diffing in review_publication.
         for entry in review_correspondence(request):
             old=baseline.GetPrimAtPath(entry.get('baselinePath',''))
             original=source.GetPrimAtPath(entry.get('inputPath',''))
             if not old or not original or original.GetTypeName()!=old.GetTypeName() or not identity(original):
                 raise ValueError('Baseline correspondence needs remapping: '+entry.get('baselinePath','')+'. Confirm its counterpart in the current handoff; no name-based match was assumed.')
-        manual_selection(baseline,source,mapping=review_correspondence(request))
     else:
         for name,stage in [('baseline',baseline),('edited export',edited)]:
             if not source_identity or not any(stable_custom_string(p,'userProperties:orchflowRoundTripId')==source_identity for p in stage.Traverse(Usd.TraverseInstanceProxies())):
@@ -397,8 +396,9 @@ def review_publication(request,return_layers=False):
         for path,prim in base.items():
             if not (prim.IsA(UsdGeom.Gprim) or prim.HasAPI(UsdLux.LightAPI)):continue
             entry=mappings.get(path)
-            ep=candidates.get(entry['editedPath']) if entry else None
-            if not entry or ep is None:
+            if not entry:continue
+            ep=candidates.get(entry['editedPath'])
+            if ep is None:
                 item('conflicts',path,'correspondence',"Choose this baseline object's edited-export path in Prim correspondence; the exporter may have renamed the root")
                 continue
             key=entry['editedPath']
@@ -668,6 +668,20 @@ def review_publication(request,return_layers=False):
                 item('applied',path,name,'Permitted baseline-relative edit')
             except Exception as error:item('conflicts',path,name,str(error))
     accepted_additions=[]
+    represented={m['editedPath'] for m in mappings.values()}|set(base)
+    represented.update(path for path,p in candidates.items() if any(p.GetPath().HasPrefix(Sdf.Path(m['editedPath'])) for m in new_networks))
+    existing_ids={identity(p) for p in originals.values() if identity(p)}
+    # A new object root cannot contain an existing or mapped object. Keep the
+    # outermost new Xform/Mesh hierarchy as one review choice.
+    protected=set()
+    for path,prim in candidates.items():
+        if path in represented or identity(prim) in existing_ids:
+            protected.update(str(p) for p in prim.GetPath().GetPrefixes())
+    possible={path for path,prim in candidates.items() if path not in protected
+              and prim.GetTypeName() in ('Xform','Mesh','BasisCurves','NurbsCurves') and not prim.IsInstanceProxy()}
+    new_prim_candidates=[{'path':path,'type':candidates[path].GetTypeName()} for path in sorted(possible)
+                         if not any(str(p) in possible for p in Sdf.Path(path).GetParentPath().GetPrefixes())]
+    suggested={row['path'] for row in new_prim_candidates}
     selected_additions=request.get('newPrimPaths',[])
     if not isinstance(selected_additions,list) or len(selected_additions)>100:raise ValueError('Too many new prim roots')
     for value in selected_additions:
@@ -675,17 +689,20 @@ def review_publication(request,return_layers=False):
             path=Sdf.Path(value)
             if not path.IsAbsolutePath() or not path.IsPrimPath():raise ValueError('Addition needs an absolute prim path')
             ep=edited.GetPrimAtPath(path)
-            if not ep or value in {m['editedPath'] for m in mappings.values()}:raise ValueError('Choose a genuinely new prim')
+            if not ep or value in protected or ep.IsInstanceProxy():raise ValueError('Choose a genuinely new prim')
             if any(path.HasPrefix(Sdf.Path(p)) or Sdf.Path(p).HasPrefix(path) for p in accepted_additions):raise ValueError('Addition roots overlap')
-            existing_ids={identity(p) for p in originals.values() if identity(p)}
             for prim in Usd.PrimRange(ep,Usd.TraverseInstanceProxies()):
                 if identity(prim) in existing_ids:raise ValueError('Addition contains an existing input object; map it instead')
-                if prim.GetTypeName() not in ('Xform','Scope','Mesh'):raise ValueError('New prim schema is not implemented for selective additions: '+prim.GetTypeName())
+                if prim.GetTypeName() not in ('Xform','Scope','Mesh','BasisCurves','NurbsCurves'):raise ValueError('New prim schema is not implemented for selective additions: '+prim.GetTypeName())
                 required={'transforms'} if prim.IsA(UsdGeom.Xformable) else set()
                 if prim.IsA(UsdGeom.Mesh):
                     required.update(['points','topology'])
                     mesh=UsdGeom.Mesh(prim);pts=mesh.GetPointsAttr().Get() or [];counts=mesh.GetFaceVertexCountsAttr().Get() or [];indices=mesh.GetFaceVertexIndicesAttr().Get() or []
                     if not pts or sum(counts)!=len(indices) or any(c<0 for c in counts) or any(i<0 or i>=len(pts) for i in indices) or not finite_value(pts):raise ValueError('New mesh topology or point values are invalid')
+                elif prim.IsA(UsdGeom.Curves):
+                    required.update(['points','topology'])
+                    curves=UsdGeom.Curves(prim);pts=curves.GetPointsAttr().Get() or [];counts=curves.GetCurveVertexCountsAttr().Get() or []
+                    if not pts or sum(counts)!=len(pts) or any(c<0 for c in counts) or not finite_value(pts):raise ValueError('New curve topology or point values are invalid')
                 if not required.issubset(allowed):raise ValueError('New prim requires allowed scopes: '+', '.join(sorted(required)))
                 for attr in prim.GetAttributes():
                     category=property_category(prim,attr.GetName())
@@ -707,9 +724,13 @@ def review_publication(request,return_layers=False):
             output.OverridePrim(container.AppendChild('Content')).GetReferences().AddReference(request['edited'],path)
             accepted_additions.append(value);item('applied',value,'new prim','Explicitly approved addition referencing the edited export')
         except Exception as error:item('conflicts',value,'new prim',str(error))
-    represented={m['editedPath'] for m in mappings.values()}|set(base)
-    represented.update(path for path,p in candidates.items() if any(p.GetPath().HasPrefix(Sdf.Path(m['editedPath'])) for m in new_networks))
     represented.update(path for path in candidates if any(Sdf.Path(path).HasPrefix(Sdf.Path(root)) for root in accepted_additions))
+    if 'newPrimPaths' in request:
+        excluded=suggested-set(selected_additions)
+        for path in sorted(excluded):
+            if any(Sdf.Path(path).HasPrefix(Sdf.Path(root)) or Sdf.Path(root).HasPrefix(Sdf.Path(path)) for root in selected_additions):continue
+            represented.update(str(p.GetPath()) for p in Usd.PrimRange(candidates[path],Usd.TraverseInstanceProxies()))
+            item('preserved',path,'new prim','New object excluded from this review')
     for path,prim in candidates.items():
         if path not in represented:
             categories={property_category(prim,n) for n in prim.GetPropertyNames()}
@@ -786,7 +807,7 @@ def review_publication(request,return_layers=False):
     if not request.get('liveReview'):validate_revisions(request['sourceRevisions'])
     if file_digest(request['edited'])!=edited_digest or file_digest(request['baseline'])!=request['baselineDigest']:raise ValueError('Export/baseline changed during review; retry')
     token=hashlib.sha256(json.dumps({'edited':edited_digest,'baseline':request['baselineDigest'],'scope':request['policy'],'map':review_correspondence(request),'deletions':request.get('confirmedDeletions',[]),'input':request['sourceRevisions'],'conversion':request['conversion'],'graph':request['currentGraph'],'handoff':request['handoff'],'newPrimPaths':request.get('newPrimPaths',[]),'baselinePath':request['baseline']},sort_keys=True).encode()).hexdigest()
-    result={'editedDigest':edited_digest,'report':report,'token':token,'correspondence':list(mappings.values()),'inputPrims':[{'path':p,'type':v.GetTypeName()} for p,v in originals.items()],'baselinePrims':[{'path':p,'type':v.GetTypeName()} for p,v in base.items()],'editedPrims':[{'path':p,'type':v.GetTypeName()} for p,v in candidates.items()]}
+    result={'editedDigest':edited_digest,'report':report,'token':token,'correspondence':list(mappings.values()),'newPrimCandidates':new_prim_candidates,'inputPrims':[{'path':p,'type':v.GetTypeName()} for p,v in originals.items()],'baselinePrims':[{'path':p,'type':v.GetTypeName()} for p,v in base.items()],'editedPrims':[{'path':p,'type':v.GetTypeName()} for p,v in candidates.items()]}
     return (result,root,output,[source,baseline,edited]) if return_layers else result
 
 
@@ -969,14 +990,15 @@ def validate_manual_baseline(request):
     if request.get('expectedDigest') and request['expectedDigest']!=baseline_digest:raise ValueError('Baseline changed while choosing correspondence; select it again')
     mapping=request.get('correspondence',[])
     for entry in mapping:
-        if not baseline.GetPrimAtPath(entry.get('baselinePath','')):raise ValueError('Mapped baseline prim does not exist')
-    try:selection=manual_selection(baseline,source,mapping=mapping)
+        old=baseline.GetPrimAtPath(entry.get('baselinePath',''))
+        original=source.GetPrimAtPath(entry.get('inputPath',''))
+        if not old:raise ValueError('Mapped baseline prim does not exist')
+        if not original or original.GetTypeName()!=old.GetTypeName() or not identity(original):
+            raise ValueError('Explicit baseline correspondence has incompatible/missing input: '+entry.get('baselinePath',''))
+    try:selection=manual_selection(baseline,source,allow_new=True,mapping=mapping)
     except ValueError as error:
-        if not any(text in str(error) for text in ('matching Sublayer ID','Explicit baseline correspondence has incompatible/missing input')):raise
-        from pxr import UsdLux
-        source_ids={identity(p) for p in source.Traverse(Usd.TraverseInstanceProxies()) if identity(p)}
-        def inventory(stage):return [{'path':str(p.GetPath()),'type':p.GetTypeName()} for p in stage.Traverse(Usd.TraverseInstanceProxies()) if p.IsA(UsdGeom.Gprim) or p.HasAPI(UsdLux.LightAPI)]
-        return {'needsMapping':True,'baselinePath':request['baseline'],'digest':baseline_digest,'baselinePrims':[p for p in inventory(baseline) if not identity(baseline.GetPrimAtPath(p['path'])) or identity(baseline.GetPrimAtPath(p['path'])) not in source_ids or any(m.get('baselinePath')==p['path'] for m in mapping)],'inputPrims':inventory(source),'message':'Map baseline geometry to the same logical handoff objects. No automatic name matching is performed.'}
+        if 'no identifiable geometry or lights' not in str(error):raise
+        selection=[]
     if not handoff_identity:raise ValueError('Handoff identity missing')
     layers,assets,missing=UsdUtils.ComputeAllDependencies(request['handoff'])
     records=[]
@@ -1013,7 +1035,6 @@ def create_live_adjustment(request):
     result,layer,output,alive=review_publication(request,True)
     if result['token']!=request.get('reviewToken'):raise ValueError('Review is stale; analyze again')
     if result['report']['conflicts']:raise ValueError('Resolve conflicts before applying edits')
-    if not result['report']['applied']:raise ValueError('No permitted edits to apply')
     guards={};paths=[]
     layer.Traverse(Sdf.Path.absoluteRootPath,lambda p:paths.append(p) if p.IsPropertyPath() and p.name=='points' else None)
     for path in paths:

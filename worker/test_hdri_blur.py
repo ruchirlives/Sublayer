@@ -5,6 +5,25 @@ from unittest.mock import patch
 
 
 class HdriBlurTests(unittest.TestCase):
+    def test_primary_dome_survives_solo_override_of_upstream_primary(self):
+        from pxr import Usd, UsdLux
+        from usd_graph import apply_hdri
+
+        path = '/Scene/OrchFlowHDRI'
+        stage = Usd.Stage.CreateInMemory()
+        apply_hdri(stage, {'intensity': 10}, {})
+        apply_hdri(stage, {
+            'enabled': True,
+            'intensity': 1000,
+            'textureDependencyId': 'new',
+            'domes': [{'primPath': path, 'mode': 'override', 'enabled': False}],
+        }, {'new': 'new.hdr'})
+
+        dome = UsdLux.DomeLight.Get(stage, path)
+        self.assertTrue(dome.GetPrim().IsActive())
+        self.assertEqual(dome.GetIntensityAttr().Get(), 1000)
+        self.assertEqual(dome.GetTextureFileAttr().Get().path, 'new.hdr')
+
     def test_radiance_accepts_128_byte_literals_and_blurs_the_dome_texture(self):
         import numpy as np
         from pxr import Usd, UsdLux

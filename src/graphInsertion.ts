@@ -1,5 +1,5 @@
 import { registerFiles, type StoredProject } from "./fileRegistry.ts";
-export const toolbarOperations = ["source","backgroundPlane","metahuman","blender","substance_painter","marvelous_designer","zbrush","transform","group","restructure","delete","scatter","instancer","assetOverride","materialx","material_bind","light","hdri","fog","postfx","hair","fur","cache_edit","character","pose","animation","camera","output","application","comfyui","magi2"];
+export const toolbarOperations = ["source","backgroundPlane","metahuman","blender","substance_painter","marvelous_designer","zbrush","transform","group","restructure","delete","scatter","instancer","assetOverride","materialx","material_bind","globalskin","light","hdri","fog","postfx","hair","fur","cache_edit","character","pose","animation","camera","output","application","comfyui","magi2"];
 
 export function isMediaNode(operation: string) {
   return operation === "comfyui" || operation === "magi2";

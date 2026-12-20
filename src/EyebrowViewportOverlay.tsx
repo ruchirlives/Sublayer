@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { EyebrowSplinePoint } from "./fileRegistry";
 
 type Vec3 = [number, number, number];
+export type SplineMirrorFrame = { origin: Vec3; axes: [Vec3, Vec3, Vec3] };
 
 function projectPointWithDepth(
   p: Vec3,
@@ -87,8 +88,8 @@ function unprojectAtNdcZ(
 }
 
 function isValidMeshHit(
-  hit: { prim?: string | null; point?: [number, number, number] | null } | null,
-): hit is { prim: string; point: Vec3 } {
+  hit: { prim?: string | null; point?: [number, number, number] | null; mirrorFrame?: SplineMirrorFrame | null } | null,
+): hit is { prim: string; point: Vec3; mirrorFrame?: SplineMirrorFrame | null } {
   const primStr = String(hit?.prim || "");
   return (
     Boolean(hit?.point) &&
@@ -138,7 +139,7 @@ export function EyebrowViewportOverlay({
     clientX: number,
     clientY: number,
     opts?: { targetPrim?: string },
-  ) => Promise<{ prim?: string | null; point?: [number, number, number] | null } | null>;
+  ) => Promise<{ prim?: string | null; point?: [number, number, number] | null; mirrorFrame?: SplineMirrorFrame | null } | null>;
 }) {
   const [selectedIdx, setSelectedIdx] = useState<number | null>(null);
   const [draggingIdx, setDraggingIdx] = useState<number | null>(null);
@@ -146,6 +147,7 @@ export function EyebrowViewportOverlay({
   const [pendingCommit, setPendingCommit] = useState<{ idx: number; x: number; y: number } | null>(null);
   const [shiftDown, setShiftDown] = useState(false);
   const [draftPoints, setDraftPoints] = useState<EyebrowSplinePoint[] | null>(null);
+  const [mirrorFrame, setMirrorFrame] = useState<SplineMirrorFrame | null>(null);
   const [draftPrim, setDraftPrim] = useState<string | null>(null);
 
   const overlayRef = useRef(overlay);
@@ -156,6 +158,7 @@ export function EyebrowViewportOverlay({
   draftPointsRef.current = draftPoints;
   const draftPrimRef = useRef<string | null>(null);
   draftPrimRef.current = draftPrim;
+  const draftOwnerRef = useRef<EyebrowOverlayConfig | null>(null);
   const dragRef = useRef<{ idx: number; pointerId: number; startX: number; startY: number; moved: boolean } | null>(null);
   const pickSeqRef = useRef(0);
 
@@ -163,20 +166,29 @@ export function EyebrowViewportOverlay({
   const hasDraft = draftPoints !== null;
 
   const stagePoints = (next: EyebrowSplinePoint[], prim?: string | null) => {
+    const owner = overlayRef.current;
+    draftOwnerRef.current = owner;
+    draftPointsRef.current = next;
     setDraftPoints(next);
-    if (prim) setDraftPrim(prim);
+    if (prim && (!owner.allowAirDrag || !draftPrimRef.current)) {
+      draftPrimRef.current = prim;
+      setDraftPrim(prim);
+    }
   };
 
   const commitDraft = () => {
     const staged = draftPointsRef.current;
     if (staged === null) return;
     const prim = draftPrimRef.current;
-    setDraftPoints(null);
-    setDraftPrim(null);
-    overlayRef.current.onCommitPoints(staged, prim);
+    const owner = draftOwnerRef.current ?? overlayRef.current;
+    discardDraft();
+    owner.onCommitPoints(staged, prim);
   };
 
   const discardDraft = () => {
+    draftOwnerRef.current = null;
+    draftPointsRef.current = null;
+    draftPrimRef.current = null;
     setDraftPoints(null);
     setDraftPrim(null);
   };
@@ -188,8 +200,24 @@ export function EyebrowViewportOverlay({
     setDraggingIdx(null);
     setDragSvgPos(null);
     setPendingCommit(null);
+    setMirrorFrame(null);
     setDraftPoints(null);
     setDraftPrim(null);
+    const toolKey = overlay.toolKey;
+    return () => {
+      const owner = draftOwnerRef.current;
+      if (owner?.allowAirDrag && owner.toolKey === toolKey && draftPointsRef.current !== null) {
+        // Keep a drawn lock when the user adds or selects another lock, even
+        // if they have not explicitly pressed Apply yet.
+        const staged = draftPointsRef.current;
+        const prim = draftPrimRef.current;
+        draftOwnerRef.current = null;
+        draftPointsRef.current = null;
+        draftPrimRef.current = null;
+        owner.onCommitPoints(staged, prim);
+      }
+      pickSeqRef.current += 1;
+    };
   }, [overlay.toolKey, overlay.editing]);
 
   useEffect(() => {
@@ -258,15 +286,21 @@ export function EyebrowViewportOverlay({
   );
 
   const mirroredProjected = useMemo(() => {
-    if (!overlay.mirrorEnabled) return [];
+    if (!overlay.mirrorEnabled || (overlay.allowAirDrag && !mirrorFrame)) return [];
     const axisIdx = overlay.mirrorAxis === "y" ? 1 : overlay.mirrorAxis === "z" ? 2 : 0;
     return points.map((pt) => {
       const mp: Vec3 = [pt.worldPos[0], pt.worldPos[1], pt.worldPos[2]];
-      mp[axisIdx] = -mp[axisIdx];
+      if (overlay.allowAirDrag && mirrorFrame) {
+        const normal = mirrorFrame.axes[axisIdx];
+        const distance = normal.reduce((sum, n, i) => sum + n * (mp[i] - mirrorFrame.origin[i]), 0);
+        for (let i = 0; i < 3; i++) mp[i] -= 2 * distance * normal[i];
+      } else {
+        mp[axisIdx] = -mp[axisIdx];
+      }
       const p = projectPointWithDepth(mp, matrix, width, height);
       return { x: p.x, y: p.y, visible: p.visible };
     });
-  }, [points, overlay.mirrorEnabled, overlay.mirrorAxis, matrix, width, height]);
+  }, [points, overlay.mirrorEnabled, overlay.mirrorAxis, overlay.allowAirDrag, mirrorFrame, matrix, width, height]);
 
   const polylineStr = projected
     .filter((p) => p.visible)
@@ -321,13 +355,15 @@ export function EyebrowViewportOverlay({
         }
 
         const seq = ++pickSeqRef.current;
+        const toolKey = overlayRef.current.toolKey;
         const hit = await pick(clientX, clientY, { targetPrim: overlayRef.current.targetPrim });
-        if (pickSeqRef.current !== seq) return;
+        if (pickSeqRef.current !== seq || overlayRef.current.toolKey !== toolKey) return;
         const cur = overlayRef.current;
         const curPts = draftPointsRef.current ?? (cur.points || []);
         const clampedInsert = insertIdx !== null ? Math.min(insertIdx, curPts.length) : null;
 
         if (isValidMeshHit(hit)) {
+          if (cur.allowAirDrag && hit.mirrorFrame) setMirrorFrame(previous => previous ?? hit.mirrorFrame ?? null);
           const newPt: EyebrowSplinePoint = { worldPos: hit.point, widthScale: 1.0 };
           const next = clampedInsert !== null
             ? [...curPts.slice(0, clampedInsert), newPt, ...curPts.slice(clampedInsert)]
@@ -497,15 +533,17 @@ export function EyebrowViewportOverlay({
               setPendingCommit({ idx, x: dropX, y: dropY });
 
               const seq = ++pickSeqRef.current;
+              const toolKey = overlayRef.current.toolKey;
               const clientX = e.clientX;
               const clientY = e.clientY;
               try {
                 const hit = await pick(clientX, clientY, { targetPrim: overlayRef.current.targetPrim });
-                if (pickSeqRef.current !== seq) return;
+                if (pickSeqRef.current !== seq || overlayRef.current.toolKey !== toolKey) return;
                 const cur = overlayRef.current;
                 const curPts = draftPointsRef.current ?? (cur.points || []);
                 if (idx < curPts.length) {
                   if (isValidMeshHit(hit)) {
+                    if (cur.allowAirDrag && hit.mirrorFrame) setMirrorFrame(previous => previous ?? hit.mirrorFrame ?? null);
                     const next = curPts.map((pt, i) =>
                       i === idx ? { ...pt, worldPos: hit.point, triIndex: null, barycentric: null } : pt,
                     );

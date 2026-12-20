@@ -1,3 +1,9 @@
+/** Once RTX enters a renderer step, switching inspectors must not kill the population. */
+export function isViewportRenderingPhase(phase: string): boolean {
+  return /(?:refining preview|Rendering scene\.\.\.)$/i.test(phase) ||
+    /^NVIDIA RTX: rendering (?:NVIDIA frame|first frame after scene rebuild|from prepared preview|updated materials|updated MaterialX shaders)(?:$| · )/i.test(phase);
+}
+
 /** One render in flight, one replaceable pending view, paced to display frames.
  * Camera updates do not invalidate completed frames: displaying those frames is
  * what makes continuous dragging work. Only scene/settings changes invalidate.

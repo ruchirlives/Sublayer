@@ -71,6 +71,42 @@ class GarmentSolidifyTests(unittest.TestCase):
         np.testing.assert_allclose(rim_normals[1, :, :2, 2], 0, atol=1e-6)
         self.assertEqual(stage.GetRootLayer().ExportToString(), before)
 
+    def test_extruded_uvs_follow_source_points_and_seam_corners_after_uv_edits(self):
+        stage = self.garment()
+        mesh = UsdGeom.Mesh.Get(stage, "/Scene/Garment")
+        api = UsdGeom.PrimvarsAPI(mesh)
+        vertex = api.CreatePrimvar("vertexUV", Sdf.ValueTypeNames.TexCoord2fArray, "vertex")
+        vertex.Set([(0, 0), (1, 0), (1, 1), (0, 1)])
+        seam = api.GetPrimvar("st")
+        seam.Set([(0, 0), (1, 0), (1, 1), (0, 1), (0.2, 0.3)])
+        settings = {"thicknessMm": 4, "offset": -1, "edgeMode": "closed", "rimSegments": 3}
+        solidify_garment(stage, settings)
+        # Same geometry, changed UV values and corner indices.
+        vertex.Set([(0.1, 0), (1, 0), (1, 1), (0, 1)])
+        seam.SetIndices([0, 1, 2, 4, 2, 3])
+        for mode in ("closed", "open", "rimOnly"):
+            with self.subTest(mode=mode):
+                result = solidify_garment(stage, {**settings, "edgeMode": mode})
+                output = UsdGeom.Mesh.Get(result, mesh.GetPath())
+                out_api = UsdGeom.PrimvarsAPI(output)
+                point_uvs = np.asarray(out_api.GetPrimvar("vertexUV").ComputeFlattened())
+                points = np.asarray(output.GetPointsAttr().Get())
+                self.assertEqual(len(point_uvs), len(points))
+                expected = np.asarray(vertex.Get())
+                for start in range(0, len(points), 4):
+                    np.testing.assert_array_equal(point_uvs[start:start + 4], expected)
+                corner_uvs = np.asarray(out_api.GetPrimvar("st").ComputeFlattened())
+                original = np.asarray(seam.ComputeFlattened())
+                np.testing.assert_array_equal(corner_uvs[:6], original)
+                skin_count = 6 if mode == "rimOnly" else 12
+                if mode != "rimOnly":
+                    np.testing.assert_array_equal(corner_uvs[6:12], original[[2, 1, 0, 5, 4, 3]])
+                self.assertEqual(len(corner_uvs), len(output.GetFaceVertexIndicesAttr().Get()))
+                if mode != "open":
+                    rim_ring = original[[1, 0, 0, 1, 3, 5, 5, 3,
+                                         2, 1, 1, 2, 5, 4, 4, 5]]
+                    np.testing.assert_array_equal(corner_uvs[skin_count:], np.tile(rim_ring, (3, 1)))
+
     def test_rounded_loop_depths_and_outward_direction_under_reflection(self):
         stage = self.garment()
         stage.GetDefaultPrim().GetAttribute("xformOp:scale").Set(Gf.Vec3f(-2, 3, 4))

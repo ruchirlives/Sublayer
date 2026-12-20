@@ -1,5 +1,6 @@
-"""Experimental surface approximations for MetaHuman lower-face sculpting."""
+"""Rig-derived tissue shapes for MetaHuman face and body sculpting."""
 from dataclasses import dataclass
+from functools import cached_property
 
 import numpy as np
 from pxr import UsdGeom, UsdSkel
@@ -75,6 +76,17 @@ class FaceAtlas:
     attachment_weights: np.ndarray | None = None
     cartilage: np.ndarray | None = None
     bone: np.ndarray | None = None
+    neck_fat: np.ndarray | None = None
+    compartment_kinds: list[str] | None = None
+    ligament: np.ndarray | None = None
+    nasal_bone: np.ndarray | None = None
+
+    @cached_property
+    def muscle_centers(self):
+        """Fit subdermal centerlines using rig influence and tissue depth."""
+        interior = self.rest - self.normals * self.depth[:, None]
+        mass = self.compartments.sum(axis=0)
+        return (self.compartments.T @ interior) / np.maximum(mass[:, None], 1e-8)
 
 
 def build_atlas(prim, rest, normals, joint_frames=None):
@@ -107,25 +119,60 @@ def fit_atlas(rest, normals, joints, ids, values):
     """
     regions = np.zeros((len(rest), 3), dtype=np.float32)
     compartments = []
+    compartment_kinds = []
     axes = []
     attachment_weights = []
     cartilage = np.zeros(len(rest), dtype=np.float32)
+    ear_cartilage = np.zeros(len(rest), dtype=np.float32)
+    nose_all = np.zeros(len(rest), dtype=np.float32)
+    bone = np.zeros(len(rest), dtype=np.float32)
+    neck_fat = np.zeros(len(rest), dtype=np.float32)
+    raw_neck = np.zeros(len(rest), dtype=np.float32)
+    ligament = np.zeros(len(rest), dtype=np.float32)
     for index, path in enumerate(joints):
         name = str(path).split('/')[-1].lower()
         if not name.startswith('facial_'):
             continue
         weights = np.where(ids == index, values, 0).sum(axis=1)
+        if 'neck' in name:
+            raw_neck += weights
+            neck_fat += weights * (.15 if ('neckback' in name or 'neck_back' in name) else .75)
+        # Anchor only true bony/ocular/oral landmarks so cheeks, jowls, and chin
+        # remain free to plump and drape naturally without artificial trenches.
+        if any(key in name for key in ('eyelid', 'brow', 'forehead', 'nosebridge', 'nose_bridge', 'ear')):
+            ligament = np.maximum(ligament, weights * 0.80)
+        elif any(key in name for key in ('lip', 'mouth')):
+            ligament = np.maximum(ligament, weights * 0.45)
+        elif 'chin' in name:
+            # Mentalis fascia keeps front of chin attached to mandible while submental fat rounds below
+            ligament = np.maximum(ligament, weights * 0.35)
+        if any(key in name for key in ('earcartilage', 'ear_cartilage')) or (
+            '_ear' in name and 'beard' not in name and 'tear' not in name
+        ):
+            ear_cartilage += weights
         if any(key in name for key in ('nosetip', 'nose_tip', 'noseala', 'nose_ala',
-                                       'nasal', 'nostril', 'earcartilage', 'ear_cartilage')):
-            cartilage += weights
+                                       'nasal', 'nostril', 'septum', 'nosebridge', 'nose_bridge')):
+            nose_all += weights
+        if any(key in name for key in ('jaw', 'chin', 'brow', 'forehead',
+                                       'zygoma', 'malar', 'temple', 'skull', 'cranium')):
+            bone += weights
         column = next((i for i, key in enumerate(('cheek', 'jaw', 'chin')) if key in name), None)
-        if column is None:
+        is_neck_muscle = any(key in name for key in ('neck', 'sterno', 'mastoid', 'platysma'))
+        is_face_sheet = any(key in name for key in ('temple', 'temporalis', 'forehead', 'brow', 'zygoma', 'malar', 'nasolabial'))
+        if column is None and not is_neck_muscle and not is_face_sheet:
             continue
         active = weights > 0
         if not active.any():
             continue
-        regions[:, column] += weights
+        if column is not None:
+            regions[:, column] += weights
         compartments.append(weights)
+        if is_neck_muscle:
+            compartment_kinds.append('fusiform')
+        elif column in (1, 2):  # jaw (masseter) / chin (mentalis)
+            compartment_kinds.append('block')
+        else:  # cheek, zygomaticus, temporalis, brow, forehead, nasolabial sheets
+            compartment_kinds.append('sheet')
         local = rest[active]
         mass = weights[active]
         centred = local - np.average(local, axis=0, weights=mass)
@@ -143,19 +190,70 @@ def fit_atlas(rest, normals, joints, ids, values):
             attachment_weights.append(np.clip(np.minimum(t, 1 - t) * 5, 0, 1))
         else:
             attachment_weights.append(np.ones(len(rest), dtype=np.float32))
-    if not compartments and not cartilage.any():
+    # Anatomically split the nose along its vertical axis:
+    #   - Upper ~45% = rigid Nasal Bone (aligned with glabella/brow above)
+    #   - Lower ~55% = Nasal Cartilage (tip, alae, septum, coupled to nasal bone border)
+    nasal_bone = np.zeros(len(rest), dtype=np.float32)
+    if nose_all.any():
+        nose_active = nose_all > 0.05
+        if nose_active.any():
+            # Use Y as vertical axis (standard MetaHuman Y-up)
+            ny = rest[:, 1]
+            y_lo = float(ny[nose_active].min())
+            y_hi = float(ny[nose_active].max())
+            if (y_hi - y_lo) > 1e-4:
+                h_n = np.clip((ny - y_lo) / (y_hi - y_lo), 0.0, 1.0)
+                t_bone = np.clip((h_n - 0.42) / 0.22, 0.0, 1.0)
+                bone_frac = (t_bone * t_bone * (3.0 - 2.0 * t_bone)).astype(np.float32)
+                nasal_bone = nose_all * bone_frac
+                nasal_cart = nose_all * (1.0 - bone_frac)
+            else:
+                nasal_cart = nose_all
+            cartilage = np.maximum(ear_cartilage, nasal_cart)
+            bone = bone + nasal_bone
+        else:
+            cartilage = np.maximum(ear_cartilage, nose_all)
+    else:
+        cartilage = ear_cartilage
+
+    if not compartments and not cartilage.any() and not neck_fat.any():
         return None
     if not compartments:
         compartments.append(np.zeros(len(rest), dtype=np.float32))
         axes.append(np.zeros(3, dtype=np.float32))
         attachment_weights.append(np.ones(len(rest), dtype=np.float32))
     # A scale-relative inner envelope limits repeated inward tissue edits.
-    span = np.linalg.norm(np.ptp(rest[(regions.sum(axis=1) + cartilage) > 0], axis=0))
-    depth = span * (0.025 + 0.055 * regions[:, 0])
+    face = (regions.sum(axis=1) + cartilage) > 0
+    depth = np.zeros(len(rest), dtype=np.float32)
+    if face.any():
+        span = np.linalg.norm(np.ptp(rest[face], axis=0))
+        depth[:] = span * (0.025 + 0.055 * regions[:, 0])
+    if neck_fat.any():
+        span = np.linalg.norm(np.ptp(rest[neck_fat >= .15 * neck_fat.max()], axis=0))
+        # Restrict submental/double-chin fat to the anterior throat facing the same
+        # direction as the face; keep lateral & posterior neck firmly anchored.
+        if face.any():
+            face_fwd = normals[face].mean(axis=0)
+            fn = float(np.linalg.norm(face_fwd))
+            if fn > 1e-6:
+                face_fwd = face_fwd / fn
+                front_facing = np.clip((normals @ face_fwd - 0.15) / 0.50, 0.0, 1.0).astype(np.float32)
+                neck_fat = neck_fat * (0.08 + 0.92 * front_facing)
+                ligament = np.maximum(ligament, np.clip(raw_neck * (1.0 - front_facing) * 0.80, 0.0, 0.85))
+        # Rig influence tapers the pad into its surrounding skin.
+        neck_fat = np.clip(1.2 * neck_fat, 0, 1)
+        neck_fat = neck_fat ** 2 * (3 - 2 * neck_fat)
+        # Keep anterior submental fat depth proportional to cheek/chin depth
+        depth = np.maximum(depth, min(span * .032, 0.011) * neck_fat)
     return FaceAtlas(rest.copy(), normals.copy(), regions, np.column_stack(compartments),
                      np.asarray(axes, dtype=np.float32), depth,
                      attachment_weights=np.column_stack(attachment_weights),
-                     cartilage=np.clip(cartilage, 0, 1))
+                     cartilage=np.clip(cartilage, 0, 1),
+                     bone=np.clip(bone, 0, 1) if bone.any() else None,
+                     neck_fat=neck_fat,
+                     compartment_kinds=compartment_kinds,
+                     ligament=np.clip(ligament, 0, 1),
+                     nasal_bone=np.clip(nasal_bone, 0, 1) if nasal_bone.any() else None)
 
 
 def body_segments():
@@ -180,11 +278,12 @@ def body_segments():
 def fit_body(rest, normals, joints, ids, values, joint_frames):
     """Fit tissue regions between supported posed joints."""
     leaves = [str(path).split('/')[-1].lower() for path in joints]
-    compartments, axes, attachments = [], [], []
+    compartments, axes, attachments, compartment_kinds = [], [], [], []
     fat = np.zeros(len(rest), dtype=np.float32)
     bone = np.zeros_like(fat)
     cartilage = np.zeros_like(fat)
     depth = np.zeros_like(fat)
+    ligament = np.zeros_like(fat)
     for upper, lower, twist_prefixes in body_segments():
         if upper not in joint_frames or lower not in joint_frames:
             continue
@@ -214,14 +313,68 @@ def fit_body(rest, normals, joints, ids, values, joint_frames):
         fat_weight = upper_weight * np.clip(t * 8, 0, 1) * np.clip((1.1 - t) * 8, 0, 1)
         split = np.clip(.5 + (relative @ bend) / (.24 * length), 0, 1)
         attachment = np.clip(np.minimum(t - .06, .94 - t) * 5, 0, 1)
-        compartments.extend((fat_weight * split, fat_weight * (1 - split)))
-        axes.extend((axis, axis))
-        attachments.extend((attachment, attachment))
+        side_axis = np.cross(axis, bend)
+        side_len = np.linalg.norm(side_axis)
+        if upper in ('spine_01', 'spine_02', 'spine_03') and side_len > 1e-6:
+            side_axis = side_axis / side_len
+            lat = (relative @ side_axis) / max(length, 1e-4)
+            # Differentiate Left/Right Rectus Abdominis (separated by linea alba midline)
+            # and Left/Right Obliques on the flanks; keep posterior back as a block.
+            front_w = fat_weight * split
+            back_w = fat_weight * (1 - split)
+            # Tendinous intersection taper at top/bottom of each abdominal segment
+            ab_band = np.clip(np.sin(np.clip(t, 0, 1) * np.pi), 0, 1) ** 1.5
+            midline_gap = np.clip((np.abs(lat) - 0.08) / 0.14, 0, 1)
+            rectus_zone = np.clip((0.85 - np.abs(lat)) / 0.25, 0, 1) * midline_gap
+            # Linea alba & abdominal tendinous intersections act as elastic fascial septa
+            ligament = np.maximum(ligament, front_w * (1.0 - midline_gap) * 0.75)
+            ligament = np.maximum(ligament, front_w * np.clip((0.85 - np.abs(lat)) / 0.25, 0, 1) * (1.0 - ab_band) * 0.55)
+            oblique_zone = np.clip((np.abs(lat) - 0.55) / 0.28, 0, 1)
+            left_mask = (lat > 0).astype(np.float32)
+            right_mask = (lat < 0).astype(np.float32)
+            for cw, kind in (
+                (front_w * rectus_zone * left_mask * ab_band, 'ab'),
+                (front_w * rectus_zone * right_mask * ab_band, 'ab'),
+                (front_w * oblique_zone * left_mask, 'block'),
+                (front_w * oblique_zone * right_mask, 'block'),
+                (back_w, 'block'),
+            ):
+                if cw.any():
+                    compartments.append(cw)
+                    compartment_kinds.append(kind)
+                    axes.append(axis)
+                    attachments.append(attachment)
+        elif upper in ('spine_04', 'spine_05') and side_len > 1e-6:
+            side_axis = side_axis / side_len
+            lat = (relative @ side_axis) / max(length, 1e-4)
+            front_w = fat_weight * split
+            back_w = fat_weight * (1 - split)
+            sternum_gap = np.clip((np.abs(lat) - 0.06) / 0.16, 0, 1)
+            ligament = np.maximum(ligament, front_w * (1.0 - sternum_gap) * 0.80)
+            left_mask = (lat > 0).astype(np.float32)
+            right_mask = (lat < 0).astype(np.float32)
+            for cw, kind in (
+                (front_w * sternum_gap * left_mask, 'block'),
+                (front_w * sternum_gap * right_mask, 'block'),
+                (back_w, 'block'),
+            ):
+                if cw.any():
+                    compartments.append(cw)
+                    compartment_kinds.append(kind)
+                    axes.append(axis)
+                    attachments.append(attachment)
+        else:
+            compartments.extend((fat_weight * split, fat_weight * (1 - split)))
+            seg_kind = 'block' if upper.startswith(('spine_', 'pelvis', 'clavicle')) else 'fusiform'
+            compartment_kinds.extend((seg_kind, seg_kind))
+            axes.extend((axis, axis))
+            attachments.extend((attachment, attachment))
         fat = np.maximum(fat, fat_weight)
         joint_distance = np.linalg.norm(rest - endpoint, axis=1) / length
         joint_weight = np.clip(upper_weight + lower_weight, 0, 1)
         bone_weight = joint_weight * np.clip(1 - joint_distance / .28, 0, 1)
         bone = np.maximum(bone, bone_weight)
+        ligament = np.maximum(ligament, bone_weight * 0.75)
         if not upper.startswith(('spine_', 'neck_', 'pelvis')):
             cartilage = np.maximum(cartilage, joint_weight * np.clip(1 - joint_distance / .18, 0, 1))
         depth = np.maximum(depth, length * (.025 * fat_weight + .02 * bone_weight))
@@ -230,63 +383,292 @@ def fit_body(rest, normals, joints, ids, values, joint_frames):
     regions = np.column_stack((fat, np.zeros_like(fat), np.zeros_like(fat)))
     return FaceAtlas(rest.copy(), normals.copy(), regions, np.column_stack(compartments),
                      np.asarray(axes), depth, attachment_weights=np.column_stack(attachments),
-                     cartilage=cartilage, bone=bone)
+                     cartilage=cartilage, bone=bone, compartment_kinds=compartment_kinds,
+                     ligament=np.clip(ligament, 0, 1))
 
 
-def displacement(tool, atlas, points, normals, hit, radius, strength, mask, backface):
+def _solve_influence(weight, radial_distance, mobility, seed, adjacency):
+    """Relax the requested tissue edit against a fixed outer brush boundary."""
+    offsets, neighbors = adjacency
+    eligible = (radial_distance < 1) & (mobility > 0)
+    result = np.zeros_like(weight)
+    if not eligible[seed]:
+        return result
+
+    def edges_for(vertices):
+        counts = offsets[vertices + 1] - offsets[vertices]
+        starts = np.cumsum(counts) - counts
+        edges = np.repeat(offsets[vertices] - starts, counts) + np.arange(counts.sum())
+        return counts, neighbors[edges]
+
+    # Restrict the solve to the component under the stroke. A second sheet,
+    # eyelid or lip can be spatially close without sharing this local patch.
+    visited = np.zeros(len(weight), dtype=bool)
+    frontier = np.array([seed])
+    visited[seed] = True
+    while frontier.size:
+        _, adjacent = edges_for(frontier)
+        frontier = np.unique(adjacent[eligible[adjacent] & ~visited[adjacent]])
+        visited[frontier] = True
+
+    vertices = np.flatnonzero(visited)
+    counts, adjacent = edges_for(vertices)
+    rows = np.repeat(np.arange(len(vertices)), counts)
+    local = np.full(len(weight), -1, dtype=np.intp)
+    local[vertices] = np.arange(len(vertices))
+    inside = visited[adjacent]
+    rows, columns = rows[inside], local[adjacent[inside]]
+    neighbor_mobility = mobility[vertices[columns]]
+    degree = np.maximum(1, counts)
+
+    # Core vertices track the tissue edit; the transition band increasingly
+    # favors the surrounding surface. Excluded neighbors contribute zero.
+    radial = radial_distance[vertices]
+    transition = np.clip((radial - .55) / .45, 0, 1)
+    rim = transition ** 2 * (3 - 2 * transition)
+    # A scalar edit solves one channel. Muscle transports a 3D displacement.
+    channels = weight.reshape(len(weight), -1)
+    target = channels[vertices] * (1 - rim[:, None])
+    constraint = 2 * (1 - rim)
+    denominator = 1 + constraint + 3 * rim
+    influence = target.copy()
+    for _ in range(6):
+        average = np.column_stack([
+            np.bincount(rows, weights=channel[columns] * neighbor_mobility, minlength=len(vertices)) / degree
+            for channel in influence.T
+        ])
+        average[counts == 0] = influence[counts == 0]
+        influence = (constraint[:, None] * target + average) / denominator[:, None]
+    result[vertices] = (influence * (1 - rim[:, None])).reshape(result[vertices].shape)
+    return result
+
+
+def _muscle_shape(atlas, distance2, nearest, radius, adjacency, *, whole_compartment=False):
+    """Resize fitted muscle cross-sections and carry their motion to the skin."""
+    nearby = np.array([nearest])
+    if adjacency is not None:
+        offsets, neighbors = adjacency
+        ring = neighbors[offsets[nearest]:offsets[nearest + 1]]
+        nearby = np.r_[nearest, ring[distance2[ring] < radius ** 2]]
+    contact = np.maximum(0, 1 - distance2[nearby] / radius ** 2)
+    picked = contact @ atlas.compartments[nearby]
+    total = picked.sum()
+    region = np.zeros_like(atlas.rest)
+    anchored = np.zeros(len(atlas.rest), dtype=bool)
+    if total <= 0:
+        return region, anchored
+
+    if whole_compartment:
+        # Select the entire anatomical muscle compartment(s) under the cursor dot
+        active_cols = np.flatnonzero(picked)
+        vertices = np.flatnonzero(atlas.compartments[:, active_cols].sum(axis=1) > 1e-4)
+    else:
+        vertices = np.flatnonzero(distance2 < radius ** 2)
+    rest = atlas.rest[vertices]
+    support = np.zeros(len(vertices))
+    free = np.zeros(len(vertices))
+    for index in np.flatnonzero(picked):
+        axis = atlas.axes[index]
+        relative = rest - atlas.muscle_centers[index]
+        cross_section = relative - (relative @ axis)[:, None] * axis
+        length = np.linalg.norm(cross_section, axis=1)
+        radial = cross_section / np.maximum(length[:, None], 1e-8)
+        # Skin receives a fraction of the radial motion based on its rig
+        # coupling; in whole-compartment mode the entire muscle belly responds.
+        if whole_compartment:
+            band = 1.0
+        else:
+            along = (rest - atlas.rest[nearest]) @ axis
+            band = np.clip(1 - (along / radius) ** 2, 0, 1) ** 2
+        coupling = atlas.compartments[vertices, index] * (picked[index] / total)
+        attachment = atlas.attachment_weights[vertices, index] if atlas.attachment_weights is not None else 1
+        tendon_taper = attachment ** 2 * (3 - 2 * attachment)
+        # The fitted depth bounds cross-section growth on wide brush strokes.
+        travel = np.minimum(length, 4 * atlas.depth[vertices])
+        region[vertices] += (coupling * band * tendon_taper * travel)[:, None] * radial
+        support += coupling
+        free += coupling * tendon_taper
+    anchored[vertices] = (support > 0) & (free == 0)
+    return region, anchored
+
+
+def limit_outward_displacement(atlas, points, delta, *, soften=True):
+    """Brake near the fitted tissue envelope, including across separate strokes."""
+    offset = np.einsum('ij,ij->i', points - atlas.rest, atlas.normals)
+    outward = np.einsum('ij,ij->i', delta, atlas.normals)
+    moving = outward > 0
+    limit = atlas.depth[moving]
+    remaining = np.maximum(0, limit - offset[moving])
+    scale = np.minimum(1, remaining / outward[moving])
+    if soften:
+        # Reserve the last half of the thickness for progressively smaller edits.
+        brake = np.divide(2 * remaining, limit, out=np.zeros_like(remaining), where=limit > 0)
+        scale = np.minimum(scale, brake)
+    delta[moving] *= scale[:, None]
+    return delta
+
+
+def _fat_shape(atlas, nearest, offsets, radius, gravity):
+    cheek, jaw, chin = atlas.regions.T
+    influences = atlas.compartments[nearest]
+    overlap = np.minimum(atlas.compartments, influences).sum(axis=1)
+    facial_weight = overlap * np.sqrt(np.clip(cheek + .35 * (jaw + chin), 0, 1))
+    neck = atlas.neck_fat
+    neck_weight = neck[nearest] if neck is not None else 0
+    total = influences.sum() + neck_weight
+    if total <= 0:
+        return facial_weight, atlas.normals
+
+    neck_mix = neck_weight / total
+    neck_pad = neck * neck_weight if neck_weight > 0 else 0
+    weight = (1 - neck_mix) * facial_weight + neck_mix * neck_pad
+    if gravity is None:
+        return weight, atlas.normals
+
+    normal = atlas.normals[nearest]
+    downhill_at_hit = gravity - np.dot(gravity, normal) * normal
+    downhill_distance = np.clip(offsets @ downhill_at_hit / radius, -1, 1)
+    downhill = gravity - (atlas.normals @ gravity)[:, None] * atlas.normals
+    face_mass = cheek[nearest] + jaw[nearest] + chin[nearest]
+    cheek_mix = (1 - neck_mix) * cheek[nearest] / face_mass if face_mass > 0 else 0
+    # Shift the cheek's fullness downhill within its supported patch.
+    # Normalizing the target keeps this from acting as a strength boost.
+    cheek_pad = facial_weight * np.exp(3.6 * downhill_distance)
+    footprint = np.maximum(0, 1 - np.einsum('ij,ij->i', offsets, offsets) / radius ** 2) ** 3
+    tilted_sum = float(cheek_pad @ footprint)
+    if tilted_sum > 0:
+        cheek_pad *= float(facial_weight @ footprint) / tilted_sum
+    weight += cheek_mix * (cheek_pad - facial_weight)
+    if neck_weight > 0:
+        weight += neck_mix * neck_pad * np.expm1(2.4 * downhill_distance)
+    # Carry the skin downhill over the pad as well as changing its thickness.
+    sag = .15 + .75 * cheek_mix
+    if neck_weight > 0:
+        sag = sag + .55 * neck_mix * neck
+    return weight, atlas.normals + np.asarray(sag).reshape(-1, 1) * downhill
+
+
+def displacement(tool, atlas, points, normals, hit, radius, strength, mask, backface,
+                 *, adjacency=None, stroke_start=None, gravity=None, tris=None,
+                 whole_compartment=False):
     offsets = points - hit
     distance2 = np.einsum('ij,ij->i', offsets, offsets)
     nearest = int(distance2.argmin())
-    influences = atlas.compartments[nearest]
-    dominant = int(influences.argmax())
-    if tool in ("muscle", "fat") and influences[dominant] <= 0:
-        return np.zeros_like(points)
     cheek, jaw, chin = atlas.regions.T
-    direction = normals
+    # Use the fitted surface to avoid steepening a dab as live normals rotate.
+    direction = atlas.normals
     if tool == 'muscle':
-        axis = atlas.axes[dominant]
-        normal = atlas.normals[nearest]
-        tangent = axis - normal * np.dot(axis, normal)
-        length = np.linalg.norm(tangent)
-        if length > 0.1:
-            along = np.einsum('ij,j->i', offsets, tangent / length)
-            across2 = np.maximum(0, distance2 - along ** 2)
-            distance2 = distance2 + 2 * across2
-        weight = atlas.compartments[:, dominant] ** 2
-        if atlas.attachment_weights is not None:
-            weight *= atlas.attachment_weights[:, dominant]
-        power = 2
+        muscle_motion, anchored = _muscle_shape(
+            atlas, distance2, nearest, radius, adjacency, whole_compartment=whole_compartment
+        )
     elif tool == 'fat':
-        # Overlapping influences blend at boundaries. Disjoint pads stay isolated.
-        overlap = np.minimum(atlas.compartments, influences).sum(axis=1)
-        weight = overlap * np.sqrt(np.clip(cheek + 0.35 * (jaw + chin), 0, 1))
-        power = 1.5
+        weight, direction = _fat_shape(atlas, nearest, offsets, radius, gravity)
     elif tool == 'bone':
-        weight = atlas.bone if atlas.bone is not None else np.clip(jaw + chin, 0, 1)
+        base_bone = atlas.bone if atlas.bone is not None else np.clip(jaw + chin, 0, 1)
+        if whole_compartment:
+            influences = atlas.compartments[nearest]
+            overlap = np.minimum(atlas.compartments, influences).sum(axis=1)
+            if overlap.max() > 1e-4:
+                weight = base_bone * overlap
+            else:
+                # Localize bony landmarks (nasal bridge, septum, brow) around the hit
+                local_r = max(float(radius), 0.025)
+                weight = base_bone * np.exp(-distance2 / (2.0 * local_r * local_r)).astype(np.float32)
+        else:
+            weight = base_bone
         direction = atlas.normals[nearest]
-        power = 1
     elif tool == 'cartilage':
         if atlas.cartilage is None:
             return np.zeros_like(points)
         weight = atlas.cartilage
-        direction = 0.5 * (normals + atlas.normals[nearest])
-        power = 2
+        if whole_compartment and adjacency is not None and weight[nearest] > 0:
+            # Isolate only the connected cartilage structure under the crosshair
+            # (e.g., just the clicked ear or just the nose; mirror handles the other side).
+            offsets_a, neighbors_a = adjacency
+            eligible = weight > 1e-4
+            visited = np.zeros(len(weight), dtype=bool)
+            frontier = np.array([nearest], dtype=np.intp)
+            visited[nearest] = True
+            while frontier.size:
+                counts = offsets_a[frontier + 1] - offsets_a[frontier]
+                starts = np.cumsum(counts) - counts
+                edges = np.repeat(offsets_a[frontier] - starts, counts) + np.arange(counts.sum())
+                adj = neighbors_a[edges]
+                frontier = np.unique(adj[eligible[adj] & ~visited[adj]])
+                visited[frontier] = True
+            weight = np.where(visited, weight, 0.0)
+        direction = 0.65 * atlas.normals + 0.35 * atlas.normals[nearest]
     else:
         raise ValueError(f'Unknown anatomy brush {tool}')
     if tool != "muscle" and weight[nearest] <= 0:
         return np.zeros_like(points)
-    falloff = np.maximum(0, 1 - distance2 / radius ** 2) ** power
-    amount = strength * radius * 0.08 * weight * falloff * np.clip(1 - mask, 0, 1)
+    t = np.clip(distance2 / radius ** 2, 0, 1)
+    # Quintic taper has zero slope and curvature where it meets untouched mesh.
+    # In whole_compartment mode, the anatomical compartment weights define the region.
+    if whole_compartment:
+        falloff = np.ones_like(t)
+    else:
+        u = 1 - t
+        falloff = u ** 3 * (1 + 3 * t + 6 * t ** 2)
+    mobility = np.clip(1 - mask, 0, 1)
     if atlas.cartilage is not None and tool != 'cartilage':
-        # Soft tissue can still move over partial support. Bone changes taper
-        # faster at the boundary so the cartilage keeps its own silhouette.
-        mobility = 1 - atlas.cartilage
-        amount *= mobility ** 2 if tool == 'bone' else mobility
+        # Soft tissue can still move over partial support. When sculpting the nasal bone
+        # in whole_compartment mode, couple the attached upper nasal cartilage smoothly
+        # so the nose bridge and cartilage move together without a 90° step.
+        on_nasal_bone = (
+            whole_compartment
+            and tool == 'bone'
+            and atlas.nasal_bone is not None
+            and float(atlas.nasal_bone[nearest]) > 0.15
+        )
+        if on_nasal_bone:
+            support = 1.0 - 0.35 * atlas.cartilage
+            mobility *= support
+        else:
+            support = 1 - atlas.cartilage
+            mobility *= support ** 2 if tool == 'bone' else support
     if atlas.protection is not None:
-        amount *= (1 - atlas.protection) ** 2
+        mobility *= (1 - atlas.protection) ** 2
     if backface is not None:
-        amount[normals @ backface > 0.25] = 0
-    delta = amount[:, None] * direction
+        facing = np.clip((.25 - normals @ backface) / .5, 0, 1)
+        mobility *= facing ** 2 * (3 - 2 * facing)
+    if tool == 'muscle':
+        mobility[anchored] = 0
+        if adjacency is not None and not whole_compartment:
+            muscle_motion = _solve_influence(muscle_motion, np.sqrt(t), mobility, nearest, adjacency)
+        delta = strength * .16 * (falloff * mobility)[:, None] * muscle_motion
+        length = np.linalg.norm(delta, axis=1)
+        # Cross-section edits can slide the skin as well as lift it. Limit
+        # travel along the transferred motion even where it is tangential.
+        travel = np.einsum('ij,ij->i', points - atlas.rest, delta) / np.maximum(length, 1e-8)
+        remaining = np.maximum(0, atlas.depth - travel)
+        delta *= np.minimum(1, remaining / np.maximum(length, 1e-8))[:, None]
+    else:
+        if adjacency is not None and not whole_compartment:
+            weight = _solve_influence(weight, np.sqrt(t), mobility, nearest, adjacency)
+        # In whole-compartment mode (crosshair click-drag), smooth the effective mask
+        # over mesh edges so bony landmarks (like the nasal bridge meeting nasal
+        # cartilage) transition organically instead of forming a sharp 90° shelf.
+        eff_w = (weight * falloff * mobility).astype(np.float32)
+        if whole_compartment and adjacency is not None and tool in ('bone', 'cartilage'):
+            offsets_a, neighbors_a = adjacency
+            n_v = len(eff_w)
+            ea = np.repeat(np.arange(n_v, dtype=np.int32), np.diff(offsets_a))
+            deg = np.maximum(np.diff(offsets_a).astype(np.float32), 1.0)
+            for _ in range(5):
+                avg_w = np.bincount(ea, weights=eff_w[neighbors_a], minlength=n_v).astype(np.float32) / deg
+                eff_w = 0.45 * eff_w + 0.55 * avg_w
+        # Local tissue depth limits dab travel regardless of brush coverage.
+        dab_radius = min(radius, 4 * atlas.depth[nearest])
+        delta = (strength * dab_radius * .05 * eff_w)[:, None] * direction
+    if stroke_start is not None:
+        # Limit buildup by the accumulated travel along the dab direction, so
+        # dense pointer samples do not keep pulling up the same patch.
+        length = np.linalg.norm(delta, axis=1)
+        travel = np.einsum('ij,ij->i', points - stroke_start, delta) / np.maximum(length, 1e-8)
+        limit = radius * .18
+        remaining = np.clip(1 - travel / limit, 0, 1)
+        delta *= (np.minimum(1, limit / np.maximum(length, 1e-8)) * remaining)[:, None]
     if strength < 0:
         limit = atlas.depth * (2 if tool == 'bone' else 1)
         offset = np.einsum('ij,ij->i', points - atlas.rest, atlas.normals)
@@ -294,4 +676,70 @@ def displacement(tool, atlas, points, normals, hit, radius, strength, mask, back
         moving = inward > 0
         scale = np.clip((limit[moving] + offset[moving]) / inward[moving], 0, 1)
         delta[moving] *= scale[:, None]
+    elif strength > 0:
+        limit_outward_displacement(atlas, points, delta)
     return delta
+
+
+def compartment_weights(tool, atlas, hit, *, adjacency=None):
+    """Return [0..1] per-vertex highlight weights for the anatomical compartment under `hit`."""
+    n = len(atlas.rest)
+    out = np.zeros(n, dtype=np.float32)
+    if atlas is None or n == 0:
+        return out
+    d2 = np.einsum('ij,ij->i', atlas.rest - hit[None, :], atlas.rest - hit[None, :])
+    nearest = int(d2.argmin())
+    cheek, jaw, chin = atlas.regions.T
+
+    if tool in ('fat', 'skinStretch'):
+        influences = atlas.compartments[nearest]
+        neck = atlas.neck_fat
+        neck_hit = float(neck[nearest]) if neck is not None else 0.0
+        total_hit = float(influences.sum()) + neck_hit
+        if total_hit <= 1e-6:
+            return out
+        overlap = np.minimum(atlas.compartments, influences).sum(axis=1)
+        facial_pad = overlap * np.sqrt(np.clip(cheek + 0.35 * (jaw + chin), 0.0, 1.0))
+        neck_mix = neck_hit / total_hit
+        neck_pad = (neck * neck_hit) if (neck is not None and neck_hit > 0.0) else 0.0
+        w = ((1.0 - neck_mix) * facial_pad + neck_mix * neck_pad).astype(np.float32)
+    elif tool == 'muscle':
+        picked = atlas.compartments[nearest]
+        total_p = float(picked.sum())
+        if total_p <= 1e-6:
+            return out
+        dom_idx = int(np.argmax(picked))
+        w = (atlas.compartments @ (picked / total_p)).astype(np.float32)
+        if atlas.attachment_weights is not None:
+            attach = atlas.attachment_weights[:, dom_idx].astype(np.float32)
+            w *= attach ** 2 * (3.0 - 2.0 * attach)
+    elif tool == 'bone':
+        base_bone = atlas.bone if atlas.bone is not None else np.clip(jaw + chin, 0.0, 1.0)
+        influences = atlas.compartments[nearest]
+        overlap = np.minimum(atlas.compartments, influences).sum(axis=1)
+        w = (base_bone * overlap if overlap.max() > 1e-4 else base_bone).astype(np.float32)
+    elif tool == 'cartilage':
+        if atlas.cartilage is None or atlas.cartilage[nearest] <= 1e-4:
+            return out
+        w = atlas.cartilage.astype(np.float32)
+        if adjacency is not None:
+            offsets_a, neighbors_a = adjacency
+            eligible = w > 1e-4
+            visited = np.zeros(n, dtype=bool)
+            frontier = np.array([nearest], dtype=np.intp)
+            visited[nearest] = True
+            while frontier.size:
+                counts = offsets_a[frontier + 1] - offsets_a[frontier]
+                starts = np.cumsum(counts) - counts
+                edges = np.repeat(offsets_a[frontier] - starts, counts) + np.arange(counts.sum())
+                adj = neighbors_a[edges]
+                frontier = np.unique(adj[eligible[adj] & ~visited[adj]])
+                visited[frontier] = True
+            w = np.where(visited, w, 0.0).astype(np.float32)
+    else:
+        return out
+
+    peak = float(w.max())
+    if peak > 1e-6:
+        out = np.clip(w / peak, 0.0, 1.0)
+    return out

@@ -223,6 +223,7 @@ pub fn load_config(path: &Path) -> Result<MegascansConfig, String> {
 const MESH_EXTS: &[&str] = &[
     "usd", "usdc", "usda", "usdz", "abc", "fbx", "glb", "gltf", "obj",
 ];
+const DIRECT_SOURCE_EXTS: &[&str] = &["sublayer", "orchflow", "vdb", "goz"];
 const IMG_EXTS: &[&str] = &["jpg", "jpeg", "png", "exr", "tif", "tiff", "tga", "webp"];
 const HDRI_EXTS: &[&str] = &["hdr", "exr"];
 
@@ -407,6 +408,31 @@ pub fn inspect_asset_dir_or_file(
                 available_lods: vec![],
                 available_resolutions: vec![],
                 mesh_formats: vec![],
+                pbr_maps: BTreeMap::new(),
+            });
+        }
+        if DIRECT_SOURCE_EXTS.contains(&ext.as_str()) {
+            let stem = target
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Source")
+                .to_string();
+            let full = target.to_string_lossy().into_owned();
+            return Some(MegascansAssetSummary {
+                id: sanitize_slug(&stem),
+                listing_uid: None,
+                name: stem,
+                asset_type: "3d".into(),
+                folder_path: target
+                    .parent()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                primary_path: full,
+                preview_image_path: None,
+                tags: vec![ext.clone()],
+                available_lods: vec![0],
+                available_resolutions: vec![],
+                mesh_formats: vec![ext],
                 pbr_maps: BTreeMap::new(),
             });
         }
@@ -1568,11 +1594,54 @@ fn find_completed_download(
     best.map(|(_, p)| p)
 }
 
+pub fn collect_configured_search_dirs(applications_json: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let Ok(raw) = std::fs::read_to_string(applications_json) else {
+        return dirs;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return dirs;
+    };
+    fn walk(v: &serde_json::Value, out: &mut Vec<PathBuf>) {
+        match v {
+            serde_json::Value::String(s) => {
+                let trimmed = s.trim();
+                if trimmed.len() >= 3 && (trimmed.contains('\\') || trimmed.contains('/')) {
+                    let p = PathBuf::from(trimmed);
+                    if p.is_dir() {
+                        out.push(p.clone());
+                        let output_sub = p.join("output");
+                        if output_sub.is_dir() {
+                            out.push(output_sub);
+                        }
+                    }
+                }
+            }
+            serde_json::Value::Array(arr) => {
+                for item in arr {
+                    walk(item, out);
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for item in map.values() {
+                    walk(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    walk(&val, &mut dirs);
+    dirs.sort();
+    dirs.dedup();
+    dirs
+}
+
 pub fn resolve_dropped_local_file(
     file_name: &str,
     file_size: u64,
     cfg: &MegascansConfig,
     project_dir: Option<&str>,
+    extra_search_dirs: &[PathBuf],
 ) -> Result<MegascansAssetSummary, String> {
     if file_name.trim().is_empty() || file_name.contains(['/', '\\', '\0']) {
         return Err("Invalid dropped filename".into());
@@ -1595,7 +1664,7 @@ pub fn resolve_dropped_local_file(
         }
     }
 
-    for (dir, is_downloads) in quick_dirs {
+    for (dir, _is_downloads) in quick_dirs {
         let cand = dir.join(file_name);
         if let Ok(meta) = std::fs::metadata(&cand) {
             if meta.is_file() && meta.len() == file_size {
@@ -1604,7 +1673,7 @@ pub fn resolve_dropped_local_file(
                     .and_then(|s| s.to_str())
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                if (is_downloads || ext == "zip") && lib_root.is_dir() {
+                if ext == "zip" && lib_root.is_dir() {
                     let stem = cand.file_stem().and_then(|s| s.to_str()).unwrap_or("Asset");
                     return ingest_downloaded_file_into_central_library(
                         &cand, &lib_root, None, None, stem,
@@ -1616,7 +1685,34 @@ pub fn resolve_dropped_local_file(
         }
     }
 
-    // 2. Search inside the central Megascans/Fab library (in-place link, zero copies)
+    // 2. Search inside project_dir (subfolders) and its parent (sibling project folders)
+    if let Some(pd) = project_dir.filter(|s| !s.trim().is_empty()) {
+        let proj_path = PathBuf::from(pd);
+        if proj_path.is_dir() {
+            if let Some(found) = find_file_in_tree(&proj_path, file_name, file_size, 3) {
+                return inspect_asset_dir_or_file(&found, None)
+                    .ok_or_else(|| format!("Unsupported asset file: {}", found.display()));
+            }
+            if let Some(parent) = proj_path.parent().filter(|p| p.is_dir()) {
+                if let Some(found) = find_file_in_tree(parent, file_name, file_size, 3) {
+                    return inspect_asset_dir_or_file(&found, None)
+                        .ok_or_else(|| format!("Unsupported asset file: {}", found.display()));
+                }
+            }
+        }
+    }
+
+    // 3. Search inside configured application directories (e.g. ComfyUI output, workflows, etc.)
+    for dir in extra_search_dirs {
+        if dir.is_dir() {
+            if let Some(found) = find_file_in_tree(dir, file_name, file_size, 3) {
+                return inspect_asset_dir_or_file(&found, None)
+                    .ok_or_else(|| format!("Unsupported asset file: {}", found.display()));
+            }
+        }
+    }
+
+    // 4. Search inside the central Megascans/Fab library (in-place link, zero copies)
     if lib_root.is_dir() {
         if let Some(found) = find_file_in_tree(&lib_root, file_name, file_size, 5) {
             return inspect_asset_dir_or_file(&found, None)
@@ -1921,5 +2017,55 @@ mod tests {
         assert!(scanned.iter().any(|a| a.asset_type == "3d"));
         assert!(scanned.iter().any(|a| a.asset_type == "3dplant"));
         assert!(scanned.iter().any(|a| a.asset_type == "surface"));
+    }
+
+    #[test]
+    fn test_resolve_dropped_sublayer_and_vdb_from_sibling_project_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ocean_dir = tmp.path().join("Ocean");
+        let princess_dir = tmp.path().join("EuropeanPrincess");
+        std::fs::create_dir_all(&ocean_dir).unwrap();
+        std::fs::create_dir_all(&princess_dir).unwrap();
+
+        let sublayer_file = princess_dir.join("Princess-Warp.sublayer");
+        std::fs::write(&sublayer_file, b"{\"version\":2,\"nodes\":[],\"edges\":[]}").unwrap();
+        let sublayer_size = std::fs::metadata(&sublayer_file).unwrap().len();
+
+        let vdb_file = princess_dir.join("smoke.vdb");
+        std::fs::write(&vdb_file, b"VDB_DATA_12345").unwrap();
+        let vdb_size = std::fs::metadata(&vdb_file).unwrap().len();
+
+        let cfg = MegascansConfig {
+            library_root: String::new(),
+            downloads_dirs: vec![],
+            ..MegascansConfig::default()
+        };
+
+        let resolved_sublayer = resolve_dropped_local_file(
+            "Princess-Warp.sublayer",
+            sublayer_size,
+            &cfg,
+            Some(&ocean_dir.to_string_lossy()),
+            &[],
+        )
+        .expect("should resolve sibling .sublayer file");
+        assert_eq!(resolved_sublayer.name, "Princess-Warp");
+        assert_eq!(resolved_sublayer.asset_type, "3d");
+        assert_eq!(
+            PathBuf::from(&resolved_sublayer.primary_path),
+            sublayer_file
+        );
+
+        let resolved_vdb = resolve_dropped_local_file(
+            "smoke.vdb",
+            vdb_size,
+            &cfg,
+            Some(&ocean_dir.to_string_lossy()),
+            &[],
+        )
+        .expect("should resolve sibling .vdb file");
+        assert_eq!(resolved_vdb.name, "smoke");
+        assert_eq!(resolved_vdb.asset_type, "3d");
+        assert_eq!(PathBuf::from(&resolved_vdb.primary_path), vdb_file);
     }
 }

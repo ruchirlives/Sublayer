@@ -479,7 +479,7 @@ def stage_from_reader(reader, lod, dna):
     return stage
 
 
-METAHUMAN_MATERIAL_VERSION = 5
+METAHUMAN_MATERIAL_VERSION = 6
 
 _IMAGE_EXTS = {'.png', '.jpg', '.jpeg', '.exr', '.tif', '.tiff', '.tga', '.bmp'}
 
@@ -539,6 +539,10 @@ def _classify_texture(path: Path):
     if re.search(r'(?:^|[_\-])srmf(?:$|[_\-0-9])', stem) or stem.endswith('srmf'):
         # UE MetaHuman packed skin map: R=Specular, G=Roughness, B=Metallic, A=Fuzz
         channel = 'srmf'
+        priority = 2
+    elif re.search(r'(?:^|[_\-])(?:orm|arm)(?:$|[_\-0-9])', stem) or stem.endswith(('orm', 'arm')):
+        # Packed Occlusion/Roughness/Metallic map: R=AO, G=Roughness, B=Metallic
+        channel = 'orm'
         priority = 2
     elif (
         re.search(r'(?:^|[_\-])(basecolor|base_color|albedo|diffuse|color|col|bc|main_color)(?:$|[_\-0-9])', stem)
@@ -910,12 +914,16 @@ def _author_metahuman_material(stage: Usd.Stage, mat_path: Sdf.Path, slot: str, 
         preview.CreateInput('diffuseColor', Sdf.ValueTypeNames.Color3f).Set(c)
 
     # Unpack UE MetaHuman *_SRMF map when present:
-    #   R (0) = Specular (UE dielectric F0 = 0.08 * R, including pore/cavity specular occlusion)
-    #   G (1) = Roughness
+    #   R (0) = Specular (pore/cavity specular occlusion)
+    #   G (1) = Roughness (UE 5.6+ TextureGraph PNG exports encode skin roughness around 0.52-0.78;
+    #           squaring via pow(G, 2.0) maps lips/nose ~0.27, T-zone ~0.39, cheeks ~0.49, body ~0.54)
     #   B (2) = Metallic
-    #   A (3) = Fuzz. UE's dedicated Wet Mask is a separate unbaked skin input.
+    #   A (3) = Fuzz (peach-fuzz sheen)
     srmf_mtlx_out = None
     srmf_prev = None
+    srmf_spec_raw_out = None
+    orm_mtlx_out = None
+    orm_prev = None
     if channels.get('srmf'):
         srmf_path = channels['srmf']
         srmf_img = UsdShade.Shader.Define(stage, mat_path.AppendChild('MtlxSRMF'))
@@ -925,22 +933,21 @@ def _author_metahuman_material(stage: Usd.Stage, mat_path: Sdf.Path, slot: str, 
         sf_in.GetAttr().SetColorSpace('raw')
         srmf_img.CreateInput('texcoord', Sdf.ValueTypeNames.Float2).ConnectToSource(uv_mtlx_out)
         srmf_mtlx_out = srmf_img.CreateOutput('out', Sdf.ValueTypeNames.Color4f)
-        srmf_prev = _prev_img('PreviewSRMF', srmf_path, 'raw')
+        srmf_prev = _prev_img('PreviewSRMF', srmf_path, 'sRGB')
 
-        # R -> Specular: with specular_IOR = 1.58 ((0.58/2.58)^2 = 0.0505) and specular = clamp(R * 1.6, 0, 1),
-        # normal-incidence F0 = 0.0808 * R matches UE's F0 = 0.08 * R across [0..0.625] while preserving
-        # pore specular occlusion and energy-conserving grazing Fresnel (<= 1.0).
-        mtlx.CreateInput('specular_IOR', Sdf.ValueTypeNames.Float).Set(1.58)
+        # R -> Specular: physical skin IOR 1.48 (F0_max = 0.0375) with R * 1.15 preserves
+        # pore specular occlusion without pegging cheek specular at 1.0.
+        mtlx.CreateInput('specular_IOR', Sdf.ValueTypeNames.Float).Set(1.48)
         spec_ext = UsdShade.Shader.Define(stage, mat_path.AppendChild('MtlxSRMF_Specular'))
         spec_ext.CreateIdAttr('ND_extract_color4')
         spec_ext.CreateInput('in', Sdf.ValueTypeNames.Color4f).ConnectToSource(srmf_mtlx_out)
         spec_ext.CreateInput('index', Sdf.ValueTypeNames.Int).Set(0)
-        spec_raw_out = spec_ext.CreateOutput('out', Sdf.ValueTypeNames.Float)
+        srmf_spec_raw_out = spec_ext.CreateOutput('out', Sdf.ValueTypeNames.Float)
 
         spec_mul = UsdShade.Shader.Define(stage, mat_path.AppendChild('MtlxSRMF_SpecularScale'))
         spec_mul.CreateIdAttr('ND_multiply_float')
-        spec_mul.CreateInput('in1', Sdf.ValueTypeNames.Float).ConnectToSource(spec_raw_out)
-        spec_mul.CreateInput('in2', Sdf.ValueTypeNames.Float).Set(1.6)
+        spec_mul.CreateInput('in1', Sdf.ValueTypeNames.Float).ConnectToSource(srmf_spec_raw_out)
+        spec_mul.CreateInput('in2', Sdf.ValueTypeNames.Float).Set(1.15)
         spec_mul_out = spec_mul.CreateOutput('out', Sdf.ValueTypeNames.Float)
 
         spec_clamp = UsdShade.Shader.Define(stage, mat_path.AppendChild('MtlxSRMF_SpecularClamp'))
@@ -963,12 +970,22 @@ def _author_metahuman_material(stage: Usd.Stage, mat_path: Sdf.Path, slot: str, 
             fuzz_mul = UsdShade.Shader.Define(stage, mat_path.AppendChild('MtlxSRMF_Sheen'))
             fuzz_mul.CreateIdAttr('ND_multiply_float')
             fuzz_mul.CreateInput('in1', Sdf.ValueTypeNames.Float).ConnectToSource(fuzz_out)
-            fuzz_mul.CreateInput('in2', Sdf.ValueTypeNames.Float).Set(0.12)
+            fuzz_mul.CreateInput('in2', Sdf.ValueTypeNames.Float).Set(0.10)
             mtlx.CreateInput('sheen', Sdf.ValueTypeNames.Float).ConnectToSource(
                 fuzz_mul.CreateOutput('out', Sdf.ValueTypeNames.Float)
             )
             mtlx.CreateInput('sheen_color', Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(1.0, 0.94, 0.90))
-            mtlx.CreateInput('sheen_roughness', Sdf.ValueTypeNames.Float).Set(0.35)
+            mtlx.CreateInput('sheen_roughness', Sdf.ValueTypeNames.Float).Set(0.45)
+    elif channels.get('orm'):
+        orm_path = channels['orm']
+        orm_img = UsdShade.Shader.Define(stage, mat_path.AppendChild('MtlxORM'))
+        orm_img.CreateIdAttr('ND_image_color3')
+        of_in = orm_img.CreateInput('file', Sdf.ValueTypeNames.Asset)
+        of_in.Set(Sdf.AssetPath(orm_path))
+        of_in.GetAttr().SetColorSpace('raw')
+        orm_img.CreateInput('texcoord', Sdf.ValueTypeNames.Float2).ConnectToSource(uv_mtlx_out)
+        orm_mtlx_out = orm_img.CreateOutput('out', Sdf.ValueTypeNames.Color3f)
+        orm_prev = _prev_img('PreviewORM', orm_path, 'raw')
 
     if channels.get('roughness'):
         p = channels['roughness']
@@ -980,10 +997,55 @@ def _author_metahuman_material(stage: Usd.Stage, mat_path: Sdf.Path, slot: str, 
         rough_ext.CreateIdAttr('ND_extract_color4')
         rough_ext.CreateInput('in', Sdf.ValueTypeNames.Color4f).ConnectToSource(srmf_mtlx_out)
         rough_ext.CreateInput('index', Sdf.ValueTypeNames.Int).Set(1)
-        rough_out = rough_ext.CreateOutput('out', Sdf.ValueTypeNames.Float)
+        rough_raw_out = rough_ext.CreateOutput('out', Sdf.ValueTypeNames.Float)
+
+        rough_pow = UsdShade.Shader.Define(stage, mat_path.AppendChild('MtlxSRMF_RoughnessLinear'))
+        rough_pow.CreateIdAttr('ND_power_float')
+        rough_pow.CreateInput('in1', Sdf.ValueTypeNames.Float).ConnectToSource(rough_raw_out)
+        rough_pow.CreateInput('in2', Sdf.ValueTypeNames.Float).Set(2.0)
+        rough_pow_out = rough_pow.CreateOutput('out', Sdf.ValueTypeNames.Float)
+
+        rough_clamp = UsdShade.Shader.Define(stage, mat_path.AppendChild('MtlxSRMF_RoughnessClamp'))
+        rough_clamp.CreateIdAttr('ND_clamp_float')
+        rough_clamp.CreateInput('in', Sdf.ValueTypeNames.Float).ConnectToSource(rough_pow_out)
+        rough_clamp.CreateInput('low', Sdf.ValueTypeNames.Float).Set(0.14)
+        rough_clamp.CreateInput('high', Sdf.ValueTypeNames.Float).Set(0.92)
+        rough_out = rough_clamp.CreateOutput('out', Sdf.ValueTypeNames.Float)
+
         mtlx.CreateInput('specular_roughness', Sdf.ValueTypeNames.Float).ConnectToSource(rough_out)
         preview.CreateInput('roughness', Sdf.ValueTypeNames.Float).ConnectToSource(
             srmf_prev.CreateOutput('g', Sdf.ValueTypeNames.Float)
+        )
+
+        # Dual-lobe skin specular: subtle oily/sebum micro-lobe driven by SRMF R (cavity-masked)
+        # and tighter roughness, matching UE MetaHuman SubsurfaceProfile dual-lobe skin response.
+        if slot in ('head', 'body') and srmf_spec_raw_out is not None:
+            coat_mul = UsdShade.Shader.Define(stage, mat_path.AppendChild('MtlxSRMF_Coat'))
+            coat_mul.CreateIdAttr('ND_multiply_float')
+            coat_mul.CreateInput('in1', Sdf.ValueTypeNames.Float).ConnectToSource(srmf_spec_raw_out)
+            coat_mul.CreateInput('in2', Sdf.ValueTypeNames.Float).Set(0.22)
+            mtlx.CreateInput('coat', Sdf.ValueTypeNames.Float).ConnectToSource(
+                coat_mul.CreateOutput('out', Sdf.ValueTypeNames.Float)
+            )
+            mtlx.CreateInput('coat_IOR', Sdf.ValueTypeNames.Float).Set(1.40)
+
+            coat_r = UsdShade.Shader.Define(stage, mat_path.AppendChild('MtlxSRMF_CoatRoughness'))
+            coat_r.CreateIdAttr('ND_multiply_float')
+            coat_r.CreateInput('in1', Sdf.ValueTypeNames.Float).ConnectToSource(rough_out)
+            coat_r.CreateInput('in2', Sdf.ValueTypeNames.Float).Set(0.48)
+            mtlx.CreateInput('coat_roughness', Sdf.ValueTypeNames.Float).ConnectToSource(
+                coat_r.CreateOutput('out', Sdf.ValueTypeNames.Float)
+            )
+    elif orm_mtlx_out is not None and orm_prev is not None:
+        rough_ext = UsdShade.Shader.Define(stage, mat_path.AppendChild('MtlxORM_Roughness'))
+        rough_ext.CreateIdAttr('ND_extract_color3')
+        rough_ext.CreateInput('in', Sdf.ValueTypeNames.Color3f).ConnectToSource(orm_mtlx_out)
+        rough_ext.CreateInput('index', Sdf.ValueTypeNames.Int).Set(1)
+        mtlx.CreateInput('specular_roughness', Sdf.ValueTypeNames.Float).ConnectToSource(
+            rough_ext.CreateOutput('out', Sdf.ValueTypeNames.Float)
+        )
+        preview.CreateInput('roughness', Sdf.ValueTypeNames.Float).ConnectToSource(
+            orm_prev.CreateOutput('g', Sdf.ValueTypeNames.Float)
         )
     else:
         r = float(defaults.get('roughness', 0.45))
@@ -1005,6 +1067,17 @@ def _author_metahuman_material(stage: Usd.Stage, mat_path: Sdf.Path, slot: str, 
         )
         preview.CreateInput('metallic', Sdf.ValueTypeNames.Float).ConnectToSource(
             srmf_prev.CreateOutput('b', Sdf.ValueTypeNames.Float)
+        )
+    elif orm_mtlx_out is not None and orm_prev is not None:
+        metal_ext = UsdShade.Shader.Define(stage, mat_path.AppendChild('MtlxORM_Metallic'))
+        metal_ext.CreateIdAttr('ND_extract_color3')
+        metal_ext.CreateInput('in', Sdf.ValueTypeNames.Color3f).ConnectToSource(orm_mtlx_out)
+        metal_ext.CreateInput('index', Sdf.ValueTypeNames.Int).Set(2)
+        mtlx.CreateInput('metalness', Sdf.ValueTypeNames.Float).ConnectToSource(
+            metal_ext.CreateOutput('out', Sdf.ValueTypeNames.Float)
+        )
+        preview.CreateInput('metallic', Sdf.ValueTypeNames.Float).ConnectToSource(
+            orm_prev.CreateOutput('b', Sdf.ValueTypeNames.Float)
         )
     else:
         metallic = defaults.get('metallic', 0.0)

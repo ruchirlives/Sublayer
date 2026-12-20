@@ -273,6 +273,57 @@ class HairSimTests(unittest.TestCase):
         self.assertLess(float(after_pts[5][0]), float(before_pts[5][0]))
         hair_sim.reset_hair_sessions()
 
+    def test_comb_defaults_include_owned_spline_lock_and_commit_its_delta(self):
+        import numpy as np
+        from pxr import Sdf, UsdGeom, Vt
+        import hair_sim
+        from usd_graph import _hair_query_matches
+
+        self.addCleanup(hair_sim.reset_hair_sessions)
+        hair_sim.reset_hair_sessions()
+        stage, original = self._make_stage()
+        points = original.GetPointsAttr().Get()
+        counts = original.GetCurveVertexCountsAttr().Get()
+        stage.RemovePrim(original.GetPath())
+        own_path = "/Scene/HairLocks_Groom_downstream/Curves_12345678"
+        inherited_path = "/Scene/HairLocks_Groom/Curves_87654321"
+        for path, lock_id in ((own_path, "new"), (inherited_path, "old")):
+            curve = UsdGeom.BasisCurves.Define(stage, path)
+            curve.CreateTypeAttr(UsdGeom.Tokens.linear)
+            curve.CreatePointsAttr(points)
+            curve.CreateCurveVertexCountsAttr(counts)
+            curve.CreateWidthsAttr([0.002])
+            curve.GetPrim().CreateAttribute("sublayer:hairLockIds", Sdf.ValueTypeNames.StringArray).Set(Vt.StringArray([lock_id]))
+            curve.GetPrim().CreateAttribute("sublayer:hairLockStrandCounts", Sdf.ValueTypeNames.IntArray).Set(Vt.IntArray([2]))
+        cfg = {
+            "targetQuery": "", "hairLocks": [{"id": "new", "enabled": True}],
+            "simEnabled": True, "simMode": "groom_only", "gravity": 0.0,
+            "colliderQuery": "/Scene/HeadCollider",
+        }
+        self.assertEqual(hair_sim._brush_curve_paths(stage, "", _hair_query_matches, cfg), (own_path,))
+        self.assertEqual(hair_sim._brush_curve_paths(stage, "!*downstream*", _hair_query_matches, cfg), ())
+        self.assertEqual(hair_sim._brush_curve_paths(stage, inherited_path, _hair_query_matches, cfg), (inherited_path,))
+        stale_path = "/Scene/HairLocks_Groom_downstream/Curves_abcdef12"
+        self.assertEqual(hair_sim._brush_curve_paths(stage, stale_path, _hair_query_matches, cfg), (own_path,))
+        self.assertEqual(hair_sim._brush_curve_paths(stage, "*, !" + stale_path, _hair_query_matches, cfg), ())
+        cfg["targetQuery"] = stale_path
+        hair_sim.apply_hair_simulation(stage, cfg, _hair_query_matches)
+        self.assertEqual([p for p, _ in hair_sim.get_active_hair_points(stage, cfg, _hair_query_matches)], [own_path])
+        cam = {
+            "origin": (0.4, 0.2, 2.0), "forward": (0.0, 0.0, -1.0),
+            "right": (1.0, 0.0, 0.0), "up": (0.0, 1.0, 0.0),
+            "tan_half_fov": 0.4142, "aspect": 1.3333,
+        }
+        updates = hair_sim.step_hair_brush(stage, cfg, _hair_query_matches, {
+            "tool": "comb", "nx": 0.35, "ny": 0.5, "prevNx": 0.5, "prevNy": 0.5,
+            "radius": 1.0, "strength": 1.5,
+        }, cam)
+        self.assertEqual([p for p, _ in updates], [own_path])
+        self.assertGreater(float(np.max(np.abs(updates[0][1] - np.asarray(points)))), 1e-4)
+        np.testing.assert_array_equal(np.asarray(UsdGeom.BasisCurves.Get(stage, inherited_path).GetPointsAttr().Get()), np.asarray(points))
+        deltas = hair_sim.export_session_groom_deltas(stage, cfg, _hair_query_matches, local_updates=updates)
+        self.assertIn("/Scene/HairLocks_Groom_downstream::lock:new", deltas)
+
     def test_comb_brushes_mask_backfacing_roots_before_picking(self):
         from pxr import Gf, UsdGeom, Vt
         import hair_sim

@@ -63,9 +63,12 @@ _MESH_EXTRACT_CACHE: dict[tuple, dict] = {}
 
 def _extract_world_mesh(mesh_prim, time_code=None):
     """Extract triangulated world-space vertices (V, 3), triangles (T, 3), and face normals (T, 3)."""
-    from pxr import Usd, UsdGeom
-
-    tc = Usd.TimeCode.Default() if time_code is None else time_code
+    from pxr import Usd, UsdGeom, UsdSkel
+    tc = Usd.TimeCode.Default() if time_code is None else time_code if isinstance(time_code, Usd.TimeCode) else Usd.TimeCode(float(time_code))
+    binding = UsdSkel.BindingAPI(mesh_prim)
+    skeleton = binding.GetInheritedSkeleton()
+    if skeleton and tc.IsDefault():
+        tc = Usd.TimeCode(0)
     mesh = UsdGeom.Mesh(mesh_prim)
     pts_attr = mesh.GetPointsAttr()
     fvc_attr = mesh.GetFaceVertexCountsAttr()
@@ -81,26 +84,42 @@ def _extract_world_mesh(mesh_prim, time_code=None):
     pts_np = np.asarray(pts, dtype=np.float64).reshape(-1, 3)
     xform = UsdGeom.Xformable(mesh_prim).ComputeLocalToWorldTransform(tc)
     mat = np.asarray(xform, dtype=np.float64).reshape(4, 4)
+    mirror_mat = mat
 
-    # Fast cache check using prim path, vertex/face counts, and lightweight sample checksum
-    sample_idx = np.linspace(0, len(pts_np) - 1, min(8, len(pts_np)), dtype=np.int64)
+    pts_w = pts_np @ mat[:3, :3] + mat[3, :3]
+    if skeleton:
+        root = mesh_prim.GetParent()
+        while root and not root.IsPseudoRoot() and not root.IsA(UsdSkel.Root):
+            root = root.GetParent()
+        if root and root.IsA(UsdSkel.Root):
+            cache = UsdSkel.Cache()
+            cache.Populate(UsdSkel.Root(root), Usd.TraverseInstanceProxies())
+            skin = cache.GetSkinningQuery(mesh_prim)
+            skel = cache.GetSkelQuery(skeleton)
+            if skin and skel:
+                from usd_graph import _evaluate_mesh_world_points, _find_head_joint_index
+                blend = UsdSkel.BlendShapeQuery(binding) if binding.GetBlendShapeTargetsRel().GetTargets() else None
+                pts_w = _evaluate_mesh_world_points(mesh_prim, tc, UsdGeom.XformCache(tc), (skin, skel, blend))
+                head_index = _find_head_joint_index(skel.GetJointOrder(), "")
+                skin_transforms = skel.ComputeSkinningTransforms(tc)
+                if head_index is not None and skin_transforms and head_index < len(skin_transforms):
+                    mirror_mat = np.asarray(
+                        skin.GetGeomBindTransform(tc) * skin_transforms[head_index]
+                        * UsdGeom.XformCache(tc).GetLocalToWorldTransform(skel.GetPrim()),
+                        dtype=np.float64,
+                    )
+
+    # A posed scalp can retain the same authored points and transform while
+    # its evaluated vertices move. Fingerprint the actual projection surface.
+    fvc_np = np.asarray(fvc, dtype=np.int64)
+    fvi_np = np.asarray(fvi, dtype=np.int64)
     cache_key = (
         str(mesh_prim.GetPath()),
-        len(pts_np),
-        len(fvc),
-        len(fvi),
-        float(np.sum(pts_np[sample_idx])),
-        float(np.sum(mat)),
+        hashlib.sha256(pts_w.tobytes() + fvc_np.tobytes() + fvi_np.tobytes() + mat.tobytes() + mirror_mat.tobytes()).hexdigest(),
     )
     cached = _MESH_EXTRACT_CACHE.get(cache_key)
     if cached is not None:
         return cached
-
-    # OpenUSD uses row-vector multiplication: p_world = [p, 1] @ mat
-    pts_w = pts_np @ mat[:3, :3] + mat[3, :3]
-
-    fvc_np = np.asarray(fvc, dtype=np.int64)
-    fvi_np = np.asarray(fvi, dtype=np.int64)
 
     # Fast vectorized triangulation for common all-tri or all-quad meshes (e.g. MetaHuman)
     if np.all(fvc_np == 3):
@@ -158,6 +177,8 @@ def _extract_world_mesh(mesh_prim, time_code=None):
         "centroids": centroids,
         "local_to_world": mat,
         "world_to_local": inv_mat,
+        "mirror_local_to_world": mirror_mat,
+        "mirror_world_to_local": np.linalg.inv(mirror_mat),
         "sig": cache_key,
     }
     if len(_MESH_EXTRACT_CACHE) > 8:
@@ -699,7 +720,7 @@ def project_eyebrow_point(stage, target_prim: str, world_pos) -> dict:
     }
 
 
-def apply_eyebrow(stage, eyebrow_cfg: dict | None, node_id: str = "", time_code=None, mesh_stage=None) -> dict:
+def apply_eyebrow(stage, eyebrow_cfg: dict | None, node_id: str = "", time_code=None, mesh_stage=None, curves_name: str | None = None) -> dict:
     """Author procedural eyebrow UsdGeom.BasisCurves into the current edit target of `stage`."""
     if not isinstance(eyebrow_cfg, dict):
         return {"strandCount": 0}
@@ -802,7 +823,8 @@ def apply_eyebrow(stage, eyebrow_cfg: dict | None, node_id: str = "", time_code=
     UsdGeom.Scope.Define(stage, scope_path)
 
     cfg_tag = _cfg_hash_tag(eyebrow_cfg)
-    curves_path = f"{scope_path}/Curves_{cfg_tag}"
+    leaf_name = _sanitize_name(curves_name) if curves_name else f"Curves_{cfg_tag}"
+    curves_path = f"{scope_path}/{leaf_name}"
     curves = UsdGeom.BasisCurves.Define(stage, curves_path)
     curves.GetPrim().SetActive(True)
     flat_pts = cvs_cat.reshape(-1, 3)
@@ -984,9 +1006,10 @@ def _generate_single_lash_row(
         length_base * 0.12,
     )
 
-    # Natural J/C-curl, outward fan, row pitch, and crisscrossing strays
+    # Natural J/C-curl, outward fan (scaled by flare), row pitch, and crisscrossing strays
+    flare = float(np.clip(cfg.get("flare", 1.0), -2.5, 3.0))
     is_stray = rng.random(total_strands) < (0.06 + 0.14 * tilt_noise)
-    fan_base = np.interp(t_s, [0.0, 0.25, 0.70, 1.0], [-0.20, 0.0, 0.28, 0.58])
+    fan_base = np.interp(t_s, [0.0, 0.25, 0.70, 1.0], [-0.20, 0.0, 0.28, 0.58]) * flare
     fan = (
         fan_base
         + clump_lean[clump_id]
@@ -1057,7 +1080,7 @@ def _generate_single_lash_row(
     return cvs.astype(np.float32), widths, strand_ids
 
 
-def apply_eyelash(stage, eyelash_cfg: dict | None, node_id: str = "", time_code=None, mesh_stage=None) -> dict:
+def apply_eyelash(stage, eyelash_cfg: dict | None, node_id: str = "", time_code=None, mesh_stage=None, curves_name: str | None = None) -> dict:
     """Author procedural upper & lower eyelash UsdGeom.BasisCurves into the current edit target."""
     if not isinstance(eyelash_cfg, dict):
         return {"strandCount": 0}
@@ -1154,7 +1177,8 @@ def apply_eyelash(stage, eyelash_cfg: dict | None, node_id: str = "", time_code=
     UsdGeom.Scope.Define(stage, scope_path)
 
     cfg_tag = _cfg_hash_tag(eyelash_cfg)
-    curves_path = f"{scope_path}/Curves_{cfg_tag}"
+    leaf_name = _sanitize_name(curves_name) if curves_name else f"Curves_{cfg_tag}"
+    curves_path = f"{scope_path}/{leaf_name}"
     curves = UsdGeom.BasisCurves.Define(stage, curves_path)
     curves.GetPrim().SetActive(True)
     flat_pts = cvs_cat.reshape(-1, 3)
@@ -1205,6 +1229,8 @@ def _generate_single_hair_lock(
     mesh_data: dict | None = None,
     parting_axis: int | None = None,
     parting_side: float = 1.0,
+    parting_normal: np.ndarray | None = None,
+    parting_origin: np.ndarray | None = None,
 ):
     """Generate a tapered, clumped, micro-curled bundle of hair strands along a 3D Catmull-Rom spline."""
     rng = np.random.default_rng(int(seed))
@@ -1239,13 +1265,16 @@ def _generate_single_hair_lock(
 
     parting_weight = 0.0
     if parting_axis is not None:
+        if parting_normal is None:
+            parting_normal = np.eye(3)[parting_axis]
+        if parting_origin is None:
+            parting_origin = np.zeros(3)
         root_width = lock_radius * max(float(ws[0]), 0.15)
         # Root ribbons meet when their spread reaches the mirror plane.
-        proximity = np.clip(1.0 - abs(center[0, parting_axis]) / max(root_width, 1e-8), 0.0, 1.0)
+        proximity = np.clip(1.0 - abs(np.dot(center[0] - parting_origin, parting_normal)) / max(root_width, 1e-8), 0.0, 1.0)
         parting_weight = float(proximity * proximity * (3.0 - 2.0 * proximity))
         if parting_weight > 0.0:
-            direction = np.zeros(3, dtype=np.float64)
-            direction[parting_axis] = parting_side
+            direction = parting_normal * parting_side
             if surf_n is not None:
                 direction -= surf_n[0] * np.dot(direction, surf_n[0])
             direction_length = float(np.linalg.norm(direction))
@@ -1338,12 +1367,12 @@ def _generate_single_hair_lock(
     if parting_weight > 0.0:
         # Keep the two banks of roots on their own side of the part. Apply
         # the root correction smoothly so it doesn't create an isolated kink.
-        root_axis = cvs[:, 0, parting_axis]
+        root_axis = (cvs[:, 0] - parting_origin) @ parting_normal
         clearance = root_radius
         corrected = parting_side * np.maximum(parting_side * root_axis, clearance)
         shift = (corrected - root_axis) * parting_weight
         envelope = np.maximum(0.0, 1.0 - s_vals / 0.25) ** 2
-        cvs[:, :, parting_axis] += shift[:, None] * envelope[None, :]
+        cvs += shift[:, None, None] * envelope[None, :, None] * parting_normal
 
     # Snap every individual strand's root directly onto the scalp surface
     if local_mesh is not None:
@@ -1351,8 +1380,7 @@ def _generate_single_hair_lock(
         cvs[:, 0, :] = snapped_roots
 
     if parting_weight > 0.0:
-        directions = np.zeros((n_strands, 3), dtype=np.float64)
-        directions[:, parting_axis] = parting_side
+        directions = np.broadcast_to(parting_normal * parting_side, (n_strands, 3)).copy()
         if local_mesh is not None:
             directions -= np.einsum("ij,ij->i", directions, root_normals)[:, None] * root_normals
         direction_lengths = np.linalg.norm(directions, axis=1, keepdims=True)
@@ -1405,50 +1433,94 @@ _LOCK_GEOM_CACHE: dict[tuple, tuple] = {}
 _MAX_LOCK_GEOM_CACHE = 64
 
 
-def apply_hair_locks(stage, hair_locks: list | None, node_id: str = "", mesh_stage=None) -> dict:
-    """Author procedural spline-based Hair Locks as UsdGeom.BasisCurves."""
-    if not isinstance(hair_locks, list) or not hair_locks:
-        return {"strandCount": 0}
-
-    src_stage = mesh_stage if mesh_stage is not None else stage
-    first_pt = None
-    first_target = ""
-    for l in hair_locks:
-        if isinstance(l, dict) and l.get("enabled", True) and len(l.get("points") or []) >= 2:
-            if not first_target and l.get("targetPrim"):
-                first_target = str(l.get("targetPrim"))
-            if first_pt is None:
-                p0 = l["points"][0]
-                if isinstance(p0, dict) and p0.get("worldPos"):
-                    first_pt = p0["worldPos"]
-            break
-    mesh_prim = _resolve_target_mesh(src_stage, first_target, near_point=first_pt)
-    mesh_data = _extract_world_mesh(mesh_prim) if mesh_prim is not None else None
+def _prepare_hair_lock_inputs(src_stage, hair_locks, time_code):
+    import hashlib
+    import json
 
     unit_scale = _stage_unit_scale(src_stage)
-    all_cvs = []
-    all_widths = []
-    color_root = [0.08, 0.055, 0.04]
-    color_tip = [0.14, 0.1, 0.075]
-    roughness = 0.38
-
-    import hashlib, json as _json, os as _os, tempfile as _tempfile
-    mesh_sig = mesh_data.get("sig") if isinstance(mesh_data, dict) else None
-    lock_cache_dir = _os.path.join(_tempfile.gettempdir(), "sublayer_hair_lock_cache")
+    meshes = {}
+    prepared = []
     for idx, lock in enumerate(hair_locks):
         if not isinstance(lock, dict) or not lock.get("enabled", True):
             continue
         raw_pts = lock.get("points") or []
         if len(raw_pts) < 2:
             continue
+        first_pt = raw_pts[0].get("worldPos") if isinstance(raw_pts[0], dict) else None
+        mesh_prim = _resolve_target_mesh(src_stage, str(lock.get("targetPrim") or ""), near_point=first_pt)
+        mesh_data = None
+        if mesh_prim is not None:
+            mesh_path = str(mesh_prim.GetPath())
+            if mesh_path not in meshes:
+                meshes[mesh_path] = _extract_world_mesh(mesh_prim, time_code=time_code)
+            mesh_data = meshes[mesh_path]
+        mesh_sig = mesh_data.get("sig") if isinstance(mesh_data, dict) else None
         seed = int(lock.get("seed", idx + 1))
-        mirror_enabled = bool(lock.get("mirrorEnabled", False))
-        lock_key_str = _json.dumps(
-            ["v1", _normalize_cfg_for_hash(lock), seed, round(float(unit_scale), 6), mesh_sig],
-            sort_keys=True,
-            default=str,
+        lock_key_str = json.dumps(
+            ["v4", _normalize_cfg_for_hash(lock), seed, round(float(unit_scale), 6), mesh_sig],
+            sort_keys=True, default=str,
         )
         lock_digest = hashlib.sha256(lock_key_str.encode("utf-8")).hexdigest()[:24]
+        prepared.append((idx, lock, raw_pts, mesh_data, seed, lock_digest))
+    return unit_scale, prepared
+
+
+def apply_cached_hair_locks(stage, hair_locks, node_id, time_code, keepalive):
+    """Reuse the generated USD groom independently of mutable brush sessions."""
+    import time
+    import prim_item_cache
+    from pxr import Sdf, Usd, UsdGeom
+
+    if keepalive is None:
+        apply_hair_locks(stage, hair_locks, node_id=node_id, time_code=time_code)
+        return
+    started = time.perf_counter()
+    prepared = _prepare_hair_lock_inputs(stage, hair_locks, time_code)
+    scope_name = _sanitize_name(f"HairLocks_{node_id or 'Groom'}")
+    scope_path = f"/Scene/{scope_name}"
+    parent = stage.GetPrimAtPath("/Scene")
+    parent_world = UsdGeom.XformCache().GetLocalToWorldTransform(parent) if parent else None
+    key = prim_item_cache.make_item_key(
+        "hair_locks", scope_path,
+        {"version": 1, "locks": [(idx, digest) for idx, _, _, _, _, digest in prepared[1]],
+         "parentWorld": np.asarray(parent_world).tolist() if parent_world is not None else None},
+        "evaluated-scalp",
+    )
+    cached = prim_item_cache.get_cached_layer("hair_locks", key)
+    if cached is not None:
+        prim_item_cache.attach_cached_layer(stage, cached, keepalive)
+        from usd_graph import report_status
+        report_status("Reusing cached Hair Lock curves...")
+        return
+    layer = Sdf.Layer.CreateAnonymous(f"hair_locks_{key[:8]}.usda")
+    prim_item_cache.attach_cached_layer(stage, layer, keepalive)
+    previous_target = stage.GetEditTarget()
+    stage.SetEditTarget(Usd.EditTarget(layer))
+    try:
+        apply_hair_locks(stage, hair_locks, node_id=node_id, time_code=time_code, _prepared=prepared)
+    finally:
+        stage.SetEditTarget(previous_target)
+    prim_item_cache.put_cached_layer("hair_locks", key, layer, elapsed_s=time.perf_counter() - started)
+
+
+def apply_hair_locks(stage, hair_locks: list | None, node_id: str = "", mesh_stage=None, curves_name: str | None = None, time_code=None, _prepared=None) -> dict:
+    """Author procedural spline-based Hair Locks as UsdGeom.BasisCurves."""
+    if not isinstance(hair_locks, list) or not hair_locks:
+        return {"strandCount": 0}
+
+    src_stage = mesh_stage if mesh_stage is not None else stage
+    unit_scale, prepared = _prepared if _prepared is not None else _prepare_hair_lock_inputs(src_stage, hair_locks, time_code)
+    all_cvs = []
+    all_widths = []
+    lock_meta = []
+    color_root = [0.08, 0.055, 0.04]
+    color_tip = [0.14, 0.1, 0.075]
+    roughness = 0.38
+
+    import os as _os, tempfile as _tempfile
+    lock_cache_dir = _os.path.join(_tempfile.gettempdir(), "sublayer_hair_lock_cache")
+    for idx, lock, raw_pts, mesh_data, seed, lock_digest in prepared:
+        mirror_enabled = bool(lock.get("mirrorEnabled", False))
         lock_key = (lock_digest,)
         cached_lock = _LOCK_GEOM_CACHE.get(lock_key)
         if cached_lock is None:
@@ -1466,9 +1538,12 @@ def apply_hair_locks(stage, hair_locks: list | None, node_id: str = "", mesh_sta
                     cached_lock = None
         if cached_lock is not None:
             _LOCK_GEOM_CACHE[lock_key] = _LOCK_GEOM_CACHE.pop(lock_key)
+            lock_strands = 0
             for c_arr, w_arr in cached_lock:
                 all_cvs.append(c_arr)
                 all_widths.append(w_arr)
+                lock_strands += int(c_arr.shape[0])
+            lock_meta.append((str(lock.get("id") or f"lock_{idx}"), lock_strands))
             color_root = lock.get("colorRoot") or color_root
             color_tip = lock.get("colorTip") or color_tip
             roughness = float(lock.get("roughness", roughness))
@@ -1478,13 +1553,17 @@ def apply_hair_locks(stage, hair_locks: list | None, node_id: str = "", mesh_sta
         if len(pts) < 2:
             continue
         axis_idx = {"x": 0, "y": 1, "z": 2}.get(str(lock.get("mirrorAxis", "x")).lower(), 0)
+        mirror_origin = mesh_data["mirror_local_to_world"][3, :3] if mesh_data is not None else np.zeros(3)
+        mirror_normal = mesh_data["mirror_world_to_local"][:3, axis_idx] if mesh_data is not None else np.eye(3)[axis_idx]
+        mirror_normal = mirror_normal / max(float(np.linalg.norm(mirror_normal)), 1e-12)
         # The outgoing controls identify the bank when the root is on the seam.
-        side_values = pts[:, axis_idx]
+        side_values = (pts - mirror_origin) @ mirror_normal
         side_value = side_values[int(np.argmax(np.abs(side_values)))]
         parting_side = -1.0 if side_value < 0.0 else 1.0
         cvs_l, w_l = _generate_single_hair_lock(
             pts, ws, lock, seed=seed, unit_scale=unit_scale, mesh_data=mesh_data,
             parting_axis=axis_idx if mirror_enabled else None, parting_side=parting_side,
+            parting_normal=mirror_normal, parting_origin=mirror_origin,
         )
         lock_parts = [(cvs_l, w_l)]
         all_cvs.append(cvs_l)
@@ -1494,15 +1573,16 @@ def apply_hair_locks(stage, hair_locks: list | None, node_id: str = "", mesh_sta
         roughness = float(lock.get("roughness", roughness))
 
         if mirror_enabled:
-            mir_pts = pts.copy()
-            mir_pts[:, axis_idx] = -mir_pts[:, axis_idx]
+            mir_pts = pts - 2.0 * side_values[:, None] * mirror_normal
             cvs_r, w_r = _generate_single_hair_lock(
                 mir_pts, ws, lock, seed=seed + 1009, unit_scale=unit_scale, mesh_data=mesh_data,
                 parting_axis=axis_idx, parting_side=-parting_side,
+                parting_normal=mirror_normal, parting_origin=mirror_origin,
             )
             lock_parts.append((cvs_r, w_r))
             all_cvs.append(cvs_r)
             all_widths.append(w_r)
+        lock_meta.append((str(lock.get("id") or f"lock_{idx}"), sum(int(c_arr.shape[0]) for c_arr, _ in lock_parts)))
         if len(_LOCK_GEOM_CACHE) >= _MAX_LOCK_GEOM_CACHE:
             _LOCK_GEOM_CACHE.pop(next(iter(_LOCK_GEOM_CACHE)), None)
         _LOCK_GEOM_CACHE[lock_key] = tuple(lock_parts)
@@ -1533,12 +1613,11 @@ def apply_hair_locks(stage, hair_locks: list | None, node_id: str = "", mesh_sta
     scope_path = f"/Scene/{scope_name}"
     UsdGeom.Scope.Define(stage, scope_path)
 
-    active_locks = [
-        lk for lk in hair_locks
-        if isinstance(lk, dict) and lk.get("enabled", True) and len(lk.get("points") or []) >= 2
-    ]
-    cfg_tag = _cfg_hash_tag(active_locks)
-    curves_path = f"{scope_path}/Curves_{cfg_tag}"
+    # The renderer needs a new allocation when curve topology changes.
+    # Shape, styling and material edits do not change the generated prim identity.
+    cfg_tag = _cfg_hash_tag({"locks": lock_meta, "verticesPerStrand": int(n_cvs)})
+    leaf_name = _sanitize_name(curves_name) if curves_name else f"Curves_{cfg_tag}"
+    curves_path = f"{scope_path}/{leaf_name}"
     curves = UsdGeom.BasisCurves.Define(stage, curves_path)
     curves.GetPrim().SetActive(True)
     flat_pts = cvs_cat.reshape(-1, 3)
@@ -1557,6 +1636,13 @@ def apply_hair_locks(stage, hair_locks: list | None, node_id: str = "", mesh_sta
     p_min = flat_pts.min(axis=0)
     p_max = flat_pts.max(axis=0)
     curves.CreateExtentAttr().Set(Vt.Vec3fArray([Gf.Vec3f(float(p_min[0]), float(p_min[1]), float(p_min[2])), Gf.Vec3f(float(p_max[0]), float(p_max[1]), float(p_max[2]))]))
+    if lock_meta:
+        curves.GetPrim().CreateAttribute("sublayer:hairLockIds", Sdf.ValueTypeNames.StringArray).Set(
+            Vt.StringArray([lid for lid, _ in lock_meta])
+        )
+        curves.GetPrim().CreateAttribute("sublayer:hairLockStrandCounts", Sdf.ValueTypeNames.IntArray).Set(
+            Vt.IntArray([cnt for _, cnt in lock_meta])
+        )
 
     mat_path = f"{scope_path}/HairLocksMaterial"
     mat = UsdShade.Material.Define(stage, mat_path)

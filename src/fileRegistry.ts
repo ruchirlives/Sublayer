@@ -732,6 +732,7 @@ export type EyelashSettings = {
   lowerLength: number;
   upperCurl: number;
   lowerCurl: number;
+  flare?: number;
   tiltNoise: number;
   lengthPeak: number;
   lengthVariation: number;
@@ -761,6 +762,7 @@ export const defaultEyelashSettings: EyelashSettings = {
   lowerLength: 0.0045,
   upperCurl: 0.65,
   lowerCurl: 0.4,
+  flare: 1.0,
   tiltNoise: 0.22,
   lengthPeak: 0.66,
   lengthVariation: 0.55,
@@ -777,6 +779,7 @@ export const defaultEyelashSettings: EyelashSettings = {
 
 export type HairLockEntry = {
   id: string;
+  targetPrim?: string;
   name: string;
   enabled: boolean;
   points: EyebrowSplinePoint[];
@@ -875,6 +878,11 @@ export type CacheEditSettings = {
   clothCollisionMargin: number;
   clothFriction: number;
   clothDragPinFalloff: number;
+  anatomyGravity?: number;
+  anatomyIntensity?: number;
+  ecorchePath?: string;
+  ecorcheOffset?: [number, number, number];
+  ecorcheScale?: [number, number, number];
   clothSimScale?: number;
   clothSolver?: CacheEditClothSolver;
   clothProxyTarget?: CacheEditClothProxyTarget;
@@ -925,6 +933,8 @@ export const defaultCacheEditSettings: CacheEditSettings = {
   clothCollisionMargin: 0.004,
   clothFriction: 0.35,
   clothDragPinFalloff: 1.4,
+  anatomyGravity: 0.65,
+  anatomyIntensity: 1.0,
   clothSimScale: 1.0,
   clothSolver: "style3d",
   clothProxyTarget: 4000,
@@ -1030,6 +1040,76 @@ export type CharacterHeadGroom = {
   offsetScale?: [number, number, number];
 };
 
+export type GlobalSkinSettings = {
+  pluginFolder: string;
+  slot: "auto" | "head" | "body";
+  targetQuery: string;
+  headTargetQuery: string;
+  bodyTargetQuery: string;
+  useUpstreamBaseColor: boolean;
+  skinTone: number;
+  skinTint: [number, number, number];
+  aoStrength: number;
+  porePreset: number;
+  poreStrength: number;
+  microPoreStrength: number;
+  microPoreScale: number;
+  frecklesStrength: number;
+  acneStrength: number;
+  blemishStrength: number;
+  veinsStrength: number;
+  vitiligoStrength: number;
+  makeupStrength: number;
+  makeupColor: [number, number, number];
+  lipStrength: number;
+  lipColor: [number, number, number];
+  eyelinerStyle: number;
+  eyelinerStrength: number;
+  roughness: number;
+  specular: number;
+  specularIor: number;
+  coat: number;
+  coatRoughness: number;
+  subsurface: number;
+  subsurfaceScale: number;
+  subsurfaceRadius: [number, number, number];
+};
+
+export const defaultGlobalSkinSettings: GlobalSkinSettings = {
+  pluginFolder: "",
+  slot: "auto",
+  targetQuery: "",
+  headTargetQuery: "",
+  bodyTargetQuery: "",
+  useUpstreamBaseColor: false,
+  skinTone: 1,
+  skinTint: [1.0, 1.0, 1.0],
+  aoStrength: 0.35,
+  porePreset: 1,
+  poreStrength: 0.65,
+  microPoreStrength: 0.25,
+  microPoreScale: 12.0,
+  frecklesStrength: 0.0,
+  acneStrength: 0.0,
+  blemishStrength: 0.0,
+  veinsStrength: 0.0,
+  vitiligoStrength: 0.0,
+  makeupStrength: 0.0,
+  makeupColor: [0.55, 0.22, 0.28],
+  lipStrength: 0.0,
+  lipColor: [0.52, 0.16, 0.18],
+  eyelinerStyle: 0,
+  eyelinerStrength: 0.85,
+  roughness: 0.45,
+  specular: 0.55,
+  specularIor: 1.44,
+  coat: 0.15,
+  coatRoughness: 0.22,
+  subsurface: 0.45,
+  subsurfaceScale: 0.01,
+  subsurfaceRadius: [1.0, 0.25, 0.2],
+};
+
 export type PoseJoint = { name:string; translation:[number,number,number]; rotation:[number,number,number,number]; scale:[number,number,number]; rotationOffset:[number,number,number]; translationOffset:[number,number,number] };
 export type BvhAxis = "X" | "-X" | "Y" | "-Y" | "Z" | "-Z";
 export type BvhSource = { metersPerUnit: number; upAxis: BvhAxis; forwardAxis: BvhAxis; referenceFrame: number | null };
@@ -1040,7 +1120,7 @@ export type PoseRetarget = {
   horizontalScale: number;
   verticalScale: number;
 };
-export type PoseEntry = { id: string; name: string; dependencyId?: string | null; animationPath: string; mode: "pose" | "clip"; poseTime: number; bvh?: BvhSource; joints?: PoseJoint[]; blendShapes?:string[]; blendShapeWeights?:number[] };
+export type PoseEntry = { id: string; name: string; dependencyId?: string | null; animationPath: string; mode: "pose" | "clip"; poseTime: number; bvh?: BvhSource; joints?: PoseJoint[]; blendShapes?:string[]; blendShapeWeights?:number[]; facialControls?: Record<string, number> };
 export type PoseMapping = { id: string; enabled?: boolean; skeletonPath: string; entryId: string | null; retarget?: PoseRetarget };
 export type PoseSettings = { mappings: PoseMapping[]; entries: PoseEntry[] };
 export type CharacterSettings = {
@@ -1293,10 +1373,12 @@ export type FogSettings = {
   color: [number, number, number]; intensity: number; distanceDensity: number;
   startDistance: number; endDistance: number; height: number; heightDensity: number; heightFalloff: number;
   volumePaths: string[]; volumeAutoBounds: boolean; volumeCenter: [number, number, number]; volumeSize: [number, number, number]; densityScale: number; volumeColor: [number, number, number]; anisotropy: number;
-  volumetricEnabled?: boolean; volumetricMode?: "uniform" | "perlin" | "worley"; volumetricDensity?: number;
+  volumetricEnabled?: boolean; volumetricMode?: "uniform" | "perlin" | "worley" | "wisps" | "tendrils" | "silk"; volumetricDensity?: number;
   volumetricColor?: [number, number, number]; volumetricAnisotropy?: number;
   volumetricNoiseScale?: number; volumetricNoiseOctaves?: number; volumetricNoiseContrast?: number;
   volumetricNoisePhase?: number; volumetricBillowing?: boolean;
+  smokeTendrilCount?: number; smokeFilaments?: number; smokeResolution?: number; smokeSeed?: number; smokeSwirl?: number; smokeThickness?: number; smokeTurbulence?: number;
+  silkRibbonWidth?: number; silkTwist?: number; silkFeather?: number; silkSecondaryColor?: [number, number, number]; silkSecondaryDensity?: number;
   volumetricAutoBounds?: boolean; volumetricCenter?: [number, number, number]; volumetricSize?: [number, number, number];
 };
 export const defaultFog: FogSettings = {
@@ -1308,6 +1390,8 @@ export const defaultFog: FogSettings = {
   volumetricColor: [0.85, 0.88, 0.92], volumetricAnisotropy: 0.5,
   volumetricNoiseScale: 4, volumetricNoiseOctaves: 3, volumetricNoiseContrast: 0.7,
   volumetricNoisePhase: 0, volumetricBillowing: false,
+  smokeTendrilCount: 3, smokeFilaments: 4, smokeResolution: 256, smokeSeed: 0, smokeSwirl: 0.65, smokeThickness: 0.018, smokeTurbulence: 0.65,
+  silkRibbonWidth: 0.13, silkTwist: 0.8, silkFeather: 0.28, silkSecondaryColor: [0.24, 0.78, 0.82], silkSecondaryDensity: 0.7,
   volumetricAutoBounds: true, volumetricCenter: [0, 2, 0], volumetricSize: [20, 10, 20],
 };
 
@@ -1350,6 +1434,23 @@ export type BackgroundProjectionItem = {
   transform: Transform;
 };
 
+export type MetahumanWarpPair = {
+  id: string;
+  mhX: number;
+  mhY: number;
+  ptX: number;
+  ptY: number;
+  worldPos?: [number, number, number];
+};
+
+export type MetahumanWarpSettings = {
+  pairs: MetahumanWarpPair[];
+  mirrorPairs: boolean;
+  flipPortrait: boolean;
+  portraitCenterX: number;
+  feather: number;
+};
+
 export type Data = {
   backgroundParallax?: BackgroundParallax;
   magiSettings?: MagiSettings;
@@ -1388,7 +1489,12 @@ export type Data = {
   cacheEdit?: CacheEditSettings;
   metahumanLod?: number;
   metahumanBodyPath?: string;
+  metahumanHeadBasecolorPath?: string;
+  metahumanWarpPortraitPath?: string;
+  metahumanWarp?: MetahumanWarpSettings;
   metahumanMaterials?: boolean;
+  metahumanEyelashes?: boolean;
+  globalSkin?: GlobalSkinSettings;
   megascansLod?: number;
   megascansResolution?: string;
   megascansNormalConvention?: string;
@@ -1442,12 +1548,13 @@ export type Data = {
   transform?: Transform;
   sourceVariableOverrides?: Record<string, number>;
   sourceProjectFollowPin?: boolean;
+  sourceConversion?: { originalDependencyId: string; cacheId: string; revision: number; followPin: boolean } | null;
   instanced?: boolean;
 };
 export type StageNode = Node<Data, "stage">;
 export type StoredData = Omit<
   Data,
-  "path" | "metahumanBodyPath" | "nativeProject" | "mdBridgePath" | "zbrushGozPath" | "mdGarmentCachePath" | "publishedPath" | "appExecutable" | "comfyWorkflowPath" | "comfyFirstFramePath" | "comfyLastFramePath" | "magiFirstFramePath" | "magiLastFramePath" | "magiVideoPath"
+  "path" | "metahumanBodyPath" | "metahumanHeadBasecolorPath" | "metahumanWarpPortraitPath" | "nativeProject" | "mdBridgePath" | "zbrushGozPath" | "mdGarmentCachePath" | "publishedPath" | "appExecutable" | "comfyWorkflowPath" | "comfyFirstFramePath" | "comfyLastFramePath" | "magiFirstFramePath" | "magiLastFramePath" | "magiVideoPath"
 > & {
   comfyWorkflowDependencyId?: string | null;
   comfyFirstFrameDependencyId?: string | null;
@@ -1458,6 +1565,8 @@ export type StoredData = Omit<
   appExecutableDependencyId?: string | null;
   inputDependencyId: string | null;
   metahumanBodyDependencyId?: string | null;
+  metahumanHeadBasecolorDependencyId?: string | null;
+  metahumanWarpPortraitDependencyId?: string | null;
   nativeProjectDependencyId: string | null;
   mdBridgeDependencyId?: string | null;
   zbrushGozDependencyId?: string | null;
@@ -1611,7 +1720,7 @@ export function storeProject(
     return result.ids[0] || null;
   }
   const stored = nodes.map((node) => {
-    const { path, metahumanBodyPath, nativeProject, mdBridgePath, zbrushGozPath, mdGarmentCachePath, publishedPath, appExecutable, comfyWorkflowPath, comfyFirstFramePath, comfyLastFramePath, magiFirstFramePath, magiLastFramePath, magiVideoPath, ...data } = node.data;
+    const { path, metahumanBodyPath, metahumanHeadBasecolorPath, metahumanWarpPortraitPath, nativeProject, mdBridgePath, zbrushGozPath, mdGarmentCachePath, publishedPath, appExecutable, comfyWorkflowPath, comfyFirstFramePath, comfyLastFramePath, magiFirstFramePath, magiLastFramePath, magiVideoPath, ...data } = node.data;
     return {
       ...node,
       data: {
@@ -1620,6 +1729,12 @@ export function storeProject(
         inputDependencyId: register(path, ["metahuman", "backgroundPlane"].includes(data.operation) ? "asset" : "usd"),
         ...(data.operation === "metahuman" && metahumanBodyPath
           ? { metahumanBodyDependencyId: register(metahumanBodyPath, "asset") }
+          : {}),
+        ...(data.operation === "metahuman" && metahumanHeadBasecolorPath
+          ? { metahumanHeadBasecolorDependencyId: register(metahumanHeadBasecolorPath, "asset") }
+          : {}),
+        ...(data.operation === "metahuman" && metahumanWarpPortraitPath
+          ? { metahumanWarpPortraitDependencyId: register(metahumanWarpPortraitPath, "asset") }
           : {}),
         appExecutableDependencyId: register(appExecutable || "", "executable"),
         nativeProjectDependencyId: register(nativeProject, "nativeProject"),
@@ -1649,6 +1764,8 @@ export function expandProject(project: StoredProject): {
       const {
         inputDependencyId,
         metahumanBodyDependencyId,
+        metahumanHeadBasecolorDependencyId,
+        metahumanWarpPortraitDependencyId,
         appExecutableDependencyId,
         nativeProjectDependencyId,
         mdBridgeDependencyId,
@@ -1669,6 +1786,8 @@ export function expandProject(project: StoredProject): {
           ...data,
           path: path(inputDependencyId),
           metahumanBodyPath: path(metahumanBodyDependencyId),
+          metahumanHeadBasecolorPath: path(metahumanHeadBasecolorDependencyId),
+          metahumanWarpPortraitPath: path(metahumanWarpPortraitDependencyId),
           appExecutable: path(appExecutableDependencyId),
           nativeProject: path(nativeProjectDependencyId),
           mdBridgePath: path(mdBridgeDependencyId),
@@ -1703,7 +1822,10 @@ export function referencedBy(project: StoredProject, dependencyId: string) {
           ...materialTextures(n.data.materialX),
           ...(n.data.materialXRules || []).flatMap(r => materialTextures(r.material)),
               n.data.inputDependencyId,
+              n.data.sourceConversion?.originalDependencyId,
               n.data.metahumanBodyDependencyId,
+              n.data.metahumanHeadBasecolorDependencyId,
+              n.data.metahumanWarpPortraitDependencyId,
           n.data.mdBridgeDependencyId,
           n.data.zbrushGozDependencyId,
           n.data.mdGarmentCacheDependencyId,
@@ -1838,6 +1960,7 @@ export function relinkDependency(
         materialX: relinkMaterialTextures(n.data.materialX, id, target),
         inputDependencyId:
           n.data.inputDependencyId === id ? target : n.data.inputDependencyId,
+        ...(n.data.sourceConversion?.originalDependencyId === id ? { sourceConversion: { ...n.data.sourceConversion, originalDependencyId: target } } : {}),
         ...(n.data.comfyWorkflowDependencyId === id ? {
           comfyWorkflowDependencyId: target,
           ...(fileKey(dependency.path) !== fileKey(replacement)
@@ -1858,6 +1981,22 @@ export function relinkDependency(
                 n.data.metahumanBodyDependencyId === id
                   ? target
                   : n.data.metahumanBodyDependencyId,
+            }
+          : {}),
+        ...(n.data.metahumanHeadBasecolorDependencyId !== undefined
+          ? {
+              metahumanHeadBasecolorDependencyId:
+                n.data.metahumanHeadBasecolorDependencyId === id
+                  ? target
+                  : n.data.metahumanHeadBasecolorDependencyId,
+            }
+          : {}),
+        ...(n.data.metahumanWarpPortraitDependencyId !== undefined
+          ? {
+              metahumanWarpPortraitDependencyId:
+                n.data.metahumanWarpPortraitDependencyId === id
+                  ? target
+                  : n.data.metahumanWarpPortraitDependencyId,
             }
           : {}),
         appExecutableDependencyId: n.data.appExecutableDependencyId === id ? target : n.data.appExecutableDependencyId,
@@ -1951,6 +2090,8 @@ export function editNodeData(
   for (const [view, field, kind] of [
     ["path", "inputDependencyId", ["metahuman", "backgroundPlane"].includes(patch.operation ?? project.nodes.find(n => n.id === nodeId)?.data.operation ?? "") ? "asset" : "usd"],
     ["metahumanBodyPath", "metahumanBodyDependencyId", "asset"],
+    ["metahumanHeadBasecolorPath", "metahumanHeadBasecolorDependencyId", "asset"],
+    ["metahumanWarpPortraitPath", "metahumanWarpPortraitDependencyId", "asset"],
     ["appExecutable", "appExecutableDependencyId", "executable"],
     ["nativeProject", "nativeProjectDependencyId", "nativeProject"],
     ["mdBridgePath", "mdBridgeDependencyId", "asset"],
@@ -1985,7 +2126,10 @@ export function editNodeData(
           ...materialTextures(n.data.materialX),
           ...(n.data.materialXRules || []).flatMap(r => materialTextures(r.material)),
               n.data.inputDependencyId,
+              n.data.sourceConversion?.originalDependencyId,
               n.data.metahumanBodyDependencyId,
+              n.data.metahumanHeadBasecolorDependencyId,
+              n.data.metahumanWarpPortraitDependencyId,
               n.data.nativeProjectDependencyId,
               n.data.mdBridgeDependencyId,
           n.data.zbrushGozDependencyId,
@@ -2028,7 +2172,7 @@ export function editNodeData(
       nodes: next.nodes.map((n) =>
         n.id === nodeId ? { ...n, data: {
           ...n.data, [field]: id,
-          ...(view === "path" && fileKey(oldPath) !== fileKey(path) ? { sourceProjectFollowPin: undefined } : {}),
+          ...(view === "path" && fileKey(oldPath) !== fileKey(path) ? { sourceProjectFollowPin: undefined, sourceConversion: undefined } : {}),
         } } : n,
       ),
     };
@@ -2037,6 +2181,8 @@ export function editNodeData(
     appExecutable: _executable,
     path: _path,
     metahumanBodyPath: _bodyPath,
+    metahumanHeadBasecolorPath: _headBasecolorPath,
+    metahumanWarpPortraitPath: _warpPortraitPath,
     nativeProject: _native,
     mdBridgePath: _mdBridge,
     zbrushGozPath: _zbrushGoz,
@@ -2135,6 +2281,7 @@ export function graphPreview(
       id: n.id,
       operation: applicationInput && n.id === targetNodeId ? (n.data.inputDependencyId ? "source" : "output") : n.data.operation,
       inputDependencyId: n.data.inputDependencyId,
+      ...(n.data.operation === "source" && n.data.sourceConversion ? { sourceConversionRevision: n.data.sourceConversion.revision, sourceConversionPreserveRoot: n.data.sourceConversion.followPin } : {}),
       ...(n.data.backgroundParallax ? { backgroundParallax: n.data.backgroundParallax } : {}),
       ...(n.data.operation === "source" && Object.keys(n.data.sourceVariableOverrides ?? {}).length
         ? { sourceVariableOverrides: n.data.sourceVariableOverrides } : {}),
@@ -2149,12 +2296,19 @@ export function graphPreview(
               : {}),
           }
         : {}),
+      ...(n.data.operation === "globalskin"
+        ? { globalSkin: { ...defaultGlobalSkinSettings, ...(n.data.globalSkin || {}) } }
+        : {}),
       ...(n.data.operation === "metahuman"
         ? {
             metahumanLod: n.data.metahumanLod ?? 0,
             metahumanMaterials: n.data.metahumanMaterials !== false,
+            metahumanEyelashes: n.data.metahumanEyelashes !== false,
             ...(n.data.metahumanBodyDependencyId
               ? { metahumanBodyDependencyId: n.data.metahumanBodyDependencyId }
+              : {}),
+            ...(n.data.metahumanHeadBasecolorDependencyId
+              ? { metahumanHeadBasecolorDependencyId: n.data.metahumanHeadBasecolorDependencyId }
               : {}),
           }
         : {}),
@@ -2237,6 +2391,7 @@ export function graphPreview(
       .flatMap((n) => [
         n.inputDependencyId,
         n.metahumanBodyDependencyId,
+        n.metahumanHeadBasecolorDependencyId,
         n.publishedDependencyId,
         n.nativeProjectDependencyId,
         n.mdBridgeDependencyId,
@@ -2365,6 +2520,9 @@ export function prepareQuickstart(project: StoredProject, nodeId: string, handof
         nativeImport: null,
         manualBaseline: null,
         publicationPolicy: null,
+        publication: null,
+        publishedDependencyId: null,
+        liveAdjustment: null,
       },
     }),
   };

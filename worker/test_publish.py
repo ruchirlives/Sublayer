@@ -377,8 +377,13 @@ class ManualSelectionTests(unittest.TestCase):
  def test_additions_are_explicit_and_scope_gated(self):
   with tempfile.TemporaryDirectory() as folder:
    request,source,baseline,edited=self.fixture(folder)
+   source.GetRootLayer().customLayerData={'orchflowNamespaceVersion':2};source.GetRootLayer().Save()
+   meta=os.stat(request['handoff']);request['sourceRevisions'][0].update(size=meta.st_size,modifiedNs=str(meta.st_mtime_ns))
    mesh=UsdGeom.Mesh.Define(edited,'/NewMesh');mesh.CreatePointsAttr([(0,0,0),(1,0,0),(0,1,0)]);mesh.CreateFaceVertexCountsAttr([3]);mesh.CreateFaceVertexIndicesAttr([0,1,2]);edited.GetRootLayer().Save()
-   self.assertTrue(review_publication(request)['report']['conflicts'])
+   discovery=review_publication(request)
+   self.assertTrue(discovery['report']['conflicts']);self.assertEqual(discovery['newPrimCandidates'],[{'path':'/NewMesh','type':'Mesh'}])
+   request['newPrimPaths']=[];excluded=review_publication(request)
+   self.assertFalse(excluded['report']['conflicts']);self.assertTrue(any(c['prim']=='/NewMesh' and c['property']=='new prim' for c in excluded['report']['preserved']))
    request['newPrimPaths']=['/NewMesh'];result=review_publication(request)
    self.assertFalse(result['report']['conflicts']);self.assertTrue(any(c['property']=='new prim' for c in result['report']['applied']))
    request['policy']['editScope'].remove('topology');self.assertTrue(review_publication(request)['report']['conflicts'])

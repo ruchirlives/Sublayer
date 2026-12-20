@@ -1,0 +1,509 @@
+"""Ziva-style Option C watertight écorché generator & external USD/OBJ loader.
+
+Builds or loads separate, clean, closed anatomical meshes:
+  - Rigid bone bodies (cranium, nasal bone, L/R zygomatic arches, mandible)
+  - Separate muscle tetrahedral bodies (anchored at bone origin/insertion)
+  - Separate fat-pad tetrahedral bodies (L/R malar, L/R buccal/jowl, submental)
+
+Because each anatomical structure is a clean closed volume (never a coarse voxel
+grid bridging across thin MetaHuman eyelids or nostrils), the independent high-res
+skin shell drapes smoothly over the union with zero tearing by construction.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import os
+import numpy as np
+
+
+@dataclass
+class EcorcheBody:
+    name: str
+    kind: str  # "bone" | "muscle" | "fat" | "cartilage"
+    verts: np.ndarray  # (V, 3) float32
+    tris: np.ndarray  # (F, 3) int32
+    tets: np.ndarray | None = None  # (T, 4) int32 positive-volume tetrahedra
+    pad_id: int = -1
+    center: np.ndarray = field(default_factory=lambda: np.zeros(3, dtype=np.float32))
+    radii: np.ndarray = field(default_factory=lambda: np.ones(3, dtype=np.float32))
+    fiber_axis: np.ndarray = field(default_factory=lambda: np.array([0.0, 1.0, 0.0], dtype=np.float32))
+    rest_verts: np.ndarray | None = None
+    half_len: float = 0.02
+    muscle_scale: float = 1.0
+    is_external: bool = False
+
+
+def _make_octa_tet_ellipsoid(center: np.ndarray, radii: np.ndarray, subdivisions: int = 1):
+    """Build a clean, closed, positive-volume tetrahedralized ellipsoid.
+
+    Starts from a unit octahedron, subdivides the surface triangles `subdivisions`
+    times (projecting onto the unit sphere), then connects every surface triangle
+    to the center vertex to form `F` positive-volume tetrahedra.
+    """
+    verts = [
+        [1.0, 0.0, 0.0],
+        [-1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, -1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [0.0, 0.0, -1.0],
+    ]
+    tris = [
+        [0, 2, 4], [2, 1, 4], [1, 3, 4], [3, 0, 4],
+        [2, 0, 5], [1, 2, 5], [3, 1, 5], [0, 3, 5],
+    ]
+    for _ in range(subdivisions):
+        mid_cache = {}
+        new_tris = []
+
+        def _mid(a, b):
+            key = (a, b) if a < b else (b, a)
+            if key in mid_cache:
+                return mid_cache[key]
+            pa = np.asarray(verts[a], dtype=np.float64)
+            pb = np.asarray(verts[b], dtype=np.float64)
+            m = pa + pb
+            ml = float(np.linalg.norm(m))
+            m = (m / ml) if ml > 1e-8 else pa
+            idx = len(verts)
+            verts.append(m.tolist())
+            mid_cache[key] = idx
+            return idx
+
+        for a, b, c in tris:
+            ab = _mid(a, b)
+            bc = _mid(b, c)
+            ca = _mid(c, a)
+            new_tris.extend([
+                [a, ab, ca],
+                [b, bc, ab],
+                [c, ca, bc],
+                [ab, bc, ca],
+            ])
+        tris = new_tris
+
+    surf_v = np.asarray(verts, dtype=np.float32)
+    surf_t = np.asarray(tris, dtype=np.int32)
+    # Add center vertex at index len(surf_v) and build positive-volume tets (a, b, c, center)
+    ctr_idx = len(surf_v)
+    all_v = np.vstack((surf_v * radii[None, :] + center[None, :], center[None, :])).astype(np.float32)
+    tets = np.column_stack((surf_t[:, 0], surf_t[:, 1], surf_t[:, 2], np.full(len(surf_t), ctr_idx, dtype=np.int32)))
+
+    # Ensure strictly positive signed volume for every tet
+    v0 = all_v[tets[:, 0]]
+    vol = np.einsum(
+        "ij,ij->i",
+        np.cross(all_v[tets[:, 1]] - v0, all_v[tets[:, 2]] - v0),
+        all_v[tets[:, 3]] - v0,
+    )
+    neg = vol < 0.0
+    if np.any(neg):
+        tets[neg, 1], tets[neg, 2] = tets[neg, 2].copy(), tets[neg, 1].copy()
+
+    return all_v, surf_t, tets.astype(np.int32)
+
+
+def build_procedural_ecorche(atlas) -> list[EcorcheBody]:
+    """Generate clean, watertight, landmark-fitted écorché bodies from a FaceAtlas."""
+    pts = np.asarray(atlas.rest, dtype=np.float32)
+    nrms = np.asarray(atlas.normals, dtype=np.float32)
+    depth = np.maximum(np.asarray(atlas.depth, dtype=np.float32), 0.004)
+    extent = float(np.max(pts.max(axis=0) - pts.min(axis=0)))
+    bodies: list[EcorcheBody] = []
+
+    def _fit_body(name: str, kind: str, mask: np.ndarray, *, pad_id: int = -1, inset_frac: float = 0.5, scale: float = 0.85, subdiv: int = 1, axis=None):
+        if mask is None or int(np.sum(mask)) < 4:
+            return
+        sub = pts[mask] - nrms[mask] * (depth[mask] * inset_frac)[:, None]
+        ctr = sub.mean(axis=0).astype(np.float32)
+        rad = np.maximum(np.percentile(np.abs(sub - ctr[None, :]), 82, axis=0) * scale, 0.005).astype(np.float32)
+        v, f, t = _make_octa_tet_ellipsoid(ctr, rad, subdivisions=subdiv)
+        f_ax = np.asarray(axis, dtype=np.float32) if axis is not None else np.array([0.0, 1.0, 0.0], dtype=np.float32)
+        al = float(np.linalg.norm(f_ax))
+        if al > 1e-6:
+            f_ax = f_ax / al
+        bodies.append(EcorcheBody(
+            name=name,
+            kind=kind,
+            verts=v,
+            tris=f,
+            tets=t if kind != "bone" else None,
+            pad_id=pad_id,
+            center=ctr,
+            radii=rad,
+            fiber_axis=f_ax,
+        ))
+
+    if extent <= 0.6:
+        # --- HEAD / FACE ÉCORCHÉ ---
+        # 1. Rigid Skull Bones (Cranium, Nasal Bone, L/R Zygomatic Arches, Mandible)
+        y_mid = float(np.percentile(pts[:, 1], 55))
+        _fit_body("cranium", "bone", pts[:, 1] >= y_mid, inset_frac=0.95, scale=0.88, subdiv=1)
+        nb = getattr(atlas, "nasal_bone", None)
+        if nb is not None and np.any(nb > 0.15):
+            _fit_body("nasal_bone", "bone", nb > 0.15, inset_frac=0.80, scale=0.82, subdiv=1)
+
+        x_mid = float(0.5 * (pts[:, 0].min() + pts[:, 0].max()))
+        if atlas.regions.ndim == 2 and atlas.regions.shape[1] == 3:
+            cheek, jaw, chin = atlas.regions.T
+            if np.any(cheek > 0.15):
+                cy_mid = float(np.median(pts[cheek > 0.15, 1]))
+                _fit_body("zygoma_l", "bone", (cheek > 0.15) & (pts[:, 1] >= cy_mid) & (pts[:, 0] < x_mid), inset_frac=0.90, scale=0.80)
+                _fit_body("zygoma_r", "bone", (cheek > 0.15) & (pts[:, 1] >= cy_mid) & (pts[:, 0] >= x_mid), inset_frac=0.90, scale=0.80)
+                # 2. Separate Watertight Malar/Cheek Fat Pads (L & R)
+                _fit_body("malar_fat_l", "fat", (cheek > 0.15) & (pts[:, 0] < x_mid), pad_id=0, inset_frac=0.45, scale=0.85, subdiv=1)
+                _fit_body("malar_fat_r", "fat", (cheek > 0.15) & (pts[:, 0] >= x_mid), pad_id=1, inset_frac=0.45, scale=0.85, subdiv=1)
+            if np.any(jaw > 0.15):
+                _fit_body("mandible", "bone", (jaw > 0.15) | (chin > 0.15), inset_frac=0.92, scale=0.84)
+                _fit_body("buccal_jowl_fat_l", "fat", (jaw > 0.15) & (pts[:, 0] < x_mid), pad_id=2, inset_frac=0.45, scale=0.82, subdiv=1)
+                _fit_body("buccal_jowl_fat_r", "fat", (jaw > 0.15) & (pts[:, 0] >= x_mid), pad_id=3, inset_frac=0.45, scale=0.82, subdiv=1)
+                _fit_body("masseter_l", "muscle", (jaw > 0.25) & (pts[:, 0] < x_mid), pad_id=2, inset_frac=0.65, scale=0.75, subdiv=1)
+                _fit_body("masseter_r", "muscle", (jaw > 0.25) & (pts[:, 0] >= x_mid), pad_id=3, inset_frac=0.65, scale=0.75, subdiv=1)
+            if np.any(chin > 0.15):
+                _fit_body("chin_fat", "fat", chin > 0.15, pad_id=4, inset_frac=0.45, scale=0.80, subdiv=1)
+        if atlas.neck_fat is not None and np.any(atlas.neck_fat > 0.15):
+            _fit_body("submental_fat", "fat", atlas.neck_fat > 0.15, pad_id=5, inset_frac=0.45, scale=0.78, subdiv=1)
+    else:
+        # --- BODY ÉCORCHÉ ---
+        n_comp = atlas.compartments.shape[1] if atlas.compartments.ndim == 2 else 0
+        for ci in range(n_comp):
+            cw = atlas.compartments[:, ci]
+            if np.any(cw > 0.15):
+                ax = atlas.axes[ci] if (atlas.axes is not None and ci < len(atlas.axes)) else None
+                _fit_body(f"muscle_{ci}", "muscle", cw > 0.15, pad_id=ci, inset_frac=0.60, scale=0.78, subdiv=1, axis=ax)
+                _fit_body(f"fat_{ci}", "fat", cw > 0.15, pad_id=ci, inset_frac=0.35, scale=0.86, subdiv=1, axis=ax)
+
+    return bodies
+
+
+def _apply_rbf_landmark_warp(
+    raw_meshes: list[tuple[str, np.ndarray, np.ndarray]],
+    atlas,
+    u_scale: float,
+    src_anchor: np.ndarray,
+    dst_anchor: np.ndarray,
+):
+    """Fit a regularized 3D Thin-Plate-Spline (RBF) warp from paired Z-Anatomy
+    and MetaHuman FaceAtlas landmarks so skull, nasal bone, zygoma, mandible, and
+    muscles conform smoothly to the target character's exact proportions.
+    """
+    dst_pts = np.asarray(atlas.rest, dtype=np.float32)
+    dst_nrms = np.asarray(atlas.normals, dtype=np.float32)
+    dst_depth = np.maximum(np.asarray(atlas.depth, dtype=np.float32), 0.004)
+    dst_inner = dst_pts - dst_nrms * (0.85 * dst_depth)[:, None]
+    x_mid_d = float(0.5 * (dst_pts[:, 0].min() + dst_pts[:, 0].max()))
+
+    # Helper to find aligned Z-Anatomy mesh centroid matching any keyword (and optional side)
+    def _src_landmark(keywords, side=0):
+        pts_list = []
+        for name, v, _f in raw_meshes:
+            if any(k in name for k in keywords):
+                va = (v - src_anchor[None, :]) * u_scale + dst_anchor[None, :]
+                if side < 0:
+                    va = va[va[:, 0] < x_mid_d]
+                elif side > 0:
+                    va = va[va[:, 0] >= x_mid_d]
+                if len(va) > 0:
+                    pts_list.append(va)
+        if not pts_list:
+            return None
+        return np.vstack(pts_list).mean(axis=0).astype(np.float64)
+
+    src_lm = []
+    dst_lm = []
+
+    def _pair(s_pt, d_mask):
+        if s_pt is None or d_mask is None or int(np.sum(d_mask)) < 4:
+            return
+        d_pt = dst_inner[d_mask].mean(axis=0).astype(np.float64)
+        src_lm.append(s_pt)
+        dst_lm.append(d_pt)
+
+    # 1. Cranium top
+    _pair(_src_landmark(("parietal", "frontal")), dst_pts[:, 1] >= float(np.percentile(dst_pts[:, 1], 88)))
+    # 2. Nasal bone
+    nb = getattr(atlas, "nasal_bone", None)
+    if nb is not None:
+        _pair(_src_landmark(("nasal_bone", "nasal bone")), nb > 0.15)
+    # 3. Nasal cartilage
+    if atlas.cartilage is not None:
+        front_cart = (atlas.cartilage > 0.15) & (np.abs(dst_pts[:, 0] - x_mid_d) < 0.04)
+        _pair(_src_landmark(("nasal_septal", "nasal septal")), front_cart)
+    # 4. L/R Zygomatic arch & Mandible/Chin
+    if atlas.regions.ndim == 2 and atlas.regions.shape[1] == 3:
+        cheek, jaw, chin = atlas.regions.T
+        if np.any(cheek > 0.15):
+            cy = float(np.median(dst_pts[cheek > 0.15, 1]))
+            _pair(_src_landmark(("zygomatic",), side=-1), (cheek > 0.15) & (dst_pts[:, 1] >= cy) & (dst_pts[:, 0] < x_mid_d))
+            _pair(_src_landmark(("zygomatic",), side=1), (cheek > 0.15) & (dst_pts[:, 1] >= cy) & (dst_pts[:, 0] >= x_mid_d))
+        _pair(_src_landmark(("mandible",), side=-1), (jaw > 0.15) & (dst_pts[:, 0] < x_mid_d))
+        _pair(_src_landmark(("mandible",), side=1), (jaw > 0.15) & (dst_pts[:, 0] >= x_mid_d))
+        _pair(_src_landmark(("mandible",)), chin > 0.20)
+
+    if len(src_lm) < 4:
+        return None
+    S = np.asarray(src_lm, dtype=np.float64)  # (K, 3)
+    D = np.asarray(dst_lm, dtype=np.float64)  # (K, 3)
+    K = len(S)
+    diff = S[:, None, :] - S[None, :, :]
+    R = np.linalg.norm(diff, axis=-1)
+    # Regularized thin-plate-spline system: [R + lam*I, P; P^T, 0] [W; A] = [D - S; 0]
+    lam = 0.015
+    P = np.column_stack((np.ones(K), S))  # (K, 4)
+    M = np.zeros((K + 4, K + 4), dtype=np.float64)
+    M[:K, :K] = R + lam * np.eye(K)
+    M[:K, K:] = P
+    M[K:, :K] = P.T
+    rhs = np.zeros((K + 4, 3), dtype=np.float64)
+    rhs[:K] = D - S
+    try:
+        sol = np.linalg.solve(M, rhs)
+    except np.linalg.LinAlgError:
+        return None
+    W = sol[:K]  # (K, 3)
+    A = sol[K:]  # (4, 3)
+    return S, W, A
+
+
+def load_external_ecorche(
+    path: str,
+    atlas,
+    *,
+    offset=(0.0, 0.0, 0.0),
+    scale_xyz=(1.0, 1.0, 1.0),
+) -> list[EcorcheBody]:
+    """Load an external écorché USD or OBJ file (e.g. Z-Anatomy or Fab pack)
+    and auto-fit it to the target MetaHuman's bounding box.
+    """
+    if not path or not os.path.isfile(path):
+        return []
+    ext = os.path.splitext(path)[1].lower()
+    raw_meshes: list[tuple[str, np.ndarray, np.ndarray]] = []
+
+    if ext == ".blend":
+        # Convert .blend on-the-fly via headless Blender into a temporary USDC (cleaned up immediately)
+        import glob
+        import shutil
+        import subprocess
+        import tempfile
+
+        blender_exe = shutil.which("blender")
+        if not blender_exe:
+            cands = sorted(glob.glob(r"C:\Program Files\Blender Foundation\*\blender.exe"), reverse=True)
+            if cands:
+                blender_exe = cands[0]
+        if not blender_exe:
+            return []
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_usd = os.path.join(tmpdir, "ecorche_tmp.usdc")
+            tmp_py = os.path.join(tmpdir, "export_tmp.py")
+            with open(tmp_py, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "import bpy\n"
+                    f"bpy.ops.wm.usd_export(filepath={tmp_usd!r}, export_materials=False)\n"
+                )
+            res = subprocess.run(
+                [blender_exe, "--background", path, "--python", tmp_py],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=60,
+            )
+            if res.returncode != 0 or not os.path.isfile(tmp_usd):
+                return []
+            return load_external_ecorche(tmp_usd, atlas, offset=offset, scale_xyz=scale_xyz)
+
+    if ext in (".usd", ".usda", ".usdc"):
+        from pxr import Usd, UsdGeom
+        stage = Usd.Stage.Open(path)
+        if not stage:
+            return []
+        xform_cache = UsdGeom.XformCache(Usd.TimeCode.Default())
+        is_z_up = UsdGeom.GetStageUpAxis(stage) == UsdGeom.Tokens.z
+        for prim in stage.Traverse():
+            if not prim.IsA(UsdGeom.Mesh):
+                continue
+            m = UsdGeom.Mesh(prim)
+            p_attr = m.GetPointsAttr().Get()
+            fvi = m.GetFaceVertexIndicesAttr().Get()
+            fvc = m.GetFaceVertexCountsAttr().Get()
+            if not p_attr or not fvi or not fvc:
+                continue
+            pts_local = np.asarray(p_attr, dtype=np.float64)
+            xf = np.asarray(xform_cache.GetLocalToWorldTransform(prim), dtype=np.float64)
+            pts_m = (pts_local @ xf[:3, :3] + xf[3, :3]).astype(np.float32)
+            if is_z_up:
+                # Convert Z-up (Blender export) to Y-up (MetaHuman)
+                pts_m = np.column_stack((pts_m[:, 0], pts_m[:, 2], -pts_m[:, 1])).astype(np.float32)
+            # Triangulate polygons
+            tris_list = []
+            off = 0
+            for cnt in fvc:
+                c = int(cnt)
+                for k in range(1, c - 1):
+                    tris_list.append((int(fvi[off]), int(fvi[off + k]), int(fvi[off + k + 1])))
+                off += c
+            if tris_list:
+                # Use parent Xform name when Blender names mesh data "Mesh"
+                pname = prim.GetParent().GetName().lower() if prim.GetParent() else ""
+                mname = prim.GetName().lower()
+                label = f"{pname}_{mname}" if pname and pname != mname else mname
+                # Skip floating 3D text title meshes in Z-Anatomy (e.g. "Skeletal system.g.001")
+                if any(skip in label for skip in ("system", "label", "text", "arrow", "pin_")):
+                    continue
+                raw_meshes.append((label, pts_m, np.asarray(tris_list, dtype=np.int32)))
+    elif ext == ".obj":
+        cur_name = "ecorche"
+        verts_all = []
+        faces_by_name: dict[str, list[tuple[int, int, int]]] = {}
+        with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                s = line.strip()
+                if s.startswith(("o ", "g ")):
+                    cur_name = s.split(None, 1)[1].strip().lower()
+                elif s.startswith("v "):
+                    parts = s.split()
+                    if len(parts) >= 4:
+                        verts_all.append((float(parts[1]), float(parts[2]), float(parts[3])))
+                elif s.startswith("f "):
+                    parts = s.split()[1:]
+                    idx = [int(p.split("/")[0]) - 1 for p in parts if p]
+                    fl = faces_by_name.setdefault(cur_name, [])
+                    for k in range(1, len(idx) - 1):
+                        fl.append((idx[0], idx[k], idx[k + 1]))
+        if verts_all:
+            v_arr = np.asarray(verts_all, dtype=np.float32)
+            for name, fl in faces_by_name.items():
+                if fl:
+                    raw_meshes.append((name, v_arr, np.asarray(fl, dtype=np.int32)))
+
+    if not raw_meshes:
+        return []
+
+    # Auto-fit external écorché to target MetaHuman using UNIFORM scale (never
+    # warps or shears skull proportions). On head meshes, measure strictly from
+    # cranial/facial bone meshes (ignoring ribs/clavicles at the bottom).
+    all_src = np.vstack([m[1] for m in raw_meshes])
+    dst_pts = np.asarray(atlas.rest, dtype=np.float32)
+    dst_min, dst_max = dst_pts.min(axis=0), dst_pts.max(axis=0)
+    dst_ext = np.maximum(dst_max - dst_min, 1e-4)
+    is_head = float(dst_ext.max()) <= 0.6
+
+    if is_head:
+        skull_keys = ("parietal", "frontal", "occipital", "temporal", "mandible", "maxilla", "zygomatic", "nasal")
+        skull_pts_list = [m[1] for m in raw_meshes if any(k in m[0] for k in skull_keys)]
+        ref_src = np.vstack(skull_pts_list) if skull_pts_list else all_src
+        s_min, s_max = ref_src.min(axis=0), ref_src.max(axis=0)
+        s_h = max(float(s_max[1] - s_min[1]), 1e-4)
+        # Measure MetaHuman head height from top of scalp to bottom of chin/jaw
+        chin_y = float(dst_min[1])
+        if atlas.regions.ndim == 2 and atlas.regions.shape[1] == 3 and np.any(atlas.regions[:, 2] > 0.2):
+            chin_y = float(dst_pts[atlas.regions[:, 2] > 0.2, 1].min())
+        elif atlas.regions.ndim == 2 and atlas.regions.shape[1] == 3 and np.any(atlas.regions[:, 1] > 0.2):
+            chin_y = float(dst_pts[atlas.regions[:, 1] > 0.2, 1].min())
+        d_h = max(float(dst_max[1] - chin_y), 0.14)
+        u_scale = (d_h / s_h) * 0.94
+        src_anchor = np.array([
+            float(0.5 * (s_min[0] + s_max[0])),
+            float(s_max[1]),
+            float(0.5 * (s_min[2] + s_max[2])),
+        ], dtype=np.float32)
+        # Estimate head Z-center from upper head vertices (above chin, excluding shoulders)
+        head_only = dst_pts[dst_pts[:, 1] >= chin_y]
+        hz_mid = float(0.5 * (head_only[:, 2].min() + head_only[:, 2].max())) if len(head_only) > 0 else float(0.5 * (dst_min[2] + dst_max[2]))
+        dst_anchor = np.array([
+            float(0.5 * (dst_min[0] + dst_max[0])),
+            float(dst_max[1] - 0.005),
+            hz_mid,
+        ], dtype=np.float32)
+    else:
+        s_min, s_max = all_src.min(axis=0), all_src.max(axis=0)
+        u_scale = float(dst_ext[1] / max(float(s_max[1] - s_min[1]), 1e-4)) * 0.94
+        src_anchor = np.array([
+            float(np.median(all_src[:, 0])),
+            float(s_max[1]),
+            float(0.5 * (s_min[2] + s_max[2])),
+        ], dtype=np.float32)
+        dst_anchor = np.array([
+            float(0.5 * (dst_min[0] + dst_max[0])),
+            float(dst_max[1] - 0.01),
+            float(0.5 * (dst_min[2] + dst_max[2])),
+        ], dtype=np.float32)
+
+    off_v = np.asarray(offset if offset is not None else (0.0, 0.0, 0.0), dtype=np.float32)
+    scl_v = np.asarray(scale_xyz if scale_xyz is not None else (1.0, 1.0, 1.0), dtype=np.float32)
+
+    bodies: list[EcorcheBody] = []
+    pad_counter = 0
+    for name, v, f in raw_meshes:
+        vf = ((v - src_anchor[None, :]) * u_scale + dst_anchor[None, :]).astype(np.float32)
+        # Apply user manual fine-tune scale (around dst_anchor) and offset
+        vf = ((vf - dst_anchor[None, :]) * scl_v[None, :] + dst_anchor[None, :] + off_v[None, :]).astype(np.float32)
+        if any(k in name for k in ("skull", "bone", "mandible", "cranium", "maxilla", "zygoma", "nasal", "rib", "spine", "pelvis", "clavicle")):
+            kind = "bone"
+            pid = -1
+        elif any(k in name for k in ("fat", "pad", "buccal", "malar", "submental", "adipose")):
+            kind = "fat"
+            pid = pad_counter
+            pad_counter += 1
+        elif any(k in name for k in ("cartilage", "septum", "ear")):
+            kind = "cartilage"
+            pid = -1
+        else:
+            kind = "muscle"
+            pid = pad_counter
+            pad_counter += 1
+        ctr = vf.mean(axis=0).astype(np.float32)
+        rad = np.maximum(np.percentile(np.abs(vf - ctr[None, :]), 85, axis=0), 0.005).astype(np.float32)
+        # Compute principal fiber axis (origin-to-insertion) via PCA for muscle bodies
+        rel = (vf - ctr[None, :]).astype(np.float64)
+        cov = rel.T @ rel
+        evals, evecs = np.linalg.eigh(cov)
+        f_ax = evecs[:, -1].astype(np.float32)
+        al = float(np.linalg.norm(f_ax))
+        f_ax = (f_ax / al) if al > 1e-6 else np.array([0.0, 1.0, 0.0], dtype=np.float32)
+        along = (vf - ctr[None, :]) @ f_ax
+        half_len = max(float(np.percentile(np.abs(along), 92)), 0.008)
+        bodies.append(EcorcheBody(
+            name=name,
+            kind=kind,
+            verts=vf,
+            tris=f,
+            tets=None,
+            pad_id=pid,
+            center=ctr,
+            radii=rad,
+            fiber_axis=f_ax,
+            rest_verts=vf.copy(),
+            half_len=half_len,
+            muscle_scale=1.0,
+            is_external=True,
+        ))
+    return bodies
+
+
+def compute_skin_to_ecorche_fat_depth(
+    skin_rest: np.ndarray,
+    bodies: list[EcorcheBody],
+    *,
+    max_depth: float = 0.035,
+) -> np.ndarray | None:
+    """Estimate subcutaneous fat thickness at every skin vertex as the distance
+    from the outer skin to the nearest imported bone, cartilage, or muscle surface.
+    """
+    inner_list = [b.verts for b in bodies if b.kind in ("bone", "cartilage", "muscle") and len(b.verts) > 0]
+    if not inner_list:
+        return None
+    inner_pts = np.vstack(inner_list).astype(np.float32)
+    # Stride-sample up to ~4000 inner bone/muscle surface points for fast <30ms evaluation
+    stride = max(1, len(inner_pts) // 4000)
+    sample = inner_pts[::stride]
+    pts = np.asarray(skin_rest, dtype=np.float32)
+    n_skin = len(pts)
+    min_d = np.empty(n_skin, dtype=np.float32)
+    chunk = 512
+    for s in range(0, n_skin, chunk):
+        e = min(s + chunk, n_skin)
+        diff = pts[s:e, None, :] - sample[None, :, :]
+        d2 = np.einsum("ijk,ijk->ij", diff, diff)
+        min_d[s:e] = np.sqrt(np.maximum(d2.min(axis=1), 0.0))
+    return np.clip(min_d, 0.002, float(max_depth)).astype(np.float32)

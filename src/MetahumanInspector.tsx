@@ -1,6 +1,7 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
-import type { Data } from "./fileRegistry";
+import type { Data, MetahumanWarpSettings } from "./fileRegistry";
 import { NumberInput } from "./NumberInput";
+import { WarpMatcherPanel } from "./WarpMatcherPanel";
 
 type CompanionResult = {
   role: "head" | "body" | null;
@@ -12,15 +13,27 @@ const leafName = (p: string) => p.split(/[\\/]/).filter(Boolean).pop() || p;
 export function MetahumanInspector({
   path,
   bodyPath,
+  headBasecolorPath,
+  warpPortraitPath,
+  warpSettings,
+  warpMatcherOpen,
+  onWarpMatcherOpenChange,
   lod,
   materials,
+  eyelashes,
   onChange,
   onStatus,
 }: {
   path: string;
   bodyPath: string;
+  headBasecolorPath: string;
+  warpPortraitPath: string;
+  warpSettings: MetahumanWarpSettings | undefined;
+  warpMatcherOpen: boolean;
+  onWarpMatcherOpenChange: (open: boolean) => void;
   lod: number;
   materials: boolean;
+  eyelashes: boolean;
   onChange: (patch: Partial<Data>) => void;
   onStatus: (message: string) => void;
 }) {
@@ -169,6 +182,74 @@ export function MetahumanInspector({
         />
         Auto-build MaterialX materials from sibling textures
       </label>
+      <label className="checkbox-row">
+        <input
+          type="checkbox"
+          checked={eyelashes}
+          onChange={(e) => onChange({ metahumanEyelashes: e.target.checked })}
+        />
+        Include eyelashes
+      </label>
+
+      <div
+        style={{
+          marginTop: 8,
+          padding: "8px 10px",
+          border: "1px solid rgba(255,255,255,0.1)",
+          borderRadius: 6,
+          background: "rgba(255,255,255,0.03)",
+        }}
+      >
+        <div style={{ fontWeight: 600, fontSize: 12, marginBottom: 6 }}>
+          Portrait Warp Matcher
+        </div>
+        <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+          <button
+            type="button"
+            disabled={!isTauri()}
+            onClick={() => onWarpMatcherOpenChange(true)}
+            style={{ flex: 1 }}
+            title="Open the interactive Warp Matcher to drag lines from the MetaHuman Head UV to a portrait"
+          >
+            Open Warp Matcher…
+          </button>
+          {headBasecolorPath && (
+            <button
+              type="button"
+              className="danger"
+              style={{ padding: "2px 6px" }}
+              title="Clear warped Head Basecolor override"
+              aria-label="Clear warped Head Basecolor override"
+              onClick={() => onChange({ metahumanHeadBasecolorPath: "" })}
+            >
+              ×
+            </button>
+          )}
+        </div>
+        {headBasecolorPath && (
+          <p className="hint" style={{ marginTop: 6, marginBottom: 0, wordBreak: "break-all" }}>
+            Active warped UV: <strong>{leafName(headBasecolorPath)}</strong>
+          </p>
+        )}
+      </div>
+
+      {warpMatcherOpen && (
+        <WarpMatcherPanel
+          headDnaPath={path}
+          portraitPath={warpPortraitPath}
+          initialSettings={warpSettings}
+          onSettingsChange={(settings) => onChange({ metahumanWarp: settings })}
+          onPortraitChange={(file) => onChange({ metahumanWarpPortraitPath: file })}
+          onApplyTexture={(savedPath) => {
+            onChange({
+              metahumanHeadBasecolorPath: savedPath,
+              metahumanMaterials: true,
+            });
+          }}
+          onStatus={onStatus}
+          onClose={() => onWarpMatcherOpenChange(false)}
+        />
+      )}
       <p className="hint">
         Selecting either Head or Body DNA automatically brings in its companion
         DNA from the same or sibling folder when the other slot is empty. You

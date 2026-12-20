@@ -73,6 +73,8 @@ export function OutputInspector({ settings, activeRenderer, cameraNodes = [], on
   const cancelRef = useRef(false);
 
   const s = { ...DEFAULT_OUTPUT_SETTINGS, ...settings };
+  const outputRenderer = s.renderer === "active" ? activeRenderer : s.renderer;
+  const usesSampleBudget = outputRenderer === "OmniverseRTX" && s.rtxMode === "pathTracing";
   const update = (patch: Partial<OutputSettings>) => onChange({ ...s, ...patch });
 
   const browseDirectory = async () => {
@@ -197,12 +199,13 @@ export function OutputInspector({ settings, activeRenderer, cameraNodes = [], on
             <option value="HdStormRendererPlugin">Hydra Storm</option>
           </select>
         </label>
-        <label>
+        <label title={usesSampleBudget ? "Total path-traced samples per pixel before saving each frame" : "Custom sample counts are available with RTX Path Tracing"}>
           Samples
           <input
             type="number"
             min={1}
             max={4096}
+            disabled={!usesSampleBudget}
             value={s.samples}
             onChange={(e) => update({ samples: Math.max(1, Number(e.target.value) || 64) })}
           />
