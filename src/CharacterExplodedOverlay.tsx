@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type {
-  AttachmentAxis,
-  CharacterClothCache,
-  CharacterHeadGroom,
-  CharacterJointAttachment,
+import {
+  moveAttachmentPrimToGizmo,
+  type AttachmentAxis,
+  type CharacterClothCache,
+  type CharacterHeadGroom,
+  type CharacterJointAttachment,
 } from "./fileRegistry";
 
 type SkinnedClothingItem = { id: string; primPath: string; meshPattern?: string };
@@ -112,12 +113,15 @@ type PlacedCard = {
   cardY: number; // 0..1 vertical center of the floating card
 };
 
-function layoutSide(items: Array<{ rule: CharacterJointAttachment; index: number; anchor: JointAnchor }>): PlacedCard[] {
+function layoutSide(
+  items: Array<{ rule: CharacterJointAttachment; index: number; anchor: JointAnchor }>,
+  viewportHeight: number,
+): PlacedCard[] {
   if (items.length === 0) return [];
   const sorted = [...items].sort((a, b) => a.anchor.y - b.anchor.y);
-  const minY = 0.28;
-  const maxY = 0.78;
-  const minGap = Math.min(0.22, (maxY - minY) / Math.max(1, sorted.length));
+  const minY = Math.max(0.30, 210 / Math.max(400, viewportHeight));
+  const maxY = 0.84;
+  const minGap = Math.max(0.26, 224 / Math.max(400, viewportHeight));
 
   const ys = sorted.map((it) => Math.max(minY, Math.min(maxY, it.anchor.y)));
   // Forward pass to push overlapping cards down
@@ -146,6 +150,11 @@ export type ExplodedAnchorInfo = {
   ruleId: string;
   jointWorld: [number, number, number];
   explodedWorld?: [number, number, number] | null;
+};
+
+export type ExplodedJointInfo = {
+  name: string;
+  world: [number, number, number];
 };
 
 function projectPoint(
@@ -179,6 +188,7 @@ export function CharacterExplodedOverlay({
   activeJointGizmoId,
   viewProjection,
   explodedAnchors,
+  explodedJoints = [],
   onUpdateAttachment,
   onToggleHeadGroom,
   onToggleClothCache,
@@ -194,6 +204,7 @@ export function CharacterExplodedOverlay({
   activeJointGizmoId?: string | null;
   viewProjection?: number[][];
   explodedAnchors?: ExplodedAnchorInfo[];
+  explodedJoints?: ExplodedJointInfo[];
   onUpdateAttachment: (ruleId: string, patch: Partial<CharacterJointAttachment>) => void;
   onToggleHeadGroom?: (id: string, enabled: boolean) => void;
   onToggleClothCache?: (id: string, enabled: boolean) => void;
@@ -205,6 +216,7 @@ export function CharacterExplodedOverlay({
   const [size, setSize] = useState({ width: 1280, height: 720 });
   const [hoveredRuleId, setHoveredRuleId] = useState<string | null>(null);
   const [activeView, setActiveView] = useState<"front" | "right" | "back">("front");
+  const [dragJoint, setDragJoint] = useState<{ ruleId: string; x: number; y: number } | null>(null);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -244,12 +256,57 @@ export function CharacterExplodedOverlay({
       else right.push({ rule, index, anchor: resolvedAnchor });
     });
     return {
-      leftCards: layoutSide(left),
-      rightCards: layoutSide(right),
+      leftCards: layoutSide(left, size.height),
+      rightCards: layoutSide(right, size.height),
     };
   }, [attachments, explodedAnchors, viewProjection, size.width, size.height]);
 
   const allCards = [...leftCards, ...rightCards];
+
+  const projectedJoints = useMemo(() => {
+    if (!dragJoint || !viewProjection || explodedJoints.length === 0) return [];
+    const out: Array<{ name: string; label: string; x: number; y: number }> = [];
+    for (const j of explodedJoints) {
+      const p = projectPoint(j.world, viewProjection, size.width, size.height);
+      if (p?.visible) {
+        out.push({ name: j.name, label: shortJointLabel(j.name), x: p.x, y: p.y });
+      }
+    }
+    return out;
+  }, [dragJoint, explodedJoints, viewProjection, size.width, size.height]);
+
+  const snappedJoint = useMemo(() => {
+    if (!dragJoint || projectedJoints.length === 0) return null;
+    let best: { name: string; label: string; x: number; y: number; dist: number } | null = null;
+    for (const j of projectedJoints) {
+      const d = Math.hypot(j.x - dragJoint.x, j.y - dragJoint.y);
+      if (d <= 32 && (!best || d < best.dist)) {
+        best = { ...j, dist: d };
+      }
+    }
+    return best;
+  }, [dragJoint, projectedJoints]);
+
+  useEffect(() => {
+    if (!dragJoint) return;
+    const onMove = (e: PointerEvent) => {
+      const rect = containerRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      setDragJoint((cur) => (cur ? { ...cur, x: e.clientX - rect.left, y: e.clientY - rect.top } : null));
+    };
+    const onUp = () => {
+      if (snappedJoint) {
+        onUpdateAttachment(dragJoint.ruleId, { jointName: snappedJoint.name });
+      }
+      setDragJoint(null);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+  }, [dragJoint, snappedJoint, onUpdateAttachment]);
 
   const renderCard = (card: PlacedCard, side: AnchorSide) => {
     const { rule, index, cardY } = card;
@@ -267,7 +324,7 @@ export function CharacterExplodedOverlay({
       <div
         key={rule.id}
         className={`character-exploded-card is-${side} ${rule.enabled ? "" : "is-disabled"} ${isHovered ? "is-hovered" : ""} ${isDimmed ? "is-dimmed" : ""}`}
-        style={{ top: `${(cardY * 100).toFixed(2)}%` }}
+        style={{ top: `${Math.max(210, cardY * size.height).toFixed(0)}px` }}
         onMouseEnter={() => setHoveredRuleId(rule.id)}
         onMouseLeave={() => setHoveredRuleId((cur) => (cur === rule.id ? null : cur))}
       >
@@ -381,22 +438,33 @@ export function CharacterExplodedOverlay({
             />
             Mirror
           </label>
-          <button
-            type="button"
-            className="character-exploded-snap-btn"
-            disabled={!canGizmo}
-            title="Snap this attachment to the joint's location and rotation"
-            onClick={() => {
-              const [x, y, z] = rule.offsetPivot ?? [0, 0, 0];
-              const round = (v: number) => Math.round(-v * 100000) / 100000;
-              onUpdateAttachment(rule.id, {
-                offsetTranslation: [round(x), round(y), round(z)],
-                offsetRotation: [0, 0, 0],
-              });
-            }}
-          >
-            Snap → Joint
-          </button>
+          <div className="character-exploded-footer-actions">
+            <button
+              type="button"
+              className="character-exploded-snap-btn"
+              disabled={!canGizmo}
+              title="Move the attached prim's origin to the current gizmo position, preserving rotation and scale"
+              onClick={() => onUpdateAttachment(rule.id, moveAttachmentPrimToGizmo(rule))}
+            >
+              Prim → Gizmo
+            </button>
+            <button
+              type="button"
+              className="character-exploded-snap-btn"
+              disabled={!canGizmo}
+              title="Snap this attachment to the joint's location and rotation"
+              onClick={() => {
+                const [x, y, z] = rule.offsetPivot ?? [0, 0, 0];
+                const round = (v: number) => Math.round(-v * 100000) / 100000;
+                onUpdateAttachment(rule.id, {
+                  offsetTranslation: [round(x), round(y), round(z)],
+                  offsetRotation: [0, 0, 0],
+                });
+              }}
+            >
+              Snap → Joint
+            </button>
+          </div>
         </div>
       </div>
     );
@@ -440,7 +508,7 @@ export function CharacterExplodedOverlay({
           const cardWidth = Math.min(260, Math.max(196, size.width * 0.22));
           const cardEdgeX = isLeft ? 12 + cardWidth : size.width - 12 - cardWidth;
           const elbowX = isLeft ? cardEdgeX + 40 : cardEdgeX - 40;
-          const startY = card.cardY * size.height;
+          const startY = Math.max(210, card.cardY * size.height);
           const liveAnchor = explodedAnchors?.find((a) => a.ruleId === card.rule.id);
           const projectedJoint = liveAnchor
             ? projectPoint(liveAnchor.jointWorld, viewProjection, size.width, size.height)
@@ -452,8 +520,11 @@ export function CharacterExplodedOverlay({
           const endY = projectedJoint?.visible ? projectedJoint.y : card.anchor.y * size.height;
           const midX = projectedExploded?.visible ? projectedExploded.x : elbowX;
           const midY = projectedExploded?.visible ? projectedExploded.y : startY;
-          const isHovered = hoveredRuleId === card.rule.id;
-          const isDimmed = hoveredRuleId !== null && hoveredRuleId !== card.rule.id;
+          const isDraggingThis = dragJoint?.ruleId === card.rule.id;
+          const activeEndX = isDraggingThis ? (snappedJoint ? snappedJoint.x : dragJoint.x) : endX;
+          const activeEndY = isDraggingThis ? (snappedJoint ? snappedJoint.y : dragJoint.y) : endY;
+          const isHovered = hoveredRuleId === card.rule.id || isDraggingThis;
+          const isDimmed = (hoveredRuleId !== null && hoveredRuleId !== card.rule.id) || (dragJoint !== null && !isDraggingThis);
           const stroke = isHovered
             ? "#38bdf8"
             : isDimmed
@@ -465,17 +536,60 @@ export function CharacterExplodedOverlay({
           return (
             <g key={card.rule.id}>
               <polyline
-                points={`${cardEdgeX},${startY} ${midX},${midY} ${endX},${endY}`}
+                points={`${cardEdgeX},${startY} ${midX},${midY} ${activeEndX},${activeEndY}`}
                 fill="none"
                 stroke={stroke}
                 strokeWidth={isHovered ? 2.75 : 1.75}
                 strokeLinejoin="round"
-                strokeDasharray={card.rule.enabled ? undefined : "6 4"}
+                strokeDasharray={isDraggingThis ? "5 4" : card.rule.enabled ? undefined : "6 4"}
               />
               {projectedExploded?.visible && (
                 <circle cx={midX} cy={midY} r={isHovered ? 4.5 : 3.5} fill="rgba(15, 23, 42, 0.9)" stroke={dotFill} strokeWidth={isHovered ? 2 : 1.5} />
               )}
-              <circle cx={endX} cy={endY} r={isHovered ? 6.5 : 5} fill={dotFill} stroke="rgba(10, 14, 22, 0.95)" strokeWidth={isHovered ? 2 : 1.75} />
+              <circle
+                cx={activeEndX}
+                cy={activeEndY}
+                r={isHovered ? 7 : 5.5}
+                fill={dotFill}
+                stroke="rgba(10, 14, 22, 0.95)"
+                strokeWidth={isHovered ? 2 : 1.75}
+                style={{ pointerEvents: "auto", cursor: isDraggingThis ? "grabbing" : "grab" }}
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  const rect = containerRef.current?.getBoundingClientRect();
+                  if (!rect) return;
+                  setDragJoint({ ruleId: card.rule.id, x: e.clientX - rect.left, y: e.clientY - rect.top });
+                }}
+              >
+                <title>Drag onto another skeleton joint to reassign ({shortJointLabel(card.rule.jointName)})</title>
+              </circle>
+            </g>
+          );
+        })}
+        {dragJoint && projectedJoints.map((j) => {
+          const isSnapped = snappedJoint?.name === j.name;
+          return (
+            <g key={j.name}>
+              <circle
+                cx={j.x}
+                cy={j.y}
+                r={isSnapped ? 7 : 3.5}
+                fill={isSnapped ? "#38bdf8" : "rgba(226, 232, 240, 0.65)"}
+                stroke={isSnapped ? "#ffffff" : "rgba(15, 23, 42, 0.9)"}
+                strokeWidth={isSnapped ? 2 : 1}
+              />
+              {isSnapped && (
+                <text
+                  x={j.x + 11}
+                  y={j.y + 4}
+                  fill="#f8fafc"
+                  fontSize="11"
+                  fontWeight="600"
+                  style={{ paintOrder: "stroke", stroke: "rgba(10, 14, 22, 0.92)", strokeWidth: 3 }}
+                >
+                  {j.label}
+                </text>
+              )}
             </g>
           );
         })}

@@ -12,6 +12,30 @@ from usd_graph import compile_graph, globalskin_matches
 
 
 class GlobalSkinNodeTests(unittest.TestCase):
+    def test_mesh_skin_subset_rebound_without_overriding_eye_and_teeth_subsets(self):
+        from pxr import Vt
+        with tempfile.TemporaryDirectory() as tmp:
+            textures = os.path.join(tmp, 'textures')
+            os.makedirs(textures)
+            with open(os.path.join(textures, 'Head_ColorBaseMH 01.png'), 'wb') as f:
+                f.write(b'png')
+            stage = Usd.Stage.CreateInMemory()
+            mesh = UsdGeom.Mesh.Define(stage, '/Scene/Face')
+            binding = UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim())
+            original = UsdShade.Material.Define(stage, '/Scene/Skin')
+            eye = UsdShade.Material.Define(stage, '/Scene/Eye')
+            teeth = UsdShade.Material.Define(stage, '/Scene/Teeth')
+            binding.Bind(original)
+            for index, material in enumerate((original, eye, teeth)):
+                subset = binding.CreateMaterialBindSubset(material.GetPrim().GetName(), Vt.IntArray([index]))
+                UsdShade.MaterialBindingAPI.Apply(subset.GetPrim()).Bind(material)
+            self.assertEqual(apply_globalskin(stage, {'pluginFolder': tmp, 'slot': 'head'}), 1)
+            head, _ = binding.ComputeBoundMaterial()
+            self.assertNotEqual(head.GetPath(), original.GetPath())
+            self.assertEqual(UsdShade.MaterialBindingAPI(stage.GetPrimAtPath('/Scene/Face/Skin')).ComputeBoundMaterial()[0].GetPath(), head.GetPath())
+            self.assertEqual(UsdShade.MaterialBindingAPI(stage.GetPrimAtPath('/Scene/Face/Eye')).ComputeBoundMaterial()[0].GetPath(), eye.GetPath())
+            self.assertEqual(UsdShade.MaterialBindingAPI(stage.GetPrimAtPath('/Scene/Face/Teeth')).ComputeBoundMaterial()[0].GetPath(), teeth.GetPath())
+
     def test_auto_slot_links_textures_in_place_and_skips_non_skin_meshes(self):
         with tempfile.TemporaryDirectory() as tmp:
             tex_dir = os.path.join(tmp, 'global_skin', 'textures')

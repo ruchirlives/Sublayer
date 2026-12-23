@@ -1,3 +1,17 @@
+/** Derive a disposable guide graph. The project retains all presets and groom edits. */
+export function hairGuideGraph(source: string | undefined): string | undefined {
+  if (!source?.includes('"postEffect"')) return source;
+  const graph = JSON.parse(source);
+  let changed = false;
+  for (const node of graph.nodes ?? []) {
+    if (node.operation === "hair" && node.hair?.postEffect) {
+      delete node.hair.postEffect;
+      changed = true;
+    }
+  }
+  return changed ? JSON.stringify(graph) : source;
+}
+
 export function transformGraphContext(node: Record<string, unknown>) {
   const { transform: _transform, sceneTransform: _scene, transformTargets, ...settings } = node;
   return {

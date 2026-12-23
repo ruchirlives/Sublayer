@@ -20,6 +20,7 @@ export interface OutputSettings {
   rtxMode: "pathTracing" | "realtime";
   samples: number;
   cameraNodeId: string;
+  hybridEnabled?: boolean;
 }
 
 export const DEFAULT_OUTPUT_SETTINGS: OutputSettings = {
@@ -40,6 +41,7 @@ export const DEFAULT_OUTPUT_SETTINGS: OutputSettings = {
   rtxMode: "pathTracing",
   samples: 64,
   cameraNodeId: "",
+  hybridEnabled: false,
 };
 
 export interface RenderOutputResult {
@@ -294,6 +296,20 @@ export function OutputInspector({ settings, activeRenderer, cameraNodes = [], on
             ))}
           </div>
         </div>
+      )}
+
+      <label style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "12px" }}>
+        <input
+          type="checkbox"
+          checked={Boolean(s.hybridEnabled)}
+          onChange={(e) => update({ hybridEnabled: e.target.checked })}
+        />
+        <span>Hybrid View (Beauty + Clay + Wireframe)</span>
+      </label>
+      {s.hybridEnabled && (
+        <p className="hint" style={{ margin: 0 }}>
+          Renders using the viewport&apos;s current Hybrid blend settings &amp; surface dots (RTX Clay in RTX mode, Storm Clay in Storm mode).
+        </p>
       )}
 
       <div className="inspector-pair">

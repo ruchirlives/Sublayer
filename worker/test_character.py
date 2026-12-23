@@ -731,6 +731,54 @@ class CharacterNodeTests(unittest.TestCase):
             self.assertTrue(Gf.IsClose(world_mat3.TransformDir(Gf.Vec3d(0, 0, 1)),
                                        jw.TransformDir(Gf.Vec3d(0, 100, 0)), 1e-5))
 
+    def test_exploded_preview_keeps_copies_detached_from_joint_updates(self):
+        from usd_graph import apply_live_groom_xforms, update_rigid_character_attachments
+
+        source = Usd.Stage.CreateInMemory()
+        root = UsdSkel.Root.Define(source, '/Scene')
+        source.SetDefaultPrim(root.GetPrim())
+        root.AddTranslateOp().Set(Gf.Vec3d(0.2, 0, 0))
+        skeleton = UsdSkel.Skeleton.Define(source, '/Scene/Skeleton')
+        skeleton.CreateJointsAttr(['root', 'root/arm'])
+        joints = [Gf.Matrix4d(1), Gf.Matrix4d(1).SetTranslate(Gf.Vec3d(0, 1, 0))]
+        skeleton.CreateRestTransformsAttr(joints)
+        skeleton.CreateBindTransformsAttr(joints)
+        UsdGeom.Cube.Define(source, '/Scene/Cuff')
+        rule = {'id': 'cuff', 'enabled': True, 'targetQuery': '/Scene/Cuff',
+                'jointName': 'root/arm', 'offsetScale': [0.1, 0.1, 0.1]}
+        node = {'id': 'character', 'character': {'jointAttachments': [rule], 'explodedPreview': True}}
+        live = {}
+        stage, keepalive = compose_character_node([('source', source)], node, live_grooms=live)
+        entry = live[('joint', 'character', 'cuff')]
+        copy = entry['exploded_entries'][0]['dup_prim']
+        self.assertEqual(copy.GetRelationship('sublayer:rigidAttachment:skeleton').GetTargets(), [])
+        self.assertTrue(UsdGeom.Xformable(copy).GetResetXformStack())
+        expected = Gf.Vec3d(*entry['exploded_entries'][0]['explode_pos'])
+
+        def assert_exploded_center():
+            bounds = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_])
+            center = bounds.ComputeWorldBound(copy).ComputeAlignedRange().GetMidpoint()
+            self.assertTrue(Gf.IsClose(center, expected, 1e-6))
+
+        assert_exploded_center()
+        updated = update_rigid_character_attachments(stage, live_grooms=live)
+        self.assertEqual([str(p.GetPath()) for p in updated], ['/Scene/Cuff'])
+        assert_exploded_center()
+        edited = {**rule, 'offsetTranslation': [0.2, 0, 0], 'offsetScale': [0.2, 0.2, 0.2]}
+        updates = apply_live_groom_xforms([('joint', 'character', 'cuff', edited)], live)
+        self.assertEqual({path for path, _ in updates}, {'/Scene/Cuff', str(copy.GetPath())})
+        assert_exploded_center()
+
+        # Inserting another rule must not give the existing copy a different renderer path.
+        other = {**rule, 'id': 'other', 'targetQuery': '/Scene/OtherCuff'}
+        UsdGeom.Cube.Define(source, '/Scene/OtherCuff')
+        next_node = {**node, 'character': {**node['character'], 'jointAttachments': [other, rule]}}
+        next_live = {}
+        next_stage, next_keepalive = compose_character_node([('source', source)], next_node, live_grooms=next_live)
+        next_copy = next_live[('joint', 'character', 'cuff')]['exploded_entries'][0]['dup_prim']
+        self.assertEqual(next_copy.GetPath(), copy.GetPath())
+        self.assertEqual(len(next_stage.GetPrimAtPath('/Scene/_ExplodedPreview').GetChildren()), 2)
+
     def test_mirrored_joint_attachment_reflects_offset_and_follows_opposite_joint(self):
         from pose_node import apply_pose
         from usd_graph import _find_opposite_joint_index, apply_live_groom_xforms, update_rigid_character_attachments

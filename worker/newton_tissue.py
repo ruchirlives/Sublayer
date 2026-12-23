@@ -153,6 +153,8 @@ def _get_tissue_warp_kernels(wp):
         skull_ctrs: wp.array(dtype=wp.vec3),
         skull_inv_r: wp.array(dtype=wp.vec3),
         n_skull: int,
+        anatomical_mesh_id: wp.uint64,
+        anatomical_muscle_id: wp.uint64,
         g_dir: wp.vec3,
         max_sag: float,
     ):
@@ -162,21 +164,50 @@ def _get_tissue_warp_kernels(wp):
             return
         pos = q[i]
         rest_pos = q_rest[i]
-        # 1. Graded elastic retaining-ligament tether (smooth fascia anchoring)
+        bn = bone_n[i]
+        # 1. Graded elastic retaining-ligament tether: resists tangential/gravity slip and
+        # outward ballooning at fascial anchors (linea alba, sternum, joints), without
+        # pulling inward fat-loss / muscle-wasting back out into mid-air.
         lw = ligament_w[i]
         if lw > 0.01:
             k_lig = wp.min(lw * lw * 0.22, 0.35)
-            pos = pos + (rest_pos - pos) * k_lig
-        # 2. Smooth inner bone plane + fitted anatomical skull/nasal-bone/mandible SDF collider
-        bn = bone_n[i]
-        sd = wp.dot(pos - bone_p[i], bn)
-        if sd < 0.0:
-            pos = pos - bn * sd
+            disp_l = pos - rest_pos
+            dn_l = wp.dot(disp_l, bn)
+            dt_l = disp_l - bn * dn_l
+            if dn_l > 0.0:
+                pos = pos - disp_l * k_lig
+            else:
+                pos = pos - dt_l * k_lig
+        # 2. Inner bone collider: use actual fitted 3D bone + muscle BVHs when registered,
+        # falling back to the smooth offset plane / skull primitives otherwise.
+        if anatomical_mesh_id == wp.uint64(0):
+            sd = wp.dot(pos - bone_p[i], bn)
+            if sd < 0.0:
+                pos = pos - bn * sd
         if n_skull > 0:
             res = _skull_sdf_and_normal(pos, skull_ctrs, skull_inv_r, n_skull)
             if res[3] < 0.0:
                 sn = wp.vec3(res[0], res[1], res[2])
                 pos = pos - sn * res[3]
+        if anatomical_mesh_id != wp.uint64(0):
+            contact = wp.mesh_query_point_sign_normal(anatomical_mesh_id, pos, 0.04)
+            if contact.result and contact.sign < 0.0:
+                surface = wp.mesh_eval_position(anatomical_mesh_id, contact.face, contact.u, contact.v)
+                depth = wp.max(0.0, -wp.dot(pos - surface, bn))
+                rest_contact = wp.mesh_query_point_sign_normal(anatomical_mesh_id, rest_pos, 0.04)
+                if rest_contact.result and rest_contact.sign < 0.0:
+                    rest_surface = wp.mesh_eval_position(anatomical_mesh_id, rest_contact.face, rest_contact.u, rest_contact.v)
+                    depth = wp.max(0.0, depth - wp.max(0.0, -wp.dot(rest_pos - rest_surface, bn)))
+                pos = pos + bn * wp.min(depth, 0.012)
+        if anatomical_muscle_id != wp.uint64(0):
+            m_contact = wp.mesh_query_point_no_sign(anatomical_muscle_id, pos, 0.04)
+            if m_contact.result:
+                m_surface = wp.mesh_eval_position(anatomical_muscle_id, m_contact.face, m_contact.u, m_contact.v)
+                h_m = wp.dot(pos - m_surface, bn)
+                h_m_rest = wp.dot(rest_pos - m_surface, bn)
+                floor_m = wp.min(0.0, h_m_rest)
+                if h_m < floor_m:
+                    pos = pos + bn * wp.min(floor_m - h_m, 0.012)
         # 3. Bound downward gravity sag along gravity axis only (preserves outward volume)
         disp = pos - rest_pos
         sag = wp.dot(disp, g_dir)
@@ -192,13 +223,15 @@ def _get_tissue_warp_kernels(wp):
         n_target: wp.array(dtype=wp.vec3),
         bone_p: wp.array(dtype=wp.vec3),
         bone_n: wp.array(dtype=wp.vec3),
-        bone_mesh_id: wp.uint64,
+        use_bone_plane: int,
         ligament_w: wp.array(dtype=wp.float32),
+        skin_lean: wp.array(dtype=wp.float32),
         skin_pinned: wp.array(dtype=wp.int32),
         adj_off: wp.array(dtype=wp.int32),
         adj_nbr: wp.array(dtype=wp.int32),
         adj_rest_len: wp.array(dtype=wp.float32),
         stretch_stiffness: float,
+        skin_tension: float,
     ):
         i = wp.tid()
         if skin_pinned[i] != 0:
@@ -212,6 +245,12 @@ def _get_tissue_warp_kernels(wp):
             q_out[i] = x_target[i]
             return
 
+        # Tension-driven elastic skin recoil: as fat drops (lean -> 1), higher Tens
+        # retracts skin snugly into muscle/rib grooves; lower Tens keeps it looser.
+        lean_i = wp.clamp(skin_lean[i], 0.0, 1.0)
+        retract = wp.clamp(lean_i * wp.clamp(0.65 + 0.35 * skin_tension, 0.45, 1.35), 0.0, 1.0)
+        len_scale = 1.0 - 0.38 * retract
+
         # In-plane stretch conservation + membrane bending fairing
         acc_stretch = wp.vec3(0.0, 0.0, 0.0)
         acc_avg = wp.vec3(0.0, 0.0, 0.0)
@@ -221,7 +260,7 @@ def _get_tissue_warp_kernels(wp):
             acc_avg = acc_avg + xj
             d = xi - xj
             dist = wp.length(d)
-            l0 = adj_rest_len[e]
+            l0 = adj_rest_len[e] * len_scale
             if dist > 1e-6:
                 acc_stretch = acc_stretch + (xj + d * (l0 / dist))
             else:
@@ -230,31 +269,31 @@ def _get_tissue_warp_kernels(wp):
         p_stretch = acc_stretch * inv_deg
         p_avg = acc_avg * inv_deg
 
-        # Blend rest-length preservation with smooth epidermis membrane fairing
-        w_s = wp.clamp(stretch_stiffness, 0.08, 0.55)
-        w_b = 0.22
+        # Keep smooth membrane fairing while letting retracted skin resolve muscle/rib contours
+        w_s = wp.clamp(stretch_stiffness, 0.10, 0.55) * (1.0 - 0.35 * retract)
+        w_b = 0.28 - 0.12 * retract
         x_prop = xi + (p_stretch - xi) * w_s + (p_avg - xi) * w_b
 
-        # One-sided coupled wrapping contact over deformed volumetric tissue:
-        #   - Inward (dn < 0): firm push-out so skin never penetrates fat/muscle
-        #   - Outward (dn >= 0): soft wrap so taut epidermis bridges smoothly over
-        #     valleys and drapes organically over fat pads & muscles
+        # One-sided coupled wrapping contact over deformed tissue + underlying anatomy:
+        #   - Inward (dn < 0): firm push-out so skin never penetrates fat, muscle, or bone
+        #   - Outward (dn >= 0): drops from 0.65 (soft bridging) to ~0.18 (snug muscle retraction)
         xt = x_target[i]
         nt = n_target[i]
         dx = x_prop - xt
         dn = wp.dot(dx, nt)
         dt = dx - nt * dn
         lw = ligament_w[i]
-        t_keep = 1.0 - wp.clamp(0.14 + 0.78 * lw, 0.14, 0.96)
-        dn_keep = wp.where(dn < 0.0, dn * 0.08, dn * 0.72)
+        t_keep = 1.0 - wp.clamp(0.14 + 0.72 * lw, 0.14, 0.92)
+        out_keep = 0.65 * (1.0 - 0.72 * retract)
+        dn_keep = wp.where(dn < 0.0, dn * 0.06, dn * out_keep)
         x_new = xt + nt * dn_keep + dt * t_keep
 
-        # Smooth per-vertex inner bone clearance guard (never teleports across concave
-        # nose/eyelid folds where inward-offset meshes self-intersect).
-        bn = bone_n[i]
-        sd_b = wp.dot(x_new - bone_p[i], bn)
-        if sd_b < 0.0005:
-            x_new = x_new + bn * (0.0005 - sd_b)
+        # Fallback per-vertex inner bone plane guard only when no 3D anatomical BVH is active
+        if use_bone_plane != 0:
+            bn = bone_n[i]
+            sd_b = wp.dot(x_new - bone_p[i], bn)
+            if sd_b < 0.0005:
+                x_new = x_new + bn * (0.0005 - sd_b)
         q_out[i] = x_new
 
     @wp.kernel
@@ -387,6 +426,59 @@ def _get_tissue_warp_kernels(wp):
         avg_d = acc / float(deg)
         x_out[i] = ri + di * 0.35 + avg_d * 0.65
 
+    @wp.kernel
+    def anatomy_skin_drape_kernel(
+        x_io: wp.array(dtype=wp.vec3),
+        x_target: wp.array(dtype=wp.vec3),
+        x_rest: wp.array(dtype=wp.vec3),
+        n_target: wp.array(dtype=wp.vec3),
+        skin_pinned: wp.array(dtype=wp.int32),
+        skin_lean: wp.array(dtype=wp.float32),
+        skin_clearance: wp.array(dtype=wp.float32),
+        skin_muscle_disp: wp.array(dtype=wp.float32),
+        ligament_w: wp.array(dtype=wp.float32),
+        g_dir: wp.vec3,
+        sag_scale: float,
+        skin_thickness: float,
+    ):
+        i = wp.tid()
+        if skin_pinned[i] != 0:
+            return
+        pos = x_io[i]
+        rest_i = x_rest[i]
+        nt = n_target[i]
+        lean = wp.clamp(skin_lean[i], 0.0, 1.0)
+        m_disp = skin_muscle_disp[i]
+
+        # Rest clearance from skin to underlying rest muscle/bone, shifted by live muscle
+        # hypertrophy (+m_disp pushes floor outward) or wasting (-m_disp drops floor inward).
+        base_clear = wp.max(0.0, skin_clearance[i] - skin_thickness)
+        floor_pt = rest_i - nt * base_clear + nt * m_disp
+
+        # Also shift the VBD soft-body position by the underlying muscle volume change
+        pos_m = pos + nt * (m_disp * 0.65)
+        h_above = wp.dot(pos_m - floor_pt, nt)
+        if h_above < 0.0:
+            # 1-sided normal collision: skin never sinks below the muscle/bone envelope
+            new_pos = pos_m - nt * h_above
+        elif lean > 0.01 or m_disp < -0.0005:
+            # Settle radially toward the anatomical envelope when fat is lost OR muscle wastes,
+            # plus add elastic downward gravity sag proportional to lost tissue thickness.
+            waste_lean = wp.clamp(-m_disp / wp.max(base_clear + 0.012, 0.012), 0.0, 0.92)
+            eff_lean = wp.clamp(wp.max(lean * 0.96, waste_lean), 0.0, 0.96)
+            inward = pos_m - nt * (h_above * eff_lean)
+            lost_d = wp.max(0.0, wp.dot(rest_i - inward, nt))
+            free_sag = 1.0 - wp.clamp(ligament_w[i], 0.0, 0.92)
+            g_tan = g_dir - nt * wp.min(0.0, wp.dot(g_dir, nt))
+            sag_dist = wp.min(lost_d * sag_scale * free_sag, 0.024)
+            new_pos = inward + g_tan * sag_dist
+        elif wp.abs(m_disp) > 0.0002:
+            new_pos = pos_m
+        else:
+            return
+        x_io[i] = new_pos
+        x_target[i] = new_pos
+
     _WARP_KERNELS_CACHE = (
         bone_sdf_and_ligament_tether_kernel,
         coupled_skin_shell_step_kernel,
@@ -394,6 +486,7 @@ def _get_tissue_warp_kernels(wp):
         skin_wrinkle_strain_kernel,
         bary_embed_skin_kernel,
         skin_seam_smooth_kernel,
+        anatomy_skin_drape_kernel,
     )
     return _WARP_KERNELS_CACHE
 
@@ -588,7 +681,7 @@ def build_coarse_tet_cage(
             act[ci[:, 0], ci[:, 1], ci[:, 2]] = True
         return orig, dm, np.argwhere(act)
 
-    max_active_voxels = 4000
+    max_active_voxels = 7500 if max_ext > 0.6 else 4000
     origin, dims, cell_ijk = _build_active_voxels(h)
     if auto_cell and len(cell_ijk) > max_active_voxels:
         # Scale voxel size up smoothly so total tets stay within ~27.5k for fast Prep & interactive VBD
@@ -786,10 +879,20 @@ def build_coarse_tet_cage(
     bone_n = (bone_n / bn_len).astype(np.float32)
     bone_p = bone_p.astype(np.float32)
 
-    # Hard pins (mass = 0) anchor the rigid inner periosteum/bone core so expanding fat &
-    # muscle push cleanly outward, plus open mesh boundaries, nose/ear cartilage,
-    # eyelid/lip margins, and limb tendons.
-    pinned = smooth_sd <= (-0.78 * local_depth)
+    # Hard pins (mass = 0) anchor the internal skeleton core of every segment (including
+    # thin forearms, wrists, hands, and ankles whose radius is smaller than 0.65 * h)
+    # so limbs never droop as unanchored cantilevers, while keeping outer skin-facing
+    # voxel corners free to expand and contract.
+    if max_ext > 0.6:
+        pin_depth = np.maximum(0.65 * local_depth, 0.22 * h)
+        pinned = signed_dist <= (-pin_depth)
+        if skin_fat_weight is not None:
+            fw_p = np.asarray(skin_fat_weight, dtype=np.float32)[nearest_skin]
+            # Anchor distal low-fat extremities (fingers/hands/toes) at their core so fingernails never shear
+            pinned = pinned | ((fw_p <= 0.26) & (signed_dist <= 0.15 * h))
+    else:
+        pin_depth = np.maximum(0.78 * local_depth, 0.55 * h)
+        pinned = smooth_sd <= (-pin_depth)
     if skin_protection is not None:
         prot = np.asarray(skin_protection, dtype=np.float32)
         pinned = pinned | (prot[nearest_skin] > 0.35)
@@ -912,31 +1015,53 @@ class NewtonTissueSession:
 
         muscle_map = np.clip(atlas.compartments.sum(axis=1), 0.0, 1.0).astype(np.float32)
         extent = float(np.max(atlas.rest.max(axis=0) - atlas.rest.min(axis=0)))
+        # Load external/procedural écorché first so the volumetric tissue cage depth
+        # can be driven directly by the real skin-to-écorché subcutaneous gap.
+        from ecorche_scene import (
+            build_procedural_ecorche,
+            compute_skin_to_ecorche_fat_depth,
+            load_external_ecorche,
+        )
+        self.ecorche_bodies = (
+            load_external_ecorche(ecorche_path, atlas, offset=ecorche_offset, scale_xyz=ecorche_scale)
+            if ecorche_path
+            else []
+        ) or build_procedural_ecorche(atlas)
+        self._has_external_ecorche = any(getattr(b, "is_external", False) for b in self.ecorche_bodies)
+        self.ecorche_fat_depth = None
+        if self._has_external_ecorche:
+            ef_d = compute_skin_to_ecorche_fat_depth(
+                atlas.rest,
+                self.ecorche_bodies,
+                max_depth=0.025 if extent <= 0.6 else 0.055,
+            )
+            if ef_d is not None:
+                # Cap against local cross-sectional atlas.depth * 1.65 so thin fingers,
+                # wrists, and regions past the Z-Anatomy neck cutoff (where unsigned
+                # query hits max_depth) never collapse past their bone centerline.
+                if extent > 0.6:
+                    max_local = np.maximum(atlas.depth * 1.65, 0.0035).astype(np.float32)
+                    ef_d = np.minimum(ef_d, max_local)
+                self.ecorche_fat_depth = ef_d
+        self.tissue_depth = self.ecorche_fat_depth if self.ecorche_fat_depth is not None else atlas.depth
+
+        # Body joint creases and tendons are already moderated by cage_ligament_w
+        # and the fitted anatomical bone collider; hard-pinning them on the coarse
+        # cage freezes large bands of the torso and limbs.
         tendon_pin = None
-        if extent > 0.6 and atlas.attachment_weights is not None and atlas.attachment_weights.size > 0:
-            # On body limbs, vertices with muscle support and zero free-belly weight are bone-anchored tendons.
-            # (Facial expression muscles insert into skin rather than rigid mid-cheek bone.)
-            has_muscle = muscle_map > 0.05
-            max_free = np.max(atlas.attachment_weights, axis=1)
-            tendon_pin = has_muscle & (max_free < 0.08)
-        # Anatomical crease / retaining-ligament pins (body joint creases like waist,
-        # groin/gluteal fold, elbows, knees) so overhanging fat rolls over them cleanly.
-        if extent > 0.6 and atlas.bone is not None:
-            crease_pin = atlas.bone > 0.55
-            tendon_pin = crease_pin if tendon_pin is None else (tendon_pin | crease_pin)
         self.boundary_pin = find_open_boundary_vertices(tris, len(atlas.rest))
         skin_ligament = getattr(atlas, "ligament", None)
         cage = build_coarse_tet_cage(
             atlas.rest,
             atlas.normals,
-            atlas.depth,
+            self.tissue_depth,
             skin_protection=atlas.protection,
             skin_fat_weight=fat_map,
             skin_muscle_weight=muscle_map,
             skin_tendon_pin=tendon_pin,
             skin_boundary_pin=self.boundary_pin,
             skin_ligament=skin_ligament,
-            skin_cartilage=atlas.cartilage,
+            skin_cartilage=atlas.cartilage if extent <= 0.6 else None,
         )
         if cage is None:
             raise RuntimeError("Failed to build coarse volumetric tet cage.")
@@ -1036,32 +1161,12 @@ class NewtonTissueSession:
         # disconnected islands, which caused skin tearing across nose/eyelid seams).
         # Non-leaking fat pads are enforced via strict per-pad growth isolation, while
         # Option C watertight écorché bodies (procedural or external USD/OBJ) drive
-        # the fitted anatomical skull/nasal-bone/zygoma/mandible collider.
-        from ecorche_scene import (
-            build_procedural_ecorche,
-            compute_skin_to_ecorche_fat_depth,
-            load_external_ecorche,
-        )
-        self.ecorche_bodies = (
-            load_external_ecorche(ecorche_path, atlas, offset=ecorche_offset, scale_xyz=ecorche_scale)
-            if ecorche_path
-            else []
-        ) or build_procedural_ecorche(atlas)
-        self._has_external_ecorche = any(getattr(b, "is_external", False) for b in self.ecorche_bodies)
-        self.ecorche_fat_depth = None
-        if self._has_external_ecorche:
-            # Derive subcutaneous fat thickness directly from the anatomical gap
-            # between the outer skin and the imported bones, cartilage, and muscles.
-            ef_d = compute_skin_to_ecorche_fat_depth(
-                atlas.rest,
-                self.ecorche_bodies,
-                max_depth=0.025 if extent <= 0.6 else 0.055,
-            )
-            if ef_d is not None:
-                self.ecorche_fat_depth = ef_d
-                gap_norm = np.clip((ef_d - 0.003) / max(float(np.percentile(ef_d, 90)) - 0.003, 0.004), 0.0, 1.0)
-                tet_gap = gap_norm[self.nearest_skin][self.cage_tets].mean(axis=1).astype(np.float32)
-                self.tet_fat_w = np.clip(0.5 * self.tet_fat_w + 0.5 * tet_gap, 0.0, 1.0).astype(np.float32)
+        # Blend the real skin-to-écorché subcutaneous gap into per-tet fat weights.
+        if self.ecorche_fat_depth is not None:
+            ef_d = self.ecorche_fat_depth
+            gap_norm = np.clip((ef_d - 0.003) / max(float(np.percentile(ef_d, 90)) - 0.003, 0.004), 0.0, 1.0)
+            tet_gap = gap_norm[self.nearest_skin][self.cage_tets].mean(axis=1).astype(np.float32)
+            self.tet_fat_w = np.clip(0.5 * self.tet_fat_w + 0.5 * tet_gap, 0.0, 1.0).astype(np.float32)
         tet_pids = self.cage_pad_id[self.cage_tets]
         t0, t1, t2, t3 = tet_pids[:, 0], tet_pids[:, 1], tet_pids[:, 2], tet_pids[:, 3]
         self.tet_pad_id = np.where((t1 == t2) | (t1 == t3), t1, np.where(t2 == t3, t2, t0)).astype(np.int32)
@@ -1087,13 +1192,17 @@ class NewtonTissueSession:
             np.bincount(self._pad_edge_a, minlength=len(self.cage_verts)).astype(np.float32),
             1.0,
         )
-        # Identify fibrous septum boundaries separating distinct fat compartments
-        # (used to block volume leakage between pads without carving hard surface trenches).
+        # Identify fibrous septum boundaries separating distinct facial fat compartments.
+        # On the body (extent > 0.6), compartments are fine-grained per-segment regions so
+        # marking inter-compartment coarse tets as locked septa would zero out most of the body.
         tet_pids = self.cage_pad_id[self.cage_tets]
-        self.tet_is_septum = (
-            (tet_pids.min(axis=1) != tet_pids.max(axis=1))
-            & (tet_pids.max(axis=1) >= 0)
-        )
+        if extent <= 0.6:
+            self.tet_is_septum = (
+                (tet_pids.min(axis=1) != tet_pids.max(axis=1))
+                & (tet_pids.max(axis=1) >= 0)
+            )
+        else:
+            self.tet_is_septum = np.zeros(len(self.cage_tets), dtype=bool)
 
         # Build Newton Model with volumetric tets + coupled outer epidermis tension
         builder = newton.ModelBuilder()
@@ -1114,6 +1223,9 @@ class NewtonTissueSession:
         tet_k_mu = (28000.0 * (1.0 - sup) + 7500.0 * sup).astype(np.float32)
         tet_k_lambda = (120000.0 * (1.0 - sup) + 90000.0 * sup).astype(np.float32)
 
+        eff_tri_k = float(tri_ke) if extent <= 0.6 else 10.0
+        eff_tri_ka = float(tri_ka) if extent <= 0.6 else 10.0
+        eff_edge_k = float(edge_ke) if extent <= 0.6 else 8.0
         builder.add_soft_mesh(
             pos=wp.vec3(0.0, 0.0, 0.0),
             rot=wp.quat_identity(),
@@ -1124,12 +1236,12 @@ class NewtonTissueSession:
             density=900.0,
             k_mu=tet_k_mu,
             k_lambda=tet_k_lambda,
-            k_damp=1.6,
-            tri_ke=float(tri_ke),
-            tri_ka=float(tri_ka),
+            k_damp=1.8,
+            tri_ke=eff_tri_k,
+            tri_ka=eff_tri_ka,
             tri_kd=0.6,
             add_surface_mesh_edges=True,
-            edge_ke=float(edge_ke),
+            edge_ke=eff_edge_k,
             edge_kd=0.3,
         )
 
@@ -1143,7 +1255,7 @@ class NewtonTissueSession:
         self.solver = SolverVBD(
             self.model,
             iterations=10,
-            particle_enable_self_contact=True,
+            particle_enable_self_contact=(extent <= 0.6),
             particle_self_contact_margin=cell_h * 0.25,
             particle_self_contact_gap=cell_h * 0.20,
         )
@@ -1173,6 +1285,7 @@ class NewtonTissueSession:
             self._k_skin_wrinkle,
             self._k_bary_embed,
             self._k_seam_smooth,
+            self._k_anatomy_drape,
         ) = _get_tissue_warp_kernels(wp)
         self._skin_tet_v_wp = wp.array(self.skin_tet_v.astype(np.int32), dtype=wp.vec4i, device=self._dev)
         self._skin_bary_wp = wp.array(self.skin_bary.astype(np.float32), dtype=wp.vec4, device=self._dev)
@@ -1182,12 +1295,45 @@ class NewtonTissueSession:
         self._cage_bone_p_wp = wp.array(self.bone_p, dtype=wp.vec3, device=self._dev)
         self._cage_bone_n_wp = wp.array(self.bone_n, dtype=wp.vec3, device=self._dev)
         bone_bodies = [b for b in self.ecorche_bodies if b.kind == "bone"]
-        if bone_bodies:
+        registered_bones = [b for b in bone_bodies if getattr(b, "is_registered", False)]
+        self._anatomical_bone_mesh = None
+        self._anatomical_bone_mesh_id = wp.uint64(0)
+        if registered_bones:
+            triangles = []
+            cursor = 0
+            for body in registered_bones:
+                triangles.append(body.tris + cursor)
+                cursor += len(body.verts)
+            self._anatomical_bone_pts = wp.array(np.concatenate([b.verts for b in registered_bones]), dtype=wp.vec3, device=self._dev)
+            self._anatomical_bone_idx = wp.array(np.concatenate(triangles).ravel(), dtype=wp.int32, device=self._dev)
+            self._anatomical_bone_mesh = wp.Mesh(points=self._anatomical_bone_pts, indices=self._anatomical_bone_idx)
+            self._anatomical_bone_mesh_id = self._anatomical_bone_mesh.id
+            # The actual fitted bone surfaces replace the approximate skull
+            # ellipsoids for the registered template, including long bones.
+            skull_ctrs = np.zeros((1, 3), dtype=np.float32)
+            skull_inv_r = np.ones((1, 3), dtype=np.float32)
+            n_skull = 0
+        elif bone_bodies:
             skull_ctrs = np.asarray([b.center for b in bone_bodies], dtype=np.float32)
             skull_inv_r = np.asarray([1.0 / np.maximum(b.radii, 0.005) for b in bone_bodies], dtype=np.float32)
             n_skull = len(bone_bodies)
         else:
             skull_ctrs, skull_inv_r, n_skull = _fit_anatomical_skull_primitives(atlas)
+        registered_muscles = [b for b in self.ecorche_bodies if b.kind == "muscle" and getattr(b, "is_registered", False)]
+        self._registered_muscles = registered_muscles
+        self._anatomical_muscle_mesh = None
+        self._anatomical_muscle_mesh_id = wp.uint64(0)
+        if registered_muscles:
+            m_tris = []
+            cursor = 0
+            for body in registered_muscles:
+                m_tris.append(body.tris + cursor)
+                cursor += len(body.verts)
+            self._anatomical_muscle_pts = wp.array(np.concatenate([b.verts for b in registered_muscles]).astype(np.float32), dtype=wp.vec3, device=self._dev)
+            self._anatomical_muscle_idx = wp.array(np.concatenate(m_tris).ravel().astype(np.int32), dtype=wp.int32, device=self._dev)
+            self._anatomical_muscle_mesh = wp.Mesh(points=self._anatomical_muscle_pts, indices=self._anatomical_muscle_idx)
+            self._anatomical_muscle_mesh_id = self._anatomical_muscle_mesh.id
+        self._skin_lean_wp = wp.zeros(len(atlas.rest), dtype=wp.float32, device=self._dev)
         self._skull_ctrs_wp = wp.array(skull_ctrs, dtype=wp.vec3, device=self._dev)
         self._skull_inv_r_wp = wp.array(skull_inv_r, dtype=wp.vec3, device=self._dev)
         self._n_skull_prims = int(n_skull)
@@ -1207,7 +1353,7 @@ class NewtonTissueSession:
             self._skin_adj_rest_len_wp = wp.array(adj_rest_len, dtype=wp.float32, device=self._dev)
             # Build smooth rigid inner anatomical bone proxy mesh (cranium + zygoma +
             # mandible + clavicle/ribcage) and upload as a GPU Warp BVH collider.
-            sb_p = (atlas.rest - atlas.normals * (0.90 * np.maximum(atlas.depth, 1e-4))[:, None]).astype(np.float32)
+            sb_p = (atlas.rest - atlas.normals * (0.90 * np.maximum(self.tissue_depth, 1e-4))[:, None]).astype(np.float32)
             s_ea = np.repeat(np.arange(n_skin, dtype=np.int32), np.diff(adj_off))
             s_deg = np.maximum(np.diff(adj_off).astype(np.float32), 1.0)
             for _ in range(4):
@@ -1247,7 +1393,7 @@ class NewtonTissueSession:
             s_pin = self.boundary_pin.copy()
             if atlas.protection is not None:
                 s_pin |= atlas.protection > 0.35
-            if atlas.cartilage is not None:
+            if extent <= 0.6 and atlas.cartilage is not None:
                 s_pin |= atlas.cartilage > 0.25
             self._skin_pinned_wp = wp.array(s_pin.astype(np.int32), dtype=wp.int32, device=self._dev)
             self._skin_pin_cpu = s_pin
@@ -1264,13 +1410,26 @@ class NewtonTissueSession:
                     seam_mask[s_ea[seam_mask[adj_nbr]]] = True
             self._skin_seam_mask = seam_mask
             self._skin_seam_wp = wp.array((seam_mask & (~s_pin)).astype(np.int32), dtype=wp.int32, device=self._dev)
+            # Smooth ~10 cm geodesic ramp away from pinned seams (e.g. body-to-head neck
+            # boundary) so inward fat/muscle edits never create a collar shelf.
+            b_feather = (~s_pin).astype(np.float32)
+            if np.any(s_pin):
+                for _ in range(28):
+                    b_feather = (0.35 * b_feather + 0.65 * (np.bincount(s_ea, weights=b_feather[adj_nbr], minlength=n_skin) / s_deg)).astype(np.float32)
+                    b_feather[s_pin] = 0.0
+                b_feather = np.clip(b_feather, 0.0, 1.0)
+                b_feather = (b_feather * b_feather * (3.0 - 2.0 * b_feather)).astype(np.float32)
+            self._skin_boundary_feather = b_feather
             self._skin_q0_wp = wp.empty(n_skin, dtype=wp.vec3, device=self._dev)
             self._skin_q1_wp = wp.empty(n_skin, dtype=wp.vec3, device=self._dev)
             self._skin_xt_wp = wp.empty(n_skin, dtype=wp.vec3, device=self._dev)
             self._skin_nt_wp = wp.array(sb_n, dtype=wp.vec3, device=self._dev)
             self._skin_strain_wp = wp.zeros(n_skin, dtype=wp.float32, device=self._dev)
+            self._skin_clearance_wp = wp.zeros(n_skin, dtype=wp.float32, device=self._dev)
+            self._skin_muscle_disp_wp = wp.zeros(n_skin, dtype=wp.float32, device=self._dev)
             self._skin_crease_scale = float(0.0012 if extent <= 0.6 else 0.0035)
             self._has_skin_shell = True
+            self._init_base_skin_clearance()
 
         # If reloading a project that already has sculpted fat/muscle edits in
         # `initial_skin`, warm-start the cage positions AND reconstruct `tet_fat_growth`
@@ -1335,11 +1494,33 @@ class NewtonTissueSession:
                 + b[:, 3:4] * cage_q[v[:, 3]]
             ).astype(np.float32)
 
-        # 1. Zero-copy GPU barycentric skin embedding directly from Newton VBD particle_q
+        # 1. Smooth coarse-cage displacement across 3 cage-graph hops before barycentric
+        #    skin embedding on full bodies so cubic voxel-grid staircases never imprint
+        #    as lumps on forearms, chest, or thighs.
+        extent_eval = float(np.max(self.atlas.rest.max(axis=0) - self.atlas.rest.min(axis=0)))
+        if extent_eval > 0.6:
+            q_np = self.state_0.particle_q.numpy()
+            dq = (q_np - self.cage_verts).astype(np.float32)
+            ea, eb, deg = self._cage_edge_a, self._cage_edge_b, self._cage_deg
+            n_c = len(self.cage_verts)
+            for _ in range(3):
+                avg_dq = np.column_stack([
+                    np.bincount(ea, weights=dq[eb, c], minlength=n_c) / deg
+                    for c in range(3)
+                ]).astype(np.float32)
+                dq = 0.45 * dq + 0.55 * avg_dq
+                dq[self.pinned] = 0.0
+            if not hasattr(self, "_cage_smooth_q_wp"):
+                self._cage_smooth_q_wp = wp.empty(n_c, dtype=wp.vec3, device=self._dev)
+            self._cage_smooth_q_wp.assign((self.cage_verts + dq).astype(np.float32))
+            embed_q_wp = self._cage_smooth_q_wp
+        else:
+            embed_q_wp = self.state_0.particle_q
+
         wp.launch(
             self._k_bary_embed,
             dim=n_skin,
-            inputs=[self.state_0.particle_q, self._skin_tet_v_wp, self._skin_bary_wp, self._skin_q0_wp],
+            inputs=[embed_q_wp, self._skin_tet_v_wp, self._skin_bary_wp, self._skin_q0_wp],
             device=self._dev,
         )
 
@@ -1363,9 +1544,56 @@ class NewtonTissueSession:
             q_a, q_b = q_b, q_a
         wp.copy(self._skin_xt_wp, q_a)
 
-        # 3. Coupled one-sided wrapping high-res skin shell on GPU (8 iterations)
-        stretch_k = float(np.clip(0.16 * self._skin_tension, 0.08, 0.50))
-        for _ in range(8):
+        has_anat_bvh = (self._anatomical_muscle_mesh_id != wp.uint64(0)) or (self._anatomical_bone_mesh_id != wp.uint64(0))
+        use_bone_plane = 0 if has_anat_bvh else 1
+        if has_anat_bvh:
+            cage_fg = np.zeros(len(self.cage_verts), dtype=np.float32)
+            cage_cnt = np.zeros(len(self.cage_verts), dtype=np.float32)
+            for c_col in range(4):
+                np.add.at(cage_fg, self.cage_tets[:, c_col], self.tet_fat_growth)
+                np.add.at(cage_cnt, self.cage_tets[:, c_col], 1.0)
+            cage_fg = np.where(cage_cnt > 0.0, cage_fg / np.maximum(cage_cnt, 1.0), 1.0)
+            v = self.skin_tet_v
+            b = self.skin_bary
+            skin_fg = (
+                b[:, 0] * cage_fg[v[:, 0]]
+                + b[:, 1] * cage_fg[v[:, 1]]
+                + b[:, 2] * cage_fg[v[:, 2]]
+                + b[:, 3] * cage_fg[v[:, 3]]
+            )
+            lean_np = np.clip((1.0 - skin_fg) / 0.55, 0.0, 1.0).astype(np.float32)
+            if hasattr(self, "_skin_boundary_feather"):
+                lean_np = (lean_np * self._skin_boundary_feather).astype(np.float32)
+            self._skin_lean_wp.assign(lean_np)
+            g_vec = wp.vec3(float(self._g_dir[0]), float(self._g_dir[1]), float(self._g_dir[2]))
+            sag_scale = float(0.30 * min(2.0, max(0.0, self._gravity_strength)) / max(0.5, self._skin_tension))
+            # Smooth normal-only anatomical envelope + elastic loose-skin gravity sag
+            wp.launch(
+                self._k_anatomy_drape,
+                dim=n_skin,
+                inputs=[
+                    q_a,
+                    self._skin_xt_wp,
+                    self._skin_rest_wp,
+                    self._skin_nt_wp,
+                    self._skin_pinned_wp,
+                    self._skin_lean_wp,
+                    self._skin_clearance_wp,
+                    self._skin_muscle_disp_wp,
+                    self._skin_lig_wp,
+                    g_vec,
+                    sag_scale,
+                    0.0025,
+                ],
+                device=self._dev,
+            )
+        else:
+            self._skin_lean_wp.zero_()
+
+        # 3. Coupled one-sided wrapping high-res elastic skin shell on GPU (14 iterations
+        # so membrane tension & bending smoothness bridge hollows cleanly with zero jaggies)
+        stretch_k = float(np.clip(0.20 * self._skin_tension, 0.10, 0.55))
+        for _ in range(14):
             wp.launch(
                 self._k_skin_shell,
                 dim=n_skin,
@@ -1376,13 +1604,15 @@ class NewtonTissueSession:
                     self._skin_nt_wp,
                     self._skin_bone_p_wp,
                     self._skin_bone_n_wp,
-                    self._bone_mesh_id,
+                    use_bone_plane,
                     self._skin_lig_wp,
+                    self._skin_lean_wp,
                     self._skin_pinned_wp,
                     self._skin_adj_off_wp,
                     self._skin_adj_nbr_wp,
                     self._skin_adj_rest_len_wp,
                     stretch_k,
+                    float(self._skin_tension),
                 ],
                 device=self._dev,
             )
@@ -1407,7 +1637,11 @@ class NewtonTissueSession:
             device=self._dev,
         )
         self.skin_compression_strain = self._skin_strain_wp.numpy().astype(np.float32)
-        return q_b.numpy().astype(np.float32)
+        out_skin = q_b.numpy().astype(np.float32)
+        if not np.isfinite(out_skin).all():
+            bad = ~np.isfinite(out_skin).all(axis=1)
+            out_skin[bad] = self.atlas.rest[bad].astype(np.float32)
+        return out_skin
 
     def set_gravity_strength(self, gravity_strength: float) -> None:
         """Dynamically update sag gravity on GPU without rebuilding the solver."""
@@ -1467,11 +1701,21 @@ class NewtonTissueSession:
                     self._skull_ctrs_wp,
                     self._skull_inv_r_wp,
                     self._n_skull_prims,
+                    self._anatomical_bone_mesh_id,
+                    self._anatomical_muscle_mesh_id,
                     g_vec,
                     max_sag,
                 ],
                 device=self._dev,
             )
+        # Guard against any singular-tet NaN/Inf ever corrupting particle_q or vanishing mesh faces
+        q_chk = self.state_0.particle_q.numpy()
+        if not np.isfinite(q_chk).all():
+            bad_q = ~np.isfinite(q_chk).all(axis=1)
+            q_chk = q_chk.copy()
+            q_chk[bad_q] = self.cage_verts[bad_q]
+            self.state_0.particle_q.assign(q_chk.astype(np.float32))
+            self.state_0.particle_qd.zero_()
         return self.evaluate_skin()
 
     def reset_to_rest(self) -> np.ndarray:
@@ -1484,6 +1728,10 @@ class NewtonTissueSession:
             if b.kind == "muscle" and b.rest_verts is not None:
                 b.verts = b.rest_verts.copy()
                 b.muscle_scale = 1.0
+        if getattr(self, "_anatomical_muscle_mesh", None) is not None:
+            self._refit_anatomical_muscle_mesh()
+        if hasattr(self, "_skin_muscle_disp_wp"):
+            self._skin_muscle_disp_wp.zero_()
         self.state_0.particle_q.assign(self.cage_verts.astype(np.float32))
         self.state_0.particle_qd.zero_()
         self.skin_compression_strain[:] = 0.0
@@ -1576,25 +1824,35 @@ class NewtonTissueSession:
         tet_pad_w = (cage_pad_w[self.cage_tets].mean(axis=1) * (0.35 + 0.65 * self.tet_superficial)).astype(np.float32)
         tet_pad_w = np.where(self.tet_is_septum, 0.0, tet_pad_w).astype(np.float32)
 
+        extent_f = float(np.max(atlas.rest.max(axis=0) - atlas.rest.min(axis=0)))
+        max_fat_g = 1.85 if extent_f > 0.6 else 2.60
         inten = float(max(0.1, min(100.0, intensity)))
-        delta_g = np.clip(strength * 0.22 * inten * tet_pad_w, -1.2, 2.2)
+        # Keep VBD linear fat growth in [0.45, max_fat_g] so Neo-Hookean Dm^-1 never
+        # blows up (1000x Hessian at 0.10 -> NaN), while 0.45 maps to 100% lean drape.
+        delta_g = np.clip(strength * 0.22 * inten * tet_pad_w, -0.55, 0.55)
         if not np.any(np.abs(delta_g) > 1e-6):
             return self.evaluate_skin()
 
-        # Ramp large volume changes in safe increments (<= 0.35 per chunk) so high Int
-        # produces dramatic, stable fat growth in a single drag with zero tet inversion.
+        # Ramp large volume changes in safe increments (<= 0.25 per chunk) for stable VBD
         old_g = self.tet_fat_growth.copy()
-        target_g = np.clip(old_g + delta_g, 0.45, 3.20)
+        target_g = np.clip(old_g + delta_g, 0.45, max_fat_g)
         total_dg = target_g - old_g
         max_dg = float(np.max(np.abs(total_dg)))
         if max_dg <= 1e-6:
-            return self.evaluate_skin()
-        n_chunks = max(1, min(8, int(np.ceil(max_dg / 0.35))))
+            return self._upload_and_step(substeps, dt)
+        n_chunks = max(1, min(8, int(np.ceil(max_dg / 0.30))))
         chunk_substeps = max(2, int(np.ceil(substeps / n_chunks)))
         out_nrm = atlas.normals[self.nearest_skin].astype(np.float32)
-        local_d = np.maximum(atlas.depth[self.nearest_skin].astype(np.float32), 1e-4)
+        local_d = np.maximum(self.tissue_depth[self.nearest_skin].astype(np.float32), 1e-4)
         free = (~self.pinned).astype(np.float32)
-        cage_dg = np.clip(strength * 0.22 * inten * cage_pad_w, -1.2, 2.2) / float(n_chunks)
+        # Derive cage warm-start push strictly from actual clamped total_dg so reversing
+        # or hitting clamps never overshoots or tears wrists/hands.
+        cage_dg_acc = np.zeros(len(self.cage_verts), dtype=np.float32)
+        cage_dg_cnt = np.zeros(len(self.cage_verts), dtype=np.float32)
+        for c_col in range(4):
+            np.add.at(cage_dg_acc, self.cage_tets[:, c_col], total_dg)
+            np.add.at(cage_dg_cnt, self.cage_tets[:, c_col], 1.0)
+        cage_dg = (np.where(cage_dg_cnt > 0.0, cage_dg_acc / np.maximum(cage_dg_cnt, 1.0), 0.0) / float(n_chunks)).astype(np.float32)
         out = None
         for ci in range(n_chunks):
             frac = float(ci + 1) / float(n_chunks)
@@ -1606,44 +1864,150 @@ class NewtonTissueSession:
             out = self._upload_and_step(chunk_substeps, dt)
         return out
 
+    def _prepare_external_muscle_deform_meta(self, body) -> None:
+        """Lazily compute thickness, oriented smooth vertex normals, superficial mask,
+        and nearby cage mapping for an imported 3D muscle mesh so sheet muscles
+        (latissimus, pectoralis, obliques, deltoid) thicken along their true anatomical
+        surface normal instead of flinging 20 cm sideways off the ribcage.
+        """
+        if getattr(body, "_deform_meta", None) is not None:
+            return
+        rv = np.asarray(body.rest_verts, dtype=np.float32)
+        n_v = len(rv)
+        ctr = body.center.astype(np.float32)
+        rel = (rv - ctr[None, :]).astype(np.float64)
+        # Smallest PCA eigenvalue measures true muscle sheet/belly thickness (never sheet width)
+        cov = (rel.T @ rel) / max(float(n_v), 1.0)
+        evals = np.linalg.eigvalsh(cov)
+        sigma_min = float(np.sqrt(max(float(evals[0]), 1e-8)))
+        t_half = float(np.clip(1.65 * sigma_min, 0.003, 0.026))
+
+        # Area-weighted vertex normals with winding check
+        vn = np.zeros((n_v, 3), dtype=np.float32)
+        tris = np.asarray(body.tris, dtype=np.int32).reshape(-1, 3)
+        if len(tris) > 0:
+            v0, v1, v2 = rv[tris[:, 0]], rv[tris[:, 1]], rv[tris[:, 2]]
+            fn = np.cross(v1 - v0, v2 - v0)
+            np.add.at(vn, tris[:, 0], fn)
+            np.add.at(vn, tris[:, 1], fn)
+            np.add.at(vn, tris[:, 2], fn)
+            if float(np.sum(vn * (rv - ctr[None, :]))) < 0.0:
+                vn = -vn
+        vn_len = np.linalg.norm(vn, axis=1, keepdims=True)
+        vn = np.where(vn_len > 1e-6, vn / np.maximum(vn_len, 1e-6), 0.0).astype(np.float32)
+
+        # Fast BLAS distance lookup: nearest skin outward normal for each muscle vertex
+        skin_pts = self.atlas.rest
+        skin_nrms = self.atlas.normals
+        if not hasattr(self, "_muscle_skin_sub"):
+            s_stride = max(1, len(skin_pts) // 2000)
+            s_sub = np.ascontiguousarray(skin_pts[::s_stride], dtype=np.float32)
+            n_sub = np.ascontiguousarray(skin_nrms[::s_stride], dtype=np.float32)
+            s_norm2 = np.einsum("ij,ij->i", s_sub, s_sub)
+            self._muscle_skin_sub = (s_sub, n_sub, s_norm2)
+        s_sub, n_sub, s_norm2 = self._muscle_skin_sub
+        rv_norm2 = np.einsum("ij,ij->i", rv, rv)
+        d2_all = rv_norm2[:, None] + s_norm2[None, :] - 2.0 * (rv @ s_sub.T)
+        nearest_s_sub = np.argmin(d2_all, axis=1)
+        body_out = n_sub[nearest_s_sub]
+        if not np.any(np.abs(vn) > 1e-5):
+            vn = body_out.copy()
+
+        # Deep bone-facing side stays seated on bone (0.0); superficial side thickens/thins outward
+        facing = np.einsum("ij,ij->i", vn, body_out)
+        superficial = np.clip((facing + 0.25) / 0.95, 0.0, 1.0).astype(np.float32)
+        out_dir = 0.55 * vn + 0.45 * body_out
+        out_dir /= np.maximum(np.linalg.norm(out_dir, axis=1, keepdims=True), 1e-6)
+
+        ax = body.fiber_axis.astype(np.float32)
+        hlen = max(float(body.half_len), 0.012)
+        u_m = np.clip(np.abs((rv - ctr[None, :]) @ ax) / (hlen * 1.08), 0.0, 1.0)
+        belly_m = ((1.0 - (u_m ** 4)) * superficial).astype(np.float32)
+
+        # Map nearby coarse cage vertices within (2.2 * t_half + cell_h) of actual muscle surface
+        cell_h = float(self.cage["cell_size"])
+        reach = 2.2 * t_half + 0.85 * cell_h
+        m_min = rv.min(axis=0) - reach
+        m_max = rv.max(axis=0) + reach
+        cv = self.cage_verts
+        in_box = np.all((cv >= m_min[None, :]) & (cv <= m_max[None, :]), axis=1) & (~self.pinned)
+        cand_idx = np.flatnonzero(in_box).astype(np.int32)
+        if len(cand_idx) > 0:
+            m_stride = max(1, n_v // 500)
+            rv_sub = np.ascontiguousarray(rv[::m_stride], dtype=np.float32)
+            belly_sub = belly_m[::m_stride]
+            dir_sub = out_dir[::m_stride]
+            cv_c = cv[cand_idx]
+            d2_c = np.einsum("ij,ij->i", cv_c, cv_c)[:, None] + np.einsum("ij,ij->i", rv_sub, rv_sub)[None, :] - 2.0 * (cv_c @ rv_sub.T)
+            nearest_m = np.argmin(d2_c, axis=1)
+            min_d = np.sqrt(np.maximum(d2_c[np.arange(len(cand_idx)), nearest_m], 0.0))
+            keep = min_d < reach
+            cand_idx = cand_idx[keep]
+            nearest_m = nearest_m[keep]
+            min_d = min_d[keep]
+            prox = np.exp(-((min_d / max(reach * 0.65, 1e-4)) ** 2)).astype(np.float32)
+            cage_w = (prox * belly_sub[nearest_m]).astype(np.float32)
+            cage_dir = (0.60 * dir_sub[nearest_m] + 0.40 * skin_nrms[self.nearest_skin[cand_idx]]).astype(np.float32)
+            cage_dir /= np.maximum(np.linalg.norm(cage_dir, axis=1, keepdims=True), 1e-6)
+        else:
+            cand_idx = np.empty(0, dtype=np.int32)
+            cage_w = np.empty(0, dtype=np.float32)
+            cage_dir = np.empty((0, 3), dtype=np.float32)
+
+        # Also map nearby high-res skin vertices so signed muscle hypertrophy/wasting
+        # transfers cleanly to overlying skin relief even at fat=1.0.
+        s_reach = 2.4 * t_half + 0.025
+        s_in_box = np.all((skin_pts >= (rv.min(axis=0) - s_reach)[None, :]) & (skin_pts <= (rv.max(axis=0) + s_reach)[None, :]), axis=1)
+        s_cand = np.flatnonzero(s_in_box).astype(np.int32)
+        if len(s_cand) > 0:
+            m_stride2 = max(1, n_v // 400)
+            rv_sub2 = np.ascontiguousarray(rv[::m_stride2], dtype=np.float32)
+            belly_sub2 = belly_m[::m_stride2]
+            sp_c = np.ascontiguousarray(skin_pts[s_cand], dtype=np.float32)
+            d2_s = np.einsum("ij,ij->i", sp_c, sp_c)[:, None] + np.einsum("ij,ij->i", rv_sub2, rv_sub2)[None, :] - 2.0 * (sp_c @ rv_sub2.T)
+            nm_s = np.argmin(d2_s, axis=1)
+            md_s = np.sqrt(np.maximum(d2_s[np.arange(len(s_cand)), nm_s], 0.0))
+            s_keep = (md_s < s_reach) & (belly_sub2[nm_s] > 0.05)
+            s_cand = s_cand[s_keep]
+            nm_s = nm_s[s_keep]
+            md_s = md_s[s_keep]
+            s_prox = np.exp(-((md_s / max(s_reach * 0.60, 1e-4)) ** 2)).astype(np.float32)
+            skin_mw = (s_prox * belly_sub2[nm_s]).astype(np.float32)
+        else:
+            s_cand = np.empty(0, dtype=np.int32)
+            skin_mw = np.empty(0, dtype=np.float32)
+
+        body._deform_meta = (t_half, belly_m, out_dir.astype(np.float32), cand_idx, cage_w, cage_dir, s_cand, skin_mw)
+
     def _expand_external_muscle_body(self, body, delta_s: float) -> np.ndarray | None:
-        """Expand/contract an imported muscle mesh radially around its fiber axis
-        (preserving bone origin/insertion ends) and return the cage push vector.
+        """Hypertrophy/atrophy an imported 3D muscle mesh along its true superficial
+        thickness normal (keeping bone-facing walls & tendon attachments anchored)
+        and return the localized cage push vector.
         """
         if body.rest_verts is None or len(body.rest_verts) == 0:
             return None
         old_s = float(body.muscle_scale)
-        new_s = float(np.clip(old_s + delta_s, 0.55, 3.0))
+        new_s = float(np.clip(old_s + delta_s, 0.20, 2.40))
         ds = new_s - old_s
         if abs(ds) <= 1e-5:
             return None
         body.muscle_scale = new_s
-        ctr = body.center
-        ax = body.fiber_axis
-        hlen = max(float(body.half_len), 0.008)
-        # 1. Deform the imported muscle mesh itself (live vMusc feedback)
-        rel_m = body.rest_verts - ctr[None, :]
-        along_m = rel_m @ ax
-        u_m = np.clip(np.abs(along_m) / hlen, 0.0, 1.0)
-        belly_m = ((1.0 - u_m * u_m) ** 2).astype(np.float32)
-        rad_m = rel_m - along_m[:, None] * ax[None, :]
-        body.verts = (ctr[None, :] + along_m[:, None] * ax[None, :] + rad_m * (1.0 + (new_s - 1.0) * belly_m)[:, None]).astype(np.float32)
+        self._prepare_external_muscle_deform_meta(body)
+        t_half, belly_m, out_dir, cand_idx, cage_w, cage_dir, _s_cand, _skin_mw = body._deform_meta
 
-        # 2. Push overlying soft-body cage vertices outward from the expanded muscle
-        rel_c = self.cage_verts - ctr[None, :]
-        along_c = rel_c @ ax
-        u_c = np.clip(np.abs(along_c) / (hlen * 1.15), 0.0, 1.0)
-        rad_c = rel_c - along_c[:, None] * ax[None, :]
-        rad_len = np.linalg.norm(rad_c, axis=1)
-        m_rad = max(float(np.max(body.radii)), 0.008)
-        prox = np.exp(-((rad_len / (m_rad * 1.65)) ** 2)).astype(np.float32)
-        belly_c = ((1.0 - u_c * u_c) ** 2).astype(np.float32) * prox
-        rad_dir = rad_c / np.maximum(rad_len[:, None], 1e-6)
-        out_nrm = self.atlas.normals[self.nearest_skin].astype(np.float32)
-        push_dir = 0.65 * rad_dir + 0.35 * out_nrm
-        push_dir /= np.maximum(np.linalg.norm(push_dir, axis=1, keepdims=True), 1e-6)
-        free = (~self.pinned).astype(np.float32)
-        return ((ds * m_rad * 0.55 * belly_c * free)[:, None] * push_dir).astype(np.float32)
+        # 1. Deform the imported muscle mesh smoothly along its outward thickness normal
+        eff_delta = new_s - 1.0
+        # Cap inward wasting to 0.80 * t_half so the superficial wall seats onto the deep wall without inverting
+        disp_mag = float(np.clip(eff_delta, -0.80, 1.40)) * t_half
+        body.verts = (body.rest_verts + (disp_mag * belly_m)[:, None] * out_dir).astype(np.float32)
+
+        # 2. Push only coarse cage vertices that directly overlie this muscle surface
+        if len(cand_idx) == 0:
+            return None
+        step_disp = float(np.clip(new_s, 0.20, 2.40) - np.clip(old_s, 0.20, 2.40)) * t_half * 0.85
+        push = np.zeros_like(self.cage_verts, dtype=np.float32)
+        push[cand_idx] = (step_disp * cage_w)[:, None] * cage_dir
+        return push
 
     def paint_muscle_and_solve(
         self,
@@ -1690,12 +2054,14 @@ class NewtonTissueSession:
         tet_m_w = (cage_m_w[self.cage_tets].mean(axis=1) * (1.0 - 0.55 * self.tet_superficial)).astype(np.float32)
 
         inten = float(max(0.1, min(100.0, intensity)))
-        delta_s = float(np.clip(strength * 0.22 * inten, -1.0, 1.8))
+        delta_s = float(np.clip(strength * 0.22 * inten, -1.20, 1.20))
         if abs(delta_s) <= 1e-5:
             return self.evaluate_skin()
 
         # 0. If an external écorché with real muscle meshes is loaded, pick and expand
-        #    the imported muscle mesh under `hit` (plus its symmetric L/R mirror) directly.
+        #    the imported muscle mesh under `hit` (plus its symmetric L/R mirror) directly,
+        #    then continue to step 2 so VBD rest-shapes retain the expanded volume.
+        pushed_external = False
         if self._has_external_ecorche:
             ext_muscles = [b for b in self.ecorche_bodies if b.kind == "muscle" and b.is_external]
             if ext_muscles:
@@ -1710,24 +2076,23 @@ class NewtonTissueSession:
                     if idx_mir != idx_m:
                         targets.append(ext_muscles[idx_mir])
                 q_curr = self.state_0.particle_q.numpy().copy()
-                pushed = False
                 for tb in targets:
                     p_vec = self._expand_external_muscle_body(tb, delta_s)
                     if p_vec is not None:
                         q_curr += p_vec
-                        pushed = True
-                if pushed:
+                        pushed_external = True
+                if pushed_external:
                     self.state_0.particle_q.assign(q_curr.astype(np.float32))
-                    return self._upload_and_step(substeps, dt)
+                    self._refit_anatomical_muscle_mesh()
 
         # 1. Expand/contract the hidden virtual solid muscle volume according to its
         #    anatomical architecture ('fusiform', 'block', or 'sheet') while strictly
         #    preserving its origin & insertion endpoints.
         kinds = getattr(atlas, "compartment_kinds", None)
         m_kind = kinds[dom_idx] if (kinds is not None and dom_idx < len(kinds)) else "fusiform"
-        if dom_idx < len(self._muscle_capsules) and self._muscle_capsules[dom_idx] is not None:
+        if not pushed_external and dom_idx < len(self._muscle_capsules) and self._muscle_capsules[dom_idx] is not None:
             old_scale = float(self.muscle_scale[dom_idx])
-            new_scale = float(np.clip(old_scale + delta_s, 0.45, 3.50))
+            new_scale = float(np.clip(old_scale + delta_s, 0.15, 3.50))
             ds_applied = new_scale - old_scale
             self.muscle_scale[dom_idx] = new_scale
             if abs(ds_applied) > 1e-5:
@@ -1782,7 +2147,7 @@ class NewtonTissueSession:
             g_step_inv = uu[None, :, :] + inv_s * eye_minus_uu
             updated = self.tet_muscle_g_inv[active] @ g_step_inv
             det_u = np.linalg.det(updated)
-            valid = np.isfinite(det_u) & (det_u >= 0.30) & (det_u <= 2.4)
+            valid = np.isfinite(det_u) & (det_u >= 0.35) & (det_u <= 3.0)
             active_idx = np.flatnonzero(active)
             self.tet_muscle_g_inv[active_idx[valid]] = updated[valid]
             self._poses_dirty = True
@@ -1855,6 +2220,130 @@ class NewtonTissueSession:
             self.state_0.particle_q.assign(q_new.astype(np.float32))
             return self._upload_and_step(substeps, dt)
 
+    def _init_base_skin_clearance(self) -> None:
+        """Compute rest-state inward normal ray-cast clearance from outer skin to
+        fitted muscles and bones (bridging ray-miss voids smoothly from neighbors)
+        so retracting skin seats directly onto abs, ribs, clavicles, and muscle bellies.
+        """
+        if not getattr(self, "_has_skin_shell", False):
+            return
+        wp = self._wp
+        n_skin = len(self.atlas.rest)
+        extent = float(np.max(self.atlas.rest.max(axis=0) - self.atlas.rest.min(axis=0)))
+        max_ray = 0.032 if extent <= 0.6 else 0.085
+        m_id = self._anatomical_muscle_mesh_id
+        b_id = self._anatomical_bone_mesh_id
+        if m_id != wp.uint64(0) or b_id != wp.uint64(0):
+            @wp.kernel
+            def _ray_clear_k(
+                pts: wp.array(dtype=wp.vec3),
+                nrms: wp.array(dtype=wp.vec3),
+                muscle_id: wp.uint64,
+                bone_id: wp.uint64,
+                max_d: float,
+                out_d: wp.array(dtype=wp.float32),
+                out_hit: wp.array(dtype=wp.int32),
+            ):
+                i = wp.tid()
+                p = pts[i]
+                n = nrms[i]
+                # Start 4 mm outside rest skin so near-surface muscles/bones are never skipped
+                ro = p + n * 0.004
+                rd = -n
+                best = max_d + 1.0
+                got = int(0)
+                if muscle_id != wp.uint64(0):
+                    q = wp.mesh_query_ray(muscle_id, ro, rd, max_d + 0.004)
+                    if q.result and q.t < best:
+                        best = q.t
+                        got = 1
+                if bone_id != wp.uint64(0):
+                    q = wp.mesh_query_ray(bone_id, ro, rd, max_d + 0.004)
+                    if q.result and q.t < best:
+                        best = q.t
+                        got = 1
+                if got != 0:
+                    out_d[i] = wp.max(0.0, best - 0.004)
+                    out_hit[i] = 1
+                else:
+                    out_d[i] = 0.0
+                    out_hit[i] = 0
+
+            d_wp = wp.zeros(n_skin, dtype=wp.float32, device=self._dev)
+            h_wp = wp.zeros(n_skin, dtype=wp.int32, device=self._dev)
+            wp.launch(
+                _ray_clear_k,
+                dim=n_skin,
+                inputs=[self._skin_rest_wp, self._skin_nt_wp, m_id, b_id, float(max_ray), d_wp, h_wp],
+                device=self._dev,
+            )
+            d = d_wp.numpy().astype(np.float32)
+            hit_mask = h_wp.numpy() != 0
+            s_ea = self._skin_ea_cpu
+            s_nbr = self._skin_nbr_cpu
+            s_deg = self._skin_deg_cpu
+            # Bridge ray-miss voids (e.g. armpit cavity, neck cutoff) smoothly from hitting neighbors
+            if np.any(hit_mask) and not np.all(hit_mask):
+                w_known = hit_mask.astype(np.float32)
+                val_known = d * w_known
+                for _ in range(10):
+                    sum_v = np.bincount(s_ea, weights=val_known[s_nbr], minlength=n_skin).astype(np.float32)
+                    sum_w = np.bincount(s_ea, weights=w_known[s_nbr], minlength=n_skin).astype(np.float32)
+                    fill = (~hit_mask) & (sum_w > 1e-4)
+                    val_known = np.where(fill, sum_v / np.maximum(sum_w, 1e-4), val_known)
+                    w_known = np.where(fill, 1.0, w_known)
+                d = np.where(hit_mask, d, np.where(w_known > 0.5, val_known, 0.0)).astype(np.float32)
+            if extent > 0.6:
+                d = np.minimum(d, np.maximum(self.atlas.depth * 2.2, 0.004).astype(np.float32))
+            # 2 light smoothing passes preserve crisp ab/rib/clavicle contours without jaggies
+            for _ in range(2):
+                avg = (np.bincount(s_ea, weights=d[s_nbr], minlength=n_skin) / s_deg).astype(np.float32)
+                d = 0.55 * d + 0.45 * avg
+        else:
+            d = np.asarray(self.tissue_depth, dtype=np.float32).copy()
+        if hasattr(self, "_skin_boundary_feather"):
+            d = (d * self._skin_boundary_feather).astype(np.float32)
+        self._skin_clearance_wp.assign(d)
+
+    def _refit_anatomical_muscle_mesh(self) -> None:
+        """Refit the GPU muscle collision BVH and update signed skin-surface muscle
+        hypertrophy/wasting offset after external muscle meshes expand or contract.
+        """
+        if self._anatomical_muscle_mesh is None or not self._registered_muscles:
+            return
+        self._anatomical_muscle_pts.assign(
+            np.concatenate([b.verts for b in self._registered_muscles]).astype(np.float32)
+        )
+        self._anatomical_muscle_mesh.refit()
+        if not getattr(self, "_has_skin_shell", False):
+            return
+        n_skin = len(self.atlas.rest)
+        pos_max = np.zeros(n_skin, dtype=np.float32)
+        neg_min = np.zeros(n_skin, dtype=np.float32)
+        for tb in self._registered_muscles:
+            eff_d = float(tb.muscle_scale) - 1.0
+            if abs(eff_d) <= 1e-4 or getattr(tb, "_deform_meta", None) is None:
+                continue
+            t_half, _bm, _od, _ci, _cw, _cd, s_cand, skin_mw = tb._deform_meta
+            if len(s_cand) == 0:
+                continue
+            disp_m = float(np.clip(eff_d, -0.80, 1.40)) * t_half
+            vals = (disp_m * skin_mw).astype(np.float32)
+            if disp_m > 0.0:
+                np.maximum.at(pos_max, s_cand, vals)
+            else:
+                np.minimum.at(neg_min, s_cand, vals)
+        m_disp = pos_max + neg_min
+        s_ea = self._skin_ea_cpu
+        s_nbr = self._skin_nbr_cpu
+        s_deg = self._skin_deg_cpu
+        for _ in range(6):
+            avg = (np.bincount(s_ea, weights=m_disp[s_nbr], minlength=n_skin) / s_deg).astype(np.float32)
+            m_disp = 0.40 * m_disp + 0.60 * avg
+        if hasattr(self, "_skin_boundary_feather"):
+            m_disp = (m_disp * self._skin_boundary_feather).astype(np.float32)
+        self._skin_muscle_disp_wp.assign(m_disp)
+
     def apply_global_and_solve(
         self,
         tool: str,
@@ -1871,48 +2360,69 @@ class NewtonTissueSession:
         atlas = self.atlas
 
         if tool == "fat":
+            extent_f = float(np.max(atlas.rest.max(axis=0) - atlas.rest.min(axis=0)))
+            max_fat_g = 1.85 if extent_f > 0.6 else 2.60
             tet_w = (self.tet_fat_w * (0.35 + 0.65 * self.tet_superficial)).astype(np.float32)
             tet_w = np.where(self.tet_is_septum, 0.0, tet_w).astype(np.float32)
-            delta_g = np.clip(amount * 0.22 * inten * tet_w, -1.2, 2.2)
+            # Symmetric [-0.55, +0.55] step in stable Neo-Hookean range [0.45, max_fat_g]
+            # (0.45 maps to 100% lean drape; -100 then +100 returns cleanly to rest 1.0)
+            delta_g = np.clip(amount * 0.22 * inten * tet_w, -0.55, 0.55)
             old_g = self.tet_fat_growth.copy()
-            target_g = np.clip(old_g + delta_g, 0.45, 3.20)
+            target_g = np.clip(old_g + delta_g, 0.45, max_fat_g)
             total_dg = target_g - old_g
             max_dg = float(np.max(np.abs(total_dg)))
             if max_dg <= 1e-6:
-                return self.evaluate_skin()
-            n_chunks = max(1, min(8, int(np.ceil(max_dg / 0.35))))
+                return self._upload_and_step(substeps, dt)
+            n_chunks = max(1, min(8, int(np.ceil(max_dg / 0.30))))
             chunk_substeps = max(2, int(np.ceil(substeps / n_chunks)))
             out_nrm = atlas.normals[self.nearest_skin].astype(np.float32)
-            local_d = np.maximum(atlas.depth[self.nearest_skin].astype(np.float32), 1e-4)
+            local_d = np.maximum(self.tissue_depth[self.nearest_skin].astype(np.float32), 1e-4)
             free = (~self.pinned).astype(np.float32)
-            cage_fw = self._smooth_cage_field(
-                np.clip(atlas.regions[:, 0] + 0.35 * (atlas.regions[:, 1] + atlas.regions[:, 2]), 0.0, 1.0)[self.nearest_skin],
+            cage_dg_acc = np.zeros(len(self.cage_verts), dtype=np.float32)
+            cage_dg_cnt = np.zeros(len(self.cage_verts), dtype=np.float32)
+            for c_col in range(4):
+                np.add.at(cage_dg_acc, self.cage_tets[:, c_col], total_dg)
+                np.add.at(cage_dg_cnt, self.cage_tets[:, c_col], 1.0)
+            step_g_cage = self._smooth_cage_field(
+                np.where(cage_dg_cnt > 0.0, cage_dg_acc / np.maximum(cage_dg_cnt, 1.0), 0.0).astype(np.float32),
                 passes=2,
-            )
-            step_g_cage = np.clip(amount * 0.22 * inten * cage_fw, -1.2, 2.2) / float(n_chunks)
+            ) / float(n_chunks)
             out = None
             for ci in range(n_chunks):
                 frac = float(ci + 1) / float(n_chunks)
                 self.tet_fat_growth = old_g + total_dg * frac
                 self._poses_dirty = True
                 q_curr = self.state_0.particle_q.numpy().copy()
-                q_curr += (step_g_cage * local_d * 0.55 * free)[:, None] * out_nrm
+                q_curr += (step_g_cage * local_d * 0.45 * free)[:, None] * out_nrm
                 self.state_0.particle_q.assign(q_curr.astype(np.float32))
                 out = self._upload_and_step(chunk_substeps, dt)
             return out
 
         if tool == "muscle":
-            delta_s = float(np.clip(amount * 0.22 * inten, -1.0, 1.8))
+            # Symmetric [-1.20, +1.20] step so +100 followed by -100 returns cleanly to rest (1.0)
+            delta_s = float(np.clip(amount * 0.22 * inten, -1.20, 1.20))
             kinds = getattr(atlas, "compartment_kinds", None)
             out_nrm = atlas.normals[self.nearest_skin].astype(np.float32)
+            local_d = np.maximum(self.tissue_depth[self.nearest_skin].astype(np.float32), 1e-4)
             free = (~self.pinned).astype(np.float32)
             q_curr = self.state_0.particle_q.numpy().copy()
             total_push = np.zeros_like(q_curr)
+            if self._has_external_ecorche:
+                any_ext_m = False
+                for tb in self.ecorche_bodies:
+                    if tb.kind == "muscle" and tb.is_external:
+                        p_vec = self._expand_external_muscle_body(tb, delta_s)
+                        if p_vec is not None:
+                            total_push += p_vec
+                            any_ext_m = True
+                if any_ext_m:
+                    self._refit_anatomical_muscle_mesh()
+            tet_updated = np.zeros(self.n_tets, dtype=bool)
             for ci, cap in enumerate(self._muscle_capsules):
                 if cap is None:
                     continue
                 old_scale = float(self.muscle_scale[ci])
-                new_scale = float(np.clip(old_scale + delta_s, 0.60, 2.20))
+                new_scale = float(np.clip(old_scale + delta_s, 0.15, 2.50))
                 ds_applied = new_scale - old_scale
                 self.muscle_scale[ci] = new_scale
                 if abs(ds_applied) <= 1e-5:
@@ -1923,31 +2433,54 @@ class NewtonTissueSession:
                 if peak <= 1e-6:
                     continue
                 cage_m_w = self._smooth_cage_field((cw / peak)[self.nearest_skin], passes=2)
-                rel_c = self.cage_verts - ctr[None, :]
-                along_c = rel_c @ cap_axis
-                u_len = np.clip(np.abs(along_c) / half_len, 0.0, 1.0)
-                radial_c = rel_c - along_c[:, None] * cap_axis[None, :]
-                rad_dir = radial_c / np.maximum(np.linalg.norm(radial_c, axis=1, keepdims=True), 1e-6)
-                m_kind = kinds[ci] if (kinds is not None and ci < len(kinds)) else "fusiform"
-                if m_kind == "ab":
-                    belly_profile = ((1.0 - u_len * u_len) ** 1.5).astype(np.float32)
-                    push_dir = 0.25 * rad_dir + 0.75 * out_nrm
-                    gain = 0.45
-                elif m_kind == "block":
-                    belly_profile = ((1.0 - (u_len ** 4)) ** 2).astype(np.float32)
-                    push_dir = 0.55 * rad_dir + 0.45 * out_nrm
-                    gain = 0.40
-                elif m_kind == "sheet":
-                    belly_profile = (1.0 - u_len * u_len).astype(np.float32)
-                    push_dir = out_nrm
-                    gain = 0.25
-                else:
-                    belly_profile = ((1.0 - u_len * u_len) ** 2).astype(np.float32)
-                    push_dir = 0.75 * rad_dir + 0.25 * out_nrm
-                    gain = 0.38
-                push_dir /= np.maximum(np.linalg.norm(push_dir, axis=1, keepdims=True), 1e-6)
-                total_push += (ds_applied * rest_r * gain * belly_profile * cage_m_w * free)[:, None] * push_dir
-            q_curr += total_push.astype(np.float32)
+                if not self._has_external_ecorche:
+                    rel_c = self.cage_verts - ctr[None, :]
+                    along_c = rel_c @ cap_axis
+                    u_len = np.clip(np.abs(along_c) / half_len, 0.0, 1.0)
+                    radial_c = rel_c - along_c[:, None] * cap_axis[None, :]
+                    rad_dir = radial_c / np.maximum(np.linalg.norm(radial_c, axis=1, keepdims=True), 1e-6)
+                    m_kind = kinds[ci] if (kinds is not None and ci < len(kinds)) else "fusiform"
+                    if m_kind == "ab":
+                        belly_profile = ((1.0 - u_len * u_len) ** 1.5).astype(np.float32)
+                        push_dir = 0.25 * rad_dir + 0.75 * out_nrm
+                        gain = 0.45
+                    elif m_kind == "block":
+                        belly_profile = ((1.0 - (u_len ** 4)) ** 2).astype(np.float32)
+                        push_dir = 0.55 * rad_dir + 0.45 * out_nrm
+                        gain = 0.40
+                    elif m_kind == "sheet":
+                        belly_profile = (1.0 - u_len * u_len).astype(np.float32)
+                        push_dir = out_nrm
+                        gain = 0.25
+                    else:
+                        belly_profile = ((1.0 - u_len * u_len) ** 2).astype(np.float32)
+                        push_dir = 0.75 * rad_dir + 0.25 * out_nrm
+                        gain = 0.38
+                    push_dir /= np.maximum(np.linalg.norm(push_dir, axis=1, keepdims=True), 1e-6)
+                    total_push += (ds_applied * rest_r * gain * belly_profile * cage_m_w * free)[:, None] * push_dir
+                # Update anisotropic rest-shape at most once per tet per call so overlapping
+                # compartments never compound-invert G^-1.
+                tet_m_w = (cage_m_w[self.cage_tets].mean(axis=1) * (1.0 - 0.55 * self.tet_superficial)).astype(np.float32)
+                step_s = 1.0 + np.clip(ds_applied * tet_m_w, -0.30, 0.35)
+                active = (np.abs(step_s - 1.0) > 1e-5) & (~tet_updated)
+                if np.any(active):
+                    uu = np.outer(cap_axis, cap_axis).astype(np.float32)
+                    eye_minus_uu = (np.eye(3, dtype=np.float32) - uu)[None, :, :]
+                    inv_s = (1.0 / step_s[active])[:, None, None]
+                    g_step_inv = uu[None, :, :] + inv_s * eye_minus_uu
+                    updated = self.tet_muscle_g_inv[active] @ g_step_inv
+                    det_u = np.linalg.det(updated)
+                    valid = np.isfinite(det_u) & (det_u >= 0.35) & (det_u <= 3.0)
+                    active_idx = np.flatnonzero(active)
+                    self.tet_muscle_g_inv[active_idx[valid]] = updated[valid]
+                    tet_updated[active_idx[valid]] = True
+                    self._poses_dirty = True
+            # Clamp combined multi-muscle push per vertex so overlapping Z-Anatomy muscles
+            # never overshoot through the bone centerline and invert limbs/hands.
+            push_len = np.linalg.norm(total_push, axis=1)
+            max_push = np.maximum(local_d * 0.65, 0.004)
+            scale_clamp = np.minimum(1.0, max_push / np.maximum(push_len, 1e-8))
+            q_curr += (total_push * scale_clamp[:, None]).astype(np.float32)
             self.state_0.particle_q.assign(q_curr)
             return self._upload_and_step(substeps, dt)
 

@@ -192,13 +192,12 @@ def _find_upstream_normal_file(prim: Usd.Prim) -> tuple[str | None, bool]:
         mat, _ = UsdShade.MaterialBindingAPI(prim).ComputeBoundMaterial()
         if not mat or not mat.GetPrim().IsValid():
             return None, False
-        flip_y = False
-        for child in mat.GetPrim().GetChildren():
+        children = list(mat.GetPrim().GetChildren())
+        flip_y = any(child.GetName().startswith('MtlxFlipNormalY') for child in children)
+        for child in children:
             if not child.IsA(UsdShade.Shader):
                 continue
             sh = UsdShade.Shader(child)
-            if child.GetName().startswith('MtlxFlipNormalY'):
-                flip_y = True
             if child.GetName() in ('MtlxNormalTex', 'PreviewNormal') or 'normal' in child.GetName().lower():
                 f_in = sh.GetInput('file')
                 if f_in and f_in.Get():
@@ -661,6 +660,17 @@ def apply_globalskin(stage: Usd.Stage, cfg: dict | None, node_id: str = 'globals
     for prim, target_slot in list(globalskin_targets(stage, cfg)):
         if prim.IsInstanceProxy():
             continue
+        binding = UsdShade.MaterialBindingAPI(prim)
+        upstream_material, _ = binding.ComputeBoundMaterial()
+        skin_subsets = []
+        if upstream_material:
+            for subset in binding.GetMaterialBindSubsets():
+                subset_binding = UsdShade.MaterialBindingAPI(subset.GetPrim())
+                original_material = subset_binding.GetDirectBinding().GetMaterial()
+                if not original_material:
+                    original_material, _ = subset_binding.ComputeBoundMaterial()
+                if original_material and original_material.GetPath() == upstream_material.GetPath():
+                    skin_subsets.append(subset.GetPrim())
         if not built_mats:
             UsdGeom.Scope.Define(stage, mat_scope)
         up_bc = _find_upstream_basecolor_file(prim) if cfg.get('useUpstreamBaseColor') else None
@@ -676,7 +686,12 @@ def apply_globalskin(stage: Usd.Stage, cfg: dict | None, node_id: str = 'globals
             )
             built_mats[mat_key] = mat
 
-        UsdShade.MaterialBindingAPI.Apply(prim).Bind(mat, bindingStrength=UsdShade.Tokens.strongerThanDescendants)
+        # A mesh can include separately bound eyes, teeth and other non-skin
+        # regions. Replace its skin binding and explicitly update only subsets
+        # that shared the original skin material.
+        UsdShade.MaterialBindingAPI.Apply(prim).Bind(mat, bindingStrength=UsdShade.Tokens.weakerThanDescendants)
+        for subset_prim in skin_subsets:
+            UsdShade.MaterialBindingAPI.Apply(subset_prim).Bind(mat, bindingStrength=UsdShade.Tokens.weakerThanDescendants)
         bound_count += 1
 
     return bound_count

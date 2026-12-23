@@ -10,6 +10,7 @@ import {
   clampPrimaryBoneConstraints,
   computeSkeletonFK,
   detectSkeletonBasis,
+  enforceRigPins,
   eulerXYZToQuat,
   getToeBendDeg,
   mirrorPose,
@@ -469,4 +470,63 @@ test("limits and rest preset use true UsdSkel restJoints even when an upstream F
     vLen(vSub(fkReset.pos[rig.limbs.leftLeg.end], fkTrueRest.pos[rig.limbs.leftLeg.end])) < 1e-3,
     "Reset preset should restore true rest pose",
   );
+});
+
+test("pelvis, head, and independent hand pins hold their targets during full-body IK", () => {
+  const { joints, parents, paths } = buildMetaHumanSkeleton();
+  const rig = detectMetaHumanRig(paths, parents);
+  const fk0 = computeSkeletonFK(joints, parents);
+
+  // 1. Pinned pelvis stays anchored even when pulling a hand far past arm reach
+  const pelvisPinned = solveFullBodyHandleDrag(joints, parents, rig, "leftHand", [-0.9, 1.85, 0.9], {
+    followThrough: true,
+    followStrength: 1.0,
+    pins: { leftFoot: true, rightFoot: true, leftHand: false, rightHand: false, pelvis: true, head: false },
+  });
+  const fkPelvis = computeSkeletonFK(pelvisPinned, parents);
+  near(vLen(vSub(fkPelvis.pos[rig.pelvis], fk0.pos[rig.pelvis])), 0, 1e-5, "pinned pelvis should not shift");
+
+  // 2. Pinned head holds its world orientation when spine bends
+  const headRotBefore = fk0.rot[rig.head];
+  const bentSpine = applyGroupedChainRotation(joints, parents, rig, rig.spine, 25, 20, 0, true, undefined, true);
+  const fkHead = computeSkeletonFK(bentSpine, parents);
+  const headDelta = quatToAxisAngle(quatMul(fkHead.rot[rig.head], quatConj(headRotBefore))).rad * (180 / Math.PI);
+  assert.ok(headDelta < 2.0, `pinned head should hold orientation when spine bends, drifted ${headDelta.toFixed(2)}°`);
+
+  // 3. Independent hand pin: pin rightHand only while moving pelvis
+  const rightHandBefore = fk0.pos[rig.limbs.rightArm.end];
+  const leftHandBefore = fk0.pos[rig.limbs.leftArm.end];
+  const headPosBefore = fk0.pos[rig.head];
+  const movedPelvis = solveFullBodyHandleDrag(joints, parents, rig, "pelvis", [0.12, 0.90, 0.04], {
+    followThrough: true,
+    followStrength: 0.75,
+    pins: { leftFoot: true, rightFoot: true, leftHand: false, rightHand: true, pelvis: false, head: true },
+  });
+  const fkHands = computeSkeletonFK(movedPelvis, parents);
+  assert.ok(vLen(vSub(fkHands.pos[rig.limbs.rightArm.end], rightHandBefore)) < 3e-3, "pinned right hand stays locked in 3D");
+  assert.ok(vLen(vSub(fkHands.pos[rig.limbs.leftArm.end], leftHandBefore)) > 0.05, "unpinned left hand moves with torso");
+  assert.ok(
+    vLen(vSub(fkHands.pos[rig.head], headPosBefore)) < 0.025,
+    `pinned head stays anchored in 3D space when pelvis sways, drifted ${vLen(vSub(fkHands.pos[rig.head], headPosBefore)).toFixed(3)}m`,
+  );
+
+  // 4. enforceRigPins keeps pinned limbs & head locked during pelvis arc rotation
+  const bentStart = solveFullBodyHandleDrag(joints, parents, rig, "rightHand", [0.45, 1.35, 0.25], {
+    followThrough: false,
+    followStrength: 0,
+    pins: { leftFoot: true, rightFoot: true, leftHand: false, rightHand: false },
+  });
+  const fkBent = computeSkeletonFK(bentStart, parents);
+  const rotated = bentStart.map((j, i) => (i === rig.pelvis ? { ...j, rotationOffset: [0, -15, 0] } : { ...j }));
+  enforceRigPins(
+    bentStart,
+    rotated,
+    parents,
+    rig,
+    { leftFoot: true, rightFoot: true, leftHand: false, rightHand: true, head: true, pelvis: false },
+    { editedJointIndex: rig.pelvis, constraints: true },
+  );
+  const fkRot = computeSkeletonFK(rotated, parents);
+  assert.ok(vLen(vSub(fkRot.pos[rig.limbs.rightArm.end], fkBent.pos[rig.limbs.rightArm.end])) < 3e-3, "pinned right hand stays locked during pelvis rotation");
+  assert.ok(vLen(vSub(fkRot.pos[rig.limbs.leftLeg.tip], fkBent.pos[rig.limbs.leftLeg.tip])) < 3e-3, "pinned left toes stay locked during pelvis rotation");
 });

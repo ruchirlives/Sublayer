@@ -189,6 +189,7 @@ export type MaterialBindingRule = {
   targetQuery: string;
   materialPath: string;
   strength: "strongerThanDescendants" | "weakerThanDescendants";
+  shaderInputs?: Record<string, number | boolean>;
 };
 
 export type TransformTargetRule = {
@@ -370,6 +371,23 @@ export type HairSurfaceBinding = {
   targetMeshPath: string;
 };
 
+export type HairPostEffect = {
+  preset: "dreads" | "waves" | "curls" | "fill";
+  strandsPerGuide: number;
+  guideStep: number;
+  radius: number;
+  width: number;
+  turns: number;
+  seed: number;
+};
+
+export const strandPresets: Record<HairPostEffect["preset"], HairPostEffect> = {
+  dreads: { preset: "dreads", strandsPerGuide: 16, guideStep: 1, radius: .004, width: .0015, turns: 3, seed: 0 },
+  curls: { preset: "curls", strandsPerGuide: 6, guideStep: 1, radius: .003, width: .00025, turns: 5, seed: 0 },
+  waves: { preset: "waves", strandsPerGuide: 6, guideStep: 1, radius: .002, width: .00025, turns: 2, seed: 0 },
+  fill: { preset: "fill", strandsPerGuide: 8, guideStep: 1, radius: .001, width: .00015, turns: 0, seed: 0 },
+};
+
 export type HairSettings = {
   targetQuery: string;
   widthMode: "multiply" | "set";
@@ -395,6 +413,7 @@ export type HairSettings = {
   surfaceMeshPath?: string;
   surfaceBindings?: HairSurfaceBinding[];
   groomDeltas?: Record<string, HairGroomDelta>;
+  postEffect?: HairPostEffect;
   eyebrow?: EyebrowSettings;
   eyelash?: EyelashSettings;
   hairLocks?: HairLockEntry[];
@@ -982,7 +1001,20 @@ export type CharacterJointAttachment = {
   offsetRotation: [number, number, number];
   offsetScale: [number, number, number];
   offsetPivot?: [number, number, number];
+  centerOrigin?: boolean;
 };
+
+/** Move an attachment's origin to its current gizmo pivot in joint space. */
+export function moveAttachmentPrimToGizmo(
+  rule: Pick<CharacterJointAttachment, "offsetTranslation" | "offsetPivot">,
+): Pick<CharacterJointAttachment, "offsetTranslation" | "offsetPivot" | "centerOrigin"> {
+  const [tx, ty, tz] = rule.offsetTranslation;
+  const [px, py, pz] = rule.offsetPivot ?? [0, 0, 0];
+  const hasPivot = Math.abs(px) > 1e-6 || Math.abs(py) > 1e-6 || Math.abs(pz) > 1e-6;
+  return hasPivot
+    ? { offsetTranslation: [tx + px, ty + py, tz + pz], offsetPivot: undefined, centerOrigin: true }
+    : { offsetTranslation: [0, 0, 0], offsetPivot: undefined, centerOrigin: true };
+}
 
 export type CharacterSkeletonMerge = {
   id: string;
@@ -1518,6 +1550,7 @@ export type Data = {
   restructureRules?: RestructureRule[];
   sourceReplacements?: SourceReplacementRule[];
   sourcePassThrough?: boolean;
+  diskCachePath?: string;
   loadPayloads?: boolean;
   useAsPayload?: boolean;
   handoff?: Handoff | null;
@@ -1627,6 +1660,7 @@ export type ViewportSettings = {
   materials?: "auto" | "scene" | "solid" | null;
   camera?: ViewportCamera | null;
   activeCameraViewId?: string | null;
+  hybrid?: { settings: Record<string, unknown>; dots: unknown[] } | null;
 };
 export type SourceReplacementSelector = { mode: "prim" | "pattern"; value: string };
 export type SourceReplacementRule = {
@@ -2258,6 +2292,7 @@ export function graphPreview(
   project: StoredProject,
   targetNodeId: string,
   applicationInput = false,
+  projectDir?: string | null,
 ): string {
   const needed = new Set<string>();
   const queue = [targetNodeId];
@@ -2356,6 +2391,7 @@ export function graphPreview(
         ? { sourceReplacements: n.data.sourceReplacements } : {}),
       ...(n.data.operation === "source" && n.data.sourcePassThrough === false
         ? { sourcePassThrough: false } : {}),
+      ...(n.data.diskCachePath ? { diskCachePath: n.data.diskCachePath } : {}),
       ...(n.data.operation==="material_bind" ? {materialBindings:n.data.materialBindings || []}:{}),
       ...(n.data.operation==="light" ? {lightOverrides:n.data.lightOverrides || [], ...(typeof n.data.lightIntensityScale === "number" && n.data.lightIntensityScale > 0 ? {lightIntensityScale: n.data.lightIntensityScale} : {})}:{}),
       ...(n.data.operation === "camera" && n.data.cameraOverrides && Object.keys(n.data.cameraOverrides).length
@@ -2433,6 +2469,7 @@ export function graphPreview(
       .filter((d) => used.has(d.id))
       .map((d) => ({ id: d.id, path: d.path })),
     proceduralGraph,
+    ...(projectDir ? { projectDir } : {}),
     ...(Object.keys(globalValues).length ? { globalValues } : {}),
   });
 }

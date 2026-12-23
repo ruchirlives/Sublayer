@@ -581,6 +581,39 @@ class GraphTests(unittest.TestCase):
             self.assertAlmostEqual(UsdGeom.GetStageMetersPerUnit(stage),1)
             self.assertEqual(UsdGeom.GetStageUpAxis(stage),'Y')
 
+    def test_material_bind_library_materials_are_defined_and_traversable(self):
+        import hashlib
+        from pxr import UsdSkel
+        from usd_graph import compose_material_binding_node
+        geometry = Usd.Stage.CreateInMemory()
+        root = UsdSkel.Root.Define(geometry, '/Scene')
+        geometry.SetDefaultPrim(root.GetPrim())
+        UsdGeom.Mesh.Define(geometry, '/Scene/Eye')
+        library = Usd.Stage.CreateInMemory()
+        root = UsdGeom.Xform.Define(library, '/Scene')
+        library.SetDefaultPrim(root.GetPrim())
+        material = UsdShade.Material.Define(library, '/Scene/Looks/Eye')
+        shader = UsdShade.Shader.Define(library, material.GetPath().AppendChild('Shader'))
+        shader.CreateIdAttr('UsdPreviewSurface')
+        shader.CreateOutput('surface', Sdf.ValueTypeNames.Token)
+        material.CreateSurfaceOutput().ConnectToSource(shader.ConnectableAPI(), 'surface')
+        material.CreateSurfaceOutput('mdl').ConnectToSource(shader.ConnectableAPI(), 'surface')
+        shader.CreateInput('IoR', Sdf.ValueTypeNames.Float).Set(1.336)
+        edge = 'eye_library_materials'
+        target = '/Materials/MatLib_' + hashlib.sha256(edge.encode()).hexdigest()[:8] + '/Looks/Eye'
+        stage, keepalive = compose_material_binding_node([('geometry', geometry), (edge, library)], {
+            'materialBindings': [{'id': 'eye', 'targetQuery': '^/Scene/Eye$', 'materialPath': target, 'shaderInputs': {'IoR': 1.2, 'PathTracingQualitySwitch': True}}]
+        })
+        self.assertTrue(stage.GetDefaultPrim().IsA(UsdSkel.Root))
+        bound, _ = UsdShade.MaterialBindingAPI(stage.GetPrimAtPath('/Scene/Eye')).ComputeBoundMaterial()
+        self.assertEqual(str(bound.GetPath()), target)
+        self.assertIn(target, {str(prim.GetPath()) for prim in stage.Traverse()})
+        self.assertIn(target + '/Shader', {str(prim.GetPath()) for prim in stage.Traverse()})
+        self.assertAlmostEqual(UsdShade.Shader(stage.GetPrimAtPath(target + '/Shader')).GetInput('IoR').Get(), 1.2)
+        self.assertTrue(UsdShade.Shader(stage.GetPrimAtPath(target + '/Shader')).GetInput('PathTracingQualitySwitch').Get())
+        self.assertAlmostEqual(shader.GetInput('IoR').Get(), 1.336)
+        self.assertEqual([str(prim.GetPath()) for prim in stage.Traverse() if prim.IsA(UsdGeom.Mesh)], ['/Scene/Eye'])
+
     def test_multi_root_material_bindings_survive_namespacing(self):
         with tempfile.TemporaryDirectory() as folder:
             path=pathlib.Path(folder)/'multiple.usda'

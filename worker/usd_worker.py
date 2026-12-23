@@ -657,8 +657,8 @@ class Viewport:
     def render(self, request, *, preview=True, omit_bounds_lights=True):
         from pxr import Usd, UsdGeom, UsdImagingGL, Gf, Glf, CameraUtil, UsdLux, Sdf, Plug, Tf, UsdVol
         started = time.perf_counter()
-        width = int(finite_number(request.get('width', 960), 'width', 64, 2048))
-        height = int(finite_number(request.get('height', 640), 'height', 64, 2048))
+        width = int(finite_number(request.get('width', 960), 'width', 64, 4096))
+        height = int(finite_number(request.get('height', 640), 'height', 64, 4096))
         yaw = math.radians(finite_number(request.get('yaw', 35), 'yaw', -36000, 36000))
         pitch = math.radians(finite_number(request.get('pitch', 20), 'pitch', -90, 90))
         zoom = finite_number(request.get('zoom', 1), 'zoom', 0.001, 100)
@@ -677,7 +677,7 @@ class Viewport:
         bounds_mode = draw_mode == 'bounds'
         preview = preview and request.get('preparedPreview') is not False
         preview_bounds = bounds_mode and preview
-        if draw_mode == 'solid' or bounds_mode:
+        if draw_mode != 'shaded':
             materials = 'solid'
         interactive = request.get('interactive', False)
         if not isinstance(interactive, bool):
@@ -786,7 +786,9 @@ class Viewport:
                             nodes.append(n)
                     out['nodes'] = nodes
                     return out
-                if _strip_facial_g(self.current_graph) == _strip_facial_g(graph):
+                from usd_graph import has_guided_strands
+                if (not has_guided_strands(graph)
+                        and _strip_facial_g(self.current_graph) == _strip_facial_g(graph)):
                     old_by = {n.get('id'): n for n in (self.current_graph.get('nodes') or []) if isinstance(n, dict)}
                     changed_h = []
                     for n in graph.get('nodes') or []:
@@ -1184,8 +1186,14 @@ class Viewport:
                 canonical=Gf.BBox3d(visible_bounds, bounds_conversion).ComputeAlignedRange()
                 self.scene_radius = 1.0 if canonical.IsEmpty() else max(canonical.GetSize().GetLength() * .5, .001)
             self.camera_anchor=((Gf.Vec3d(0),1.0) if canonical.IsEmpty() else (canonical.GetMidpoint(),max(canonical.GetSize().GetLength()*.5,.001)))
+            explicit_anchor = request.get('cameraAnchor')
             req_anchor_center = request.get('anchorCenter')
             req_anchor_radius = request.get('anchorRadius')
+            if isinstance(explicit_anchor, dict):
+                if req_anchor_center is None:
+                    req_anchor_center = explicit_anchor.get('center')
+                if req_anchor_radius is None:
+                    req_anchor_radius = explicit_anchor.get('radius')
             if (
                 not target_prim
                 and isinstance(req_anchor_center, (list, tuple))
@@ -1202,6 +1210,30 @@ class Viewport:
             self.camera_fit_key=fit_key
             self.camera_anchor_translation = cur_trans
             self.camera_anchor_target = transform_target
+        if request.get('forceAnchor'):
+            explicit_anchor = request.get('cameraAnchor')
+            fc = request.get('anchorCenter')
+            fr = request.get('anchorRadius')
+            if isinstance(explicit_anchor, dict):
+                if fc is None:
+                    fc = explicit_anchor.get('center')
+                if fr is None:
+                    fr = explicit_anchor.get('radius')
+            if (
+                isinstance(fc, (list, tuple))
+                and len(fc) == 3
+                and all(isinstance(v, (int, float)) and math.isfinite(v) for v in fc)
+                and isinstance(fr, (int, float))
+                and math.isfinite(fr)
+                and fr > 0
+            ):
+                self.camera_anchor = (
+                    Gf.Vec3d(float(fc[0]), float(fc[1]), float(fc[2])),
+                    float(fr),
+                )
+                self._last_orbit_pivot_seq = request.get('orbitPivotSeq')
+                self.camera_anchor_translation = cur_trans
+                self.camera_anchor_target = transform_target
         center,radius=Gf.Vec3d(self.camera_anchor[0]),self.camera_anchor[1]
         req_up = str(request.get('upAxis', 'Y')).upper()
         if req_up == 'Z':
@@ -1504,20 +1536,35 @@ class Viewport:
             frustum.SetPerspective(fov, aspect, near_clip, far_clip)
         if self.size != (width, height):
             self.fbo = None
+            self.depth_fbo = None
             fmt = self.QtOpenGL.QOpenGLFramebufferObjectFormat()
             fmt.setAttachment(self.QtOpenGL.QOpenGLFramebufferObject.Attachment.CombinedDepthStencil)
-            fmt.setSamples(4)
+            fmt.setSamples(8)
             self.fbo = self.QtOpenGL.QOpenGLFramebufferObject(width, height, fmt)
+            if not self.fbo.isValid():
+                fmt.setSamples(4)
+                self.fbo = self.QtOpenGL.QOpenGLFramebufferObject(width, height, fmt)
             if not self.fbo.isValid():
                 fmt.setSamples(0)
                 self.fbo = self.QtOpenGL.QOpenGLFramebufferObject(width, height, fmt)
             if not self.fbo.isValid():
                 raise RuntimeError('Unable to allocate viewport framebuffer')
+            depth_fmt = self.QtOpenGL.QOpenGLFramebufferObjectFormat()
+            depth_fmt.setAttachment(self.QtOpenGL.QOpenGLFramebufferObject.Attachment.CombinedDepthStencil)
+            depth_fmt.setSamples(0)
+            dfbo = self.QtOpenGL.QOpenGLFramebufferObject(width, height, depth_fmt)
+            self.depth_fbo = dfbo if dfbo.isValid() else None
             self.size = (width, height)
+        wireframe_overlay = bool(request.get('wireframeOverlay', False)) and draw_mode == 'wireframe'
+        wf_fade_start = request.get('wireframeFadeStart')
+        wf_fade_end = request.get('wireframeFadeEnd')
         self.fbo.bind()
         GL = self.GL
         GL.glViewport(0, 0, width, height)
-        GL.glClearColor(0.055, 0.08, 0.09, 1)
+        if wireframe_overlay:
+            GL.glClearColor(0.0, 0.0, 0.0, 1.0)
+        else:
+            GL.glClearColor(0.055, 0.08, 0.09, 1)
         GL.glClear(GL.GL_COLOR_BUFFER_BIT | GL.GL_DEPTH_BUFFER_BIT)
         engine = self.engine
         engine.SetCameraState(view, frustum.ComputeProjectionMatrix())
@@ -1614,7 +1661,7 @@ class Viewport:
         self._bounds_proxy_key = proxy_key
         params = UsdImagingGL.RenderParams()
         params.frame = Usd.TimeCode(frame + getattr(self, '_pose_time_bump', 0.0))
-        params.clearColor = Gf.Vec4f(0.055, 0.08, 0.09, 1)
+        params.clearColor = Gf.Vec4f(0.0, 0.0, 0.0, 1.0) if wireframe_overlay else Gf.Vec4f(0.055, 0.08, 0.09, 1)
         params.enableLighting = draw_mode in ('shaded', 'solid')
         params.enableSceneLights = (draw_mode == 'shaded') and scene_materials
         params.enableSceneMaterials = scene_materials and (draw_mode == 'shaded')
@@ -1623,6 +1670,8 @@ class Viewport:
         params.showGuides = False
         params.complexity = 1.0 if not scene_materials else complexity_map.get(complexity_name, 1.1)
         params.drawMode = draw_mode_map[draw_mode]
+        if draw_mode == 'wireframe':
+            params.cullStyle = UsdImagingGL.CullStyle.CULL_STYLE_BACK
         params.enableSampleAlphaToCoverage = (draw_mode == 'shaded') and scene_materials
         transform_edit = transform_edit_view(stage, graph, request.get('transformGizmoNodeId'),
                                              request.get('transformEdit'), frame, view_conversion, self.camera_anchor[0])
@@ -1644,6 +1693,41 @@ class Viewport:
         if shader_paths and not storm_preview:
             self.fbo.release()
             raise ValueError('Storm could not compile shaders for this output. Try Solid materials or a different renderer.')
+        z_surf = None
+        dfbo = getattr(self, 'depth_fbo', None)
+        if draw_mode == 'wireframe' and dfbo is not None and dfbo.isValid():
+            try:
+                import numpy as _np
+                depth_params = UsdImagingGL.RenderParams()
+                depth_params.frame = params.frame
+                depth_params.clearColor = Gf.Vec4f(0.0, 0.0, 0.0, 1.0)
+                depth_params.enableLighting = False
+                depth_params.enableSceneLights = False
+                depth_params.enableSceneMaterials = False
+                depth_params.showRender = params.showRender
+                depth_params.showProxy = params.showProxy
+                depth_params.showGuides = False
+                depth_params.complexity = 1.0
+                depth_params.drawMode = UsdImagingGL.DrawMode.DRAW_SHADED_FLAT
+                depth_params.highlight = False
+                engine.Render(render_root, depth_params)
+                GL.glFinish()
+                self.QtOpenGL.QOpenGLFramebufferObject.blitFramebuffer(
+                    dfbo, self.fbo, GL.GL_DEPTH_BUFFER_BIT, GL.GL_NEAREST,
+                )
+                dfbo.bind()
+                surf_buf = GL.glReadPixels(0, 0, width, height, GL.GL_DEPTH_COMPONENT, GL.GL_FLOAT)
+                dfbo.release()
+                self.fbo.bind()
+                z_surf = _np.frombuffer(surf_buf, dtype=_np.float32).reshape((height, width))[::-1].copy()
+                if wireframe_overlay:
+                    GL.glClearColor(0.0, 0.0, 0.0, 1.0)
+                else:
+                    GL.glClearColor(0.055, 0.08, 0.09, 1)
+                GL.glClear(GL.GL_COLOR_BUFFER_BIT | GL.GL_DEPTH_BUFFER_BIT)
+            except Exception as _occ_exc:
+                z_surf = None
+                print(f'Wireframe depth pre-pass skipped: {_occ_exc}', file=sys.stderr)
         while True:
             try:
                 engine.Render(render_root, params)
@@ -1664,12 +1748,78 @@ class Viewport:
         render_ms = (time.perf_counter() - render_start) * 1000
         capture_start = time.perf_counter()
         image = self.fbo.toImage()
+        if draw_mode == 'wireframe':
+            try:
+                import numpy as _np
+                qimg = image.convertToFormat(self.QtGui.QImage.Format.Format_RGBA8888)
+                ptr = qimg.constBits()
+                arr = _np.frombuffer(ptr, dtype=_np.uint8, count=width * height * 4).reshape((height, width, 4)).copy()
+                z_wire = None
+                if dfbo is not None and dfbo.isValid():
+                    self.QtOpenGL.QOpenGLFramebufferObject.blitFramebuffer(
+                        dfbo, self.fbo, GL.GL_DEPTH_BUFFER_BIT, GL.GL_NEAREST,
+                    )
+                    dfbo.bind()
+                    wire_buf = GL.glReadPixels(0, 0, width, height, GL.GL_DEPTH_COMPONENT, GL.GL_FLOAT)
+                    dfbo.release()
+                    self.fbo.bind()
+                    z_wire = _np.frombuffer(wire_buf, dtype=_np.float32).reshape((height, width))[::-1].copy()
+
+                def _linearize_z(z_arr):
+                    if is_ortho:
+                        return near_clip + z_arr * (far_clip - near_clip)
+                    ndc = z_arr * 2.0 - 1.0
+                    return (2.0 * near_clip * far_clip) / _np.maximum(1e-6, (far_clip + near_clip - ndc * (far_clip - near_clip)))
+
+                vis_weight = None
+                lin_wire = _linearize_z(z_wire) if z_wire is not None else None
+                if z_surf is not None and lin_wire is not None:
+                    lin_surf = _linearize_z(z_surf)
+                    fg = _np.where(z_surf < 0.99999, lin_surf, 0.0)
+                    pad = _np.pad(fg, 2, mode='edge')
+                    lin_max = _np.maximum.reduce([
+                        pad[dy:dy + height, dx:dx + width]
+                        for dy in range(5)
+                        for dx in range(5)
+                    ])
+                    bias = _np.maximum(1e-4 * eye_distance, lin_max * 0.003)
+                    allow = _np.where(lin_max > 0.0, lin_max + bias, far_clip * 2.0)
+                    vis_weight = _np.where(lin_wire <= allow, 1.0, 0.0).astype(_np.float32)
+
+                if wireframe_overlay:
+                    # Convert wireframe luminance into clean antialiased alpha on white lines
+                    luma = arr[:, :, :3].max(axis=2).astype(_np.float32) / 255.0
+                    alpha = _np.clip(luma * 1.35, 0.0, 1.0)
+                    if vis_weight is not None:
+                        alpha = alpha * vis_weight
+                    if (lin_wire is not None and wf_fade_start is not None and wf_fade_end is not None
+                            and float(wf_fade_end) > float(wf_fade_start) and float(wf_fade_end) > 0.0):
+                        d0 = max(1e-4, float(wf_fade_start) * eye_distance)
+                        d1 = max(d0 + 1e-4, float(wf_fade_end) * eye_distance)
+                        t = _np.clip((lin_wire - d0) / (d1 - d0), 0.0, 1.0)
+                        fade = 1.0 - (t * t * (3.0 - 2.0 * t))
+                        alpha = alpha * fade
+                    out = _np.zeros_like(arr)
+                    out[:, :, 0] = 255
+                    out[:, :, 1] = 255
+                    out[:, :, 2] = 255
+                    out[:, :, 3] = _np.clip(alpha * 255.0, 0, 255).astype(_np.uint8)
+                    image = self.QtGui.QImage(out.data, width, height, width * 4, self.QtGui.QImage.Format.Format_RGBA8888).copy()
+                elif vis_weight is not None:
+                    bg = _np.array([14.0, 20.0, 23.0], dtype=_np.float32)
+                    rgb = arr[:, :, :3].astype(_np.float32)
+                    vw = vis_weight[:, :, None]
+                    arr[:, :, :3] = _np.clip(rgb * vw + bg * (1.0 - vw), 0.0, 255.0).astype(_np.uint8)
+                    image = self.QtGui.QImage(arr.data, width, height, width * 4, self.QtGui.QImage.Format.Format_RGBA8888).copy()
+            except Exception as _wf_exc:
+                print(f'Wireframe occlusion/overlay post-process skipped: {_wf_exc}', file=sys.stderr)
         data = self.QtCore.QByteArray()
         buffer = self.QtCore.QBuffer(data)
         buffer.open(self.QtCore.QIODevice.OpenModeFlag.WriteOnly)
-        # JPEG avoids PNG compression cost during motion; idle frames stay lossless.
-        encoding = 'jpeg' if interactive else 'png'
-        if not image.save(buffer, 'JPG' if interactive else 'PNG', 85 if interactive else -1):
+        # JPEG avoids PNG compression cost during motion; idle frames and wireframe overlays stay lossless PNG.
+        use_jpeg = interactive and not wireframe_overlay
+        encoding = 'jpeg' if use_jpeg else 'png'
+        if not image.save(buffer, 'JPG' if use_jpeg else 'PNG', 85 if use_jpeg else -1):
             raise RuntimeError('Failed to encode viewport frame')
         buffer.close()
         encoded = bytes(data)
@@ -1994,6 +2144,58 @@ def dispatch(request):
         except Exception:
             pass
         return {'cleared': True, 'cachedScenes': 0}
+    if operation == 'cache_node_stage':
+        import copy as _copy
+        import re as _re
+        import uuid as _uuid
+        graph = request.get('graph')
+        node_id = str(request.get('nodeId') or '').strip()
+        project_path = str(request.get('projectPath') or '').strip()
+        frame_val = float(request.get('frame') or 0.0)
+        if not isinstance(graph, dict) or not node_id:
+            raise ValueError('cache_node_stage requires graph and nodeId')
+        if not project_path:
+            raise ValueError('Save the project first so a project folder is set for caching')
+        project_dir = os.path.dirname(os.path.abspath(project_path))
+        if not os.path.isdir(project_dir):
+            raise ValueError(f'Project folder does not exist: {project_dir}')
+        cache_dir = os.path.join(project_dir, 'cache')
+        os.makedirs(cache_dir, exist_ok=True)
+        safe_id = _re.sub(r'[^A-Za-z0-9._-]+', '_', node_id).strip('._') or 'node'
+        cache_path = os.path.join(cache_dir, f'{safe_id}.usdc')
+        rel_cache_path = f'cache/{safe_id}.usdc'
+        eval_graph = _copy.deepcopy(graph)
+        eval_graph['targetNodeId'] = node_id
+        eval_graph['projectDir'] = project_dir
+        for n in eval_graph.get('nodes') or []:
+            if n.get('id') == node_id:
+                n.pop('diskCachePath', None)
+        from usd_graph import compile_graph
+        stage, keepalive, _stats = compile_graph(eval_graph, reload=False, frame=frame_val)
+        flat_layer = stage.Flatten()
+        tmp_path = os.path.join(cache_dir, f'.{safe_id}.{_uuid.uuid4().hex[:8]}.tmp.usdc')
+        try:
+            if not flat_layer.Export(tmp_path):
+                raise RuntimeError(f'Failed to export node cache to {cache_path}')
+            os.replace(tmp_path, cache_path)
+        finally:
+            if os.path.isfile(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+        clear_graph_caches()
+        del flat_layer, stage, keepalive
+        return {
+            'cachePath': rel_cache_path,
+            'resolvedPath': cache_path,
+            'nodeId': node_id,
+            'bytes': os.path.getsize(cache_path),
+        }
+    if operation == 'release_node_cache':
+        # Do not delete the .usdc file on disk so Undo can restore the cache link.
+        clear_graph_caches()
+        return {'released': True, 'removed': False}
     if operation == 'export_zbrush_goz':
         from usd_graph import export_zbrush_goz
         return export_zbrush_goz(request)

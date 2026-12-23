@@ -314,6 +314,15 @@ export function TransformGizmo({
   const [hoverKind, setHoverKind] = useState<DragMode | null>(null);
   const [activeAxis, setActiveAxis] = useState<AxisIdx | "all" | null>(null);
   const [activeKind, setActiveKind] = useState<DragMode | null>(null);
+  const [rotIndicator, setRotIndicator] = useState<{
+    axis: AxisIdx;
+    startAngle: number;
+    deltaRad: number;
+    signedDeg: number;
+    snapped: boolean;
+    fine: boolean;
+    previewMat: Mat3;
+  } | null>(null);
 
   const dragRef = useRef<{
     mode: DragMode;
@@ -359,7 +368,7 @@ export function TransformGizmo({
         return;
       }
       if (e.key === "Escape" && dragRef.current && onCancel) {
-        dragRef.current = null; setActiveAxis(null); setActiveKind(null); onInteractingChange?.(false); onCancel(); return;
+        dragRef.current = null; setActiveAxis(null); setActiveKind(null); setRotIndicator(null); onInteractingChange?.(false); onCancel(); return;
       }
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       const key = e.key.toLowerCase();
@@ -609,6 +618,15 @@ export function TransformGizmo({
       let deltaRad = angle - d.startAngle;
       while (deltaRad > Math.PI) deltaRad -= Math.PI * 2;
       while (deltaRad < -Math.PI) deltaRad += Math.PI * 2;
+      const fine = e.ctrlKey;
+      const snapped = e.shiftKey;
+      if (fine) {
+        deltaRad *= 0.2;
+      }
+      if (snapped) {
+        const snapRad = 15 * DEG2RAD;
+        deltaRad = Math.round(deltaRad / snapRad) * snapRad;
+      }
       const signedRad = deltaRad * d.rotSign;
       const deltaMat = mat3AxisAngle(d.axis, signedRad);
       const nextMat =
@@ -617,6 +635,15 @@ export function TransformGizmo({
           : d.parentRot && d.parentRotT
             ? mulMat3(mulMat3(mulMat3(d.parentRotT, deltaMat), d.parentRot), d.startRotMat)
             : mulMat3(deltaMat, d.startRotMat);
+      setRotIndicator({
+        axis: d.axis,
+        startAngle: d.startAngle,
+        deltaRad,
+        signedDeg: signedRad * RAD2DEG,
+        snapped,
+        fine,
+        previewMat: nextMat,
+      });
       next.rotation = extractEulerXYZ(nextMat);
     } else if (d.mode === "scale") {
       if (d.axis === "all") {
@@ -641,6 +668,7 @@ export function TransformGizmo({
     dragRef.current = null;
     setActiveAxis(null);
     setActiveKind(null);
+    setRotIndicator(null);
     onInteractingChange?.(false);
     onCommit?.();
   }
@@ -749,6 +777,108 @@ export function TransformGizmo({
           overflow: "visible",
         }}
       >
+        {showRotate && rotIndicator && (() => {
+          const cx = basis.center[0];
+          const cy = basis.center[1];
+          const r = 74;
+          const a0 = rotIndicator.startAngle;
+          const a1 = a0 + rotIndicator.deltaRad;
+          const x0 = cx + Math.cos(a0) * r;
+          const y0 = cy + Math.sin(a0) * r;
+          const x1 = cx + Math.cos(a1) * r;
+          const y1 = cy + Math.sin(a1) * r;
+          const largeArc = Math.abs(rotIndicator.deltaRad) > Math.PI ? 1 : 0;
+          const sweep = rotIndicator.deltaRad >= 0 ? 1 : 0;
+          const axisColor = (["#ff5a52", "#55d172", "#559cff"] as const)[rotIndicator.axis];
+          const axisLabel = (["X", "Y", "Z"] as const)[rotIndicator.axis];
+          const degStr = `${axisLabel} ${rotIndicator.signedDeg >= 0 ? "+" : ""}${rotIndicator.signedDeg.toFixed(1)}°${rotIndicator.snapped ? " · 15°" : rotIndicator.fine ? " · FINE" : ""}`;
+          const midA = a0 + rotIndicator.deltaRad * 0.5;
+          const lx = cx + Math.cos(midA) * (r + 28);
+          const ly = cy + Math.sin(midA) * (r + 28);
+          const pillW = rotIndicator.snapped || rotIndicator.fine ? 104 : 72;
+          // 60 FPS lightweight 3D wireframe cube rotated by previewMat
+          const cubeR = 26;
+          const m = parentFrames.rot
+            ? mulMat3(parentFrames.rot, rotIndicator.previewMat)
+            : rotIndicator.previewMat;
+          const projectCubeCorner = (sx: number, sy: number, sz: number): [number, number] => {
+            const corner = mulMat3Vec(m, [sx, sy, sz]);
+            return [cx + dot(corner, basis.right) * cubeR, cy - dot(corner, basis.cameraUp) * cubeR];
+          };
+          const corners: [number, number][] = [
+            projectCubeCorner(-1, -1, -1),
+            projectCubeCorner(1, -1, -1),
+            projectCubeCorner(1, 1, -1),
+            projectCubeCorner(-1, 1, -1),
+            projectCubeCorner(-1, -1, 1),
+            projectCubeCorner(1, -1, 1),
+            projectCubeCorner(1, 1, 1),
+            projectCubeCorner(-1, 1, 1),
+          ];
+          const cubeEdges: [number, number][] = [
+            [0, 1], [1, 2], [2, 3], [3, 0],
+            [4, 5], [5, 6], [6, 7], [7, 4],
+            [0, 4], [1, 5], [2, 6], [3, 7],
+          ];
+          return (
+            <g style={{ pointerEvents: "none" }}>
+              {cubeEdges.map(([i, j], idx) => (
+                <line
+                  key={`cube-${idx}`}
+                  x1={corners[i][0]}
+                  y1={corners[i][1]}
+                  x2={corners[j][0]}
+                  y2={corners[j][1]}
+                  stroke={axisColor}
+                  strokeOpacity={0.55}
+                  strokeWidth={1.1}
+                />
+              ))}
+              {rotIndicator.snapped && Array.from({ length: 24 }, (_, k) => {
+                const ta = a0 + (k * 15) * DEG2RAD;
+                const inner = k % 3 === 0 ? r - 7 : r - 4;
+                return (
+                  <line
+                    key={`tick-${k}`}
+                    x1={cx + Math.cos(ta) * inner}
+                    y1={cy + Math.sin(ta) * inner}
+                    x2={cx + Math.cos(ta) * r}
+                    y2={cy + Math.sin(ta) * r}
+                    stroke="rgba(255,255,255,0.55)"
+                    strokeWidth={k % 3 === 0 ? 1.5 : 1}
+                  />
+                );
+              })}
+              {Math.abs(rotIndicator.deltaRad) > 0.01 && (
+                <path
+                  d={`M ${cx} ${cy} L ${x0} ${y0} A ${r} ${r} 0 ${largeArc} ${sweep} ${x1} ${y1} Z`}
+                  fill={axisColor}
+                  fillOpacity={0.22}
+                  stroke={axisColor}
+                  strokeWidth={1.5}
+                  strokeOpacity={0.85}
+                />
+              )}
+              <line x1={cx} y1={cy} x2={x0} y2={y0} stroke="rgba(255,255,255,0.65)" strokeWidth={1.25} strokeDasharray="3 3" />
+              <line x1={cx} y1={cy} x2={x1} y2={y1} stroke="#ffffff" strokeWidth={1.75} />
+              <circle cx={x1} cy={y1} r={3.5} fill="#ffffff" stroke={axisColor} strokeWidth={1.5} />
+              <g transform={`translate(${lx}, ${ly})`}>
+                <rect x={-pillW / 2} y={-11} width={pillW} height={22} rx={11} fill="rgba(12, 17, 26, 0.92)" stroke={axisColor} strokeWidth={1.25} />
+                <text
+                  x={0}
+                  y={4}
+                  textAnchor="middle"
+                  fill="#f8fafc"
+                  fontSize="11"
+                  fontWeight="600"
+                  fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+                >
+                  {degStr}
+                </text>
+              </g>
+            </g>
+          );
+        })()}
         {showRotate &&
           rotationRings.map((ring) => {
             const highlighted =

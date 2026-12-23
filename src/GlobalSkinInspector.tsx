@@ -160,6 +160,44 @@ export function GlobalSkinInspector({
     );
   };
 
+  const colorRow = (
+    label: string,
+    rgb: [number, number, number],
+    onRgb: (next: [number, number, number]) => void,
+  ) => {
+    const hex = rgbToHex(rgb);
+    return (
+      <label
+        style={{
+          display: "flex",
+          flexDirection: "row",
+          justifyContent: "space-between",
+          alignItems: "center",
+          gap: 8,
+          fontSize: 11,
+        }}
+      >
+        <span>{label}</span>
+        <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+          <span style={{ opacity: 0.7, fontFamily: "monospace", fontSize: 10 }}>{hex.toUpperCase()}</span>
+          <input
+            type="color"
+            value={hex}
+            style={{
+              width: 44,
+              height: 24,
+              padding: 2,
+              borderRadius: 4,
+              cursor: "pointer",
+              background: hex,
+            }}
+            onChange={(e) => onRgb(hexToRgb(e.target.value))}
+          />
+        </span>
+      </label>
+    );
+  };
+
   return (
     <div className="inspector-stack">
       <label>
@@ -287,14 +325,7 @@ export function GlobalSkinInspector({
               </select>
             </label>
           )}
-          <label style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11 }}>
-            <span>Skin Tint</span>
-            <input
-              type="color"
-              value={rgbToHex(gs.skinTint)}
-              onChange={(e) => update({ skinTint: hexToRgb(e.target.value) })}
-            />
-          </label>
+          {colorRow("Skin Tint", gs.skinTint, (skinTint) => update({ skinTint }, false))}
           {slider("AO Strength", "aoStrength", 0, 1, 0.01)}
         </div>
       </details>
@@ -335,23 +366,9 @@ export function GlobalSkinInspector({
         <summary style={{ cursor: "pointer", fontWeight: 600, fontSize: 12 }}>Makeup (Head)</summary>
         <div className="inspector-stack" style={{ marginTop: 6, gap: 5 }}>
           {slider("Makeup (Shadow / Blush)", "makeupStrength", 0, 1, 0.01)}
-          <label style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11 }}>
-            <span>Makeup Color</span>
-            <input
-              type="color"
-              value={rgbToHex(gs.makeupColor)}
-              onChange={(e) => update({ makeupColor: hexToRgb(e.target.value) }, false)}
-            />
-          </label>
+          {colorRow("Makeup Color", gs.makeupColor, (makeupColor) => update({ makeupColor }, false))}
           {slider("Lip Tint", "lipStrength", 0, 1, 0.01)}
-          <label style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11 }}>
-            <span>Lip Color</span>
-            <input
-              type="color"
-              value={rgbToHex(gs.lipColor)}
-              onChange={(e) => update({ lipColor: hexToRgb(e.target.value) }, false)}
-            />
-          </label>
+          {colorRow("Lip Color", gs.lipColor, (lipColor) => update({ lipColor }, false))}
           <label>
             Eyeliner Style
             <select

@@ -770,3 +770,7 @@ input[type="number"]{-moz-appearance:textfield;padding-right:18px !important}
 .animation-table-actions { padding:.35rem .55rem; }
 .motion-plugin-settings { padding:1rem; }
 .motion-plugin-settings ul { padding-left:1rem; }
+
+.card[data-disk-cached="true"]{border:2px solid #34d399;box-shadow:0 0 0 1px rgba(52,211,153,.35),0 0 14px rgba(52,211,153,.22)}
+.card[data-disk-cached="true"].selected{border-color:#6ee7b7;box-shadow:0 0 0 2px rgba(110,231,183,.45),0 0 20px rgba(52,211,153,.35)}
+.card[data-disk-cached="missing"]{border:2px dashed #f59e0b;box-shadow:0 0 12px rgba(245,158,11,.25)}

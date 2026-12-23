@@ -1,6 +1,7 @@
 """Tests for cross-project MaterialX, Blender MaterialX, and imported-project caches."""
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -160,6 +161,48 @@ class SharedMaterialAndBlenderCacheTests(unittest.TestCase):
         self.assertEqual(UsdGeom.GetStageMetersPerUnit(wrapped), 1.0)
         surface = UsdShade.Shader(wrapped.GetPrimAtPath(bound_mat.GetPath().AppendChild("StandardSurface")))
         self.assertAlmostEqual(surface.GetInput("subsurface_scale").Get(), 0.035)
+
+    def test_concurrent_blender_workers_share_one_cold_extraction(self):
+        blend_path = os.path.join(self.root, "asset.blend")
+        marker = os.path.join(self.root, "extractions.txt")
+        with open(blend_path, "wb") as f:
+            f.write(b"BLENDER-dummy")
+        script = r'''
+import json, os, sys, time
+from pxr import Usd, UsdGeom
+import usd_graph
+blend_path, marker = sys.argv[1:]
+def extract(cmd, payload):
+    with open(marker, "a") as out:
+        out.write("extracted\n")
+    time.sleep(0.6)
+    path = json.loads(payload)["usdPath"]
+    layer = Usd.Stage.CreateInMemory()
+    root = UsdGeom.Xform.Define(layer, "/root")
+    layer.SetDefaultPrim(root.GetPrim())
+    UsdGeom.Mesh.Define(layer, "/root/Body")
+    assert layer.GetRootLayer().Export(path)
+    meta = json.dumps({"scene":"Scene", "sceneObjects":["Body"], "defaultVisible":["Body"]})
+    return 0, "ORCHFLOW_BLENDER_META:" + meta + "\nORCHFLOW_BLENDER_EXPORT:SUCCESS\n", ""
+usd_graph.find_blender_executable = lambda: "fake-blender"
+usd_graph._run_blender_extract_process = extract
+entry = usd_graph._get_or_extract_full_blender_layer(blend_path, os.path.getmtime(blend_path), ["Body"], scene_name="Scene")
+assert entry["layer"].GetPrimAtPath("/root/Body")
+'''
+        env = dict(os.environ, PYTHONPATH=os.path.dirname(usd_graph.__file__))
+        cmd = [sys.executable, "-c", script, blend_path, marker]
+        processes = [subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) for _ in range(2)]
+        try:
+            for process in processes:
+                out, _ = process.communicate(timeout=30)
+                self.assertEqual(process.returncode, 0, out)
+        finally:
+            for process in processes:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+        with open(marker) as f:
+            self.assertEqual(f.read().splitlines(), ["extracted"])
 
     def test_imported_sublayer_project_cached_for_source_frame(self):
         src_usd = os.path.join(self.root, "prop.usda")

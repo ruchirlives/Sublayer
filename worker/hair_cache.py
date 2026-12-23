@@ -101,6 +101,18 @@ def _save_hair_disk_cache(cache_key: str, frame_results: dict) -> None:
                 pass
 
 
+def _norm_cache_val(v):
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, float):
+        if v.is_integer():
+            return int(v)
+        return round(v, 8)
+    if isinstance(v, (list, tuple)):
+        return [_norm_cache_val(x) for x in v]
+    return v
+
+
 def _compute_cache_key(prim_path, cfg, rest_pts_np, counts_np, collider_paths, fps):
     """Compute a deterministic SHA-256 key for a Hair node simulation cache entry."""
     h = hashlib.sha256()
@@ -122,8 +134,8 @@ def _compute_cache_key(prim_path, cfg, rest_pts_np, counts_np, collider_paths, f
         "friction",
         "colliderQuery",
     ):
-        h.update(f"{k}={cfg.get(k)};".encode("utf-8"))
-    h.update(f"fps={fps};".encode("utf-8"))
+        h.update(f"{k}={_norm_cache_val(cfg.get(k))};".encode("utf-8"))
+    h.update(f"fps={_norm_cache_val(fps)};".encode("utf-8"))
     h.update(",".join(collider_paths).encode("utf-8"))
     h.update(counts_np.tobytes())
     h.update(rest_pts_np.tobytes())

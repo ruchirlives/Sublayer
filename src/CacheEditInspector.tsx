@@ -440,7 +440,7 @@ export function CacheEditInspector({
               <Numeric label="Anatomy intensity" value={settings.anatomyIntensity ?? 1.0} min={0.1} max={100} step={0.5}
                 onValue={(v) => patch({ anatomyIntensity: clamp(v, 0.1, 100) })} />
             </Setting>
-            <Setting label="Écorché asset (USD / OBJ / Blend)" description="Optional external anatomical écorché file (e.g. Blender Human Base Meshes skull/skeleton .blend, Z-Anatomy, or USD/OBJ) loaded from its original location.">
+            <Setting label="Écorché asset (USD / OBJ / Blend)" description="Select the external anatomy, then use Fit in the sculpt viewport. Full Z-Anatomy automatically fits to supported MetaHuman joints and skin.">
               <div style={{ display: "flex", gap: 6, alignItems: "center", width: "100%" }}>
                 <span style={{ flex: 1, fontSize: 11, opacity: 0.85, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={settings.ecorchePath || "Built-in procedural écorché"}>
                   {settings.ecorchePath ? settings.ecorchePath.split(/[\\/]/).pop() : "Built-in procedural"}

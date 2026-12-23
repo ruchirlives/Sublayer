@@ -398,6 +398,28 @@ async fn render_output(
         .map_err(|e| e.to_string())?
 }
 #[tauri::command]
+fn write_output_image(
+    directory: String,
+    filename: String,
+    bytes: Vec<u8>,
+) -> Result<String, String> {
+    if directory.trim().is_empty() || filename.trim().is_empty() {
+        return Err("Output directory and filename are required".into());
+    }
+    let dir = std::path::PathBuf::from(directory);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Failed to create output directory: {e}"))?;
+    let path = dir.join(filename);
+    std::fs::write(&path, &bytes).map_err(|e| format!("Failed to write output image: {e}"))?;
+    Ok(path.to_string_lossy().to_string())
+}
+#[tauri::command]
+fn build_output_evaluation_graph(
+    project: Project,
+    node_id: String,
+) -> Result<serde_json::Value, String> {
+    application::evaluation_graph(&project, &node_id, false)
+}
+#[tauri::command]
 async fn review_application_publication(
     project: Project,
     node_id: String,
@@ -2460,6 +2482,8 @@ pub fn run() {
             apply_live_adjustment,
             export_live_output,
             render_output,
+            write_output_image,
+            build_output_evaluation_graph,
             inspect_comfy_workflow,
             queue_comfy_workflow,
             check_comfy_workflow,

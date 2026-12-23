@@ -98,6 +98,7 @@ TOOLBAR_ITEMS = [
     ("tool:physics", "Phys", True, 38),
     ("action:smoothAll", "SmoothAll", False, 64),
     ("action:undo", "Undo", False, 42),
+    ("toggle:previewHairFx", "Preview FX", True, 76),
     ("toggle:livePhysics", "LivePhys", True, 58),
     ("toggle:showPins", "Pins", True, 38),
     ("action:radiusDown", "Rad-", False, 38),
@@ -144,7 +145,7 @@ CLOTH_TOOLBAR_ITEMS = [
     # Row 2: Live Physics, Timeline Sim, Playback & Viewport controls
     ("toggle:livePhysics", "ClothPhys", True, 72, 2),
     ("toggle:anatomyPhysics", "AnatomyPhys", True, 92, 2),
-    ("action:anatomyPrepare", "Prep", False, 46, 2),
+    ("action:anatomyPrepare", "Fit", False, 46, 2),
     ("action:anatomyReset", "AnatRst", False, 62, 2),
     ("toggle:simRunning", "Sim", True, 44, 2),
     ("action:stepFrame", "Sim+1", False, 52, 2),
@@ -286,6 +287,8 @@ user32.UnregisterClassW.argtypes = [wt.LPCWSTR, wt.HINSTANCE]
 user32.UnregisterClassW.restype = wt.BOOL
 user32.LoadCursorW.argtypes = [wt.HINSTANCE, wt.LPCWSTR]
 user32.LoadCursorW.restype = wt.HANDLE
+user32.GetFocus.restype = wt.HWND
+user32.EnableWindow.argtypes = [wt.HWND, wt.BOOL]
 user32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
 user32.ShowWindow.restype = wt.BOOL
 user32.UpdateWindow.argtypes = [wt.HWND]
@@ -383,7 +386,7 @@ class NativeCudaViewport:
         self.on_input = on_input
         self.mode = mode if mode in ("hair", "cloth") else "hair"
         self._toolbar_items = CLOTH_TOOLBAR_ITEMS if self.mode == "cloth" else TOOLBAR_ITEMS
-        self._toolbar_h = CLOTH_TOOLBAR_H if self.mode == "cloth" else TOOLBAR_H
+        self._toolbar_h = CLOTH_TOOLBAR_H if self.mode == "cloth" else TOOLBAR_H + 34
         self._hwnd = None
         self._canvas_hwnd = None
         self._status_hwnd = None
@@ -546,6 +549,9 @@ class NativeCudaViewport:
         for idx, item in enumerate(self._toolbar_items, start=100):
             cmd_id, _, is_toggle = item[0], item[1], item[2]
             bh = self._btn_hwnds.get(idx)
+            if bh and self.mode == "hair":
+                if cmd_id == "toggle:previewHairFx":
+                    user32.EnableWindow(bh, self._toggles.get("hasHairFx", False))
             if not bh or not is_toggle:
                 continue
             if cmd_id.startswith("tool:"):
@@ -631,6 +637,24 @@ class NativeCudaViewport:
             if msg == WM_COMMAND:
                 ctrl_id = int(wp) & 0xFFFF
                 notify_code = (int(wp) >> 16) & 0xFFFF
+                if 300 <= ctrl_id <= 306 and not getattr(self, "_syncing_fx", False):
+                    if ctrl_id == 300 and notify_code == 1:
+                        idx = user32.SendMessageW(self._fx_controls["preset"], 0x0147, 0, 0)
+                        if 0 <= idx < 5 and self.on_input:
+                            self.on_input({"type":"toolbar","command":"set:hairFx","fxKey":"preset","fxValue":("off","dreads","waves","curls","fill")[idx]})
+                    elif ctrl_id > 300 and notify_code == 0x0300:
+                        key, lo, hi, integral = self._fx_fields[ctrl_id - 301]
+                        control = self._fx_controls.get(key)
+                        if control:
+                            buf = ctypes.create_unicode_buffer(40)
+                            user32.GetWindowTextW(control, buf, 40)
+                            try:
+                                val = float(buf.value)
+                                if lo <= val <= hi and (not integral or val.is_integer()) and self.on_input:
+                                    self.on_input({"type":"toolbar","command":"set:hairFx","fxKey":key,"fxValue":int(val) if integral else val})
+                            except ValueError:
+                                pass
+                    return 0
                 if ctrl_id == 213:  # Apply All button
                     self._apply_busy_ui(True, "Applying anatomy edit...")
                     if self.on_input is not None:
@@ -707,7 +731,7 @@ class NativeCudaViewport:
                         k = cmd_id.split(":", 1)[1]
                         self._toggles[k] = not self._toggles.get(k, False)
                     if cmd_id == "action:anatomyPrepare":
-                        self._apply_busy_ui(True, "Preparing soft-body solver...")
+                        self._apply_busy_ui(True, "Fitting anatomy and preparing solver...")
                     elif cmd_id == "toggle:anatomyPhysics":
                         if self._toggles.get("anatomyPhysics"):
                             self._apply_busy_ui(True, "Starting AnatomyPhys...")
@@ -1024,8 +1048,29 @@ class NativeCudaViewport:
                 user32.SendMessageW(self._den_hwnd, TBM_SETRANGE, 1, (300 << 16) | 16)
                 user32.SendMessageW(self._den_hwnd, TBM_SETPOS, 1, 120)
                 bx += 90
+            self._fx_controls = {}
+            self._fx_fields = [("strandsPerGuide",1,64,True),("guideStep",1,1000,True),
+                               ("radius",.00001,1,False),("width",.000001,.1,False),
+                               ("turns",0,20,False),("seed",0,4294967295,True)]
+            self._fx_controls["preset"] = user32.CreateWindowExW(
+                0,"COMBOBOX","",WS_CHILD|WS_VISIBLE|0x0003,8,40,100,150,
+                hwnd,ctypes.c_void_p(300),hinst,None)
+            for option in ("Off","Dreads","Waves","Curls","Fill"):
+                buf = ctypes.create_unicode_buffer(option)
+                user32.SendMessageW(self._fx_controls["preset"],0x0143,0,ctypes.addressof(buf))
+            user32.SendMessageW(self._fx_controls["preset"],0x014E,0,0)
+            x = 116
+            for i, ((key, _, _, _), label) in enumerate(zip(self._fx_fields,
+                    ("Hairs/guide","Every N","Radius (m)","Width (m)","Turns","Seed"))):
+                user32.CreateWindowExW(0,"STATIC",label,WS_CHILD|WS_VISIBLE,x,45,76,20,hwnd,None,hinst,None)
+                self._fx_controls[key] = user32.CreateWindowExW(
+                    0x200,"EDIT","",WS_CHILD|WS_VISIBLE|0x0080,x+76,40,65,25,
+                    hwnd,ctypes.c_void_p(301+i),hinst,None)
+                x += 146
+            for control in self._fx_controls.values():
+                user32.SendMessageW(control,WM_SETFONT,gui_font,1)
         default_status = (
-            "Cloth & Sculpt | Space Sim/Pause · [ ] Radius · RMB Pan"
+            "Cloth & Sculpt | Space Sim/Pause Ã‚Â· [ ] Radius Ã‚Â· RMB Pan"
             if self.mode == "cloth"
             else "Rad: 0.060 | Str: 1.00 | comb"
         )
@@ -1233,6 +1278,26 @@ class NativeCudaViewport:
         _check_cu(err, "cuGraphicsD3D11RegisterResource")
         self._cu_resource = res.value
 
+    def set_hair_fx(self, effect):
+        self._pending_fx = effect or {}
+
+    def _sync_hair_fx(self):
+        pending = getattr(self, "_pending_fx", None)
+        if pending is None or not getattr(self, "_fx_controls", None):
+            return
+        self._pending_fx = None
+        self._syncing_fx = True
+        try:
+            preset = pending.get("preset", "off")
+            user32.SendMessageW(self._fx_controls["preset"],0x014E,("off","dreads","waves","curls","fill").index(preset),0)
+            for key, _, _, _ in self._fx_fields:
+                control = self._fx_controls[key]
+                user32.EnableWindow(control,bool(pending))
+                if user32.GetFocus() != control:
+                    user32.SetWindowTextW(control,str(pending.get(key,"")))
+        finally:
+            self._syncing_fx = False
+
     def _present_on_window_thread(self, dev_ptr, width, height):
         if self._closed or self._device is None or self._swapchain is None:
             return
@@ -1258,6 +1323,7 @@ class NativeCudaViewport:
                 changed = True
         if changed:
             self._sync_button_states()
+        self._sync_hair_fx()
         self._pending_resize = None
         self._ensure_texture(width, height)
         if self._cu_event:

@@ -3,6 +3,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import {
   defaultCharacterSettings,
+  moveAttachmentPrimToGizmo,
   registerFiles,
   type AttachmentAxis,
   type CharacterAnimationOverride,
@@ -1045,6 +1046,9 @@ export function CharacterInspector({
                     {onSnapJointPivotToOrbit && <button type="button" disabled={!canSnap}
                       title="Snap the gizmo pivot to the viewport orbit pivot without moving the attachment"
                       onClick={() => onSnapJointPivotToOrbit(rule.id)}>Pivot → Orbit</button>}
+                    <button type="button" disabled={!canSnap}
+                      title="Move the attached prim's origin to the current gizmo position, preserving rotation and scale"
+                      onClick={() => updateJointAttachment(rule.id, moveAttachmentPrimToGizmo(rule), true)}>Prim → Gizmo</button>
                     <button type="button" disabled={!canSnap} title="Snap the attachment to the joint’s location and rotation"
                       onClick={() => {
                         const [x, y, z] = rule.offsetPivot ?? [0, 0, 0];

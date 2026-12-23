@@ -11,6 +11,8 @@ export type RigPins = {
   rightFoot: boolean;
   leftHand: boolean;
   rightHand: boolean;
+  head?: boolean;
+  pelvis?: boolean;
 };
 
 export type RestJoint = {
@@ -1161,11 +1163,44 @@ export function solveFullBodyHandleDrag(
     }
   }
 
+  const pinHead = Boolean(options.pins.head && handle !== "head" && rig.head !== null);
+  const pinnedHeadRot: Quat | null = pinHead && rig.head !== null ? fk0.rot[rig.head] : null;
+  const pinnedHeadPos: Vec3 | null = pinHead && rig.head !== null ? fk0.pos[rig.head] : null;
+  const pinPelvis = Boolean(options.pins.pelvis && handle !== "pelvis");
+
   const strength = options.followThrough ? clamp(options.followStrength, 0, 1) : 0;
   const useConstraints = options.constraints !== false;
 
   if (handle === "pelvis") {
-    const delta = vSub(targetSkelPos, fk0.pos[rig.pelvis]);
+    let clampedTarget = targetSkelPos;
+    // Respect spatial pins so dragging pelvis cannot stretch the spine or legs past rigid bone reach
+    if (pinHead && pinnedHeadPos) {
+      const spineLen = vLen(vSub(fk0.pos[rig.head!], fk0.pos[rig.pelvis]));
+      const fromHead = vSub(clampedTarget, pinnedHeadPos);
+      const d = vLen(fromHead);
+      if (spineLen > EPS && d > spineLen * 0.999) {
+        clampedTarget = vAdd(pinnedHeadPos, vScale(fromHead, (spineLen * 0.999) / d));
+      }
+    }
+    for (const legId of ["leftLeg", "rightLeg"] as const) {
+      const pinned = pinnedTargets[legId];
+      const leg = rig.limbs[legId];
+      if (!pinned || !leg) continue;
+      const legReach =
+        vLen(vSub(fk0.pos[leg.lower], fk0.pos[leg.upper])) +
+        vLen(vSub(fk0.pos[leg.end], fk0.pos[leg.lower]));
+      const hipOffset = vSub(fk0.pos[leg.upper], fk0.pos[rig.pelvis]);
+      const anchor = leg.tip !== null ? fk0.pos[leg.tip] : pinned.pos;
+      const nextHip = vAdd(clampedTarget, hipOffset);
+      const fromAnchor = vSub(nextHip, anchor);
+      const d = vLen(fromAnchor);
+      const maxHipDist = legReach + (leg.tip !== null ? vLen(vSub(fk0.pos[leg.tip], fk0.pos[leg.end])) : 0);
+      if (d > maxHipDist * 0.995 && d > EPS) {
+        const clampedHip = vAdd(anchor, vScale(fromAnchor, (maxHipDist * 0.995) / d));
+        clampedTarget = vSub(clampedHip, hipOffset);
+      }
+    }
+    const delta = vSub(clampedTarget, fk0.pos[rig.pelvis]);
     // Convert skeleton-space delta to pelvis parent local space
     const pParent = parents[rig.pelvis] ?? -1;
     const parentRot: Quat = pParent >= 0 ? fk0.rot[pParent] : [1, 0, 0, 0];
@@ -1218,8 +1253,8 @@ export function solveFullBodyHandleDrag(
           }
         }
 
-        // 3. Pelvis shift when pulling past comfortable reach
-        if (reachRatio > 0.92) {
+        // 3. Pelvis shift when pulling past comfortable reach (skipped when pelvis is pinned)
+        if (reachRatio > 0.92 && !pinPelvis) {
           const fkNow = computeSkeletonFK(joints, parents);
           const remaining = vSub(targetSkelPos, fkNow.pos[limb.upper]);
           const remDist = vLen(remaining);
@@ -1264,7 +1299,7 @@ export function solveFullBodyHandleDrag(
       const pHip = fk0.pos[limb.upper];
       const legReach = vLen(vSub(fk0.pos[limb.lower], pHip)) + vLen(vSub(fk0.pos[limb.end], fk0.pos[limb.lower]));
       const dist = vLen(vSub(targetSkelPos, pHip));
-      if (strength > 0 && legReach > EPS && dist > legReach * 0.95) {
+      if (strength > 0 && !pinPelvis && legReach > EPS && dist > legReach * 0.95) {
         const excess = Math.min((dist - legReach * 0.95) * strength * 0.65, legReach * 0.35);
         const shift = vScale(vNorm(vSub(targetSkelPos, pHip)), excess);
         const pParent = parents[rig.pelvis] ?? -1;
@@ -1305,6 +1340,21 @@ export function solveFullBodyHandleDrag(
     // Constrain follow-through before solving the active limb. Its geometric
     // limits are enforced in the solve, where they can account for the target.
     clampPrimaryBoneConstraints(joints, parents, rig, basis, draggedLimbId, restJoints);
+  }
+
+  // Stabilize pinned head 3D position (via spine+neck CCD) & orientation after torso/pelvis motion
+  if (pinHead && rig.head !== null && pinnedHeadRot) {
+    stabilizePinnedHead(
+      joints,
+      parents,
+      rig,
+      pinnedHeadPos,
+      pinnedHeadRot,
+      basis,
+      useConstraints,
+      restJoints,
+      true,
+    );
   }
   if (draggedLimb) {
     const isPole = handle.endsWith("Pole");
@@ -1366,6 +1416,7 @@ export function applyGroupedChainRotation(
   sideDeg: number,
   constraints = true,
   restJoints?: RestJoint[],
+  pins?: Partial<RigPins> | boolean,
 ): PoseJoint[] {
   const joints = cloneJoints(baseJoints);
   if (!chainIndices.length) return joints;
@@ -1386,7 +1437,201 @@ export function applyGroupedChainRotation(
   if (constraints) {
     clampPrimaryBoneConstraints(joints, parents, rig, basis, undefined, restJoints);
   }
+  const normalizedPins: RigPins | null =
+    typeof pins === "boolean"
+      ? { leftFoot: false, rightFoot: false, leftHand: false, rightHand: false, head: pins, pelvis: false }
+      : pins
+        ? {
+            leftFoot: Boolean(pins.leftFoot),
+            rightFoot: Boolean(pins.rightFoot),
+            leftHand: Boolean(pins.leftHand),
+            rightHand: Boolean(pins.rightHand),
+            head: Boolean(pins.head),
+            pelvis: Boolean(pins.pelvis),
+          }
+        : null;
+  if (normalizedPins) {
+    const excludeHead = rig.head !== null && chainIndices.includes(rig.head);
+    enforceRigPins(
+      baseJoints,
+      joints,
+      parents,
+      rig,
+      { ...normalizedPins, head: excludeHead ? false : normalizedPins.head },
+      { constraints, restJoints, basis, allowSpineForHead: false },
+    );
+  }
   return joints;
+}
+
+/**
+ * Re-solve all active pins (head, left/right hands, left/right feet) onto `joints`
+ * using the pre-edit pose `baseJoints` as pin targets. Used by arc rotations and spine sliders.
+ */
+export function enforceRigPins(
+  baseJoints: PoseJoint[],
+  joints: PoseJoint[],
+  parents: number[],
+  rig: MetaHumanRig,
+  pins: RigPins,
+  options?: {
+    editedJointIndex?: number;
+    constraints?: boolean;
+    restJoints?: RestJoint[];
+    basis?: SkeletonBasis;
+    allowSpineForHead?: boolean;
+  },
+): void {
+  const useConstraints = options?.constraints !== false;
+  const restJoints = options?.restJoints;
+  const basis = options?.basis ?? detectSkeletonBasis(baseJoints, parents, rig, restJoints);
+  const fk0 = computeSkeletonFK(baseJoints, parents);
+  const edited = options?.editedJointIndex;
+
+  const isDescendantOrSame = (jointIdx: number, ancestorIdx: number | undefined): boolean => {
+    if (ancestorIdx === undefined || ancestorIdx < 0) return false;
+    let cur = jointIdx;
+    while (cur >= 0) {
+      if (cur === ancestorIdx) return true;
+      cur = parents[cur] ?? -1;
+    }
+    return false;
+  };
+
+  if (pins.head && rig.head !== null && edited !== rig.head && !rig.neck.includes(edited ?? -1)) {
+    const allowSpine = options?.allowSpineForHead ?? !rig.spine.includes(edited ?? -1);
+    stabilizePinnedHead(
+      joints,
+      parents,
+      rig,
+      fk0.pos[rig.head],
+      fk0.rot[rig.head],
+      basis,
+      useConstraints,
+      restJoints,
+      allowSpine,
+    );
+  }
+
+  const pinEntries: Array<[LimbId, boolean]> = [
+    ["leftLeg", pins.leftFoot],
+    ["rightLeg", pins.rightFoot],
+    ["leftArm", pins.leftHand],
+    ["rightArm", pins.rightHand],
+  ];
+  for (const [id, isPinned] of pinEntries) {
+    if (!isPinned) continue;
+    const limb = rig.limbs[id];
+    if (!limb) continue;
+    // Don't fight the user if they are directly rotating a bone inside this pinned limb
+    if (
+      edited !== undefined &&
+      (edited === limb.upper ||
+        edited === limb.lower ||
+        edited === limb.end ||
+        edited === limb.tip ||
+        (limb.clavicle !== null && edited === limb.clavicle))
+    ) {
+      continue;
+    }
+    // Only re-solve if the edited joint is an ancestor of this limb (or unspecified)
+    if (edited !== undefined && !isDescendantOrSame(limb.upper, edited)) continue;
+
+    if (limb.kind === "leg" && limb.tip !== null) {
+      solveLegIKFromToes(joints, parents, limb, fk0.pos[limb.tip], basis, {
+        keepFootRot: fk0.rot[limb.end],
+        keepToeRot: fk0.rot[limb.tip],
+        constraints: useConstraints,
+        restJoints,
+      });
+    } else {
+      solveTwoBoneIK(joints, parents, limb, fk0.pos[limb.end], basis, {
+        keepEndRot: fk0.rot[limb.end],
+        constraints: useConstraints,
+        restJoints,
+      });
+    }
+  }
+}
+
+function stabilizePinnedHead(
+  joints: PoseJoint[],
+  parents: number[],
+  rig: MetaHumanRig,
+  pinnedHeadPos: Vec3 | null,
+  pinnedHeadRot: Quat,
+  basis: SkeletonBasis,
+  useConstraints: boolean,
+  restJoints?: RestJoint[],
+  allowSpine = true,
+): void {
+  if (rig.head === null) return;
+  const headChain = [...rig.neck, rig.head];
+  if (!headChain.length) return;
+  const restFK = useConstraints ? computeRestFK(joints, parents, restJoints) : null;
+
+  const clampSpineAndNeck = () => {
+    if (!restFK) return;
+    if (allowSpine && rig.spine.length > 0) {
+      const sn = rig.spine.length;
+      for (const sIdx of rig.spine) {
+        clampJointAnatomical(
+          joints,
+          parents,
+          restFK,
+          sIdx,
+          basis.right,
+          [-35 / sn, 60 / sn],
+          basis.up,
+          [-50 / sn, 50 / sn],
+          basis.forward,
+          [-40 / sn, 40 / sn],
+        );
+      }
+    }
+    const hn = headChain.length;
+    for (const hIdx of headChain) {
+      clampJointAnatomical(
+        joints,
+        parents,
+        restFK,
+        hIdx,
+        basis.right,
+        [-48 / hn, 48 / hn],
+        basis.up,
+        [-68 / hn, 68 / hn],
+        basis.forward,
+        [-38 / hn, 38 / hn],
+      );
+    }
+  };
+
+  // Step 1: Multi-iteration CCD along spine + neck to keep head pinned at pinnedHeadPos in 3D space
+  const posChain = allowSpine ? [...rig.spine, ...rig.neck] : [...rig.neck];
+  if (pinnedHeadPos && posChain.length > 0) {
+    for (let iter = 0; iter < 6; iter++) {
+      const fkCheck = computeSkeletonFK(joints, parents);
+      if (vLen(vSub(pinnedHeadPos, fkCheck.pos[rig.head])) <= 1e-3) break;
+      for (let i = posChain.length - 1; i >= 0; i--) {
+        const jIdx = posChain[i];
+        const fkNow = computeSkeletonFK(joints, parents);
+        const curVec = vSub(fkNow.pos[rig.head], fkNow.pos[jIdx]);
+        const wantVec = vSub(pinnedHeadPos, fkNow.pos[jIdx]);
+        if (vLen(curVec) > EPS && vLen(wantVec) > EPS) {
+          const qStep = quatClampAngle(quatFromTwoVectors(curVec, wantVec), 14 * DEG2RAD);
+          if (quatToAxisAngle(qStep).rad > 1e-4) {
+            applySkelDeltaRotation(joints, parents, fkNow, jIdx, qStep);
+          }
+        }
+      }
+      clampSpineAndNeck();
+    }
+  }
+
+  // Step 2: Counter-rotate head (and remaining neck slack) to hold pinnedHeadRot in 3D space
+  const fkHead = computeSkeletonFK(joints, parents);
+  setJointSkelRotation(joints, parents, fkHead, rig.head, pinnedHeadRot);
+  clampSpineAndNeck();
 }
 
 /**

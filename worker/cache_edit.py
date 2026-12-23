@@ -3109,6 +3109,28 @@ class CacheMeshSession:
         self._gpu_ready = True
         self._recompute_normals_gpu()
 
+    def _ecorche_settings(self, cfg):
+        """Invalidate fitted anatomy for any source revision or alignment edit."""
+        import os
+        cfg = cfg if isinstance(cfg, dict) else {}
+        path = cfg.get("ecorchePath") or None
+        offset = tuple(cfg.get("ecorcheOffset") or (0., 0., 0.))
+        scale = tuple(cfg.get("ecorcheScale") or (1., 1., 1.))
+        revision = None
+        if path:
+            try:
+                info = os.stat(path)
+                revision = (info.st_mtime_ns, info.st_size)
+            except OSError:
+                pass
+        signature = (path, offset, scale, revision)
+        if getattr(self, "_ecorche_sig", None) != signature:
+            self.newton_tissue = None
+            self._cached_ecorche_bodies = None
+            self._ecorche_path, self._ecorche_offset, self._ecorche_scale = path, offset, scale
+            self._ecorche_sig = signature
+        return path, offset, scale
+
     def _ensure_fine_adj(self):
         """Lazily build fine-mesh 1-ring CSR adjacency for sculpt brushes."""
         if self.adj_offsets is not None and self.adj_neighbors is not None:
@@ -3418,6 +3440,8 @@ class CacheMeshSession:
                     stage.GetPrimAtPath(self.prim_path), rest, _recompute_normals_cpu(rest, self.tris),
                     self.anatomy_joint_frames,
                 )
+                if self.anatomy_atlas is not None:
+                    self.anatomy_atlas.triangles = self.tris.reshape(-1, 3)
             if self.anatomy_atlas is None:
                 return False
         if brush.get("anatomyReset"):
@@ -3439,17 +3463,7 @@ class CacheMeshSession:
                 else (cfg.get("anatomyGravity", 0.65) if isinstance(cfg, dict) else 0.65)
             )
             try:
-                ecorche_p = (cfg.get("ecorchePath") if isinstance(cfg, dict) else None) or None
-                ecorche_off = tuple(cfg.get("ecorcheOffset") or (0.0, 0.0, 0.0)) if isinstance(cfg, dict) else (0.0, 0.0, 0.0)
-                ecorche_scl = tuple(cfg.get("ecorcheScale") or (1.0, 1.0, 1.0)) if isinstance(cfg, dict) else (1.0, 1.0, 1.0)
-                ecorche_sig = (ecorche_p, ecorche_off, ecorche_scl)
-                if getattr(self, "_ecorche_sig", None) != ecorche_sig:
-                    self.newton_tissue = None
-                    self._cached_ecorche_bodies = None
-                    self._ecorche_path = ecorche_p
-                    self._ecorche_offset = ecorche_off
-                    self._ecorche_scale = ecorche_scl
-                    self._ecorche_sig = ecorche_sig
+                ecorche_p, ecorche_off, ecorche_scl = self._ecorche_settings(cfg)
                 if not hasattr(self, "newton_tissue") or self.newton_tissue is None:
                     self.sync_pos_from_gpu()
                     from newton_tissue import NewtonTissueSession
@@ -3490,17 +3504,7 @@ class CacheMeshSession:
                 else (cfg.get("anatomyIntensity", 1.0) if isinstance(cfg, dict) else 1.0)
             )
             try:
-                ecorche_p = (cfg.get("ecorchePath") if isinstance(cfg, dict) else None) or None
-                ecorche_off = tuple(cfg.get("ecorcheOffset") or (0.0, 0.0, 0.0)) if isinstance(cfg, dict) else (0.0, 0.0, 0.0)
-                ecorche_scl = tuple(cfg.get("ecorcheScale") or (1.0, 1.0, 1.0)) if isinstance(cfg, dict) else (1.0, 1.0, 1.0)
-                ecorche_sig = (ecorche_p, ecorche_off, ecorche_scl)
-                if getattr(self, "_ecorche_sig", None) != ecorche_sig:
-                    self.newton_tissue = None
-                    self._cached_ecorche_bodies = None
-                    self._ecorche_path = ecorche_p
-                    self._ecorche_offset = ecorche_off
-                    self._ecorche_scale = ecorche_scl
-                    self._ecorche_sig = ecorche_sig
+                ecorche_p, ecorche_off, ecorche_scl = self._ecorche_settings(cfg)
                 if not hasattr(self, "newton_tissue") or self.newton_tissue is None:
                     from newton_tissue import NewtonTissueSession
                     self.newton_tissue = NewtonTissueSession(
@@ -3538,6 +3542,8 @@ class CacheMeshSession:
                 if self.anatomy_atlas.protection is not None:
                     mobility *= (1.0 - self.anatomy_atlas.protection) ** 2
                 delta = (new_skin - self.pos_world) * mobility[:, None]
+                if not np.isfinite(delta).all():
+                    delta = np.nan_to_num(delta, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
                 hard_pin = np.zeros(len(delta), dtype=bool)
                 if getattr(self.newton_tissue, "boundary_pin", None) is not None:
                     hard_pin |= self.newton_tissue.boundary_pin
@@ -3550,7 +3556,8 @@ class CacheMeshSession:
                     counts_a = offsets_a[1:] - offsets_a[:-1]
                     rows_a = np.repeat(np.arange(len(delta), dtype=np.int32), counts_a)
                     deg_a = np.maximum(counts_a, 1).astype(np.float32)
-                    for _ in range(12):
+                    n_smooth = 6 if getattr(self.newton_tissue, "_anatomical_muscle_mesh", None) is not None else 12
+                    for _ in range(n_smooth):
                         avg = np.column_stack([
                             np.bincount(rows_a, weights=delta[neighbors_a, c], minlength=len(delta)) / deg_a
                             for c in range(3)
@@ -3746,11 +3753,7 @@ class CacheMeshSession:
             )
             if tool in ("fat", "muscle", "skinStretch"):
                 try:
-                    ecorche_p = (cfg.get("ecorchePath") if isinstance(cfg, dict) else None) or None
-                    if getattr(self, "_ecorche_path", None) != ecorche_p:
-                        self.newton_tissue = None
-                        self._cached_ecorche_bodies = None
-                        self._ecorche_path = ecorche_p
+                    ecorche_p, ecorche_off, ecorche_scl = self._ecorche_settings(cfg)
                     if not hasattr(self, "newton_tissue") or self.newton_tissue is None:
                         from newton_tissue import NewtonTissueSession
                         self.newton_tissue = NewtonTissueSession(
@@ -3758,6 +3761,8 @@ class CacheMeshSession:
                             tris=self.tris,
                             initial_skin=self.pos_world,
                             ecorche_path=ecorche_p,
+                            ecorche_offset=ecorche_off,
+                            ecorche_scale=ecorche_scl,
                             gravity=gravity,
                             gravity_strength=sag_gravity,
                         )
@@ -3789,6 +3794,8 @@ class CacheMeshSession:
                                 attach_free = np.clip(np.max(self.anatomy_atlas.attachment_weights, axis=1), 0.0, 1.0)
                                 mobility *= attach_free ** 2 * (3.0 - 2.0 * attach_free)
                         delta = (new_skin - self.pos_world) * mobility[:, None]
+                        if not np.isfinite(delta).all():
+                            delta = np.nan_to_num(delta, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
                         # Hard-pin only open seams and strict lip/eyelid contact rims during
                         # smoothing so the chin/lower-lip transition stays organic and smooth.
                         hard_pin = np.zeros(len(delta), dtype=bool)
@@ -3803,7 +3810,8 @@ class CacheMeshSession:
                             counts_a = offsets_a[1:] - offsets_a[:-1]
                             rows_a = np.repeat(np.arange(len(delta), dtype=np.int32), counts_a)
                             deg_a = np.maximum(counts_a, 1).astype(np.float32)
-                            for _ in range(12):
+                            n_smooth = 6 if getattr(self.newton_tissue, "_anatomical_muscle_mesh", None) is not None else 12
+                            for _ in range(n_smooth):
                                 avg = np.column_stack([
                                     np.bincount(rows_a, weights=delta[neighbors_a, c], minlength=len(delta)) / deg_a
                                     for c in range(3)
@@ -4598,8 +4606,10 @@ def _get_or_create_sessions(stage, cfg: dict, frame: float):
             _, query = binding
             joints = query.GetJointOrder()
             from anatomy_brush import body_segments
+            from anatomy_head_fit import FACE_JOINTS
 
             anatomy_joints = {name for start, end, _ in body_segments() for name in (start, end)}
+            anatomy_joints.update(FACE_JOINTS)
             joint_leaves = [str(path).split("/")[-1].lower() for path in joints]
             if anatomy_joints.intersection(joint_leaves):
                 skel_world = xform_cache.GetLocalToWorldTransform(query.GetPrim())
@@ -4614,6 +4624,24 @@ def _get_or_create_sessions(stage, cfg: dict, frame: float):
         sessions.append((prim, sess))
 
     return sessions
+
+
+def prepared_anatomy_sessions(stage, cfg: dict, frame: float):
+    """Return only anatomy prepared for the active sculpt target and frame."""
+    if stage is None or not isinstance(cfg, dict):
+        return []
+    layers = cfg.get("layers") if isinstance(cfg.get("layers"), list) else []
+    active_layer_id = str(cfg.get("activeLayerId") or "")
+    if layers and not any(isinstance(layer, dict) and layer.get("id") == active_layer_id for layer in layers):
+        active_layer_id = str(layers[0].get("id") or "")
+    target = str(cfg.get("targetQuery") or "")
+    frame_key = round(frame, 4)
+    proxy_target = _cloth_proxy_target(cfg)
+    return [session for (stage_id, path, cached_frame, layer_id), session in reversed(_CACHE_SESSIONS.items())
+            if stage_id == id(stage) and layer_id == active_layer_id
+            and (cached_frame is None or cached_frame == frame_key)
+            and _mesh_query_matches(path, target) and session.proxy_target == proxy_target
+            and getattr(session, "anatomy_atlas", None) is not None]
 
 
 def step_cache_brush(

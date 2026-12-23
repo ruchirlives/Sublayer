@@ -171,6 +171,10 @@ fn ensure_worker_script_dir() -> Result<std::path::PathBuf, String> {
             "cloth_proxy.py",
             include_str!("../../worker/cloth_proxy.py"),
         ),
+        (
+            "hair_post_effect.py",
+            include_str!("../../worker/hair_post_effect.py"),
+        ),
         ("cache_edit.py", include_str!("../../worker/cache_edit.py")),
         (
             "anatomy_brush.py",
@@ -183,6 +187,22 @@ fn ensure_worker_script_dir() -> Result<std::path::PathBuf, String> {
         (
             "ecorche_scene.py",
             include_str!("../../worker/ecorche_scene.py"),
+        ),
+        (
+            "anatomy_fit.py",
+            include_str!("../../worker/anatomy_fit.py"),
+        ),
+        (
+            "anatomy_head_fit.py",
+            include_str!("../../worker/anatomy_head_fit.py"),
+        ),
+        (
+            "anatomy_relax.py",
+            include_str!("../../worker/anatomy_relax.py"),
+        ),
+        (
+            "conforming_tissue.py",
+            include_str!("../../worker/conforming_tissue.py"),
         ),
         (
             "newton_tissue.py",
@@ -684,6 +704,8 @@ impl UsdService {
             Some("sp_build_materials"),
             Some("sp_extract_normal_maps"),
             Some("sp_extract_pbr_maps"),
+            Some("cache_node_stage"),
+            Some("release_node_cache"),
         ]
         .contains(&op)
         {
@@ -807,10 +829,13 @@ impl UsdService {
                 && request.get("renderer").and_then(Value::as_str) == Some("OmniverseRTX"));
 
         if is_ovrtx {
-            // Release the isolated Hydra/Storm renderer before starting Omniverse RTX.
-            // Keeping its OpenGL FBO, textures and buffers alive in GPU VRAM competes
-            // with RTX path tracing on large scenes. Keep `inspection_worker` alive.
-            {
+            // Release the isolated Hydra/Storm renderer before starting Omniverse RTX,
+            // unless hybrid mode explicitly requests keeping Storm warm for wireframe overlay.
+            let keep_hydra = request
+                .get("keepHydraAlive")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !keep_hydra {
                 let mut hydra = self.worker.lock().map_err(|e| e.to_string())?;
                 *hydra = None;
             }
@@ -882,12 +907,19 @@ impl UsdService {
             );
         }
 
-        // Release the isolated RTX renderer before returning to Hydra. Keeping
-        // its GPU allocations alive competes with Storm on large scenes.
+        // Release the isolated RTX renderer before returning to shaded Hydra.
+        // Lightweight non-shaded draw modes (solid/wireframe/points/bounds) do
+        // not load scene materials/textures, so keep the RTX worker alive to
+        // avoid a cold restart and full recompile when switching back to RTX.
         if is_render {
-            let mut rtx = self.ovrtx_worker.lock().map_err(|e| e.to_string())?;
-            *rtx = None;
-            drop(rtx);
+            let draw_mode = request
+                .get("drawMode")
+                .and_then(Value::as_str)
+                .unwrap_or("shaded");
+            if draw_mode == "shaded" {
+                let mut rtx = self.ovrtx_worker.lock().map_err(|e| e.to_string())?;
+                *rtx = None;
+            }
             let mut request = request;
             request["preparedPreview"] = Value::Bool(true);
             return self.send_to_slot(

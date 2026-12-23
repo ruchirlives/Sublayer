@@ -8,6 +8,100 @@ from unittest.mock import Mock, call
 
 @unittest.skipUnless(importlib.util.find_spec("ovrtx"), "Requires the isolated RTX Python runtime")
 class PreparedPreviewTests(unittest.TestCase):
+    def test_anatomy_overlay_switches_from_cached_head_to_active_body(self):
+        from collections import OrderedDict
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import numpy as np
+        from pxr import Usd
+        import cache_edit
+        from ovrtx_worker import OvrtxViewport
+
+        stage = Usd.Stage.CreateInMemory()
+        viewport = object.__new__(OvrtxViewport)
+        viewport.current_usd_stage = stage
+        viewport.last_camera_basis = {"origin": [0, 0, -2], "forward": [0, 0, 1],
+                                      "right": [1, 0, 0], "up": [0, 1, 0],
+                                      "orthographic": True, "ortho_half_height": 1.0}
+        head_path = "/Scene/MetaHuman/Head/head_lod0_mesh_0"
+        body_path = "/Scene/MetaHuman/Body/body_lod0_mesh_0"
+        def session(height):
+            bone = SimpleNamespace(kind="bone", verts=np.array([[-.1,height,.0],[.1,height,.0],[0,height+.1,.0]], dtype=np.float32),
+                                   tris=np.array([[0,1,2]], dtype=np.int32))
+            return SimpleNamespace(anatomy_atlas=object(), proxy_target=4000,
+                                   newton_tissue=SimpleNamespace(ecorche_bodies=[bone]),
+                                   _ecorche_settings=lambda cfg: (None, (0,0,0), (1,1,1)))
+
+        head, body, stale = session(.55), session(-.65), session(.55)
+        sessions = OrderedDict([((id(stage), head_path, 1., "layer"), head),
+                                ((id(stage), body_path, 1., "layer"), body),
+                                ((id(stage), body_path, 0., "layer"), stale),
+                                ((id(stage), body_path, 1., "old"), stale)])
+        cfg = {"targetQuery": head_path, "activeLayerId": "layer"}
+        graph = {"targetNodeId":"cache", "nodes":[{"id":"cache", "operation":"cache_edit", "cacheEdit":cfg}]}
+        request = {"frame": 1., "activeCacheEditNodeId":"cache"}
+        pixels = np.zeros((64,64,4), dtype=np.uint8)
+        with patch.object(cache_edit, "_CACHE_SESSIONS", sessions):
+            viewport._current_render_graph = graph
+            head_image = viewport._composite_ecorche_overlay(pixels, {"bone":True}, 64, 64, request)
+            self.assertTrue(np.any(head_image[:32]))
+            self.assertFalse(np.any(head_image[32:]))
+            cfg["targetQuery"] = body_path
+            self.assertEqual(viewport._active_anatomy_sessions(request)[0], [body])
+            body_image = viewport._composite_ecorche_overlay(pixels, {"bone":True}, 64, 64, request)
+            self.assertFalse(np.any(body_image[:32]))
+            self.assertTrue(np.any(body_image[32:]))
+            cfg["targetQuery"] = "/Scene/unprepared_skin"
+            self.assertFalse(np.any(viewport._composite_ecorche_overlay(pixels, {"bone":True}, 64, 64, request)))
+
+    def test_popup_hover_only_reuses_registered_matching_anatomy_frame(self):
+        from ovrtx_worker import OvrtxViewport
+
+        viewport = object.__new__(OvrtxViewport)
+        viewport.render_graphs = {"body-scene": {}}
+        request = {"graphKey":"body-scene", "activeCacheEditNodeId":"cache", "frame":1,
+                   "popupHoverOnly":True, "popupSkipImage":True, "ecorcheVis":{"bone":True}}
+        viewport._popup_clean_key = viewport._popup_preview_key(request)
+        self.assertTrue(viewport._can_reblit_cloth_popup(request))
+        self.assertFalse(viewport._can_reblit_cloth_popup({**request, "graph":{"nodes":[]}}))
+        self.assertFalse(viewport._can_reblit_cloth_popup({**request, "ecorcheVis":{"muscle":True}}))
+        self.assertFalse(viewport._can_reblit_cloth_popup({**request, "frame":2}))
+        viewport.render_graphs.clear()
+        self.assertFalse(viewport._can_reblit_cloth_popup(request))
+
+    def test_popup_hover_reblit_keeps_anatomy_pixels_and_returns_popup_encoding(self):
+        import numpy as np
+        import warp as wp
+        from ovrtx_worker import OvrtxViewport
+
+        viewport = object.__new__(OvrtxViewport)
+        viewport._ensure_initialized = Mock()
+        viewport.render_graphs = {"body-scene": {}}
+        viewport.native_popup = Mock()
+        viewport.native_popup.is_open.return_value = True
+        viewport.native_popup.present_cuda.return_value = True
+        viewport.native_popup._canvas_size = (64, 64)
+        background = np.zeros((64, 64, 4), dtype=np.uint8)
+        background[32:, 20:24, :3] = (240, 236, 215)
+        viewport._popup_clean_u8 = wp.array(background, device="cpu")
+        viewport._popup_clean_meta = (64, 64, 0)
+        request = {"popupMode": "cloth", "graphKey": "body-scene", "nativePopup": True, "popupHoverOnly": True,
+                   "popupSkipImage": True, "popupTool": "orbit", "ecorcheVis": {"bone": True}}
+        viewport._popup_clean_key = viewport._popup_preview_key(request)
+        response = viewport.render(request)
+        self.assertEqual(response["encoding"], "popup")
+        self.assertTrue(response["nativePopupOpen"])
+        np.testing.assert_array_equal(viewport._popup_draw_u8.numpy(), background)
+        viewport.native_popup.present_cuda.assert_called_once()
+
+        # Hair keeps the Dec 20 native hover response even on a graph change.
+        viewport.native_popup.present_cuda.reset_mock()
+        response = viewport.render({"popupMode": "hair", "nativePopup": True,
+                                    "popupHoverOnly": True, "graphKey": "guide-scene"})
+        self.assertTrue(response["reused"])
+        self.assertNotIn("encoding", response)
+        viewport.native_popup.present_cuda.assert_called_once()
+
     def test_globalskin_makeup_updates_retained_material_without_graph_or_rig_evaluation(self):
         from copy import deepcopy
         from unittest.mock import patch

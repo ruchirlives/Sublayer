@@ -79,7 +79,7 @@ export function sceneHierarchyKey(graph?: string): string {
   }
 }
 
-export function previewTarget(project: StoredProject, id: string, mode: "handoff"|"published"|"input" = "published") {
+export function previewTarget(project: StoredProject, id: string, mode: "handoff"|"published"|"input" = "published", projectDir?: string | null) {
   const node = project.nodes.find(n=>n.id===id);
   if(!node) return {path:"",graph:undefined,title:"Select a node",message:"Choose a node to preview its USD scene.",label:""};
   if (isMediaNode(node.data.operation)) return {
@@ -125,6 +125,6 @@ export function previewTarget(project: StoredProject, id: string, mode: "handoff
       return {path:"",graph:undefined,title:"No Blender objects imported",message:"Select collections and click Import in the Blender inspector to preview.",label:node.data.label};
     }
   }
-  const graph = graphPreview(project,id,app && input);
+  const graph = graphPreview(project,id,app && input, projectDir);
   return {path:`graph://${id}/${app && input ? "input" : "output"}`,graph,title:"",message:"",label:`${node.data.label} · ${app && input ? "Incoming scene (before application edits)" : "Published output"}`};
 }

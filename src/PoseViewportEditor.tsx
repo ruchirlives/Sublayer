@@ -9,6 +9,7 @@ import {
   computeDefaultPolePos,
   computeSkeletonFK,
   detectSkeletonBasis,
+  enforceRigPins,
   invertAffineRowMajor,
   solveFullBodyHandleDrag,
   transformPointRowMajor,
@@ -34,7 +35,7 @@ export const defaultPoseRigUiState: PoseRigUiState = {
   mode: "rig",
   followThrough: true,
   followStrength: 0.75,
-  pins: { leftFoot: true, rightFoot: true, leftHand: false, rightHand: false },
+  pins: { leftFoot: true, rightFoot: true, leftHand: false, rightHand: false, head: false, pelvis: false },
   showPoles: true,
   constraints: true,
 };
@@ -472,6 +473,7 @@ export function PoseViewportEditor({
       color: string;
       shape: "pelvis" | "effector" | "torso" | "pole" | "shoulder";
       pinned?: boolean;
+      pinKey?: keyof RigPins;
       tetherWorld?: Vec3;
       limbId?: LimbId;
     };
@@ -480,11 +482,13 @@ export function PoseViewportEditor({
 
     list.push({
       id: "pelvis",
-      label: "Pelvis (drag to move)",
+      label: "Pelvis (drag to move, double-click to pin)",
       jointIndex: rig.pelvis,
       worldPos: worldOf(rig.pelvis),
       color: "#facc15",
       shape: "pelvis",
+      pinned: Boolean(editor.rigState.pins.pelvis),
+      pinKey: "pelvis",
     });
     if (rig.spine.length > 0) {
       const chestIdx = rig.spine[rig.spine.length - 1];
@@ -500,11 +504,13 @@ export function PoseViewportEditor({
     if (rig.head !== null) {
       list.push({
         id: "head",
-        label: "Head",
+        label: "Head (drag to aim, double-click to pin)",
         jointIndex: rig.head,
         worldPos: worldOf(rig.head),
         color: "#e2e8f0",
         shape: "torso",
+        pinned: Boolean(editor.rigState.pins.head),
+        pinKey: "head",
       });
     }
 
@@ -516,6 +522,7 @@ export function PoseViewportEditor({
       poleLabel: string;
       color: string;
       pinned: boolean;
+      pinKey: keyof RigPins;
     }> = [
       {
         limbId: "leftArm",
@@ -525,6 +532,7 @@ export function PoseViewportEditor({
         poleLabel: "Left Elbow Pole",
         color: "#38bdf8",
         pinned: editor.rigState.pins.leftHand,
+        pinKey: "leftHand",
       },
       {
         limbId: "rightArm",
@@ -534,6 +542,7 @@ export function PoseViewportEditor({
         poleLabel: "Right Elbow Pole",
         color: "#fb7185",
         pinned: editor.rigState.pins.rightHand,
+        pinKey: "rightHand",
       },
       {
         limbId: "leftLeg",
@@ -543,6 +552,7 @@ export function PoseViewportEditor({
         poleLabel: "Left Knee Pole",
         color: "#38bdf8",
         pinned: editor.rigState.pins.leftFoot,
+        pinKey: "leftFoot",
       },
       {
         limbId: "rightLeg",
@@ -552,6 +562,7 @@ export function PoseViewportEditor({
         poleLabel: "Right Knee Pole",
         color: "#fb7185",
         pinned: editor.rigState.pins.rightFoot,
+        pinKey: "rightFoot",
       },
     ];
 
@@ -587,6 +598,7 @@ export function PoseViewportEditor({
           color: spec.color,
           shape: "effector",
           pinned: spec.pinned,
+          pinKey: spec.pinKey,
           limbId: spec.limbId,
         });
       } else {
@@ -598,6 +610,7 @@ export function PoseViewportEditor({
           color: spec.color,
           shape: "effector",
           pinned: spec.pinned,
+          pinKey: spec.pinKey,
           limbId: spec.limbId,
         });
       }
@@ -860,6 +873,18 @@ export function PoseViewportEditor({
                   onPointerMove={moveRigDrag}
                   onPointerUp={(e) => endRigDrag(e)}
                   onPointerCancel={(e) => endRigDrag(e, true)}
+                  onDoubleClick={
+                    h.pinKey
+                      ? (e) => {
+                          e.stopPropagation();
+                          e.preventDefault();
+                          const k = h.pinKey!;
+                          editor.onChangeRigState({
+                            pins: { ...editor.rigState.pins, [k]: !editor.rigState.pins[k] },
+                          });
+                        }
+                      : undefined
+                  }
                 >
                   {h.shape === "pelvis" && (
                     <polygon
@@ -887,8 +912,8 @@ export function PoseViewportEditor({
                       cy={p2[1]}
                       r={isHot || isSel ? 9 : 7.5}
                       fill={isHot || isSel ? "rgba(226, 232, 240, 0.45)" : "rgba(15, 23, 42, 0.65)"}
-                      stroke={h.color}
-                      strokeWidth={isHot || isSel ? 2.25 : 1.5}
+                      stroke={h.pinned ? "#facc15" : h.color}
+                      strokeWidth={h.pinned ? 2.5 : isHot || isSel ? 2.25 : 1.5}
                     />
                   )}
                   {h.shape === "shoulder" && (
@@ -989,7 +1014,8 @@ export function PoseViewportEditor({
               d.latestValue = nextVal;
               setLiveDeg(nextVal);
               if (rigActive && bones && rig) {
-                const nextJoints = cloneJoints(callbacks.current.joints);
+                const baseJoints = callbacks.current.joints;
+                const nextJoints = cloneJoints(baseJoints);
                 if (nextJoints[d.index]) {
                   const rotationOffset: [number, number, number] = [...d.startOffset];
                   rotationOffset[d.axis] = nextVal;
@@ -997,6 +1023,11 @@ export function PoseViewportEditor({
                   if (callbacks.current.rigState.constraints) {
                     clampPrimaryBoneConstraints(nextJoints, bones.parents, rig, undefined, undefined, bones.restJoints);
                   }
+                  enforceRigPins(baseJoints, nextJoints, bones.parents, rig, callbacks.current.rigState.pins, {
+                    editedJointIndex: d.index,
+                    constraints: callbacks.current.rigState.constraints,
+                    restJoints: bones.restJoints,
+                  });
                   d.latestValue = nextJoints[d.index].rotationOffset[d.axis];
                   setLiveDeg(d.latestValue);
                   setDragJointsPreview(nextJoints);
@@ -1026,7 +1057,8 @@ export function PoseViewportEditor({
               liveRotateCb.current?.(null);
               interactingCb.current?.(false);
               if (rigActive && bones && rig) {
-                const nextJoints = cloneJoints(callbacks.current.joints);
+                const baseJoints = callbacks.current.joints;
+                const nextJoints = cloneJoints(baseJoints);
                 if (nextJoints[d.index]) {
                   const rotationOffset: [number, number, number] = [...d.startOffset];
                   rotationOffset[d.axis] = d.latestValue;
@@ -1034,6 +1066,11 @@ export function PoseViewportEditor({
                   if (callbacks.current.rigState.constraints) {
                     clampPrimaryBoneConstraints(nextJoints, bones.parents, rig, undefined, undefined, bones.restJoints);
                   }
+                  enforceRigPins(baseJoints, nextJoints, bones.parents, rig, callbacks.current.rigState.pins, {
+                    editedJointIndex: d.index,
+                    constraints: callbacks.current.rigState.constraints,
+                    restJoints: bones.restJoints,
+                  });
                 }
                 setDragJointsPreview(null);
                 callbacks.current.onUpdateJoints(nextJoints, "Rotate pose control");
@@ -1252,21 +1289,6 @@ export function PoseViewportEditor({
                 Follow-Through
               </button>
               <button
-                aria-pressed={editor.rigState.pins.leftFoot && editor.rigState.pins.rightFoot}
-                onClick={() => {
-                  const bothPinned = editor.rigState.pins.leftFoot && editor.rigState.pins.rightFoot;
-                  editor.onChangeRigState({
-                    pins: { ...editor.rigState.pins, leftFoot: !bothPinned, rightFoot: !bothPinned },
-                  });
-                }}
-                style={{
-                  padding: "3px 8px",
-                  borderColor: editor.rigState.pins.leftFoot || editor.rigState.pins.rightFoot ? "#facc15" : undefined,
-                }}
-              >
-                Pin Feet
-              </button>
-              <button
                 aria-pressed={editor.rigState.constraints}
                 onClick={() => editor.onChangeRigState({ constraints: !editor.rigState.constraints })}
                 style={{ padding: "3px 8px", borderColor: editor.rigState.constraints ? "#22c55e" : undefined }}
@@ -1281,6 +1303,39 @@ export function PoseViewportEditor({
               >
                 Poles
               </button>
+              <div style={{ display: "flex", gap: 4, flexWrap: "wrap", width: "100%", marginTop: 2, alignItems: "center" }}>
+                <span style={{ color: "#91a5ac", fontSize: 10 }}>Pin:</span>
+                {(
+                  [
+                    ["head", "Head"],
+                    ["pelvis", "Pelvis"],
+                    ["leftHand", "L Hand"],
+                    ["rightHand", "R Hand"],
+                    ["leftFoot", "L Foot"],
+                    ["rightFoot", "R Foot"],
+                  ] as Array<[keyof RigPins, string]>
+                ).map(([key, label]) => {
+                  const active = Boolean(editor.rigState.pins[key]);
+                  return (
+                    <button
+                      key={key}
+                      aria-pressed={active}
+                      onClick={() =>
+                        editor.onChangeRigState({
+                          pins: { ...editor.rigState.pins, [key]: !active },
+                        })
+                      }
+                      style={{
+                        padding: "2px 7px",
+                        borderColor: active ? "#facc15" : undefined,
+                        background: active ? "rgba(250, 204, 21, 0.16)" : undefined,
+                      }}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
             </>
           ) : (
             (["primary", "chain", "all"] as BoneVisMode[]).map((m) => (

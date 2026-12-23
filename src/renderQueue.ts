@@ -4,6 +4,16 @@ export function isViewportRenderingPhase(phase: string): boolean {
     /^NVIDIA RTX: rendering (?:NVIDIA frame|first frame after scene rebuild|from prepared preview|updated materials|updated MaterialX shaders)(?:$| · )/i.test(phase);
 }
 
+/** Inspector navigation must not restart an unchanged pinned scene import. */
+export function viewportPreparationKey(request: Record<string, unknown>): string {
+  return JSON.stringify([
+    request.path, request.graphKey ?? request.graph, request.renderer,
+    request.ovrtxMode, request.frame, request.materials, request.upAxis,
+    request.purpose, request.complexity, request.reloadTrigger,
+    request.activeHairNodeId, request.prepareHairSession, request.activeCacheEditNodeId,
+  ]);
+}
+
 /** One render in flight, one replaceable pending view, paced to display frames.
  * Camera updates do not invalidate completed frames: displaying those frames is
  * what makes continuous dragging work. Only scene/settings changes invalidate.

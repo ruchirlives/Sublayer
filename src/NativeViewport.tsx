@@ -5,10 +5,21 @@ import { PoseViewportEditor, type LivePoseOverride, type PoseViewportProps } fro
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent, type ReactNode, type RefObject } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { isViewportRenderingPhase, LatestRenderQueue, previewSize } from "./renderQueue";
+import { isViewportRenderingPhase, LatestRenderQueue, previewSize, viewportPreparationKey } from "./renderQueue";
 import { paintViewportBitmap } from "./viewportImage";
-import { viewportGraphContext } from "./viewportGraph";
+import {
+  compositeHybridPasses,
+  DEFAULT_HYBRID_SETTINGS,
+  projectWorldToScreen,
+  type HybridDot,
+  type HybridPassCache,
+  type HybridSettings,
+  type HybridWireframePlacement,
+} from "./hybridCompositor";
+import { HybridDotOverlay } from "./HybridDotOverlay";
+import { hairGuideGraph, viewportGraphContext } from "./viewportGraph";
 import { NumberInput } from "./NumberInput";
+import { strandPresets, type HairPostEffect } from "./fileRegistry";
 import type { CacheEditDelta, CacheEditMask, HairGroomDelta, Transform, ViewportCamera, ViewportSettings } from "./fileRegistry";
 import { alignTransformToWorldPose, TransformGizmo } from "./TransformGizmo";
 import { LightViewportOverlay, type LightOverlayConfig } from "./LightViewportOverlay";
@@ -39,6 +50,7 @@ type Frame = {
   instancerHandles?: InstancerHandle[];
   viewProjection?:number[][];
   explodedAnchors?: Array<{ ruleId: string; jointWorld: [number, number, number]; explodedWorld?: [number, number, number] | null }>;
+  explodedJoints?: Array<{ name: string; world: [number, number, number] }>;
   poseBones?: { worldPoints: number[][]; worldAxes: number[][][] } | null;
   image: string;
   imageBitmap?: ImageBitmap;
@@ -224,6 +236,7 @@ export function NativeViewport({
   onSceneReady,
   onNodeTimings,
   onCommitHairGroom,
+  onCommitHairFx,
   onCommitCacheEdit,
   onTimeChange,
   onPlaybackRangeChange,
@@ -232,6 +245,7 @@ export function NativeViewport({
   onCameraTransformChange,
   onRenderCameraChange,
   captureFrameRef,
+  hybridStateRef,
   framingOverlay,
   dofPickActive,
   onPickFocusDistance,
@@ -270,7 +284,11 @@ export function NativeViewport({
   lightOverlay?: LightOverlayConfig | null;
   eyebrowOverlay?: EyebrowOverlayConfig | null;
   warpOverlay?: WarpOverlayConfig | null;
-  characterExplodedOverlay?: ReactNode | ((ctx: { viewProjection?: number[][]; explodedAnchors?: Array<{ ruleId: string; jointWorld: [number, number, number]; explodedWorld?: [number, number, number] | null }> }) => ReactNode);
+  characterExplodedOverlay?: ReactNode | ((ctx: {
+    viewProjection?: number[][];
+    explodedAnchors?: Array<{ ruleId: string; jointWorld: [number, number, number]; explodedWorld?: [number, number, number] | null }>;
+    explodedJoints?: Array<{ name: string; world: [number, number, number] }>;
+  }) => ReactNode);
   frontOrthoRequest?: number;
   orthoViewRequest?: { preset: "front" | "right" | "back"; seq: number } | null;
   perspRequest?: number;
@@ -287,6 +305,7 @@ export function NativeViewport({
   onViewportError?: (error: string) => void;
   onSceneReady?: () => void;
   onNodeTimings?: (timings: Record<string, { ms: number; cached?: boolean }>) => void;
+  onCommitHairFx?: (nodeId: string, effect: HairPostEffect | undefined) => void;
   onCommitHairGroom?: (nodeId: string, groomDeltas: Record<string, HairGroomDelta>) => void;
   onCommitCacheEdit?: (
     nodeId: string,
@@ -297,6 +316,7 @@ export function NativeViewport({
   onCameraTransformChange?: (transform: { translate: [number, number, number]; rotate: [number, number, number] }) => void;
   onRenderCameraChange?: (camera: unknown) => void;
   captureFrameRef?: RefObject<(() => Promise<Blob>) | null>;
+  hybridStateRef?: RefObject<{ settings: HybridSettings; dots: HybridDot[] } | null>;
   framingOverlay?: React.ReactNode;
   dofPickActive?: boolean;
   onPickFocusDistance?: (distance: number | null) => void;
@@ -322,11 +342,20 @@ export function NativeViewport({
   furRefreshSeq?: number;
 }) {
   const [instancerPreview, setInstancerPreview] = useState<InstancerSettings | null>(null);
+  const [combMode, setCombMode] = useState(false);
+  const [hairPopupOpen, setHairPopupOpen] = useState(false);
+  const [livePhysics, setLivePhysics] = useState(false);
+  const [previewHairFx, setPreviewHairFx] = useState(false);
+  const guideGraph = useMemo(() => hairGuideGraph(sourceGraph), [sourceGraph]);
+  const hasHairFx = guideGraph !== sourceGraph;
+  const viewingHairFx = hairPopupOpen && hasHairFx && previewHairFx;
+  const guidesOnly = hasHairFx && !viewingHairFx && (combMode || hairPopupOpen || livePhysics);
   const graph = useMemo(() => {
     if (!sourceGraph) return sourceGraph;
     const hideFur = Boolean(furPaint?.hideFurWhilePainting);
-    if ((!instancerPreview || !instancerEditor) && !hideFur) return sourceGraph;
-    const parsed = JSON.parse(sourceGraph);
+    const input = guidesOnly && guideGraph ? guideGraph : sourceGraph;
+    if ((!instancerPreview || !instancerEditor) && !hideFur) return input;
+    const parsed = JSON.parse(input);
     parsed.nodes = parsed.nodes.map((n: Record<string, unknown> & { id: string; fur?: Record<string, unknown> }) => {
       let out = n;
       if (instancerPreview && instancerEditor && out.id === instancerEditor.nodeId) {
@@ -338,7 +367,7 @@ export function NativeViewport({
       return out;
     });
     return JSON.stringify(parsed);
-  }, [sourceGraph, instancerPreview, instancerEditor?.nodeId, furPaint?.nodeId, furPaint?.hideFurWhilePainting]);
+  }, [sourceGraph, guideGraph, guidesOnly, instancerPreview, instancerEditor?.nodeId, furPaint?.nodeId, furPaint?.hideFurWhilePainting]);
   const host = useRef<HTMLDivElement>(null);
   const onCommitHairGroomRef = useRef(onCommitHairGroom);
   onCommitHairGroomRef.current = onCommitHairGroom;
@@ -427,7 +456,7 @@ export function NativeViewport({
   const [presentedContext, setPresentedContext] = useState("");
   const latestContextKeyRef = useRef("");
   const lastPreviewNode = useRef(selectedNodeId);
-  const activePreviewRequest = useRef<{ id: string; cancelled: boolean; rendering: boolean } | null>(null);
+  const activePreviewRequest = useRef<{ id: string; cancelled: boolean; rendering: boolean; preparationKey: string } | null>(null);
   const confirmPreviewFlattenRef = useRef(confirmPreviewFlatten);
   confirmPreviewFlattenRef.current = confirmPreviewFlatten;
   const declinedFlattenContext = useRef<string | null>(null);
@@ -462,7 +491,6 @@ export function NativeViewport({
       setTime(seekFrameRequest.frame);
     }
   }, [seekFrameRequest]);
-  const [combMode, setCombMode] = useState(false);
   const [cacheSculptMode, setCacheSculptMode] = useState(false);
   const [cacheBrushTool, setCacheBrushTool] = useState<
     "clothDrag" | "clothRelax" | "clothInflate" | "grab" | "smooth" | "inflate" | "muscle" | "fat" | "bone" | "cartilage" | "skinStretch" | "pinch" | "flatten" | "mask" | "unmask"
@@ -514,8 +542,11 @@ export function NativeViewport({
   const cacheStrokeIdRef = useRef(0);
   const cacheSeqRef = useRef(0);
   const lastDispatchedCacheSeq = useRef(0);
-  const [hairPopupOpen, setHairPopupOpen] = useState(false);
   const [clothPopupOpen, setClothPopupOpen] = useState(false);
+  useEffect(() => {
+    if (!hairPopupOpen || !hasHairFx) setPreviewHairFx(false);
+    if (!hairPopupOpen && !combMode) setLivePhysics(false);
+  }, [hairPopupOpen, hasHairFx, combMode]);
   const [clothLivePhysics, setClothLivePhysics] = useState(false);
   const [clothLiveTick, setClothLiveTick] = useState(0);
   const clothLiveResetRef = useRef(false);
@@ -535,9 +566,335 @@ export function NativeViewport({
   const popupResizeTimerRef = useRef<number | null>(null);
   const [popupHoverSeq, setPopupHoverSeq] = useState(0);
   const popupHoverPendingRef = useRef(false);
-  const [livePhysics, setLivePhysics] = useState(false);
   const [nativePopup, setNativePopup] = useState(false);
   const rgbaCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [hybrid, setHybrid] = useState<HybridSettings>(() => {
+    const saved = viewportSettings?.hybrid?.settings as Partial<HybridSettings> | undefined;
+    return saved
+      ? { ...DEFAULT_HYBRID_SETTINGS, ...saved, playing: false, addDotMode: false }
+      : DEFAULT_HYBRID_SETTINGS;
+  });
+  const [hybridDots, setHybridDots] = useState<HybridDot[]>(() => {
+    const saved = viewportSettings?.hybrid?.dots as HybridDot[] | undefined;
+    return Array.isArray(saved) ? saved : [];
+  });
+  const hybridHydratedRef = useRef(false);
+  const [hybridBusy, setHybridBusy] = useState(false);
+  const [hybridRefineSpp, setHybridRefineSpp] = useState<number | null>(null);
+  const [hybridError, setHybridError] = useState<string | null>(null);
+  const [hybridCapturedCamKey, setHybridCapturedCamKey] = useState<string | null>(null);
+  const currentHybridCamKey = `${camera.yaw.toFixed(4)}:${camera.pitch.toFixed(4)}:${camera.zoom.toFixed(4)}:${camera.panX.toFixed(4)}:${camera.panY.toFixed(4)}:${camera.projection}:${time}`;
+  const hybridPassesRef = useRef<HybridPassCache>({ beauty: null, clay: null, wireframe: null });
+  const hybridOverlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const hybridCaptureGenRef = useRef(0);
+
+  const decodePassBufferWithMeta = useCallback(async (buf: ArrayBuffer): Promise<{ bitmap: ImageBitmap | null; meta: Frame }> => {
+    const view = new DataView(buf);
+    const metaLen = view.getUint32(0, true);
+    const meta = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, metaLen))) as Frame;
+    if (buf.byteLength <= 4 + metaLen) return { bitmap: null, meta };
+    if (meta.encoding === "rgba" && buf.byteLength >= 4 + metaLen + meta.width * meta.height * 4) {
+      const rgba = new Uint8ClampedArray(buf, 4 + metaLen, meta.width * meta.height * 4);
+      return { bitmap: await createImageBitmap(new ImageData(rgba, meta.width, meta.height)), meta };
+    }
+    const mime = meta.encoding === "jpeg" ? "image/jpeg" : "image/png";
+    const blob = new Blob([new Uint8Array(buf, 4 + metaLen)], { type: mime });
+    return { bitmap: await createImageBitmap(blob), meta };
+  }, []);
+
+  const decodePassBuffer = useCallback(async (buf: ArrayBuffer): Promise<ImageBitmap | null> => {
+    const res = await decodePassBufferWithMeta(buf);
+    return res.bitmap;
+  }, [decodePassBufferWithMeta]);
+
+  const hybridSyncedAnchorRef = useRef<CameraAnchor | undefined>(undefined);
+
+  const refreshWireframePassOnly = useCallback(async (fadeStart: number, fadeEnd: number) => {
+    if (!path || !renderer || !hybrid.enabled) return;
+    const stormId =
+      capabilities?.renderers.find((r) => r.id === "HdStormRendererPlugin" || r.name === "Storm")?.id ||
+      "HdStormRendererPlugin";
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const w = Math.min(2560, Math.max(64, Math.round((size.width || rgbaCanvasRef.current?.width || 1280) * dpr)));
+    const h = Math.min(2560, Math.max(64, Math.round((size.height || rgbaCanvasRef.current?.height || 720) * dpr)));
+    const wfScale = Math.min(2, 4096 / Math.max(w, h));
+    const wfW = Math.max(64, Math.round(w * wfScale));
+    const wfH = Math.max(64, Math.round(h * wfScale));
+    const activeAnchor = hybridSyncedAnchorRef.current ?? frame?.cameraAnchor;
+    try {
+      const wfReq = {
+        operation: "render",
+        path,
+        ...(graph ? { graph } : {}),
+        cameraAnchor: activeAnchor,
+        ...(activeAnchor ? { anchorCenter: activeAnchor.center, anchorRadius: activeAnchor.radius, forceAnchor: true } : {}),
+        cameraSession,
+        frameFit,
+        frameTarget,
+        orbitPivotTarget: orbitPivot?.target,
+        orbitPivotPoint: orbitPivot?.point ?? undefined,
+        orbitPivotSeq: orbitPivot?.seq,
+        width: wfW,
+        height: wfH,
+        ...camera,
+        frame: time,
+        upAxis,
+        purpose,
+        complexity,
+        isolatedPrim,
+        hiddenPrims,
+        interactive: false,
+        preparedPreview: true,
+        keepHydraAlive: true,
+        confirmPreviewFlatten: false,
+        renderer: stormId,
+        drawMode: "wireframe",
+        materials: "solid",
+        wireframeOverlay: true,
+        ...(fadeEnd < 5.95 ? { wireframeFadeStart: fadeStart, wireframeFadeEnd: fadeEnd } : {}),
+      };
+      const wfBuf = await invoke<ArrayBuffer>("render_viewport_frame", { request: wfReq });
+      const wfBmp = await decodePassBuffer(wfBuf);
+      hybridPassesRef.current = { ...hybridPassesRef.current, wireframe: wfBmp };
+      if (hybridOverlayCanvasRef.current) {
+        compositeHybridPasses(
+          hybridOverlayCanvasRef.current,
+          hybridPassesRef.current,
+          { ...hybrid, wireframeFadeStart: fadeStart, wireframeFadeEnd: fadeEnd },
+          hybridDots,
+          frame?.viewProjection,
+        );
+      }
+    } catch (err) {
+      setHybridError(`Wire: ${String(err)}`);
+    }
+  }, [
+    camera, cameraSession, capabilities?.renderers, complexity, decodePassBuffer,
+    frame?.cameraAnchor, frame?.viewProjection, frameFit, frameTarget, graph,
+    hiddenPrims, hybrid, hybridDots, isolatedPrim, orbitPivot?.point, orbitPivot?.seq,
+    orbitPivot?.target, path, purpose, renderer, size.height, size.width, time, upAxis,
+  ]);
+  const captureHybridPasses = useCallback(async (overrideSettings?: Partial<HybridSettings>) => {
+    if (!path || !renderer) return;
+    const cfg = { ...hybrid, ...overrideSettings };
+    const stormId =
+      capabilities?.renderers.find((r) => r.id === "HdStormRendererPlugin" || r.name === "Storm")?.id ||
+      "HdStormRendererPlugin";
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const w = Math.min(2560, Math.max(64, Math.round((size.width || rgbaCanvasRef.current?.width || 1280) * dpr)));
+    const h = Math.min(2560, Math.max(64, Math.round((size.height || rgbaCanvasRef.current?.height || 720) * dpr)));
+    const gen = ++hybridCaptureGenRef.current;
+    const captureCamKey = `${camera.yaw.toFixed(4)}:${camera.pitch.toFixed(4)}:${camera.zoom.toFixed(4)}:${camera.panX.toFixed(4)}:${camera.panY.toFixed(4)}:${camera.projection}:${time}`;
+    setHybridBusy(true);
+    setHybridRefineSpp(null);
+    setHybridError(null);
+    try {
+      const baseReq = {
+        operation: "render",
+        path,
+        ...(graph ? { graph } : {}),
+        cameraAnchor: frame?.cameraAnchor,
+        cameraSession,
+        frameFit,
+        frameTarget,
+        orbitPivotTarget: orbitPivot?.target,
+        orbitPivotPoint: orbitPivot?.point ?? undefined,
+        orbitPivotSeq: orbitPivot?.seq,
+        width: w,
+        height: h,
+        ...camera,
+        frame: time,
+        upAxis,
+        purpose,
+        complexity,
+        isolatedPrim,
+        hiddenPrims,
+        interactive: false,
+        preparedPreview: true,
+        keepHydraAlive: true,
+        confirmPreviewFlatten: false,
+      };
+      const isRtxPt = renderer === "OmniverseRTX" && ovrtxMode === "pathTracing";
+      const renderBeautyAndClay = async (spp: number) => {
+        const errors: string[] = [];
+        let beautyBmp: ImageBitmap | null = hybridPassesRef.current.beauty as ImageBitmap | null;
+        let clayBmp: ImageBitmap | null = hybridPassesRef.current.clay as ImageBitmap | null;
+        let beautyAnchor: CameraAnchor | undefined = frame?.cameraAnchor;
+        // Render Clay first and Beauty second so the RTX worker is always left in
+        // normal shaded ("auto") state for instant zero-hitch viewport orbiting.
+        try {
+          const clayReq =
+            renderer === "OmniverseRTX"
+              ? { ...baseReq, renderer: "OmniverseRTX", ovrtxMode, materials: "solid", samples: spp }
+              : { ...baseReq, renderer, drawMode: "solid", materials: "solid" };
+          const clayBuf = await invoke<ArrayBuffer>("render_viewport_frame", { request: clayReq });
+          if (hybridCaptureGenRef.current !== gen) return null;
+          const cRes = await decodePassBufferWithMeta(clayBuf);
+          clayBmp = cRes.bitmap;
+          if (cRes.meta.cameraAnchor) {
+            beautyAnchor = cRes.meta.cameraAnchor;
+            hybridSyncedAnchorRef.current = cRes.meta.cameraAnchor;
+          }
+        } catch (err) {
+          errors.push(`Clay: ${String(err)}`);
+        }
+        try {
+          const beautyReq =
+            renderer === "OmniverseRTX"
+              ? { ...baseReq, cameraAnchor: beautyAnchor ?? baseReq.cameraAnchor, renderer: "OmniverseRTX", ovrtxMode, materials: "auto", samples: spp }
+              : { ...baseReq, cameraAnchor: beautyAnchor ?? baseReq.cameraAnchor, renderer, drawMode: "shaded", materials: "auto" };
+          const beautyBuf = await invoke<ArrayBuffer>("render_viewport_frame", { request: beautyReq });
+          if (hybridCaptureGenRef.current !== gen) return null;
+          const bRes = await decodePassBufferWithMeta(beautyBuf);
+          beautyBmp = bRes.bitmap;
+          if (bRes.meta.cameraAnchor) {
+            beautyAnchor = bRes.meta.cameraAnchor;
+            hybridSyncedAnchorRef.current = bRes.meta.cameraAnchor;
+          }
+        } catch (err) {
+          errors.push(`Beauty: ${String(err)}`);
+        }
+        return { beautyBmp, clayBmp, beautyAnchor, errors };
+      };
+
+      // 1. Initial fast pass (8 spp for RTX Path Tracing, plus Storm Wireframe)
+      const initial = await renderBeautyAndClay(isRtxPt ? 8 : 16);
+      if (!initial || hybridCaptureGenRef.current !== gen) return;
+      const errors = [...initial.errors];
+
+      let wfBmp: ImageBitmap | null = null;
+      try {
+        const wfScale = Math.min(2, 4096 / Math.max(w, h));
+        const wfW = Math.max(64, Math.round(w * wfScale));
+        const wfH = Math.max(64, Math.round(h * wfScale));
+        const syncAnchor = initial.beautyAnchor ?? frame?.cameraAnchor;
+        const wfReq = {
+          ...baseReq,
+          cameraAnchor: syncAnchor,
+          ...(syncAnchor ? { anchorCenter: syncAnchor.center, anchorRadius: syncAnchor.radius, forceAnchor: true } : {}),
+          width: wfW,
+          height: wfH,
+          renderer: stormId,
+          drawMode: "wireframe",
+          materials: "solid",
+          wireframeOverlay: true,
+          ...(cfg.wireframeFadeEnd < 5.95
+            ? { wireframeFadeStart: cfg.wireframeFadeStart, wireframeFadeEnd: cfg.wireframeFadeEnd }
+            : {}),
+        };
+        const wfBuf = await invoke<ArrayBuffer>("render_viewport_frame", { request: wfReq });
+        if (hybridCaptureGenRef.current !== gen) return;
+        wfBmp = await decodePassBuffer(wfBuf);
+      } catch (err) {
+        errors.push(`Wire: ${String(err)}`);
+      }
+
+      if (errors.length > 0) {
+        setHybridError(errors.join(" · "));
+      }
+      hybridPassesRef.current = { beauty: initial.beautyBmp, clay: initial.clayBmp, wireframe: wfBmp };
+      if (hybridOverlayCanvasRef.current) {
+        compositeHybridPasses(
+          hybridOverlayCanvasRef.current,
+          hybridPassesRef.current,
+          cfg,
+          hybridDots,
+          frame?.viewProjection,
+        );
+      }
+      setHybridCapturedCamKey(captureCamKey);
+      setHybridBusy(false);
+
+      // 2. Progressive refinement up to 512 samples in RTX Path Tracing mode
+      if (isRtxPt && errors.length === 0) {
+        for (const spp of [32, 128, 512]) {
+          if (hybridCaptureGenRef.current !== gen) break;
+          setHybridRefineSpp(spp);
+          const refined = await renderBeautyAndClay(spp);
+          if (!refined || hybridCaptureGenRef.current !== gen) break;
+          hybridPassesRef.current = {
+            beauty: refined.beautyBmp ?? hybridPassesRef.current.beauty,
+            clay: refined.clayBmp ?? hybridPassesRef.current.clay,
+            wireframe: wfBmp,
+          };
+          if (hybridOverlayCanvasRef.current) {
+            compositeHybridPasses(
+              hybridOverlayCanvasRef.current,
+              hybridPassesRef.current,
+              cfg,
+              hybridDots,
+              frame?.viewProjection,
+            );
+          }
+        }
+        if (hybridCaptureGenRef.current === gen) {
+          setHybridRefineSpp(null);
+        }
+      }
+    } catch (err) {
+      if (hybridCaptureGenRef.current === gen) {
+        setHybridError(String(err));
+      }
+      console.error("Hybrid pass capture failed:", err);
+    } finally {
+      if (hybridCaptureGenRef.current === gen) {
+        setHybridBusy(false);
+        setHybridRefineSpp(null);
+      }
+    }
+  }, [
+    camera, cameraSession, capabilities?.renderers, complexity, decodePassBuffer, decodePassBufferWithMeta,
+    frame?.cameraAnchor, frame?.viewProjection, frameFit, frameTarget, graph, hiddenPrims, hybrid,
+    hybridDots, isolatedPrim, orbitPivot?.point, orbitPivot?.seq, orbitPivot?.target, ovrtxMode, path, purpose, renderer, size.height, size.width, time, upAxis,
+  ]);
+
+  const lastPersistedHybridRef = useRef<string>("");
+  const onViewportSettingsChangeRef = useRef(onViewportSettingsChange);
+  onViewportSettingsChangeRef.current = onViewportSettingsChange;
+  useEffect(() => {
+    if (hybridStateRef) {
+      hybridStateRef.current = { settings: hybrid, dots: hybridDots };
+    }
+    const { playing: _p, addDotMode: _a, ...persistedSettings } = hybrid;
+    const payload = {
+      settings: { ...persistedSettings, playing: false, addDotMode: false },
+      dots: hybridDots,
+    };
+    const serialized = JSON.stringify(payload);
+    if (!hybridHydratedRef.current) {
+      hybridHydratedRef.current = true;
+      lastPersistedHybridRef.current = serialized;
+      return;
+    }
+    if (serialized === lastPersistedHybridRef.current) return;
+    lastPersistedHybridRef.current = serialized;
+    onViewportSettingsChangeRef.current?.({ hybrid: payload });
+  }, [hybrid, hybridDots, hybridStateRef]);
+
+  useEffect(() => {
+    if (!hybrid.enabled || !hybridOverlayCanvasRef.current) return;
+    compositeHybridPasses(
+      hybridOverlayCanvasRef.current,
+      hybridPassesRef.current,
+      hybrid,
+      hybridDots,
+      frame?.viewProjection,
+    );
+  }, [hybrid, hybridDots, frame?.viewProjection]);
+
+  useEffect(() => {
+    if (!hybrid.enabled || !hybrid.playing) return;
+    let raf = 0;
+    let start = performance.now();
+    const tick = (now: number) => {
+      const elapsed = (now - start) / 1000;
+      const pos = 0.5 - 0.5 * Math.cos(elapsed * 1.1);
+      setHybrid((prev) => (prev.playing ? { ...prev, wipePos: pos } : prev));
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [hybrid.enabled, hybrid.playing]);
   const paintedContextRef = useRef("");
   const [brushTool, setBrushTool] = useState<"comb" | "surfaceComb" | "grab" | "smooth" | "physics" | "clump" | "part" | "puff" | "lengthen" | "shorten" | "cut" | "drawLock" | "add" | "delete" | "pin" | "unpin">("comb");
   const [brushCursor, setBrushCursor] = useState<{ x: number; y: number } | null>(null);
@@ -985,7 +1342,7 @@ export function NativeViewport({
         const renderContext = latestContextKeyRef.current;
         // Edit commits must finish even if their owning inspector is left.
         const preview = !hb && !cb && !curStroke && !pick && !cameraRequest.clothSimStep
-          ? { id: crypto.randomUUID(), cancelled: false, rendering: false } : null;
+          ? { id: crypto.randomUUID(), cancelled: false, rendering: false, preparationKey: viewportPreparationKey(request) } : null;
         const sendFrame = (request: Record<string, unknown>) => {
           if (preview?.cancelled) throw new Error("Operation cancelled");
           if (preview) preview.rendering = false;
@@ -1482,9 +1839,16 @@ export function NativeViewport({
     if (!hasSimulatedHair && combMode) setCombMode(false);
     if (!hasSimulatedHair && livePhysics) setLivePhysics(false);
   }, [hasSimulatedHair, combMode, livePhysics]);
+  const popupHairFx = useMemo(() => {
+    if (!sourceGraph || !activeHairNodeId) return undefined;
+    return JSON.parse(sourceGraph).nodes.find((n: {id: string}) => n.id === activeHairNodeId)?.hair?.postEffect as HairPostEffect | undefined;
+  }, [sourceGraph, activeHairNodeId]);
+  const fxCallback = useRef(onCommitHairFx);
+  fxCallback.current = onCommitHairFx;
   const popupStateRef = useRef({
     popupCamera,
     camera,
+    viewingHairFx, hasHairFx, popupHairFx, activeHairNodeId,
     brushTool,
     brushRadius,
     brushStrength,
@@ -1524,6 +1888,7 @@ export function NativeViewport({
   popupStateRef.current = {
     popupCamera,
     camera,
+    viewingHairFx, hasHairFx, popupHairFx, activeHairNodeId,
     brushTool,
     brushRadius,
     brushStrength,
@@ -1580,6 +1945,8 @@ export function NativeViewport({
       vertexPct?: number;
       drawTipPct?: number;
       drawDensity?: number;
+      fxKey?: keyof HairPostEffect;
+      fxValue?: string | number;
     }>("hair-popup-input", (ev) => {
       const e = ev.payload;
       const st = popupStateRef.current;
@@ -1760,7 +2127,7 @@ export function NativeViewport({
               seq: ++cacheSeqRef.current,
             } as unknown as NonNullable<typeof cacheBrush>);
           } else if (cmd === "action:anatomyPrepare") {
-            setAnatomyBusyMsg("Preparing soft-body anatomy solver...");
+            setAnatomyBusyMsg("Fitting anatomy and preparing solver...");
             commitCacheBrush({
               nx: 0.5, ny: 0.5, prevNx: 0.5, prevNy: 0.5,
               radius: st.cacheBrushRadius, strength: st.cacheBrushStrength,
@@ -1844,6 +2211,28 @@ export function NativeViewport({
             onViewportSettingsChange?.({ ovrtxMode: st.ovrtxMode === "realtime" ? "pathTracing" : "realtime" });
           } else if (cmd === "action:frame") {
             setPopupCamera({ ...st.camera });
+          }
+          return;
+        }
+        if (cmd === "set:hairFx" && st.activeHairNodeId && e.fxKey) {
+          const current = st.popupHairFx;
+          const next = e.fxKey === "preset"
+            ? strandPresets[e.fxValue as HairPostEffect["preset"]]
+            : current && typeof e.fxValue === "number" ? { ...current, [e.fxKey]: e.fxValue } : current;
+          if (hairGroomDirtyRef.current) finishHairStroke();
+          popupHoverPendingRef.current = false;
+          fxCallback.current?.(st.activeHairNodeId, next);
+          return;
+        }
+        if (cmd === "toggle:previewHairFx") {
+          if (st.hasHairFx) {
+            if (hairGroomDirtyRef.current) finishHairStroke();
+            popupHoverPendingRef.current = false;
+            setLivePhysics(false);
+            setHairBrush(null);
+            setPreviewHairFx(!st.viewingHairFx);
+          } else {
+            setPopupHoverSeq(v => v + 1);
           }
           return;
         }
@@ -2295,14 +2684,15 @@ export function NativeViewport({
             showEcorcheCart,
             realtime: ovrtxMode === "realtime",
           }
-        : undefined,
+        : hairPopupOpen ? { hasHairFx, previewHairFx: viewingHairFx, livePhysics, showPins, realtime: ovrtxMode === "realtime" } : undefined,
+      popupHairFx: hairPopupOpen ? popupHairFx ?? null : undefined,
       ecorcheVis: clothPopupOpen && (showEcorcheBone || showEcorcheMuscle || showEcorcheFat || showEcorcheCart)
         ? { bone: showEcorcheBone, muscle: showEcorcheMuscle, fat: showEcorcheFat, cartilage: showEcorcheCart }
         : undefined,
       popupStatus: clothPopupOpen
         ? `F ${time}/${playEnd} | ${anatomyLivePhysics ? "AnatomyPhys (Live)" : clothLivePhysics ? "ClothPhys (LMB Pull)" : simulating ? "Sim" : playing ? "Play" : clothPopupTool === "orbit" ? "Nav" : clothPopupTool === "pull" ? "Pull" : clothPopupTool}${["muscle", "fat", "bone", "cartilage", "skinStretch"].includes(clothPopupTool) ? ` | Grav ${anatomyGravity.toFixed(2)} | Int ${anatomyIntensity.toFixed(2)}${anatomyBusyMsg ? ` | ${anatomyBusyMsg}` : ""}` : ` | Rad ${cacheBrushRadius.toFixed(3)}`}`
         : hairPopupOpen
-          ? `Rad: ${brushRadius.toFixed(3)} | Str: ${brushStrength.toFixed(2)} | Tip: ${drawTipPct}% | Den: ${drawDensity} | ${brushTool}`
+          ? viewingHairFx ? "Preview FX | Comb guides" : `Rad: ${brushRadius.toFixed(3)} | Str: ${brushStrength.toFixed(2)} | Tip: ${drawTipPct}% | Den: ${drawDensity} | ${brushTool}`
           : undefined,
       popupBrushRadiusPx: (hairPopupOpen || (clothPopupOpen && clothPopupTool !== "orbit" && clothPopupTool !== "pull" && !clothLivePhysics && !["muscle", "fat", "bone", "cartilage", "skinStretch"].includes(clothPopupTool)))
         ? (() => {
@@ -2392,7 +2782,7 @@ export function NativeViewport({
       simSingleStepFrame,
       combMode,
       effectiveShowCacheMask,
-      hairPopupOpen,
+      hairPopupOpen, viewingHairFx, hasHairFx, popupHairFx,
       clothPopupOpen,
       clothLivePhysics,
       clothLiveTick,
@@ -2476,6 +2866,14 @@ export function NativeViewport({
     };
     return () => { captureFrameRef.current = null; };
   }, [captureFrameRef, currentContextKey, frame, hairPopupOpen, clothPopupOpen, nativePopup, path]);
+  useEffect(() => {
+    if (interacting) {
+      hybridCaptureGenRef.current += 1;
+      setHybridBusy(false);
+      setHybridRefineSpp(null);
+      setHybridCapturedCamKey(null);
+    }
+  }, [interacting]);
   useEffect(() => {
     if (confirmPreviewFlatten || declinedFlattenContext.current === null) return;
     const declinedContext = declinedFlattenContext.current;
@@ -2634,7 +3032,7 @@ export function NativeViewport({
     if (lastPreviewNode.current !== selectedNodeId) {
       lastPreviewNode.current = selectedNodeId;
       const preview = activePreviewRequest.current;
-      if (preview && !preview.cancelled && !preview.rendering) {
+      if (preview && !preview.cancelled && !preview.rendering && preview.preparationKey !== viewportPreparationKey(request)) {
         preview.cancelled = true;
         queue.current?.clear();
         setActiveStatus(null);
@@ -3554,6 +3952,263 @@ export function NativeViewport({
           className="hydra-frame"
           style={{ display: frame ? "block" : "none", objectFit: "contain" }}
         />
+        {hybrid.enabled && (
+          <canvas
+            ref={hybridOverlayCanvasRef}
+            className="hydra-frame"
+            style={{
+              position: "absolute",
+              inset: 0,
+              width: "100%",
+              height: "100%",
+              objectFit: "contain",
+              pointerEvents: "none",
+              zIndex: 0,
+              display:
+                !interacting && !hybridBusy && hybridCapturedCamKey === currentHybridCamKey
+                  ? "block"
+                  : "none",
+            }}
+          />
+        )}
+        {hybrid.enabled && (
+          <HybridDotOverlay
+            dots={hybridDots}
+            showDots={hybrid.showDots}
+            addDotMode={sceneMode && hybrid.addDotMode}
+            interactive={sceneMode}
+            viewProjection={frame?.viewProjection}
+            onAddDot={(u, v, clientX, clientY) => {
+              const id = `dot-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+              const defaultWeights =
+                hybridDots.length === 0
+                  ? { beauty: 1, clay: 0, wireframe: 0 }
+                  : hybridDots.length === 1
+                    ? { beauty: 0, clay: 1, wireframe: 0 }
+                    : { beauty: 0, clay: 0.25, wireframe: 0.75 };
+              setHybridDots((prev) => [
+                ...prev,
+                { id, worldPos: null, screenPos: [u, v], weights: defaultWeights },
+              ]);
+              setHybrid((h) => ({ ...h, addDotMode: false }));
+              void pickPrimAtClientPoint(clientX, clientY, false, undefined, { surface: true }).then((hit) => {
+                if (hit?.point && hit.point.length === 3) {
+                  const pt: [number, number, number] = [hit.point[0], hit.point[1], hit.point[2]];
+                  const proj = projectWorldToScreen(pt, frame?.viewProjection);
+                  if (proj && Math.hypot(proj[0] - u, proj[1] - v) < 0.2) {
+                    setHybridDots((prev) =>
+                      prev.map((d) => (d.id === id ? { ...d, worldPos: pt } : d)),
+                    );
+                  }
+                }
+              });
+            }}
+            onMoveDot={(id, u, v, snapClient) => {
+              setHybridDots((prev) =>
+                prev.map((d) => (d.id === id ? { ...d, worldPos: null, screenPos: [u, v] } : d)),
+              );
+              if (snapClient) {
+                void pickPrimAtClientPoint(snapClient.x, snapClient.y, false, undefined, { surface: true }).then((hit) => {
+                  if (hit?.point && hit.point.length === 3) {
+                    const pt: [number, number, number] = [hit.point[0], hit.point[1], hit.point[2]];
+                    const proj = projectWorldToScreen(pt, frame?.viewProjection);
+                    if (proj && Math.hypot(proj[0] - u, proj[1] - v) < 0.2) {
+                      setHybridDots((prev) =>
+                        prev.map((d) => (d.id === id ? { ...d, worldPos: pt } : d)),
+                      );
+                    }
+                  }
+                });
+              }
+            }}
+            onUpdateWeights={(id, weights) => {
+              setHybridDots((prev) => prev.map((d) => (d.id === id ? { ...d, weights } : d)));
+            }}
+            onDeleteDot={(id) => {
+              setHybridDots((prev) => prev.filter((d) => d.id !== id));
+            }}
+          />
+        )}
+        {sceneMode && hybrid.enabled && (
+          <div
+            style={{
+              position: "absolute",
+              left: 12,
+              bottom: 48,
+              zIndex: 28,
+              background: "rgba(10, 15, 18, 0.9)",
+              border: "1px solid rgba(148, 163, 184, 0.3)",
+              borderRadius: 8,
+              padding: "8px 10px",
+              display: "flex",
+              flexDirection: "column",
+              gap: 6,
+              fontSize: 11,
+              color: "#e2e8f0",
+              minWidth: 235,
+              backdropFilter: "blur(6px)",
+            }}
+            onPointerDown={(e) => e.stopPropagation()}
+          >
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <strong style={{ fontSize: 11 }}>
+                Hybrid ({renderer === "OmniverseRTX" ? "RTX Clay" : "Storm Clay"} + Wire)
+                {hybridRefineSpp ? ` · ${hybridRefineSpp}/512` : ""}
+              </strong>
+              <div style={{ display: "flex", gap: 4 }}>
+                <button
+                  type="button"
+                  className={!hybridBusy && hybridCapturedCamKey !== currentHybridCamKey ? "chosen" : ""}
+                  disabled={hybridBusy}
+                  onClick={() => void captureHybridPasses()}
+                  title="Capture Beauty, Clay, and Wireframe passes for the current camera"
+                >
+                  {hybridBusy ? "Capturing..." : "Capture"}
+                </button>
+                <button
+                  type="button"
+                  className={hybrid.playing ? "chosen" : ""}
+                  onClick={() => setHybrid((h) => ({ ...h, playing: !h.playing }))}
+                >
+                  {hybrid.playing ? "Stop" : "Sweep"}
+                </button>
+              </div>
+            </div>
+            {hybridError && (
+              <div style={{ color: "#f87171", fontSize: 10, maxWidth: 230, wordBreak: "break-word" }}>
+                {hybridError}
+              </div>
+            )}
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+              <button
+                type="button"
+                className={hybrid.addDotMode ? "chosen" : ""}
+                onClick={() => setHybrid((h) => ({ ...h, addDotMode: !h.addDotMode, showDots: true }))}
+                title="Click on a surface to attach a 3-way blend dot (Right-Click a dot to edit its Shaded/Clay/Wireframe balance)"
+              >
+                {hybrid.addDotMode ? "Click Surface..." : "+ Dot"}
+              </button>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                <input
+                  type="checkbox"
+                  checked={hybrid.showDots}
+                  onChange={(e) => setHybrid((h) => ({ ...h, showDots: e.target.checked }))}
+                />
+                <span>Dots ({hybridDots.length})</span>
+              </label>
+              {hybridDots.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setHybridDots([])}
+                  title="Remove all surface dots and return to linear wipe"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+            {hybridDots.length === 0 && (
+              <>
+                <label style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                  <span>Wipe {Math.round(hybrid.wipePos * 100)}%</span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.005}
+                    value={hybrid.wipePos}
+                    onChange={(e) => setHybrid((h) => ({ ...h, playing: false, wipePos: Number(e.target.value) }))}
+                  />
+                </label>
+                <label style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                  <span>Angle {Math.round(hybrid.wipeAngle)}°</span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={360}
+                    step={1}
+                    value={hybrid.wipeAngle}
+                    onChange={(e) => setHybrid((h) => ({ ...h, wipeAngle: Number(e.target.value) }))}
+                  />
+                </label>
+              </>
+            )}
+            <label style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+              <span>Blend {Math.round(hybrid.feather * 100)}%</span>
+              <input
+                type="range"
+                min={0}
+                max={0.4}
+                step={0.01}
+                value={hybrid.feather}
+                onChange={(e) => setHybrid((h) => ({ ...h, feather: Number(e.target.value) }))}
+              />
+            </label>
+            <label style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+              <span>Wire {Math.round(hybrid.wireframeOpacity * 100)}%</span>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.02}
+                value={hybrid.wireframeOpacity}
+                onChange={(e) => setHybrid((h) => ({ ...h, wireframeOpacity: Number(e.target.value) }))}
+              />
+            </label>
+            {hybridError && (
+              <div style={{ color: "#f87171", fontSize: 10, maxWidth: 230, wordBreak: "break-word" }}>
+                {hybridError}
+              </div>
+            )}
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+              {hybridDots.length === 0 ? (
+                <select
+                  aria-label="Wireframe placement"
+                  value={hybrid.wireframePlacement}
+                  onChange={(e) =>
+                    setHybrid((h) => ({ ...h, wireframePlacement: e.target.value as HybridWireframePlacement }))
+                  }
+                  style={{ width: "100%" }}
+                >
+                  <option value="all">Wire: Everywhere</option>
+                  <option value="clay">Wire: Clay Side</option>
+                  <option value="transition">Wire: Blend Band</option>
+                </select>
+              ) : (
+                <span style={{ opacity: 0.7 }}>Right-click dot to blend</span>
+              )}
+            </div>
+            <label
+              style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}
+              title="Distance fade for distant wireframe lines (in multiples of camera-to-subject distance; drag right for Off)"
+            >
+              <span>
+                Wire Fade {hybrid.wireframeFadeEnd >= 5.95 ? "Off" : `${hybrid.wireframeFadeEnd.toFixed(1)}×`}
+              </span>
+              <input
+                type="range"
+                min={1.0}
+                max={6.0}
+                step={0.1}
+                value={Math.max(1.0, hybrid.wireframeFadeEnd)}
+                onChange={(e) => {
+                  const end = Number(e.target.value);
+                  const start = Math.max(0.85, Number((end * 0.55).toFixed(2)));
+                  setHybrid((h) => ({ ...h, wireframeFadeStart: start, wireframeFadeEnd: end }));
+                }}
+                onMouseUp={(e) => {
+                  const end = Number((e.target as HTMLInputElement).value);
+                  const start = Math.max(0.85, Number((end * 0.55).toFixed(2)));
+                  void refreshWireframePassOnly(start, end);
+                }}
+                onTouchEnd={(e) => {
+                  const end = Number((e.target as HTMLInputElement).value);
+                  const start = Math.max(0.85, Number((end * 0.55).toFixed(2)));
+                  void refreshWireframePassOnly(start, end);
+                }}
+              />
+            </label>
+          </div>
+        )}
         {framingOverlay}
         {animationRegion && frame?.viewProjection && <AnimationVolumeOverlay
           region={animationRegion} matrix={frame.viewProjection} />}
@@ -4068,6 +4723,7 @@ export function NativeViewport({
           ? characterExplodedOverlay({
               viewProjection: frame?.viewProjection,
               explodedAnchors: frame?.explodedAnchors,
+              explodedJoints: frame?.explodedJoints,
             })
           : characterExplodedOverlay}
         {sceneMode && contextMenu && (
@@ -4676,6 +5332,7 @@ export function NativeViewport({
                     } else if (hairGroomDirtyRef.current) {
                       finishHairStroke(previousViewportRequest.current, true);
                     }
+                    setPreviewHairFx(false);
                     setHairPopupOpen(next);
                     return;
                   }
@@ -5092,6 +5749,9 @@ export function NativeViewport({
             onChange={(e) => {
               const next = e.target.value;
               if (next === renderer) return;
+              if (next === "OmniverseRTX") {
+                setDrawMode("shaded");
+              }
               setRenderer(next);
               setRevision((r) => r + 1);
               onViewportSettingsChange?.({ renderer: next });
@@ -5158,20 +5818,56 @@ export function NativeViewport({
                 <option value="medium">Detail: Med</option>
                 <option value="high">Detail: High</option>
               </select>
-              <select
-                aria-label="Viewport draw mode"
-                value={drawMode}
-                onChange={(e) => setDrawMode(e.target.value as "shaded" | "solid" | "wireframe" | "points" | "bounds")}
-                title="Viewport draw mode (Solid or Bounds are fastest for heavy scenes)"
-              >
-                <option value="shaded">Draw: Shaded</option>
-                <option value="solid">Draw: Solid</option>
-                <option value="wireframe">Draw: Wireframe</option>
-                <option value="points">Draw: Points</option>
-                <option value="bounds">Draw: Bounds</option>
-              </select>
             </>
           )}
+          <select
+            aria-label="Viewport draw mode"
+            value={renderer === "OmniverseRTX" ? "shaded" : drawMode}
+            onChange={(e) => {
+              const next = e.target.value as "shaded" | "solid" | "wireframe" | "points" | "bounds";
+              if (next !== "shaded" && renderer === "OmniverseRTX") {
+                const stormId =
+                  capabilities?.renderers.find(
+                    (r) => r.id === "HdStormRendererPlugin" || r.name === "Storm",
+                  )?.id || "";
+                if (!stormId) return;
+                setDrawMode(next);
+                setRenderer(stormId);
+                setRevision((r) => r + 1);
+                onViewportSettingsChange?.({ renderer: stormId });
+                return;
+              }
+              setDrawMode(next);
+            }}
+            title="Viewport draw mode (Solid, Wireframe, Points, or Bounds use Storm without materials)"
+          >
+            <option value="shaded">Draw: Shaded</option>
+            <option value="solid">Draw: Solid</option>
+            <option value="wireframe">Draw: Wireframe</option>
+            <option value="points">Draw: Points</option>
+            <option value="bounds">Draw: Bounds</option>
+          </select>
+          <button
+            type="button"
+            className={hybrid.enabled ? "chosen" : ""}
+            disabled={!frame}
+            title="Hybrid demo view: blend Beauty, Clay (RTX path-traced or Storm), and antialiased Storm Wireframe"
+            onClick={() => {
+              const nextEnabled = !hybrid.enabled;
+              setHybrid((h) => ({ ...h, enabled: nextEnabled, playing: false }));
+              if (nextEnabled && !sceneMode) {
+                switchToSceneMode();
+              }
+              if (!nextEnabled) {
+                hybridCaptureGenRef.current += 1;
+                setHybridBusy(false);
+                setHybridRefineSpp(null);
+                setHybridCapturedCamKey(null);
+              }
+            }}
+          >
+            {hybridBusy ? "Hybrid..." : "Hybrid"}
+          </button>
           <button
             type="button"
             aria-label="Camera projection"

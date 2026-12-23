@@ -86,6 +86,9 @@ def _is_created_hair_path(path_str: str) -> bool:
 
 
 def _hair_matches_or_created(query_matcher, raw_query, path_str: str, stage=None, hair_cfg=None) -> bool:
+    from hair_post_effect import is_generated_path
+    if is_generated_path(path_str):
+        return False
     if _is_created_hair_path(path_str):
         raw_low = str(raw_query or "").lower()
         if "!/scene/createdhair" in raw_low or "!createdhair" in raw_low:
@@ -533,7 +536,7 @@ def apply_hair_simulation(stage, hair_cfg, query_matcher):
         cached = _SIM_CACHE.get(cache_key)
         if cached is None:
             cached = _load_hair_disk_cache(cache_key)
-        if cached is not None:
+        if cached is not None and (None in cached if sim_mode == "static" else bool(cached)):
             _SIM_CACHE.move_to_end(cache_key)
             points_attr = curves.CreatePointsAttr()
             if sim_mode == "static":
@@ -926,8 +929,7 @@ def apply_hair_simulation(stage, hair_cfg, query_matcher):
                 sim_world_np = pos_wp.numpy()
                 vt_local = _world_np_to_local_vt(sim_world_np, world_to_local, Vt, np)
                 base_settled_local_np = np.asarray(vt_local, dtype=np.float32).copy()
-            if topo_override is None:
-                frame_results[None] = vt_local
+            frame_results[None] = vt_local
             if delta_local_np is not None or cached is not None or topo_override is not None:
                 if delta_local_np is not None:
                     final_local_np = np.ascontiguousarray(base_settled_local_np + delta_local_np, dtype=np.float32)
@@ -1065,17 +1067,18 @@ def apply_hair_simulation(stage, hair_cfg, query_matcher):
                     points_attr.Set(vt_local, tc)
                 frame_results[float(frame)] = vt_local
 
-        _SIM_CACHE[cache_key] = frame_results
-        while len(_SIM_CACHE) > _MAX_CACHE_ENTRIES:
-            _SIM_CACHE.popitem(last=False)
-        _save_hair_disk_cache(cache_key, frame_results)
+        if frame_results:
+            _SIM_CACHE[cache_key] = frame_results
+            while len(_SIM_CACHE) > _MAX_CACHE_ENTRIES:
+                _SIM_CACHE.popitem(last=False)
+            _save_hair_disk_cache(cache_key, frame_results)
 
 
 
 
 def step_hair_brush(
     stage, hair_cfg, query_matcher, brush, cam_basis, write_usd=True, return_gpu=False,
-    diagnostics=None, uploaded_points=None, unchanged_uploads=None,
+    diagnostics=None, uploaded_points=None, unchanged_uploads=None, frame=None,
 ):
     """Apply an interactive 3D hair grooming brush (comb/grab/smooth/part/puff) with full GPU XPBD."""
     from pxr import Gf, Usd, UsdGeom, Vt
@@ -1273,7 +1276,33 @@ def step_hair_brush(
     guide_timing_events = [] if diagnostics is not None else None
     # Keep host snapshots alive until their queued copies have completed.
     undo_uploads = []
-    xform_brush = UsdGeom.XformCache()
+    brush_tc = Usd.TimeCode(float(frame)) if frame is not None else Usd.TimeCode.Default()
+    xform_brush = UsdGeom.XformCache(brush_tc)
+    _stage_curve_prims = None
+
+    def _find_pinned_curve_prim(orig_path):
+        nonlocal _stage_curve_prims
+        p = stage.GetPrimAtPath(orig_path)
+        if p and p.IsValid():
+            return p
+        if _stage_curve_prims is None:
+            _stage_curve_prims = [
+                pr for pr in stage.Traverse()
+                if not pr.IsInstanceProxy() and pr.IsA(UsdGeom.BasisCurves)
+            ]
+        # Match by relative suffix after /Scene/ (handles downstream Group/Branch namespaces)
+        rel = orig_path[7:] if orig_path.startswith("/Scene/") else orig_path.lstrip("/")
+        if rel:
+            suffix = "/" + rel
+            for pr in _stage_curve_prims:
+                if str(pr.GetPath()).endswith(suffix):
+                    return pr
+        leaf = orig_path.rsplit("/", 1)[-1]
+        if leaf:
+            matches = [pr for pr in _stage_curve_prims if pr.GetName() == leaf]
+            if len(matches) == 1:
+                return matches[0]
+        return None
     for p_str in matching_paths:
         sess = _ACTIVE_SIM_SESSIONS.get(p_str)
         if sess is None:
@@ -1304,7 +1333,7 @@ def step_hair_brush(
         ray_dir = base_ray_dir
         prev_ray_dir = base_prev_ray_dir
         cam_basis = base_cam_basis
-        pinned_prim = stage.GetPrimAtPath(p_str)
+        pinned_prim = _find_pinned_curve_prim(p_str)
         hair_l2w = sess.get("local_to_world")
         if pinned_prim and pinned_prim.IsValid() and hair_l2w is not None:
             pinned_l2w = xform_brush.GetLocalToWorldTransform(pinned_prim)
@@ -1314,7 +1343,11 @@ def step_hair_brush(
                 pro = m_p2h.Transform(Gf.Vec3d(float(base_ray_origin[0]), float(base_ray_origin[1]), float(base_ray_origin[2])))
                 ppro = m_p2h.Transform(Gf.Vec3d(float(base_prev_ray_origin[0]), float(base_prev_ray_origin[1]), float(base_prev_ray_origin[2])))
                 pf = m_p2h.TransformDir(Gf.Vec3d(float(base_fwd[0]), float(base_fwd[1]), float(base_fwd[2]))).GetNormalized()
-                pr = m_p2h.TransformDir(Gf.Vec3d(float(base_right[0]), float(base_right[1]), float(base_right[2]))).GetNormalized()
+                pr_vec = m_p2h.TransformDir(Gf.Vec3d(float(base_right[0]), float(base_right[1]), float(base_right[2])))
+                p_scale = float(pr_vec.GetLength())
+                if p_scale > 1e-8:
+                    scaled_radius = radius_m * unit_scale * p_scale
+                pr = pr_vec.GetNormalized()
                 pu = m_p2h.TransformDir(Gf.Vec3d(float(base_up[0]), float(base_up[1]), float(base_up[2]))).GetNormalized()
                 prd = m_p2h.TransformDir(Gf.Vec3d(float(base_ray_dir[0]), float(base_ray_dir[1]), float(base_ray_dir[2]))).GetNormalized()
                 pprd = m_p2h.TransformDir(Gf.Vec3d(float(base_prev_ray_dir[0]), float(base_prev_ray_dir[1]), float(base_prev_ray_dir[2]))).GetNormalized()

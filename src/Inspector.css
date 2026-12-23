@@ -675,9 +675,10 @@
 }
 
 .character-exploded-snap-btn {
-  padding: 3px 9px;
+  padding: 3px 8px;
   font-size: 10px;
   font-weight: 500;
+  white-space: nowrap;
   border-radius: 999px;
   border: 1px solid rgba(56, 189, 248, 0.35);
   background: rgba(14, 116, 144, 0.25);
@@ -761,4 +762,10 @@
 .character-exploded-chip.is-on .character-exploded-chip-dot {
   background: #38bdf8;
   box-shadow: 0 0 6px rgba(56, 189, 248, 0.85);
+}
+
+.character-exploded-footer-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
 }

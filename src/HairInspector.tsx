@@ -4,6 +4,8 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import {
   defaultHairSettings,
   type HairSettings,
+  type HairPostEffect,
+  strandPresets,
   type HairSurfaceBinding,
 } from "./fileRegistry";
 import type { SplineGroomTab } from "./SplineGroomPopup";
@@ -233,6 +235,8 @@ function hairQueryMatches(rawQuery: string, primPath: string): boolean {
   return includes.some(hit);
 }
 
+
+
 export function HairInspector({ value, graph, onChange, activeSplineTool = null, onOpenSplineGroom }: Props) {
   const committed: HairSettings = { ...defaultHairSettings, ...(value || {}) };
   const [draft, setDraft] = useState<HairSettings>(committed);
@@ -251,6 +255,7 @@ export function HairInspector({ value, graph, onChange, activeSplineTool = null,
   }, []);
 
   const settings = draft;
+  const fx = settings.postEffect;
   const bindingRows = settings.surfaceBindings ?? (settings.surfaceMeshPath ? [{
     id: "existing-binding", groomQuery: settings.targetQuery || "*", targetMeshPath: settings.surfaceMeshPath,
   }] : []);
@@ -384,6 +389,42 @@ export function HairInspector({ value, graph, onChange, activeSplineTool = null,
       )}
 
       <label>
+        <span className="field-label">Hair post FX</span>
+        <select value={fx?.preset ?? ""} onChange={e => updateImmediate({
+          postEffect: strandPresets[e.target.value as HairPostEffect["preset"]],
+        })}>
+          <option value="">Off</option>
+          <option value="dreads">Dreads</option>
+          <option value="waves">Waves</option>
+          <option value="curls">Curls</option>
+          <option value="fill">Fill</option>
+        </select>
+      </label>
+      {fx && <>
+        <small>Comb the guides first. Use Preview FX in the RTX grooming window to see generated strands.</small>
+        {([
+          ["strandsPerGuide", "Hairs per guide", 1, 64, 1],
+          ["guideStep", "Use every Nth guide", 1, 1000, 1],
+          ["radius", "Radius (mm)", .01, 1000, .1],
+          ["width", "Strand width (mm)", .001, 100, .01],
+          ["turns", "Turns", 0, 20, .25],
+          ["seed", "Seed", 0, 4294967295, 1],
+        ] as const).map(([key, label, min, max, step]) => {
+          if (key === "turns" && fx.preset === "fill") return null;
+          const scale = key === "radius" || key === "width" ? 1000 : 1;
+          return <label key={key}>
+            <span className="field-label">{label}</span>
+            <NumberInput min={min} max={max} step={step} value={fx[key] * scale}
+              onChange={e => {
+                const n = Number(e.target.value);
+                if (n >= min && n <= max && (step !== 1 || Number.isInteger(n)))
+                  update({ postEffect: { ...fx, [key]: n / scale } });
+              }} />
+          </label>;
+        })}
+      </>}
+
+      <label>
         <span className="field-label">Width mode</span>
         <select
           value={settings.widthMode}
@@ -416,7 +457,7 @@ export function HairInspector({ value, graph, onChange, activeSplineTool = null,
       </label>
 
       <label>
-        <span className="field-label">Root scale ({settings.rootScale.toFixed(2)}×)</span>
+        <span className="field-label">Root scale ({settings.rootScale.toFixed(2)}Ã—)</span>
         <NumberInput
           min={0.05}
           max={10}
@@ -458,7 +499,7 @@ export function HairInspector({ value, graph, onChange, activeSplineTool = null,
       <p className="hint" style={{ margin: 0 }}>
         Comma-separated names, paths, wildcards (*), or <code>!exclude</code>.
         {settings.taper > 0 || settings.rootScale !== 1
-          ? ` Root ${settings.rootScale.toFixed(2)}× → Tip ${(1 - settings.taper).toFixed(2)}×.`
+          ? ` Root ${settings.rootScale.toFixed(2)}Ã— â†’ Tip ${(1 - settings.taper).toFixed(2)}Ã—.`
           : ""}
       </p>
 
@@ -479,7 +520,7 @@ export function HairInspector({ value, graph, onChange, activeSplineTool = null,
                       onValueChange={targetMeshPath => patchBinding(row.id, { targetMeshPath })} />
                   </td>
                   <td style={{ verticalAlign: "top", paddingTop: 6 }}><button type="button" title="Remove binding" aria-label="Remove binding"
-                    onClick={() => updateBindings(bindingRows.filter(item => item.id !== row.id))}>×</button></td>
+                    onClick={() => updateBindings(bindingRows.filter(item => item.id !== row.id))}>Ã—</button></td>
                 </tr>
               ))}</tbody>
             </table>
@@ -518,7 +559,7 @@ export function HairInspector({ value, graph, onChange, activeSplineTool = null,
                 >
                   <option value="groom_only">Manual / Brush only (no auto-settle)</option>
                   <option value="static">Static style / settle (Time 0)</option>
-                  <option value="animated">Animated timeline (start–end)</option>
+                  <option value="animated">Animated timeline (startâ€“end)</option>
                 </select>
               </label>
 
@@ -659,7 +700,7 @@ export function HairInspector({ value, graph, onChange, activeSplineTool = null,
                   />
                 </label>
                 <label>
-                  <span className="field-label">Gravity (m/s²)</span>
+                  <span className="field-label">Gravity (m/sÂ²)</span>
                   <NumberInput
                     min={-100}
                     max={100}
@@ -739,7 +780,7 @@ export function HairInspector({ value, graph, onChange, activeSplineTool = null,
               </div>
 
               <div>
-                <span className="field-label">Wind (m/s² X / Y / Z)</span>
+                <span className="field-label">Wind (m/sÂ² X / Y / Z)</span>
                 <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: "6px" }}>
                   {[0, 1, 2].map((axis) => (
                     <NumberInput

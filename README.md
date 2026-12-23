@@ -12,9 +12,9 @@ Sublayer is an **open-source Windows desktop app** for connecting USD assets, sc
 
 ### What you can do
 
-- Assemble a shot from Blender scenes, USD assets, and linked Sublayer projects. Pin the finished view while editing an upstream node.
-- Pose a character, bind hair to the scalp, groom it in the viewport, and correct an animated garment with GPU brushes.
-- Build and assign MaterialX looks, light the scene, and preview it in Storm, Autodesk Aurora, or NVIDIA Omniverse RTX.
+- Assemble a shot from Blender scenes, USD assets, and linked Sublayer projects. Pin the finished view while editing an upstream node, cache heavy sources to USD, or extract downstream branches into linked sub-projects.
+- Assemble and pose characters with body rigs and MetaHuman RigLogic facial controls, sculpt anatomy with rig-weighted brushes and Z-Anatomy fitting, groom hair with spline locks and Guided strands presets, and drape or brush cloth with GPU simulation.
+- Build MaterialX and GlobalSkin looks, project parallax backdrops, light the scene with volumetric fog or Silk Wisps, and preview in Storm, Autodesk Aurora, or NVIDIA Omniverse RTX—including Hybrid Shaded/Clay/Wireframe viewport blending.
 - Bring painted textures and garment simulations back into the graph while keeping native projects and source assets linked.
 
 **New here?** Start with [Source → Transform → Output](docs/QUICKSTART.md) and save a `.sublayer` project. It links external USD, textures and native DCC projects instead of copying them.
@@ -41,24 +41,25 @@ Import a Blender character, pose it, and groom its hair on the posed scalp. Brin
 
 ### Assemble scenes without copying assets
 
-- **Compose OpenUSD stages.** Link USD, Alembic, OpenVDB, GoZ, and other Sublayer projects. Combine branches while preserving USD references and instance sharing. Save the graph and dependency links in one `.sublayer` project file.
+- **Compose OpenUSD stages.** Link USD, Alembic, OpenVDB, GoZ, and other Sublayer projects. Combine branches while preserving USD references and instance sharing. Save the graph and dependency links in one `.sublayer` project file with `Ctrl+S`, automatic rotating backups (`.1.sublayer.bak`–`.3.sublayer.bak`), and **Recover backup**.
+- **Cache sources and split graphs.** Convert slow or linked Source nodes into an explicit local USD cache (**Convert to USD**, **Reconvert**, **Delete cache**) without mutating originals. Extract a node and its downstream branch into a separate linked `.sublayer` project.
 - **Edit the scene hierarchy.** Move, group, rename, or remove matching prims in a branch. Replace a prim's content while keeping its placement. Use Asset Override to relink missing textures for the affected branch.
 - **Transform selected objects.** Preview a Transform node and click an object in Scene mode to edit it at its USD pivot. The first gizmo edit adds its exact path to the target table. Select rows to outline their objects and edit them with one gizmo. Multi-row edits save as a combined entry. Clear the selection to transform the whole scene.
 - **Dress sets at scale.** Place shared instances by hand or populate a scene with Scatter. Drag assets from the [Fab library](#fab-browser-and-central-asset-library) into the graph and link their MaterialX textures.
 
 ### Pose, groom, and simulate characters
 
-- **Build a rigged character.** Import supported MetaHuman head or body DNA at a chosen LOD with skeletons, skin weights, and sparse blend shapes. Assemble body, clothes, and grooms in Character. Facial RigLogic and body correctives are outside the DNA import's scope.
-- **Pose by hand or use motion.** Edit bones in the RTX viewport, apply compatible USD animation, or retarget BVH with a humanoid, MetaHuman, or custom joint map. Control pelvis travel and vertical motion per skeleton. Animate scene prims or Scatter points with built-in motion and trusted Python plugins. [Animation guide](ANIMATION_NODE_IMPLEMENTATION.md)
-- **Keep grooms with the character.** Bind strand roots to a deforming surface, groom with interactive brushes, and run static or animated NVIDIA Warp simulation. Generate fur and paint density or length masks on its surface. [Hair node guide](docs/hair_node.md)
-- **Work on cloth caches.** Use Cache Sculptor to brush folds and intersections or run GPU cloth simulation on a garment.
+- **Build a rigged character.** Import supported MetaHuman head or body DNA at a chosen LOD with skeletons, skin weights, and sparse blend shapes, and project portrait textures onto head UVs with the **Warp Matcher**. Assemble body, clothes, and grooms in Character with skeleton merging, joint attachments, and **exploded-view** preview.
+- **Pose by hand or use motion.** Edit bones in the RTX viewport, dial **MetaHuman RigLogic facial expressions** (expression, eye/gaze, and viseme controls and presets), apply compatible USD animation, or retarget BVH with a humanoid, MetaHuman, or custom joint map. Control pelvis travel and vertical motion per skeleton. Animate scene prims or Scatter points with built-in motion and trusted Python plugins. [Animation guide](ANIMATION_NODE_IMPLEMENTATION.md)
+- **Keep grooms with the character.** Bind strand roots to a deforming surface, draw eyebrows, eyelashes, and mirrored hair locks/braids with spline grooming, comb with interactive brushes, and run static or animated NVIDIA Warp simulation. Style evaluated guides with **Guided strands (Hair post FX)** presets (**Dreads**, **Waves**, **Curls**, **Fill**) and toggle **Preview FX** in the native RTX grooming window. Generate fur and paint density or length masks on its surface. [Hair node guide](docs/hair_node.md)
+- **Sculpt anatomy and simulate cloth.** Use **Cache Sculptor** to brush cloth folds and intersections, run GPU cloth simulation, or **Drape to Pose** from bind/transfer pose to a posed character. Sculpt characters with rig-weighted **Muscle**, **Fat**, **Bone**, and **Cartilage** anatomy brushes (with rest-pose mirroring), volumetric Newton tissue simulation, and automatic **Z-Anatomy** skeleton/soft-tissue fitting with in-memory écorché overlays.
 
 ### Develop materials, lighting, and shots
 
-- **Author MaterialX looks.** Build Standard Surface materials with a `UsdPreviewSurface` fallback, external textures and UDIMs. Assign looks by prim path or pattern, preserve incoming bindings where appropriate, and export `.mtlx` files.
+- **Author MaterialX and skin looks.** Build Standard Surface materials with a `UsdPreviewSurface` fallback, external textures and UDIMs, and per-rule base-color tint/exposure or MDL surface-input overrides. Assign looks by prim path or pattern, preserve incoming bindings where appropriate, and export `.mtlx` files. Use **GlobalSkin** for character skin shading (tint, AO, and head makeup controls for shadow/blush, lip tint, and eyeliner) while preserving distinct eye and eyelash material subsets.
 - **Drive the scene procedurally.** Use the [Procedural Editor](#procedural-editor) to build shaders and drive Transform, Light, Scatter, and linked-project variables from graph parameters or the current frame.
-- **Set up the shot.** Place USD lights with physical units, add HDRI lighting and cameras, and grade the viewport with tone mapping and color controls. NVIDIA RTX supports [atmospheric haze and OpenVDB density volumes](#fog-node).
-- **Choose a renderer for the task.** Use upstream OpenUSD Storm for interactive rasterization, bundled Autodesk Aurora for DXR path tracing, or optional NVIDIA Omniverse RTX for real-time and path-traced previews. Pin a node, isolate prims, and inspect missing shader assets in the viewport.
+- **Set up the shot.** Place USD lights with physical units, add HDRI lighting, cameras, and **Background Plane** backdrops (flat or 3-surface **Parallax** projection with camera alignment and Box/Card projection shapes), and grade the viewport with tone mapping and color controls. NVIDIA RTX supports [atmospheric haze, OpenVDB density volumes, procedural smoke, and Silk Wisps](#fog-node).
+- **Choose a renderer for the task.** Use upstream OpenUSD Storm for interactive rasterization, bundled Autodesk Aurora for DXR path tracing, or optional NVIDIA Omniverse RTX for real-time and path-traced previews—including progressive **RTX Path Tracing** sample accumulation on Output and interactive **Hybrid** viewport blending between Shaded, Clay, and Wireframe passes. Pin a node, isolate prims, and inspect missing shader assets in the viewport.
 
 ### Connect your DCC tools
 
@@ -71,7 +72,7 @@ Import a Blender character, pose it, and groom its hair on the posed scalp. Brin
 
 ### Deliver and automate
 
-Export the composed USD when ready. Send captured camera frames into linked [ComfyUI workflows](#comfyui-workflows) or [MAGI-2 video generation](#magi-2-via-sandai). Use the local `sublayer-mcp` server for headless USD inspection, graph composition, and rendering over stdio.
+Export the composed USD when ready. Send captured camera frames into linked [ComfyUI workflows](#comfyui-workflows) or [MAGI-2 video generation](#magi-2-via-sandai). Use the local `sublayer-mcp` server for headless USD inspection, graph composition, rendering, and live desktop project control (adding sources and managing Character assemblies) over stdio.
 
 ![Sublayer scene preview](Screenshot%202026-11-29%20105427.jpg)
 

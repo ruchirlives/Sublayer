@@ -80,6 +80,11 @@ class FaceAtlas:
     compartment_kinds: list[str] | None = None
     ligament: np.ndarray | None = None
     nasal_bone: np.ndarray | None = None
+    joint_frames: dict | None = None
+    triangles: np.ndarray | None = None
+    is_body: bool = False
+    fat_pads: np.ndarray | None = None
+    fat_pad_names: list[str] | None = None
 
     @cached_property
     def muscle_centers(self):
@@ -96,6 +101,7 @@ def build_atlas(prim, rest, normals, joint_frames=None):
     atlas = fit_atlas(rest, normals, *skin)
     if atlas is None:
         return fit_body(rest, normals, *skin, joint_frames or {})
+    atlas.joint_frames = joint_frames
     primvar = UsdGeom.PrimvarsAPI(prim).GetPrimvar(PROTECTION_PRIMVAR)
     protection = np.asarray(primvar.ComputeFlattened(), dtype=np.float32) if primvar else None
     if protection is None or protection.shape != (len(rest),) or not np.isfinite(protection).all():
@@ -275,8 +281,46 @@ def body_segments():
                 yield f'{finger}_{index:02}_{side}', f'{finger}_{index + 1:02}_{side}', ()
 
 
+def _posed_body_axes(joint_frames: dict, rest: np.ndarray):
+    """Derive pose-invariant global Up, Left, and Anterior (Forward) unit axes from the rig."""
+    if 'pelvis' in joint_frames and 'neck_01' in joint_frames:
+        up = joint_frames['neck_01'][3, :3] - joint_frames['pelvis'][3, :3]
+    elif 'spine_01' in joint_frames and 'spine_05' in joint_frames:
+        up = joint_frames['spine_05'][3, :3] - joint_frames['spine_01'][3, :3]
+    else:
+        ext = rest.max(axis=0) - rest.min(axis=0)
+        up = np.zeros(3, dtype=np.float64)
+        up[int(np.argmax(ext))] = 1.0
+    up = np.asarray(up, dtype=np.float64)
+    up /= max(float(np.linalg.norm(up)), 1e-8)
+
+    if 'upperarm_l' in joint_frames and 'upperarm_r' in joint_frames:
+        left = joint_frames['upperarm_l'][3, :3] - joint_frames['upperarm_r'][3, :3]
+    elif 'thigh_l' in joint_frames and 'thigh_r' in joint_frames:
+        left = joint_frames['thigh_l'][3, :3] - joint_frames['thigh_r'][3, :3]
+    else:
+        left = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    left = np.asarray(left, dtype=np.float64)
+    left = left - np.dot(left, up) * up
+    l_norm = float(np.linalg.norm(left))
+    left = (left / l_norm) if l_norm > 1e-8 else np.array([1.0, 0.0, 0.0], dtype=np.float64)
+
+    fwd = np.cross(left, up)
+    f_norm = float(np.linalg.norm(fwd))
+    fwd = (fwd / f_norm) if f_norm > 1e-8 else np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    # Disambiguate anterior direction using foot->ball toe vector if present
+    for side in ('l', 'r'):
+        if f'foot_{side}' in joint_frames and f'ball_{side}' in joint_frames:
+            toe = np.asarray(joint_frames[f'ball_{side}'][3, :3] - joint_frames[f'foot_{side}'][3, :3], dtype=np.float64)
+            if float(np.dot(toe, fwd)) < 0.0:
+                fwd = -fwd
+                left = -left
+            break
+    return up.astype(np.float32), left.astype(np.float32), fwd.astype(np.float32)
+
+
 def fit_body(rest, normals, joints, ids, values, joint_frames):
-    """Fit tissue regions between supported posed joints."""
+    """Fit tissue regions, 18 anatomical fat compartments, and retaining ligaments between posed joints."""
     leaves = [str(path).split('/')[-1].lower() for path in joints]
     compartments, axes, attachments, compartment_kinds = [], [], [], []
     fat = np.zeros(len(rest), dtype=np.float32)
@@ -284,6 +328,22 @@ def fit_body(rest, normals, joints, ids, values, joint_frames):
     cartilage = np.zeros_like(fat)
     depth = np.zeros_like(fat)
     ligament = np.zeros_like(fat)
+    body_up, body_left, body_fwd = _posed_body_axes(joint_frames, rest)
+
+    # 18 macro anatomical fat compartments (paired L/R) for realistic adipose distribution
+    pad_names = [
+        'epigastric_l', 'epigastric_r',
+        'infraumbilical_l', 'infraumbilical_r',
+        'flank_l', 'flank_r',
+        'pectoral_l', 'pectoral_r',
+        'subscapular_l', 'subscapular_r',
+        'tricep_l', 'tricep_r',
+        'gluteal_l', 'gluteal_r',
+        'thigh_l', 'thigh_r',
+        'distal_limb_l', 'distal_limb_r',
+    ]
+    pad_map = {name: np.zeros(len(rest), dtype=np.float32) for name in pad_names}
+
     for upper, lower, twist_prefixes in body_segments():
         if upper not in joint_frames or lower not in joint_frames:
             continue
@@ -293,14 +353,20 @@ def fit_body(rest, normals, joints, ids, values, joint_frames):
         if length <= 1e-6:
             continue
         axis = segment / length
-        basis = joint_frames[upper][:3, :3]
-        # Choose a transverse direction in the posed proximal joint frame.
-        transverse = basis - (basis @ axis)[:, None] * axis
-        bend = transverse[np.linalg.norm(transverse, axis=1).argmax()]
-        bend_length = np.linalg.norm(bend)
-        if bend_length <= 1e-6:
-            continue
-        bend = bend / bend_length
+        # Use true anterior vector projected perpendicular to segment axis on trunk/legs,
+        # falling back to joint frame transverse axis only when collinear with body_fwd.
+        ant_proj = body_fwd - np.dot(body_fwd, axis) * axis
+        ant_len = float(np.linalg.norm(ant_proj))
+        if ant_len > 0.25:
+            bend = ant_proj / ant_len
+        else:
+            basis = joint_frames[upper][:3, :3]
+            transverse = basis - (basis @ axis)[:, None] * axis
+            bend = transverse[np.linalg.norm(transverse, axis=1).argmax()]
+            bend_length = np.linalg.norm(bend)
+            if bend_length <= 1e-6:
+                continue
+            bend = bend / bend_length
         upper_ids = [i for i, name in enumerate(leaves)
                      if name == upper or (twist_prefixes and name.startswith(twist_prefixes) and name[-2:] == upper[-2:])]
         lower_ids = [i for i, name in enumerate(leaves) if name == lower]
@@ -310,26 +376,70 @@ def fit_body(rest, normals, joints, ids, values, joint_frames):
             continue
         relative = rest - origin
         t = relative @ axis / length
-        fat_weight = upper_weight * np.clip(t * 8, 0, 1) * np.clip((1.1 - t) * 8, 0, 1)
+        fat_weight = upper_weight * np.clip((t + .45) * 4, 0, 1) * np.clip((1.35 - t) * 4, 0, 1)
         split = np.clip(.5 + (relative @ bend) / (.24 * length), 0, 1)
         attachment = np.clip(np.minimum(t - .06, .94 - t) * 5, 0, 1)
-        side_axis = np.cross(axis, bend)
-        side_len = np.linalg.norm(side_axis)
-        if upper in ('spine_01', 'spine_02', 'spine_03') and side_len > 1e-6:
-            side_axis = side_axis / side_len
-            lat = (relative @ side_axis) / max(length, 1e-4)
-            # Differentiate Left/Right Rectus Abdominis (separated by linea alba midline)
-            # and Left/Right Obliques on the flanks; keep posterior back as a block.
+        # Consistent lateral coordinate (+ = anatomical Left, - = anatomical Right)
+        lat_world = (relative @ body_left) / max(length, 1e-4)
+        is_left_w = np.clip(0.5 + lat_world * 3.5, 0.0, 1.0).astype(np.float32)
+        is_right_w = (1.0 - is_left_w).astype(np.float32)
+
+        if upper in ('pelvis', 'spine_01', 'spine_02', 'spine_03'):
+            lat = lat_world
             front_w = fat_weight * split
             back_w = fat_weight * (1 - split)
-            # Tendinous intersection taper at top/bottom of each abdominal segment
             ab_band = np.clip(np.sin(np.clip(t, 0, 1) * np.pi), 0, 1) ** 1.5
-            midline_gap = np.clip((np.abs(lat) - 0.08) / 0.14, 0, 1)
+            midline_gap = np.clip((np.abs(lat) - 0.07) / 0.14, 0, 1)
             rectus_zone = np.clip((0.85 - np.abs(lat)) / 0.25, 0, 1) * midline_gap
-            # Linea alba & abdominal tendinous intersections act as elastic fascial septa
-            ligament = np.maximum(ligament, front_w * (1.0 - midline_gap) * 0.75)
-            ligament = np.maximum(ligament, front_w * np.clip((0.85 - np.abs(lat)) / 0.25, 0, 1) * (1.0 - ab_band) * 0.55)
-            oblique_zone = np.clip((np.abs(lat) - 0.55) / 0.28, 0, 1)
+            oblique_zone = np.clip((np.abs(lat) - 0.52) / 0.28, 0, 1)
+
+            if upper == 'pelvis':
+                # Inguinal / suprapubic V-shaped retaining crease (anchors lower-belly apron above groin)
+                v_crease_t = 0.28 + 0.52 * np.clip(np.abs(lat) / 0.95, 0.0, 1.0)
+                inguinal = front_w * np.exp(-(((t - v_crease_t) / 0.18) ** 2)) * np.clip(1.25 - np.abs(lat), 0.0, 1.0)
+                ligament = np.maximum(ligament, inguinal * 0.90)
+                # Iliac crest retaining sulcus (anchors love-handle overhang above hip bone)
+                iliac = fat_weight * oblique_zone * np.exp(-(((t - 0.85) / 0.22) ** 2))
+                ligament = np.maximum(ligament, iliac * 0.84)
+                # Infraumbilical lower-belly pad above V-crease + Posterior gluteal pad
+                above_inguinal = np.clip((t - v_crease_t + 0.10) * 3.5, 0.0, 1.0)
+                pad_map['infraumbilical_l'] = np.maximum(pad_map['infraumbilical_l'], front_w * above_inguinal * (1.0 - oblique_zone) * is_left_w * 1.10)
+                pad_map['infraumbilical_r'] = np.maximum(pad_map['infraumbilical_r'], front_w * above_inguinal * (1.0 - oblique_zone) * is_right_w * 1.10)
+                pad_map['flank_l'] = np.maximum(pad_map['flank_l'], fat_weight * oblique_zone * is_left_w)
+                pad_map['flank_r'] = np.maximum(pad_map['flank_r'], fat_weight * oblique_zone * is_right_w)
+                # Infragluteal sulcus (crisp lower gluteal fold at bottom of pelvis)
+                glute_fold = back_w * np.exp(-(((t + 0.22) / 0.16) ** 2))
+                ligament = np.maximum(ligament, glute_fold * 0.88)
+                glute_body = back_w * np.clip((t + 0.18) * 3.5, 0.0, 1.0)
+                pad_map['gluteal_l'] = np.maximum(pad_map['gluteal_l'], glute_body * is_left_w * 1.10)
+                pad_map['gluteal_r'] = np.maximum(pad_map['gluteal_r'], glute_body * is_right_w * 1.10)
+            else:
+                # Linea alba tether: stronger above umbilicus (epigastric), softer below so lower apron bridges midline
+                la_strength = 0.38 if upper == 'spine_01' else 0.72
+                ligament = np.maximum(ligament, front_w * (1.0 - midline_gap) * la_strength)
+                ligament = np.maximum(ligament, front_w * np.clip((0.85 - np.abs(lat)) / 0.25, 0, 1) * (1.0 - ab_band) * 0.45)
+                # Umbilicus (navel) circular fascial tether at spine_01 -> spine_02 junction
+                if upper == 'spine_01':
+                    umb_d2 = ((t - 0.92) / 0.22) ** 2 + (lat / 0.20) ** 2
+                    ligament = np.maximum(ligament, front_w * np.exp(-umb_d2) * 0.94)
+                    pad_map['infraumbilical_l'] = np.maximum(pad_map['infraumbilical_l'], front_w * (1.0 - oblique_zone) * is_left_w * 1.15)
+                    pad_map['infraumbilical_r'] = np.maximum(pad_map['infraumbilical_r'], front_w * (1.0 - oblique_zone) * is_right_w * 1.15)
+                else:
+                    if upper == 'spine_02':
+                        umb_d2 = ((t - 0.05) / 0.22) ** 2 + (lat / 0.20) ** 2
+                        ligament = np.maximum(ligament, front_w * np.exp(-umb_d2) * 0.94)
+                    pad_map['epigastric_l'] = np.maximum(pad_map['epigastric_l'], front_w * (1.0 - oblique_zone) * is_left_w)
+                    pad_map['epigastric_r'] = np.maximum(pad_map['epigastric_r'], front_w * (1.0 - oblique_zone) * is_right_w)
+                # Sub-pectoral / inframammary retaining crease at top of spine_03
+                if upper == 'spine_03':
+                    imf_t = 0.82 - 0.14 * np.clip((np.abs(lat) - 0.35) / 0.45, 0.0, 1.0)
+                    imf = front_w * np.exp(-(((t - imf_t) / 0.16) ** 2)) * np.clip((np.abs(lat) - 0.10) / 0.15, 0.0, 1.0)
+                    ligament = np.maximum(ligament, imf * 0.86)
+                pad_map['flank_l'] = np.maximum(pad_map['flank_l'], fat_weight * oblique_zone * is_left_w * 1.08)
+                pad_map['flank_r'] = np.maximum(pad_map['flank_r'], fat_weight * oblique_zone * is_right_w * 1.08)
+                pad_map['subscapular_l'] = np.maximum(pad_map['subscapular_l'], back_w * is_left_w * 0.75)
+                pad_map['subscapular_r'] = np.maximum(pad_map['subscapular_r'], back_w * is_right_w * 0.75)
+
             left_mask = (lat > 0).astype(np.float32)
             right_mask = (lat < 0).astype(np.float32)
             for cw, kind in (
@@ -344,13 +454,22 @@ def fit_body(rest, normals, joints, ids, values, joint_frames):
                     compartment_kinds.append(kind)
                     axes.append(axis)
                     attachments.append(attachment)
-        elif upper in ('spine_04', 'spine_05') and side_len > 1e-6:
-            side_axis = side_axis / side_len
-            lat = (relative @ side_axis) / max(length, 1e-4)
+        elif upper in ('spine_04', 'spine_05'):
+            lat = lat_world
             front_w = fat_weight * split
             back_w = fat_weight * (1 - split)
-            sternum_gap = np.clip((np.abs(lat) - 0.06) / 0.16, 0, 1)
-            ligament = np.maximum(ligament, front_w * (1.0 - sternum_gap) * 0.80)
+            sternum_gap = np.clip((np.abs(lat) - 0.07) / 0.16, 0, 1)
+            # Sternum midline periosteal anchor (keeps intermammary cleavage crisp)
+            ligament = np.maximum(ligament, front_w * (1.0 - sternum_gap) * 0.88)
+            if upper == 'spine_04':
+                # Lower pectoral / inframammary fold anchor along inferior pec border
+                imf = front_w * sternum_gap * np.exp(-(((t - 0.08) / 0.18) ** 2))
+                ligament = np.maximum(ligament, imf * 0.85)
+            pec_w = front_w * sternum_gap * (0.95 if upper == 'spine_04' else 0.55)
+            pad_map['pectoral_l'] = np.maximum(pad_map['pectoral_l'], pec_w * is_left_w)
+            pad_map['pectoral_r'] = np.maximum(pad_map['pectoral_r'], pec_w * is_right_w)
+            pad_map['subscapular_l'] = np.maximum(pad_map['subscapular_l'], back_w * is_left_w * 0.72)
+            pad_map['subscapular_r'] = np.maximum(pad_map['subscapular_r'], back_w * is_right_w * 0.72)
             left_mask = (lat > 0).astype(np.float32)
             right_mask = (lat < 0).astype(np.float32)
             for cw, kind in (
@@ -369,22 +488,76 @@ def fit_body(rest, normals, joints, ids, values, joint_frames):
             compartment_kinds.extend((seg_kind, seg_kind))
             axes.extend((axis, axis))
             attachments.extend((attachment, attachment))
-        fat = np.maximum(fat, fat_weight)
+            side_s = 'l' if upper.endswith('_l') else ('r' if upper.endswith('_r') else None)
+            if side_s is not None:
+                # True posterior/inferior hanging mask for tricep "bat-wing" and glute/thigh pads
+                down_dir = -body_up - np.dot(-body_up, axis) * axis
+                d_len = float(np.linalg.norm(down_dir))
+                hang_split = np.clip(0.55 + (relative @ (down_dir / d_len)) / (0.28 * length), 0.15, 1.0) if d_len > 1e-4 else (1.0 - split)
+                if upper.startswith('upperarm_'):
+                    # Posterior/inferior tricep carries thick sagging fat; anterior bicep stays leaner
+                    taper_elbow = np.clip((0.92 - t) * 3.5, 0.20, 1.0)
+                    pad_map[f'tricep_{side_s}'] = np.maximum(pad_map[f'tricep_{side_s}'], fat_weight * (0.30 + 0.70 * hang_split) * taper_elbow)
+                elif upper.startswith('thigh_'):
+                    # Upper/lateral/medial thigh pad, tapering toward patella/knee
+                    taper_knee = np.clip((0.90 - t) * 3.2, 0.18, 1.0)
+                    # Infragluteal fold at proximal posterior thigh
+                    g_fold = fat_weight * (1.0 - split) * np.exp(-(((t - 0.06) / 0.11) ** 2))
+                    ligament = np.maximum(ligament, g_fold * 0.85)
+                    pad_map[f'thigh_{side_s}'] = np.maximum(pad_map[f'thigh_{side_s}'], fat_weight * taper_knee)
+                elif upper.startswith(('lowerarm_', 'calf_')):
+                    # Taper toward wrist/ankle; keep anterior shin (tibial crest) lean
+                    taper_dist = np.clip((0.88 - t) * 2.8, 0.12, 0.75)
+                    shin_lean = (0.35 + 0.65 * (1.0 - split)) if upper.startswith('calf_') else 0.70
+                    if upper.startswith('calf_'):
+                        ligament = np.maximum(ligament, fat_weight * split * 0.65)
+                    pad_map[f'distal_limb_{side_s}'] = np.maximum(pad_map[f'distal_limb_{side_s}'], fat_weight * taper_dist * shin_lean)
+                elif upper.startswith('clavicle_'):
+                    # Bony clavicular ridge anchor
+                    ligament = np.maximum(ligament, fat_weight * split * 0.78)
+                    pad_map[f'pectoral_{side_s}'] = np.maximum(pad_map[f'pectoral_{side_s}'], fat_weight * np.clip((t - 0.2) * 2.0, 0.0, 0.45))
+
+        # Anatomically realistic regional fat deposition scale
+        if upper.startswith(('thumb_', 'index_', 'middle_', 'ring_', 'pinky_')):
+            fat_scale = .10
+        elif upper.startswith(('hand_', 'foot_')):
+            fat_scale = .18
+        elif upper.startswith('clavicle_'):
+            fat_scale = .35
+        elif upper.startswith(('lowerarm_', 'calf_')):
+            taper_d = np.clip((0.90 - t) * 2.5, 0.18, 0.68)
+            shin_f = (0.30 + 0.70 * (1.0 - split)) if upper.startswith('calf_') else 0.72
+            fat_scale = taper_d * shin_f
+        elif upper.startswith('upperarm_'):
+            fat_scale = (0.45 + 0.55 * (1.0 - split)) * np.clip((0.94 - t) * 3.0, 0.25, 1.0)
+        elif upper.startswith('thigh_'):
+            fat_scale = np.clip((0.92 - t) * 3.0, 0.22, 1.0)
+        elif upper in ('spine_04', 'spine_05'):
+            stern_lean = np.clip((np.abs(lat_world) - 0.06) / 0.16, 0.15, 1.0)
+            fat_scale = split * stern_lean * 0.92 + (1.0 - split) * 0.65
+        else:
+            fat_scale = 1.0
+        fat = np.clip(fat + fat_weight * fat_scale, 0, 1)
         joint_distance = np.linalg.norm(rest - endpoint, axis=1) / length
         joint_weight = np.clip(upper_weight + lower_weight, 0, 1)
-        bone_weight = joint_weight * np.clip(1 - joint_distance / .28, 0, 1)
+        bone_weight = joint_weight * np.clip(1 - joint_distance / .26, 0, 1)
         bone = np.maximum(bone, bone_weight)
-        ligament = np.maximum(ligament, bone_weight * 0.75)
+        ligament = np.maximum(ligament, bone_weight * 0.72)
         if not upper.startswith(('spine_', 'neck_', 'pelvis')):
             cartilage = np.maximum(cartilage, joint_weight * np.clip(1 - joint_distance / .18, 0, 1))
-        depth = np.maximum(depth, length * (.025 * fat_weight + .02 * bone_weight))
+        # Subcutaneous tissue thickness scales with local cross-sectional radius
+        radial = np.linalg.norm(relative - (t * length)[:, None] * axis, axis=1)
+        seg_depth = np.clip(radial * .24, .004, .042)
+        depth = np.maximum(depth, seg_depth * fat_weight * np.clip(fat_scale, 0.2, 1.0) + np.minimum(seg_depth * .30, .007) * bone_weight)
     if not compartments:
         return None
+    fat_pads_arr = np.column_stack([pad_map[name] for name in pad_names]).astype(np.float32)
     regions = np.column_stack((fat, np.zeros_like(fat), np.zeros_like(fat)))
     return FaceAtlas(rest.copy(), normals.copy(), regions, np.column_stack(compartments),
                      np.asarray(axes), depth, attachment_weights=np.column_stack(attachments),
                      cartilage=cartilage, bone=bone, compartment_kinds=compartment_kinds,
-                     ligament=np.clip(ligament, 0, 1))
+                     ligament=np.clip(ligament, 0, 1), joint_frames=joint_frames, is_body=True,
+                     fat_pads=fat_pads_arr, fat_pad_names=pad_names)
 
 
 def _solve_influence(weight, radial_distance, mobility, seed, adjacency):

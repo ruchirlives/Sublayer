@@ -1,7 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { viewportGraphContext } from "../src/viewportGraph.ts";
-import { isViewportRenderingPhase, LatestRenderQueue, previewSize } from "../src/renderQueue.ts";
+import { hairGuideGraph, viewportGraphContext } from "../src/viewportGraph.ts";
+import { isViewportRenderingPhase, LatestRenderQueue, previewSize, viewportPreparationKey } from "../src/renderQueue.ts";
+test("comb uses guide geometry while FX preview retains committed deltas and presets", () => {
+  const hair = { postEffect: { preset: "dreads" }, groomDeltas: { lock: { count: 5 } } };
+  const source = JSON.stringify({ nodes: [{ operation: "hair", hair }] });
+  const guides = hairGuideGraph(source);
+  assert.deepEqual(JSON.parse(guides).nodes[0].hair, { groomDeltas: hair.groomDeltas });
+  assert.deepEqual(JSON.parse(source).nodes[0].hair, hair);
+  assert.equal(hairGuideGraph(guides), guides);
+  assert.notEqual(viewportGraphContext(guides), viewportGraphContext(source));
+});
+
 const settled = () => new Promise((resolve) => setImmediate(resolve));
 function fixture() {
   let next = 0;
@@ -187,7 +197,16 @@ test("RTX first frame and material render phases preserve the active population 
   ]) assert.equal(isViewportRenderingPhase(phase), false, phase);
 });
 
-test("switching nodes cancels stale preview work even with the same pinned context", async () => {
+test("an unchanged pinned scene keeps preparation while inspector selection or camera changes", () => {
+  const request = {path:"graph://pinned/output", graphKey:"dogon", renderer:"OmniverseRTX", frame:0, reloadTrigger:0};
+  const key = viewportPreparationKey(request);
+  assert.equal(viewportPreparationKey({...request, selectedNodeId:"different-inspector", yaw:45}), key);
+  assert.notEqual(viewportPreparationKey({...request, graphKey:"changed"}), key);
+  assert.notEqual(viewportPreparationKey({...request, reloadTrigger:1}), key);
+  assert.notEqual(viewportPreparationKey({...request, activeHairNodeId:"hair", prepareHairSession:true}), key);
+});
+
+test("switching preparation cancels stale preview work and keeps required edits", async () => {
   const f = fixture();
   f.queue.enqueue("pinned", "old preview");
   f.tick();

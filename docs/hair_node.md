@@ -11,11 +11,10 @@ HairInspector.tsx (UI settings: widths, sim, colliders, groomDeltas reset)
         │
         ▼
 usd_graph.py :: apply_hair(stage, cfg)
-  ├─ Always: _apply_hair_widths(...)          # constant or root-to-tip tapered widths
-  └─ If simEnabled:
-       └─ hair_sim.py :: apply_hair_simulation(stage, cfg, _hair_query_matches)
-            ├─ Static mode: settle XPBD strands, apply saved groomDeltas / topology overrides
-            └─ Dynamic mode: simulate frame range [startFrame..endFrame], cache results
+  ├─ If simEnabled: hair_sim.py :: apply_hair_simulation(...)
+  │    ├─ Static mode: settle XPBD strands, apply saved groomDeltas / topology overrides
+  │    └─ Dynamic mode: simulate frame range [startFrame..endFrame], cache results
+  └─ Surface binding and width profiles
 ```
 
 Interactive grooming runs in the live viewport without rebuilding the whole USD stage on every mouse move:
@@ -29,6 +28,12 @@ ovrtx_worker.py / usd_worker.py
   ├─ export_session_groom_deltas # on pointer-up (commitUsd), encodes sparse deltas
   └─ onCommitHairGroom(...)      # persists hairNode.hair.groomDeltas into project JSON
 ```
+
+### Guided strands
+
+Choose Dreads, Waves, Curls or Fill in **Hair post FX**. The node adds strands around the evaluated guides after applying saved comb edits. Radius and strand width are shown in millimeters. On dense grooms, increase **Use every Nth guide** to reduce the number of generated strands.
+
+**Comb Hair** opens on guides only. In the RTX grooming window, **Preview FX** displays generated strands while brushes continue to work on the underlying guides. The RTX toolbar includes the preset and strand settings, which update the Hair node and regenerate the preview. The preview toggle is local to the window. The preset stays active on the node until you select Off.
 
 ---
 
@@ -46,6 +51,7 @@ The GPU simulation and grooming backend is split across focused modules in `work
 | `worker/hair_guides.py` | Guide-strand brush solver | `step_guide_brush`, `bound_brush_sample`, `bound_full_brush`, `gather_guide_inertia` |
 | `worker/hair_rods.py` | Discrete Elastic Rod math | `build_director_transport`, `build_rod_kernel`, `build_twist_kernel` |
 | `worker/hair_contacts.py` | BVH contact projection | `build_contact_kernels` |
+| `worker/hair_post_effect.py` | Derive styled strands from evaluated guides | `apply_guided_strands`, `refresh_guided_children` |
 
 `hair_sim.py` re-exports `_build_skel_context` and `_triangulate_mesh` so existing callers such as `worker/test_character.py` continue to work without import changes.
 

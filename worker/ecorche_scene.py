@@ -31,6 +31,7 @@ class EcorcheBody:
     half_len: float = 0.02
     muscle_scale: float = 1.0
     is_external: bool = False
+    is_registered: bool = False
 
 
 def _make_octa_tet_ellipsoid(center: np.ndarray, radii: np.ndarray, subdivisions: int = 1):
@@ -265,6 +266,37 @@ def _apply_rbf_landmark_warp(
     return S, W, A
 
 
+def _constrain_registered_tissue(fitted, originals, atlas, scale, *, head=False):
+    from anatomy_fit import constrain_soft_tissue, transfer_bone_contacts
+    from anatomy_relax import relax_tissue
+    import sys
+
+    soft_indices = [i for i, item in enumerate(fitted) if item[3] in ("muscle", "fat")]
+    if not soft_indices:
+        return
+    counts = [len(fitted[i][1]) for i in soft_indices]
+    bone_pairs = [(originals[i], points, faces)
+                  for i, (_, points, faces, kind) in enumerate(fitted) if kind == "bone"]
+    source = np.concatenate([originals[i] for i in soft_indices])
+    base = np.concatenate([fitted[i][1] for i in soft_indices])
+    soft_points, attachments = transfer_bone_contacts(
+        source, base, bone_pairs, scale,
+        radius=.006 if head else .014,
+    )
+    if getattr(atlas, "triangles", None) is not None:
+        soft_points, _ = relax_tissue(source, base, soft_points, attachments,
+                                     [fitted[i][2] for i in soft_indices], counts, scale,
+                                     np.asarray(atlas.rest, dtype=np.float32), atlas.triangles, head=head)
+    else:
+        soft_points, _ = constrain_soft_tissue(soft_points, np.asarray(atlas.rest, dtype=np.float32), None, scale, attachments)
+    cursor = 0
+    for i, count in zip(soft_indices, counts):
+        name, _, faces, kind = fitted[i]
+        fitted[i] = (name, soft_points[cursor:cursor+count], faces, kind)
+        cursor += count
+    print(f"Z-Anatomy fitted {len(fitted)} meshes; {np.count_nonzero(attachments > .1)} bone contacts.", file=sys.stderr)
+
+
 def load_external_ecorche(
     path: str,
     atlas,
@@ -272,8 +304,9 @@ def load_external_ecorche(
     offset=(0.0, 0.0, 0.0),
     scale_xyz=(1.0, 1.0, 1.0),
 ) -> list[EcorcheBody]:
-    """Load an external écorché USD or OBJ file (e.g. Z-Anatomy or Fab pack)
-    and auto-fit it to the target MetaHuman's bounding box.
+    """Load external anatomy, registering recognized Z-Anatomy meshes to the rig.
+
+    Other external anatomy assets retain the existing bounding-box placement.
     """
     if not path or not os.path.isfile(path):
         return []
@@ -319,6 +352,7 @@ def load_external_ecorche(
             return []
         xform_cache = UsdGeom.XformCache(Usd.TimeCode.Default())
         is_z_up = UsdGeom.GetStageUpAxis(stage) == UsdGeom.Tokens.z
+        meters_per_unit = UsdGeom.GetStageMetersPerUnit(stage)
         for prim in stage.Traverse():
             if not prim.IsA(UsdGeom.Mesh):
                 continue
@@ -330,7 +364,7 @@ def load_external_ecorche(
                 continue
             pts_local = np.asarray(p_attr, dtype=np.float64)
             xf = np.asarray(xform_cache.GetLocalToWorldTransform(prim), dtype=np.float64)
-            pts_m = (pts_local @ xf[:3, :3] + xf[3, :3]).astype(np.float32)
+            pts_m = ((pts_local @ xf[:3, :3] + xf[3, :3]) * meters_per_unit).astype(np.float32)
             if is_z_up:
                 # Convert Z-up (Blender export) to Y-up (MetaHuman)
                 pts_m = np.column_stack((pts_m[:, 0], pts_m[:, 2], -pts_m[:, 1])).astype(np.float32)
@@ -350,7 +384,11 @@ def load_external_ecorche(
                 # Skip floating 3D text title meshes in Z-Anatomy (e.g. "Skeletal system.g.001")
                 if any(skip in label for skip in ("system", "label", "text", "arrow", "pin_")):
                     continue
-                raw_meshes.append((label, pts_m, np.asarray(tris_list, dtype=np.int32)))
+                faces = np.asarray(tris_list, dtype=np.int32)
+                if (m.GetOrientationAttr().Get() == UsdGeom.Tokens.leftHanded) != (np.linalg.det(xf[:3, :3]) < 0):
+                    # A reflected transform reverses the authored orientation.
+                    faces = faces[:, [0, 2, 1]]
+                raw_meshes.append((label, pts_m, faces))
     elif ext == ".obj":
         cur_name = "ecorche"
         verts_all = []
@@ -379,19 +417,104 @@ def load_external_ecorche(
     if not raw_meshes:
         return []
 
+    from anatomy_fit import AnatomyFit, TorsoEnvelope, FootEnvelope, _is_trunk_structure, anatomical_name, is_foot_bone, z_anatomy_kind
+
+    source_names = {anatomical_name(name) for name, _, _ in raw_meshes}
+    z_anatomy = {"humerus_l", "humerus_r", "femur_l", "femur_r", "vertebra_t1"}.issubset(source_names)
+    z_head = {"parietal_bone_l", "parietal_bone_r", "mandible", "zygomatic_bone_l"}.issubset(source_names)
+    target = np.asarray(atlas.rest, dtype=np.float32)
+    dst_min, dst_max = target.min(axis=0), target.max(axis=0)
+    dst_ext = np.maximum(dst_max - dst_min, 1e-4)
+    is_body = getattr(atlas, "is_body", False)
+    is_head = float(dst_ext.max()) <= 0.6
+    if z_head and is_body and not z_anatomy:
+        raise ValueError("Select the full Z-Anatomy asset for fitting the MetaHuman body.")
+    if z_head and not is_body and (not is_head or dst_ext.max() < .12 or not np.any(atlas.regions[:, 1:] > .05)):
+        raise ValueError("Select the complete MetaHuman head skin to fit the Z-Anatomy head.")
+    fitted = None
+    if z_anatomy and is_body:
+        registration = AnatomyFit(raw_meshes, atlas.joint_frames or {})
+        required = np.stack([registration.target[joint] for joint in (
+            "pelvis", "upperarm_l", "upperarm_r", "lowerarm_l", "lowerarm_r", "foot_l", "foot_r",
+        )])
+        margin = .035 * registration.scale
+        if np.any(required < dst_min - margin) or np.any(required > dst_max + margin):
+            raise ValueError("Select the complete MetaHuman body skin to fit full Z-Anatomy.")
+        height = target @ registration.target_up
+        low, high = height.min(), height.max()
+        torso = TorsoEnvelope(registration, raw_meshes, target, getattr(atlas, "triangles", None))
+        feet = {side: FootEnvelope(registration, side, raw_meshes, target) for side in ("l", "r")
+                if f"ball_{side}" in registration.source and f"ball_{side}" in registration.target}
+        fitted = []
+        originals = []
+        for name, vertices, faces in raw_meshes:
+            kind = z_anatomy_kind(name)
+            if kind is None:
+                continue
+            source_name = anatomical_name(name)
+            side = source_name[-1] if source_name.endswith(("_l", "_r")) else ""
+            if _is_trunk_structure(name):
+                points = torso.deform(vertices)
+            elif kind == "bone" and source_name.startswith("scapula_"):
+                points = torso.fit_scapula(name, vertices)
+            elif kind == "bone" and is_foot_bone(name) and side in feet:
+                points = feet[side].deform(vertices)
+            elif kind == "bone":
+                points = registration.fit_bone(name, vertices)
+            else:
+                points = torso.blend(vertices, registration.fit_muscle(name, vertices))
+                if side in feet:
+                    fraction = np.clip((registration.source[f"foot_{side}"][1] + .025 - vertices[:, 1]) / .05, 0., 1.)
+                    active = fraction > 0.
+                    if active.any():
+                        points[active] += (feet[side].deform(vertices[active]) - points[active]) * fraction[active, None]
+            # Body and head are separate MetaHuman skins. Scope the anatomy to
+            # this skin while retaining complete anatomical mesh topology.
+            center_height = points.mean(axis=0) @ registration.target_up
+            if center_height < low - .025 * registration.scale or center_height > high + .025 * registration.scale:
+                continue
+            fitted.append((name, points, faces, kind))
+            originals.append(vertices)
+        _constrain_registered_tissue(fitted, originals, atlas, registration.scale)
+        dst_anchor = registration.target["pelvis"]
+    elif z_head and is_head:
+        from anatomy_head_fit import HeadAnatomyFit
+        try:
+            registration = HeadAnatomyFit(raw_meshes, atlas)
+        except ValueError as exc:
+            import sys
+            print(f"Z-Anatomy head landmark registration unavailable: {exc} Using cranial bounds fit.", file=sys.stderr)
+        else:
+            height = target @ registration.target_up
+            low, high = height.min(), height.max()
+            cutoff = registration.source_jaw[1] - .26
+            fitted, originals = [], []
+            for name, vertices, faces in raw_meshes:
+                kind = z_anatomy_kind(name)
+                if kind is None or vertices[:, 1].min() < cutoff:
+                    continue
+                source_name = anatomical_name(name)
+                if source_name.startswith(("humerus", "radius", "ulna", "femur", "tibia", "fibula", "vertebra_t", "scapula", "clavicle")) or any(part in source_name for part in ("_rib", "sternum", "intercostal", "thoracis", "pectoralis", "deltoid", "latissimus", "lumborum")):
+                    continue
+                points = registration.deform(name, vertices, kind)
+                fitted_height = points.mean(0) @ registration.target_up
+                if not low - .018 <= fitted_height <= high + .015:
+                    continue
+                fitted.append((name, points, faces, kind))
+                originals.append(vertices)
+            _constrain_registered_tissue(fitted, originals, atlas, registration.scale, head=True)
+            dst_anchor = registration.target_eye
+
     # Auto-fit external écorché to target MetaHuman using UNIFORM scale (never
     # warps or shears skull proportions). On head meshes, measure strictly from
     # cranial/facial bone meshes (ignoring ribs/clavicles at the bottom).
-    all_src = np.vstack([m[1] for m in raw_meshes])
-    dst_pts = np.asarray(atlas.rest, dtype=np.float32)
-    dst_min, dst_max = dst_pts.min(axis=0), dst_pts.max(axis=0)
-    dst_ext = np.maximum(dst_max - dst_min, 1e-4)
-    is_head = float(dst_ext.max()) <= 0.6
+    dst_pts = target
 
-    if is_head:
+    if fitted is None and is_head:
         skull_keys = ("parietal", "frontal", "occipital", "temporal", "mandible", "maxilla", "zygomatic", "nasal")
-        skull_pts_list = [m[1] for m in raw_meshes if any(k in m[0] for k in skull_keys)]
-        ref_src = np.vstack(skull_pts_list) if skull_pts_list else all_src
+        skull_pts_list = [m[1] for m in raw_meshes if any(k in m[0] for k in skull_keys)
+                          and (not z_head or z_anatomy_kind(m[0]) == "bone")]
+        ref_src = np.vstack(skull_pts_list or [m[1] for m in raw_meshes])
         s_min, s_max = ref_src.min(axis=0), ref_src.max(axis=0)
         s_h = max(float(s_max[1] - s_min[1]), 1e-4)
         # Measure MetaHuman head height from top of scalp to bottom of chin/jaw
@@ -415,7 +538,31 @@ def load_external_ecorche(
             float(dst_max[1] - 0.005),
             hz_mid,
         ], dtype=np.float32)
-    else:
+        if z_head:
+            # Full Z-Anatomy can also be selected on a separate MetaHuman head.
+            # Use the cranial fit and bounded skin-landmark refinement locally.
+            warp = _apply_rbf_landmark_warp(raw_meshes, atlas, u_scale, src_anchor, dst_anchor)
+            fitted = []
+            originals = []
+            for name, vertices, faces in raw_meshes:
+                kind = z_anatomy_kind(name)
+                if kind is None:
+                    continue
+                points = ((vertices - src_anchor) * u_scale + dst_anchor).astype(np.float32)
+                if not dst_min[1] - .025 <= points[:, 1].mean() <= dst_max[1] + .015:
+                    continue
+                if warp is not None and kind != "bone":
+                    landmarks, weights, affine = warp
+                    distances = np.linalg.norm(points[:, None, :] - landmarks[None, :, :], axis=2)
+                    displacement = distances @ weights + np.column_stack((np.ones(len(points)), points)) @ affine
+                    magnitude = np.linalg.norm(displacement, axis=1)
+                    limit = max(d_h * .065, 1e-5)
+                    points = (points + displacement * np.minimum(1., limit / np.maximum(magnitude, 1e-8))[:, None]).astype(np.float32)
+                fitted.append((name, points, faces, kind))
+                originals.append(vertices)
+            _constrain_registered_tissue(fitted, originals, atlas, u_scale, head=True)
+    elif fitted is None:
+        all_src = np.vstack([m[1] for m in raw_meshes])
         s_min, s_max = all_src.min(axis=0), all_src.max(axis=0)
         u_scale = float(dst_ext[1] / max(float(s_max[1] - s_min[1]), 1e-4)) * 0.94
         src_anchor = np.array([
@@ -434,11 +581,17 @@ def load_external_ecorche(
 
     bodies: list[EcorcheBody] = []
     pad_counter = 0
-    for name, v, f in raw_meshes:
-        vf = ((v - src_anchor[None, :]) * u_scale + dst_anchor[None, :]).astype(np.float32)
+    input_meshes = fitted if fitted is not None else [(name, v, f, None) for name, v, f in raw_meshes]
+    for name, v, f, fitted_kind in input_meshes:
+        vf = v if fitted_kind is not None else ((v - src_anchor[None, :]) * u_scale + dst_anchor[None, :]).astype(np.float32)
         # Apply user manual fine-tune scale (around dst_anchor) and offset
         vf = ((vf - dst_anchor[None, :]) * scl_v[None, :] + dst_anchor[None, :] + off_v[None, :]).astype(np.float32)
-        if any(k in name for k in ("skull", "bone", "mandible", "cranium", "maxilla", "zygoma", "nasal", "rib", "spine", "pelvis", "clavicle")):
+        if fitted_kind is not None:
+            kind = fitted_kind
+            pid = -1 if kind in ("bone", "cartilage") else pad_counter
+            if pid >= 0:
+                pad_counter += 1
+        elif any(k in name for k in ("skull", "bone", "mandible", "cranium", "maxilla", "zygoma", "nasal", "rib", "spine", "pelvis", "clavicle")):
             kind = "bone"
             pid = -1
         elif any(k in name for k in ("fat", "pad", "buccal", "malar", "submental", "adipose")):
@@ -477,6 +630,7 @@ def load_external_ecorche(
             half_len=half_len,
             muscle_scale=1.0,
             is_external=True,
+            is_registered=fitted_kind is not None,
         ))
     return bodies
 
@@ -490,7 +644,13 @@ def compute_skin_to_ecorche_fat_depth(
     """Estimate subcutaneous fat thickness at every skin vertex as the distance
     from the outer skin to the nearest imported bone, cartilage, or muscle surface.
     """
-    inner_list = [b.verts for b in bodies if b.kind in ("bone", "cartilage", "muscle") and len(b.verts) > 0]
+    inner_bodies = [b for b in bodies if b.kind in ("bone", "cartilage", "muscle") and len(b.verts) > 0]
+    if inner_bodies and all(getattr(b, "is_registered", False) for b in inner_bodies):
+        from anatomy_fit import tissue_surface_distance
+        distance = tissue_surface_distance(np.asarray(skin_rest, dtype=np.float32), inner_bodies, max_depth)
+        if distance is not None:
+            return np.clip(distance, .002, float(max_depth)).astype(np.float32)
+    inner_list = [b.verts for b in inner_bodies]
     if not inner_list:
         return None
     inner_pts = np.vstack(inner_list).astype(np.float32)

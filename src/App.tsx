@@ -5,6 +5,12 @@ import { ZBrushInspector } from "./ZBrushInspector";
 import { SubstancePainterInspector } from "./SubstancePainterInspector";
 import { FogInspector } from "./FogInspector";
 import { OutputInspector, DEFAULT_OUTPUT_SETTINGS, type OutputSettings, type RenderOutputResult } from "./OutputInspector";
+import {
+  compositeHybridPasses,
+  DEFAULT_HYBRID_SETTINGS,
+  type HybridDot,
+  type HybridSettings,
+} from "./hybridCompositor";
 import { MagiInspector, DEFAULT_MAGI_SETTINGS, type MagiJob, type MagiRun } from "./MagiInspector";
 import { ComfyOutputPreview, ComfyUIInspector, DEFAULT_COMFY_API_URL, isComfyJobActive, type ComfyJob, type ComfyRun } from "./ComfyUIInspector";
 import { FramingGateOverlay, findDownstreamOutputs } from "./FramingGateOverlay";
@@ -415,7 +421,7 @@ function CameraNumberInput({
   );
 }
 
-type NodeCompileTiming = { ms: number; cached?: boolean; lastCompileMs?: number };
+type NodeCompileTiming = { ms: number; cached?: boolean; lastCompileMs?: number; diskCacheMissing?: boolean };
 
 function formatCompileDuration(ms: number): string {
   if (!Number.isFinite(ms) || ms < 0) return "";
@@ -444,6 +450,7 @@ const Card = memo(function Card({ id, data, selected }: NodeProps<StageNode>) {
     <div
       data-node-type={data.operation}
       data-pinned={pinned ? "true" : undefined}
+      data-disk-cached={data.diskCachePath ? (timing?.diskCacheMissing ? "missing" : "true") : undefined}
       className={"card " + (selected ? "selected" : "")}
     >
       {!isMediaNode(data.operation) && data.operation !== "backgroundPlane" && <Handle type="target" position={Position.Left} />}
@@ -554,6 +561,18 @@ const Card = memo(function Card({ id, data, selected }: NodeProps<StageNode>) {
             ? "In-memory USD output"
             : `${data.axis} up · scale ${data.scale}`}
         </span>
+        {data.diskCachePath && (
+          <span
+            className={"card-compile-time " + (timing?.diskCacheMissing ? "is-slow" : "is-cached")}
+            title={
+              timing?.diskCacheMissing
+                ? `Disk cache file missing (${data.diskCachePath}); evaluating upstream nodes. Right-click to recache or release.`
+                : `Disk cached: ${data.diskCachePath}`
+            }
+          >
+            {timing?.diskCacheMissing ? "cache missing" : "disk cache"}
+          </span>
+        )}
         {timing && (
           <span
             className={"card-compile-time" + (timing.cached ? " is-cached" : timing.ms >= 5000 ? " is-slow" : "")}
@@ -683,6 +702,7 @@ function Workspace() {
   viewportFrameRef.current = viewportFrame;
   const viewportCameraTransformRef = useRef<{ translate: [number, number, number]; rotate: [number, number, number] } | null>(null);
   const renderCameraRef = useRef<unknown>(null);
+  const hybridStateRef = useRef<{ settings: HybridSettings; dots: HybridDot[] } | null>(null);
   const captureFrameRef = useRef<(() => Promise<Blob>) | null>(null);
   const [lastScenePreviewId, setLastScenePreviewId] = useState("");
   const [framingGateMode, setFramingGateMode] = useState<string>("all");
@@ -783,8 +803,70 @@ function Workspace() {
     return prepared;
   }
 
+  function releaseStaleDiskCaches(prev: StoredProject, next: StoredProject): StoredProject {
+    if (!next.nodes.some((n) => n.data.diskCachePath)) return next;
+    const prevById = new Map(prev.nodes.map((n) => [n.id, n]));
+    const staleRoots = new Set<string>();
+    const stripMeta = (d: StoredProject["nodes"][number]["data"]) => {
+      const { label: _l, diskCachePath: _c, ...rest } = d;
+      return JSON.stringify(rest);
+    };
+    for (const n of next.nodes) {
+      const old = prevById.get(n.id);
+      if (!old) continue;
+      if (old.data !== n.data && stripMeta(old.data) !== stripMeta(n.data)) {
+        staleRoots.add(n.id);
+      }
+    }
+    const edgeKey = (e: StoredProject["edges"][number]) => `${e.source}->${e.target}:${e.sourceHandle ?? ""}:${e.targetHandle ?? ""}`;
+    const prevEdges = new Set(prev.edges.map(edgeKey));
+    const nextEdges = new Set(next.edges.map(edgeKey));
+    for (const e of prev.edges) {
+      if (!nextEdges.has(edgeKey(e))) staleRoots.add(e.target);
+    }
+    for (const e of next.edges) {
+      if (!prevEdges.has(edgeKey(e))) staleRoots.add(e.target);
+    }
+    if (staleRoots.size === 0) return next;
+    const outgoing = new Map<string, string[]>();
+    for (const e of next.edges) {
+      const list = outgoing.get(e.source);
+      if (list) list.push(e.target);
+      else outgoing.set(e.source, [e.target]);
+    }
+    const staleIds = new Set<string>();
+    const queue = Array.from(staleRoots);
+    while (queue.length > 0) {
+      const id = queue.pop()!;
+      if (staleIds.has(id)) continue;
+      staleIds.add(id);
+      for (const dst of outgoing.get(id) ?? []) {
+        if (!staleIds.has(dst)) queue.push(dst);
+      }
+    }
+    const releasedPaths: string[] = [];
+    let changed = false;
+    const updatedNodes = next.nodes.map((n) => {
+      if (!staleIds.has(n.id) || !n.data.diskCachePath) return n;
+      releasedPaths.push(n.data.diskCachePath);
+      changed = true;
+      const { diskCachePath: _removed, ...restData } = n.data;
+      return { ...n, data: restData };
+    });
+    if (!changed) return next;
+    if (isTauri()) {
+      for (const cachePath of releasedPaths) {
+        void invoke("usd_request", { request: { operation: "release_node_cache", cachePath } }).catch(() => {});
+      }
+    }
+    return { ...next, nodes: updatedNodes };
+  }
+
   function applyProject(project: StoredProject,label="Edit project",group:string|null=null,record=true) {
     if(currentProjectSession!==projectSession.current)return;
+    if (record) {
+      project = releaseStaleDiskCaches(projectRef.current, project);
+    }
     const nextViewport: ViewportSettings = {
       ...(project.viewport ?? { pinnedNodeId: null }),
       pinnedNodeId: project.nodes.some((n) => n.id === project.viewport?.pinnedNodeId)
@@ -935,7 +1017,12 @@ function Workspace() {
   const previewMode = applicationPreviews[previewId] || (hasApplicationOutput ? "published" : mdPreview ? "input" : "handoff");
   const activePreviewMode = pinnedNode && !mdPreview && previewMode === "input" ? "handoff" : previewMode;
   const target = useMemo(
-    () => previewTarget(projectModel, previewId, activePreviewMode),
+    () => previewTarget(
+      projectModel,
+      previewId,
+      activePreviewMode,
+      projectPathRef.current ? projectPathRef.current.replace(/[\\/][^\\/]+$/, "") : null,
+    ),
     [projectModel, previewId, activePreviewMode],
   );
   useEffect(() => {
@@ -2311,6 +2398,86 @@ function Workspace() {
       await openProjectAtPath(path);
     }
   }
+  async function cacheNodeStage(nodeId: string) {
+    const projectPath = projectPathRef.current;
+    if (!projectPath) {
+      throw new Error("Save the project first so a project folder is set for disk caching.");
+    }
+    const current = projectRef.current;
+    const targetNode = current.nodes.find((n) => n.id === nodeId);
+    if (!targetNode) return;
+    const projectDir = projectPath.replace(/[\\/][^\\/]+$/, "");
+    const graphJson = graphPreview(current, nodeId, false, projectDir);
+    const result = await invoke<{ cachePath: string; nodeId: string; bytes: number }>("usd_request", {
+      request: {
+        operation: "cache_node_stage",
+        graph: JSON.parse(graphJson),
+        nodeId,
+        projectPath,
+        frame: seekFrameRequest?.frame ?? 0,
+      },
+    });
+    const outgoing = new Map<string, string[]>();
+    for (const e of projectRef.current.edges) {
+      const list = outgoing.get(e.source);
+      if (list) list.push(e.target);
+      else outgoing.set(e.source, [e.target]);
+    }
+    const downstreamIds = new Set<string>();
+    const queue = [...(outgoing.get(nodeId) ?? [])];
+    while (queue.length > 0) {
+      const id = queue.pop()!;
+      if (downstreamIds.has(id)) continue;
+      downstreamIds.add(id);
+      for (const dst of outgoing.get(id) ?? []) {
+        if (!downstreamIds.has(dst)) queue.push(dst);
+      }
+    }
+    const downstreamCachePaths: string[] = [];
+    const next: StoredProject = {
+      ...projectRef.current,
+      nodes: projectRef.current.nodes.map((n) => {
+        if (n.id === nodeId) {
+          return { ...n, data: { ...n.data, diskCachePath: result.cachePath } };
+        }
+        if (downstreamIds.has(n.id) && n.data.diskCachePath) {
+          downstreamCachePaths.push(n.data.diskCachePath);
+          const { diskCachePath: _removed, ...restData } = n.data;
+          return { ...n, data: restData };
+        }
+        return n;
+      }),
+    };
+    if (isTauri()) {
+      for (const cachePath of downstreamCachePaths) {
+        void invoke("usd_request", { request: { operation: "release_node_cache", cachePath } }).catch(() => {});
+      }
+    }
+    applyProject(next, targetNode.data.diskCachePath ? `Recache ${targetNode.data.label}` : `Cache ${targetNode.data.label}`);
+    setStatus(`Cached ${targetNode.data.label} to ${result.cachePath}`);
+  }
+  async function releaseNodeCache(nodeId: string) {
+    const current = projectRef.current;
+    const targetNode = current.nodes.find((n) => n.id === nodeId);
+    if (!targetNode?.data.diskCachePath) return;
+    const cachePath = targetNode.data.diskCachePath;
+    await invoke("usd_request", {
+      request: {
+        operation: "release_node_cache",
+        cachePath,
+      },
+    });
+    const next: StoredProject = {
+      ...projectRef.current,
+      nodes: projectRef.current.nodes.map((n) => {
+        if (n.id !== nodeId) return n;
+        const { diskCachePath: _removed, ...restData } = n.data;
+        return { ...n, data: restData };
+      }),
+    };
+    applyProject(next, `Release cache on ${targetNode.data.label}`);
+    setStatus(`Released disk cache for ${targetNode.data.label}`);
+  }
   async function extractFromNode(nodeId: string) {
     const original = projectRef.current;
     const root = original.nodes.find(node => node.id === nodeId);
@@ -2569,7 +2736,7 @@ function Workspace() {
               orthoViewRequest={orthoViewRequest}
               perspRequest={perspRequest}
               lockOrbit={!!explodedCharacterNodeId}
-              characterExplodedOverlay={explodedCharacterNodeId ? ({ viewProjection, explodedAnchors }) => {
+              characterExplodedOverlay={explodedCharacterNodeId ? ({ viewProjection, explodedAnchors, explodedJoints }) => {
                 const charNode = nodes.find((n) => n.id === explodedCharacterNodeId && n.data.operation === "character");
                 if (!charNode) return null;
                 const attachments = charNode.data.character?.jointAttachments || [];
@@ -2583,6 +2750,7 @@ function Workspace() {
                     activeJointGizmoId={activeJointGizmo?.nodeId === charNode.id ? activeJointGizmo.ruleId : null}
                     viewProjection={viewProjection}
                     explodedAnchors={explodedAnchors}
+                    explodedJoints={explodedJoints}
                     onToggleHeadGroom={(groomId, enabled) => {
                       const currentChar = charNode.data.character || defaultCharacterSettings;
                       const nextGrooms = (currentChar.headGrooms || []).map((g) =>
@@ -2657,6 +2825,27 @@ function Workspace() {
               onViewportError={(err) => { (bridgeStateRef.current as Record<string, unknown>).viewportError = err || null; }}
               onSceneReady={() => setReadyHierarchy(hierarchyRequest)}
               onNodeTimings={(incoming) => {
+                const autoCached: Array<[string, string]> = [];
+                for (const [nid, entry] of Object.entries(incoming)) {
+                  const autoPath = (entry as { autoDiskCachePath?: string } | null)?.autoDiskCachePath;
+                  if (autoPath) autoCached.push([nid, autoPath]);
+                }
+                if (autoCached.length > 0) {
+                  const autoMap = new Map(autoCached);
+                  const cur = projectRef.current;
+                  if (cur.nodes.some((n) => autoMap.has(n.id) && n.data.diskCachePath !== autoMap.get(n.id))) {
+                    const nextProj: StoredProject = {
+                      ...cur,
+                      nodes: cur.nodes.map((n) => {
+                        const ap = autoMap.get(n.id);
+                        return ap && n.data.diskCachePath !== ap
+                          ? { ...n, data: { ...n.data, diskCachePath: ap } }
+                          : n;
+                      }),
+                    };
+                    applyProject(nextProj, "Auto-cache slow node", null, false);
+                  }
+                }
                 setNodeTimings((prev) => {
                   let changed = false;
                   const next = { ...prev };
@@ -2664,8 +2853,20 @@ function Workspace() {
                     if (!entry || typeof entry.ms !== "number") continue;
                     const old = prev[nid];
                     const lastCompileMs = entry.cached ? old?.lastCompileMs : entry.ms;
-                    if (!old || old.ms !== entry.ms || Boolean(old.cached) !== Boolean(entry.cached) || old.lastCompileMs !== lastCompileMs) {
-                      next[nid] = { ms: entry.ms, cached: Boolean(entry.cached), lastCompileMs };
+                    const diskCacheMissing = Boolean((entry as { diskCacheMissing?: boolean }).diskCacheMissing);
+                    if (
+                      !old
+                      || old.ms !== entry.ms
+                      || Boolean(old.cached) !== Boolean(entry.cached)
+                      || old.lastCompileMs !== lastCompileMs
+                      || Boolean(old.diskCacheMissing) !== diskCacheMissing
+                    ) {
+                      next[nid] = {
+                        ms: entry.ms,
+                        cached: Boolean(entry.cached),
+                        lastCompileMs,
+                        ...(diskCacheMissing ? { diskCacheMissing: true } : {}),
+                      };
                       changed = true;
                     }
                   }
@@ -2806,6 +3007,7 @@ function Workspace() {
                 }
               }}
               captureFrameRef={captureFrameRef}
+              hybridStateRef={hybridStateRef}
               framingOverlay={
                 node?.data.operation === "camera" ? (
                   <FramingGateOverlay
@@ -2866,6 +3068,13 @@ function Workspace() {
               seekFrameRequest={seekFrameRequest}
               furPaint={furPaint}
               furRefreshSeq={furRefreshSeq}
+              onCommitHairFx={(nodeId, postEffect) => {
+                const node = projectRef.current.nodes.find(n => n.id === nodeId);
+                if (node?.data.operation !== "hair") return;
+                applyProject(editNodeData(projectRef.current, nodeId, {
+                  hair: { ...(node.data.hair ?? defaultHairSettings), postEffect },
+                }), "Hair post FX");
+              }}
               onCommitHairGroom={(nodeId, groomDeltas) => {
                 const targetNode = projectRef.current.nodes.find((n) => n.id === nodeId);
                 if (!targetNode || targetNode.data.operation !== "hair") return;
@@ -3493,13 +3702,51 @@ function Workspace() {
                     >
                       Duplicate node
                     </button>
-                    {!isMediaNode(targetNode.data.operation) && <button
-                      type="button" className="node-context-item" role="menuitem" disabled={busy || !isTauri()}
-                      onClick={() => {
-                        setNodeContextMenu(null);
-                        void run(() => extractFromNode(targetNode.id));
-                      }}
-                    >Extract from here</button>}
+                    {!isMediaNode(targetNode.data.operation) && (
+                      <>
+                        <button
+                          type="button"
+                          className="node-context-item"
+                          role="menuitem"
+                          disabled={busy || !isTauri() || !projectPathRef.current}
+                          title={
+                            projectPathRef.current
+                              ? targetNode.data.diskCachePath
+                                ? `Overwrite ${targetNode.data.diskCachePath}`
+                                : "Write this node's composed stage to a .usdc file in the project's cache folder"
+                              : "Save the project first to set a project folder for disk caching"
+                          }
+                          onClick={() => {
+                            setNodeContextMenu(null);
+                            void run(() => cacheNodeStage(targetNode.id));
+                          }}
+                        >
+                          {targetNode.data.diskCachePath ? "Recache stage to disk" : "Cache stage to disk"}
+                        </button>
+                        {targetNode.data.diskCachePath && (
+                          <button
+                            type="button"
+                            className="node-context-item"
+                            role="menuitem"
+                            disabled={busy || !isTauri()}
+                            title={`Detach ${targetNode.data.diskCachePath} and evaluate upstream nodes again (keeps file on disk for undo)`}
+                            onClick={() => {
+                              setNodeContextMenu(null);
+                              void run(() => releaseNodeCache(targetNode.id));
+                            }}
+                          >
+                            Release cache
+                          </button>
+                        )}
+                        <button
+                          type="button" className="node-context-item" role="menuitem" disabled={busy || !isTauri()}
+                          onClick={() => {
+                            setNodeContextMenu(null);
+                            void run(() => extractFromNode(targetNode.id));
+                          }}
+                        >Extract from here</button>
+                      </>
+                    )}
                     <button
                       type="button"
                       className="node-context-item danger"
@@ -3822,6 +4069,139 @@ function Workspace() {
                               };
                             }
                           }
+                        }
+                        if (s.hybridEnabled) {
+                          const evalGraph = await invoke<Record<string, unknown>>("build_output_evaluation_graph", {
+                            project: projectRef.current,
+                            nodeId: node.id,
+                          });
+                          const hyb = hybridStateRef.current ?? {
+                            settings: DEFAULT_HYBRID_SETTINGS,
+                            dots: [],
+                          };
+                          const frames: number[] = [];
+                          if (s.mode === "sequence") {
+                            const step = Math.max(1, s.frameStep || 1);
+                            for (let f = s.frameStart; f <= s.frameEnd; f += step) frames.push(f);
+                          } else {
+                            frames.push(viewportFrame);
+                          }
+                          const decodeBuf = async (buf: ArrayBuffer) => {
+                            const view = new DataView(buf);
+                            const metaLen = view.getUint32(0, true);
+                            const meta = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, metaLen))) as {
+                              width: number;
+                              height: number;
+                              encoding?: string;
+                              viewProjection?: number[] | number[][];
+                              cameraAnchor?: { center: [number, number, number]; radius: number };
+                            };
+                            let bitmap: ImageBitmap | null = null;
+                            if (buf.byteLength > 4 + metaLen) {
+                              if (meta.encoding === "rgba" && buf.byteLength >= 4 + metaLen + meta.width * meta.height * 4) {
+                                const rgba = new Uint8ClampedArray(buf, 4 + metaLen, meta.width * meta.height * 4);
+                                bitmap = await createImageBitmap(new ImageData(rgba, meta.width, meta.height));
+                              } else {
+                                const mime = meta.encoding === "jpeg" ? "image/jpeg" : "image/png";
+                                bitmap = await createImageBitmap(new Blob([new Uint8Array(buf, 4 + metaLen)], { type: mime }));
+                              }
+                            }
+                            return { meta, bitmap };
+                          };
+                          const filesWritten: string[] = [];
+                          const framesCreated: number[] = [];
+                          const fmtExt = s.format === "jpg" ? "jpg" : "png";
+                          const outCanvas = document.createElement("canvas");
+                          outCanvas.width = s.width;
+                          outCanvas.height = s.height;
+                          for (const f of frames) {
+                            const baseReq = {
+                              operation: "render",
+                              ...(cameraArg ?? {}),
+                              graph: evalGraph,
+                              width: s.width,
+                              height: s.height,
+                              samples: Math.max(1, s.samples || 64),
+                              frame: f,
+                              upAxis: projectRef.current.viewport?.upAxis ?? "Y",
+                              interactive: false,
+                              preparedPreview: false,
+                              keepHydraAlive: true,
+                              confirmPreviewFlatten: false,
+                            };
+                            const beautyReq =
+                              targetRenderer === "OmniverseRTX"
+                                ? { ...baseReq, renderer: "OmniverseRTX", ovrtxMode: s.rtxMode, materials: "auto" }
+                                : { ...baseReq, renderer: targetRenderer, drawMode: "shaded", materials: "auto" };
+                            const bBuf = await invoke<ArrayBuffer>("render_viewport_frame", { request: beautyReq });
+                            const bDec = await decodeBuf(bBuf);
+                            const bAnchor = bDec.meta.cameraAnchor;
+                            const clayReq =
+                              targetRenderer === "OmniverseRTX"
+                                ? { ...baseReq, cameraAnchor: bAnchor, renderer: "OmniverseRTX", ovrtxMode: s.rtxMode, materials: "solid" }
+                                : { ...baseReq, cameraAnchor: bAnchor, renderer: targetRenderer, drawMode: "solid", materials: "solid" };
+                            const wfScale = Math.min(2, 4096 / Math.max(s.width, s.height));
+                            const wfReq = {
+                              ...baseReq,
+                              cameraAnchor: bAnchor,
+                              ...(bAnchor ? { anchorCenter: bAnchor.center, anchorRadius: bAnchor.radius, forceAnchor: true } : {}),
+                              width: Math.max(64, Math.round(s.width * wfScale)),
+                              height: Math.max(64, Math.round(s.height * wfScale)),
+                              renderer: "HdStormRendererPlugin",
+                              drawMode: "wireframe",
+                              materials: "solid",
+                              wireframeOverlay: true,
+                              ...(hyb.settings.wireframeFadeEnd < 5.95
+                                ? {
+                                    wireframeFadeStart: hyb.settings.wireframeFadeStart,
+                                    wireframeFadeEnd: hyb.settings.wireframeFadeEnd,
+                                  }
+                                : {}),
+                            };
+                            const cBuf = await invoke<ArrayBuffer>("render_viewport_frame", { request: clayReq });
+                            const wBuf = await invoke<ArrayBuffer>("render_viewport_frame", { request: wfReq });
+                            const [cDec, wDec] = await Promise.all([
+                              decodeBuf(cBuf),
+                              decodeBuf(wBuf),
+                            ]);
+                            compositeHybridPasses(
+                              outCanvas,
+                              { beauty: bDec.bitmap, clay: cDec.bitmap, wireframe: wDec.bitmap },
+                              hyb.settings,
+                              hyb.dots,
+                              bDec.meta.viewProjection ?? wDec.meta.viewProjection,
+                            );
+                            const blob = await new Promise<Blob>((resolve, reject) =>
+                              outCanvas.toBlob(
+                                (b) => (b ? resolve(b) : reject(new Error("Failed to encode hybrid output frame"))),
+                                fmtExt === "jpg" ? "image/jpeg" : "image/png",
+                                fmtExt === "jpg" ? Math.max(0.01, Math.min(1, (s.jpgQuality || 92) / 100)) : undefined,
+                              ),
+                            );
+                            const bytes = Array.from(new Uint8Array(await blob.arrayBuffer()));
+                            const pad = Math.max(1, s.framePadding || 4);
+                            const filename =
+                              s.mode === "sequence"
+                                ? `${s.name}.${String(f).padStart(pad, "0")}.${fmtExt}`
+                                : `${s.name}.${fmtExt}`;
+                            const written = await invoke<string>("write_output_image", {
+                              directory: s.directory,
+                              filename,
+                              bytes,
+                            });
+                            filesWritten.push(written);
+                            framesCreated.push(f);
+                          }
+                          const res: RenderOutputResult = {
+                            filesWritten,
+                            framesCreated,
+                            framesUpdated: [],
+                            framesPreserved: [],
+                            format: fmtExt,
+                            passes: ["hybrid"],
+                          };
+                          setStatus(`Rendered ${res.filesWritten.length} Hybrid ${fmtExt.toUpperCase()} file(s)`);
+                          return res;
                         }
                         const res = await invoke<RenderOutputResult>("render_output", {
                           project: projectRef.current,

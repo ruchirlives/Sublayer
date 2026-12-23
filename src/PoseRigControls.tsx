@@ -88,6 +88,7 @@ export function PoseRigControls({
       nextVals[2],
       rigState.constraints,
       restJoints,
+      rigState.pins,
     );
     onApplyJoints(solved, "Spine control");
   };
@@ -238,18 +239,24 @@ export function PoseRigControls({
 
       <div className="pose-rig-pins">
         <span className="pose-rig-sublabel">Pinned effectors</span>
-        <div className="pose-rig-btn-grid">
-          <button type="button" className={rigState.pins.leftFoot ? "active" : ""} onClick={() => togglePin("leftFoot")}>
-            L Foot
-          </button>
-          <button type="button" className={rigState.pins.rightFoot ? "active" : ""} onClick={() => togglePin("rightFoot")}>
-            R Foot
+        <div className="pose-rig-btn-grid pose-rig-btn-3">
+          <button type="button" className={rigState.pins.head ? "active" : ""} onClick={() => togglePin("head")}>
+            Head
           </button>
           <button type="button" className={rigState.pins.leftHand ? "active" : ""} onClick={() => togglePin("leftHand")}>
             L Hand
           </button>
           <button type="button" className={rigState.pins.rightHand ? "active" : ""} onClick={() => togglePin("rightHand")}>
             R Hand
+          </button>
+          <button type="button" className={rigState.pins.pelvis ? "active" : ""} onClick={() => togglePin("pelvis")}>
+            Pelvis
+          </button>
+          <button type="button" className={rigState.pins.leftFoot ? "active" : ""} onClick={() => togglePin("leftFoot")}>
+            L Foot
+          </button>
+          <button type="button" className={rigState.pins.rightFoot ? "active" : ""} onClick={() => togglePin("rightFoot")}>
+            R Foot
           </button>
         </div>
       </div>

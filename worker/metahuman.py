@@ -479,24 +479,24 @@ def stage_from_reader(reader, lod, dna):
     return stage
 
 
-METAHUMAN_MATERIAL_VERSION = 6
+METAHUMAN_MATERIAL_VERSION = 15
 
 _IMAGE_EXTS = {'.png', '.jpg', '.jpeg', '.exr', '.tif', '.tiff', '.tga', '.bmp'}
 
 _SLOT_DEFAULTS = {
-    'head': {'baseColor': (0.72, 0.56, 0.48), 'specular': 0.5, 'ior': 1.5, 'roughness': 0.62, 'subsurface': 0.45, 'sssRadius': (1.0, 0.25, 0.2), 'sssScale': 0.01},
-    'body': {'baseColor': (0.72, 0.56, 0.48), 'specular': 0.5, 'ior': 1.5, 'roughness': 0.65, 'subsurface': 0.45, 'sssRadius': (1.0, 0.25, 0.2), 'sssScale': 0.01},
+    'head': {'baseColor': (0.72, 0.56, 0.48), 'specular': 0.45, 'ior': 1.42, 'roughness': 0.55, 'subsurface': 0.28, 'sssRadius': (1.0, 0.25, 0.2), 'sssScale': 0.008},
+    'body': {'baseColor': (0.72, 0.56, 0.48), 'specular': 0.45, 'ior': 1.42, 'roughness': 0.58, 'subsurface': 0.28, 'sssRadius': (1.0, 0.25, 0.2), 'sssScale': 0.008},
     'teeth': {'baseColor': (0.86, 0.84, 0.78), 'specular': 0.5, 'ior': 1.54, 'roughness': 0.18, 'subsurface': 0.25, 'sssRadius': (0.8, 0.6, 0.4), 'sssScale': 0.006},
     'saliva': {'base': 0.0, 'baseColor': (0.04, 0.03, 0.03), 'specular': 0.7, 'ior': 1.336, 'roughness': 0.04, 'transmission': 1.0, 'thinWalled': True, 'opacity': 0.10},
-    'eye': {'baseColor': (0.88, 0.86, 0.84), 'specular': 0.6, 'ior': 1.38, 'roughness': 0.06, 'coat': 0.85, 'coatRoughness': 0.03},
+    'eye': {'baseColor': (0.88, 0.86, 0.84), 'specular': 0.5, 'ior': 1.38, 'roughness': 0.03},
     # MetaHuman eyeshell is a UE translucent eye-occlusion shell; without UE's custom
     # shadow shader, refractive transmission creates a milky veil and chrome highlight over the iris.
     'eyeshell': {'base': 0.0, 'baseColor': (0.05, 0.04, 0.04), 'specular': 0.0, 'roughness': 1.0, 'opacity': 0.0},
     'eyelashes': {'baseColor': (0.03, 0.025, 0.02), 'specular': 0.15, 'roughness': 0.48},
-    # Lacrimal fluid is a separate translucent overlay. PreviewSurface uses a
-    # low constant opacity when the MaterialX UV fade is unavailable.
-    'eyeedge': {'baseColor': (1.0, 1.0, 1.0), 'specular': 1.0, 'metallic': 1.0, 'roughness': 0.2, 'opacity': 0.00975},
-    'cartilage': {'baseColor': (0.65, 0.32, 0.28), 'specular': 0.45, 'roughness': 0.20, 'subsurface': 0.35, 'sssRadius': (1.0, 0.25, 0.2), 'sssScale': 0.008},
+    # Lacrimal fluid / tearline: clear, thin-walled, glossy wet meniscus (water IOR 1.336)
+    # that reflects crisp specular highlights while staying transparent.
+    'eyeedge': {'base': 0.0, 'baseColor': (0.0, 0.0, 0.0), 'specular': 1.0, 'ior': 1.336, 'metallic': 0.0, 'roughness': 0.02, 'transmission': 1.0, 'thinWalled': True, 'opacity': 0.04},
+    'cartilage': {'base': 0.0, 'baseColor': (0.0, 0.0, 0.0), 'specular': 1.0, 'ior': 1.336, 'metallic': 0.0, 'roughness': 0.03, 'transmission': 1.0, 'thinWalled': True, 'opacity': 0.04},
 }
 
 
@@ -935,9 +935,9 @@ def _author_metahuman_material(stage: Usd.Stage, mat_path: Sdf.Path, slot: str, 
         srmf_mtlx_out = srmf_img.CreateOutput('out', Sdf.ValueTypeNames.Color4f)
         srmf_prev = _prev_img('PreviewSRMF', srmf_path, 'sRGB')
 
-        # R -> Specular: physical skin IOR 1.48 (F0_max = 0.0375) with R * 1.15 preserves
-        # pore specular occlusion without pegging cheek specular at 1.0.
-        mtlx.CreateInput('specular_IOR', Sdf.ValueTypeNames.Float).Set(1.48)
+        # R -> Specular: physical skin IOR 1.42 (F0_max = 0.030) with R * 0.9 preserves
+        # pore specular occlusion without washing out dark skin tones.
+        mtlx.CreateInput('specular_IOR', Sdf.ValueTypeNames.Float).Set(1.42)
         spec_ext = UsdShade.Shader.Define(stage, mat_path.AppendChild('MtlxSRMF_Specular'))
         spec_ext.CreateIdAttr('ND_extract_color4')
         spec_ext.CreateInput('in', Sdf.ValueTypeNames.Color4f).ConnectToSource(srmf_mtlx_out)
@@ -947,7 +947,7 @@ def _author_metahuman_material(stage: Usd.Stage, mat_path: Sdf.Path, slot: str, 
         spec_mul = UsdShade.Shader.Define(stage, mat_path.AppendChild('MtlxSRMF_SpecularScale'))
         spec_mul.CreateIdAttr('ND_multiply_float')
         spec_mul.CreateInput('in1', Sdf.ValueTypeNames.Float).ConnectToSource(srmf_spec_raw_out)
-        spec_mul.CreateInput('in2', Sdf.ValueTypeNames.Float).Set(1.15)
+        spec_mul.CreateInput('in2', Sdf.ValueTypeNames.Float).Set(0.9)
         spec_mul_out = spec_mul.CreateOutput('out', Sdf.ValueTypeNames.Float)
 
         spec_clamp = UsdShade.Shader.Define(stage, mat_path.AppendChild('MtlxSRMF_SpecularClamp'))
@@ -959,7 +959,7 @@ def _author_metahuman_material(stage: Usd.Stage, mat_path: Sdf.Path, slot: str, 
             spec_clamp.CreateOutput('out', Sdf.ValueTypeNames.Float)
         )
 
-        # A -> Peach-fuzz sheen on skin slots
+        # A -> Subtle peach-fuzz sheen tinted by skin base_color (avoids milky white veil on dark skin)
         if slot in ('head', 'body'):
             fuzz_ext = UsdShade.Shader.Define(stage, mat_path.AppendChild('MtlxSRMF_Fuzz'))
             fuzz_ext.CreateIdAttr('ND_extract_color4')
@@ -970,12 +970,16 @@ def _author_metahuman_material(stage: Usd.Stage, mat_path: Sdf.Path, slot: str, 
             fuzz_mul = UsdShade.Shader.Define(stage, mat_path.AppendChild('MtlxSRMF_Sheen'))
             fuzz_mul.CreateIdAttr('ND_multiply_float')
             fuzz_mul.CreateInput('in1', Sdf.ValueTypeNames.Float).ConnectToSource(fuzz_out)
-            fuzz_mul.CreateInput('in2', Sdf.ValueTypeNames.Float).Set(0.10)
+            fuzz_mul.CreateInput('in2', Sdf.ValueTypeNames.Float).Set(0.04)
             mtlx.CreateInput('sheen', Sdf.ValueTypeNames.Float).ConnectToSource(
                 fuzz_mul.CreateOutput('out', Sdf.ValueTypeNames.Float)
             )
-            mtlx.CreateInput('sheen_color', Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(1.0, 0.94, 0.90))
-            mtlx.CreateInput('sheen_roughness', Sdf.ValueTypeNames.Float).Set(0.45)
+            sheen_c = mtlx.CreateInput('sheen_color', Sdf.ValueTypeNames.Color3f)
+            if base_color_mtlx_out is not None:
+                sheen_c.ConnectToSource(base_color_mtlx_out)
+            else:
+                sheen_c.Set(Gf.Vec3f(*base_rgb))
+            mtlx.CreateInput('sheen_roughness', Sdf.ValueTypeNames.Float).Set(0.5)
     elif channels.get('orm'):
         orm_path = channels['orm']
         orm_img = UsdShade.Shader.Define(stage, mat_path.AppendChild('MtlxORM'))
@@ -1002,13 +1006,13 @@ def _author_metahuman_material(stage: Usd.Stage, mat_path: Sdf.Path, slot: str, 
         rough_pow = UsdShade.Shader.Define(stage, mat_path.AppendChild('MtlxSRMF_RoughnessLinear'))
         rough_pow.CreateIdAttr('ND_power_float')
         rough_pow.CreateInput('in1', Sdf.ValueTypeNames.Float).ConnectToSource(rough_raw_out)
-        rough_pow.CreateInput('in2', Sdf.ValueTypeNames.Float).Set(2.0)
+        rough_pow.CreateInput('in2', Sdf.ValueTypeNames.Float).Set(1.65)
         rough_pow_out = rough_pow.CreateOutput('out', Sdf.ValueTypeNames.Float)
 
         rough_clamp = UsdShade.Shader.Define(stage, mat_path.AppendChild('MtlxSRMF_RoughnessClamp'))
         rough_clamp.CreateIdAttr('ND_clamp_float')
         rough_clamp.CreateInput('in', Sdf.ValueTypeNames.Float).ConnectToSource(rough_pow_out)
-        rough_clamp.CreateInput('low', Sdf.ValueTypeNames.Float).Set(0.14)
+        rough_clamp.CreateInput('low', Sdf.ValueTypeNames.Float).Set(0.24)
         rough_clamp.CreateInput('high', Sdf.ValueTypeNames.Float).Set(0.92)
         rough_out = rough_clamp.CreateOutput('out', Sdf.ValueTypeNames.Float)
 
@@ -1016,26 +1020,6 @@ def _author_metahuman_material(stage: Usd.Stage, mat_path: Sdf.Path, slot: str, 
         preview.CreateInput('roughness', Sdf.ValueTypeNames.Float).ConnectToSource(
             srmf_prev.CreateOutput('g', Sdf.ValueTypeNames.Float)
         )
-
-        # Dual-lobe skin specular: subtle oily/sebum micro-lobe driven by SRMF R (cavity-masked)
-        # and tighter roughness, matching UE MetaHuman SubsurfaceProfile dual-lobe skin response.
-        if slot in ('head', 'body') and srmf_spec_raw_out is not None:
-            coat_mul = UsdShade.Shader.Define(stage, mat_path.AppendChild('MtlxSRMF_Coat'))
-            coat_mul.CreateIdAttr('ND_multiply_float')
-            coat_mul.CreateInput('in1', Sdf.ValueTypeNames.Float).ConnectToSource(srmf_spec_raw_out)
-            coat_mul.CreateInput('in2', Sdf.ValueTypeNames.Float).Set(0.22)
-            mtlx.CreateInput('coat', Sdf.ValueTypeNames.Float).ConnectToSource(
-                coat_mul.CreateOutput('out', Sdf.ValueTypeNames.Float)
-            )
-            mtlx.CreateInput('coat_IOR', Sdf.ValueTypeNames.Float).Set(1.40)
-
-            coat_r = UsdShade.Shader.Define(stage, mat_path.AppendChild('MtlxSRMF_CoatRoughness'))
-            coat_r.CreateIdAttr('ND_multiply_float')
-            coat_r.CreateInput('in1', Sdf.ValueTypeNames.Float).ConnectToSource(rough_out)
-            coat_r.CreateInput('in2', Sdf.ValueTypeNames.Float).Set(0.48)
-            mtlx.CreateInput('coat_roughness', Sdf.ValueTypeNames.Float).ConnectToSource(
-                coat_r.CreateOutput('out', Sdf.ValueTypeNames.Float)
-            )
     elif orm_mtlx_out is not None and orm_prev is not None:
         rough_ext = UsdShade.Shader.Define(stage, mat_path.AppendChild('MtlxORM_Roughness'))
         rough_ext.CreateIdAttr('ND_extract_color3')
@@ -1138,34 +1122,11 @@ def _author_metahuman_material(stage: Usd.Stage, mat_path: Sdf.Path, slot: str, 
         if slot == 'eyelashes':
             preview.CreateInput('opacityThreshold', Sdf.ValueTypeNames.Float).Set(0.05)
     elif slot == 'eyeedge':
-        # Match the lacrimal material's repeated U fade as a translucent
-        # coverage term. Keep the fallback at the mean coverage of one repeat.
-        u = UsdShade.Shader.Define(stage, mat_path.AppendChild('TearlineU'))
-        u.CreateIdAttr('ND_extract_vector2')
-        u.CreateInput('in', Sdf.ValueTypeNames.Float2).ConnectToSource(uv_mtlx_out)
-        u.CreateInput('index', Sdf.ValueTypeNames.Int).Set(0)
-
-        def float_node(name, operation, **inputs):
-            shader = UsdShade.Shader.Define(stage, mat_path.AppendChild(name))
-            shader.CreateIdAttr('ND_' + operation + '_float')
-            for input_name, value in inputs.items():
-                port = shader.CreateInput(input_name, Sdf.ValueTypeNames.Float)
-                if isinstance(value, UsdShade.Output):
-                    port.ConnectToSource(value)
-                else:
-                    port.Set(value)
-            return shader.CreateOutput('out', Sdf.ValueTypeNames.Float)
-
-        reversed_u = float_node('TearlineReverseU', 'subtract', in1=0.94, in2=u.CreateOutput('out', Sdf.ValueTypeNames.Float))
-        tiled_u = float_node('TearlineTiling', 'multiply', in1=reversed_u, in2=4.486822)
-        phase = float_node('TearlinePhase', 'fract', **{'in': tiled_u})
-        fade = float_node('TearlineFade', 'smoothstep', **{'in': phase, 'low': 0.2, 'high': 0.5})
-        opacity = float_node('TearlineCoverage', 'multiply', in1=fade, in2=0.015)
-        color = UsdShade.Shader.Define(stage, mat_path.AppendChild('TearlineOpacity'))
-        color.CreateIdAttr('ND_convert_float_color3')
-        color.CreateInput('in', Sdf.ValueTypeNames.Float).ConnectToSource(opacity)
-        mtlx.CreateInput('opacity', Sdf.ValueTypeNames.Color3f).ConnectToSource(color.CreateOutput('out', Sdf.ValueTypeNames.Color3f))
-        preview.CreateInput('opacity', Sdf.ValueTypeNames.Float).Set(defaults['opacity'])
+        # Clear thin-walled lacrimal fluid: use constant low opacity + transmission=1.0
+        # (matching saliva) so Omniverse RTX compiles cleanly without opaque eyelid rim artifacts.
+        op = float(defaults['opacity'])
+        mtlx.CreateInput('opacity', Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(op, op, op))
+        preview.CreateInput('opacity', Sdf.ValueTypeNames.Float).Set(op)
     elif not use_rgba_alpha and not eyelash_mask_from_color and 'opacity' in defaults:
         op = float(defaults['opacity'])
         mtlx.CreateInput('opacity', Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(op, op, op))
@@ -1209,6 +1170,11 @@ def apply_metahuman_materials(stage: Usd.Stage, dna_paths=(), *, textures_by_slo
     authored: dict[str, UsdShade.Material] = {}
     for mesh_prim in meshes:
         slot = _classify_mesh_slot(mesh_prim.GetName(), str(mesh_prim.GetPath()))
+        if slot == 'eyeshell':
+            # MetaHuman eyeshell is a UE-only eye-occlusion shadow shell; hide it via USD visibility
+            # so Omniverse RTX never renders an opaque eyelid band over the lashes/eyelids.
+            UsdGeom.Imageable(mesh_prim).MakeInvisible()
+            continue
         if slot not in authored:
             mat_path = mat_scope_path.AppendChild(f'MH_{Tf.MakeValidIdentifier(slot)}')
             authored[slot] = _author_metahuman_material(stage, mat_path, slot, textures_by_slot.get(slot, {}))

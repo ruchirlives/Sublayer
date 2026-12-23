@@ -291,6 +291,8 @@ pub struct ViewportSettings {
     pub active_camera_view_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub camera: Option<ViewportCamera>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hybrid: Option<serde_json::Value>,
 }
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Hash, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -555,6 +557,8 @@ pub struct OutputSettings {
     pub samples: i32,
     #[serde(default)]
     pub camera_node_id: String,
+    #[serde(default)]
+    pub hybrid_enabled: bool,
 }
 
 fn default_output_name() -> String {
@@ -620,6 +624,7 @@ impl Default for OutputSettings {
             rtx_mode: default_output_rtx_mode(),
             samples: default_output_samples(),
             camera_node_id: String::new(),
+            hybrid_enabled: false,
         }
     }
 }
@@ -755,6 +760,8 @@ pub struct NodeData {
     pub source_replacements: Option<Vec<SourceReplacementRule>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_pass_through: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_cache_path: Option<String>,
     #[serde(default)]
     pub publication_policy: Option<crate::application_profiles::PolicySnapshot>,
     #[serde(default)]
@@ -956,6 +963,15 @@ pub struct MaterialBindingRule {
     pub material_path: String,
     #[serde(default = "default_binding_strength")]
     pub strength: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shader_inputs: BTreeMap<String, MaterialShaderInputValue>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(untagged)]
+pub enum MaterialShaderInputValue {
+    Bool(bool),
+    Float(f64),
 }
 fn default_preserve_axis() -> String {
     "preserve".into()
@@ -1055,6 +1071,8 @@ pub struct CharacterJointAttachment {
     pub offset_scale: [f64; 3],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offset_pivot: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub center_origin: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -1497,6 +1515,18 @@ pub struct HairSurfaceBinding {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HairPostEffect {
+    pub preset: String,
+    pub strands_per_guide: u32,
+    pub guide_step: u32,
+    pub radius: f64,
+    pub width: f64,
+    pub turns: f64,
+    pub seed: u32,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HairSettings {
     #[serde(default)]
     pub target_query: String,
@@ -1546,6 +1576,8 @@ pub struct HairSettings {
     pub surface_bindings: Option<Vec<HairSurfaceBinding>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub groom_deltas: BTreeMap<String, HairGroomDelta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_effect: Option<HairPostEffect>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eyebrow: Option<EyebrowSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4488,6 +4520,12 @@ impl Project {
                                 || r.target_query.len() > 512
                                 || r.material_path.trim().is_empty()
                                 || !r.material_path.starts_with('/')
+                                || r.shader_inputs.len() > 64
+                                || r.shader_inputs.iter().any(|(name, value)| {
+                                    name.is_empty() || name.len() > 128
+                                        || !name.bytes().enumerate().all(|(i, b)| b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit()))
+                                        || matches!(value, MaterialShaderInputValue::Float(v) if !v.is_finite() || v.abs() > f32::MAX as f64)
+                                })
                                 || !["strongerThanDescendants", "weakerThanDescendants"]
                                     .contains(&r.strength.as_str())
                         })
@@ -4817,6 +4855,17 @@ impl Project {
                         || hair.friction > 1.0
                     {
                         return Err("Invalid hair simulation settings".into());
+                    }
+                    if let Some(effect) = &hair.post_effect {
+                        if !["dreads", "waves", "curls", "fill"].contains(&effect.preset.as_str())
+                            || !(1..=64).contains(&effect.strands_per_guide)
+                            || !(1..=1000).contains(&effect.guide_step)
+                            || !(0.00001..=1.0).contains(&effect.radius)
+                            || !(0.000001..=0.1).contains(&effect.width)
+                            || !(0.0..=20.0).contains(&effect.turns)
+                        {
+                            return Err("Invalid Hair guided strands settings".into());
+                        }
                     }
                     for (prim_path, delta) in &hair.groom_deltas {
                         if prim_path.trim().is_empty()
@@ -5515,6 +5564,36 @@ mod tests {
         p.nodes[0].data.instancer.as_mut().unwrap().instances.pop();
         p.nodes[0].data.instancer.as_mut().unwrap().movement = "invalid".into();
         assert!(p.validate().is_err());
+    }
+
+    #[test]
+    fn guided_hair_settings_round_trip_to_domain_graph() {
+        let mut p = project();
+        p.nodes[0].data.operation = "hair".into();
+        let effect = serde_json::json!({"preset":"dreads", "strandsPerGuide":16,
+            "guideStep":1, "radius":0.004, "width":0.0015, "turns":3.0, "seed":42});
+        p.nodes[0].data.hair =
+            Some(serde_json::from_value(serde_json::json!({"postEffect":effect})).unwrap());
+        p.validate().unwrap();
+        let restored = Project::from_value(serde_json::to_value(&p).unwrap()).unwrap();
+        let graph = crate::application::evaluation_graph(&restored, &p.nodes[0].id, false).unwrap();
+        assert_eq!(
+            serde_json::to_value(&restored.nodes[0].data.hair).unwrap()["postEffect"],
+            effect
+        );
+        assert_eq!(graph["nodes"][0]["hair"]["postEffect"], effect);
+        p.nodes[0]
+            .data
+            .hair
+            .as_mut()
+            .unwrap()
+            .post_effect
+            .as_mut()
+            .unwrap()
+            .strands_per_guide = 0;
+        assert!(p.validate().is_err());
+        p.nodes[0].data.hair.as_mut().unwrap().post_effect = None;
+        assert!(p.validate().is_ok());
     }
 
     #[test]

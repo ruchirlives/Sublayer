@@ -12,7 +12,21 @@ import {
   overrideInputs,
   graphPreview,
   garmentCacheTargetGraph,
+  moveAttachmentPrimToGizmo,
 } from "../src/fileRegistry.ts";
+
+test("moving a Character attachment to its gizmo preserves the gizmo position and linear transform", () => {
+  const rule = {
+    offsetTranslation: [2, -4, 6], offsetPivot: [3, 5, -1],
+    offsetRotation: [30, -20, 90], offsetScale: [-2, 3, 0.5],
+  };
+  const moved = { ...rule, ...moveAttachmentPrimToGizmo(rule) };
+  assert.deepEqual(moved.offsetTranslation, [5, 1, 5]);
+  assert.equal(moved.offsetPivot, undefined);
+  assert.deepEqual(moved.offsetRotation, rule.offsetRotation);
+  assert.deepEqual(moved.offsetScale, rule.offsetScale);
+  assert.deepEqual(moveAttachmentPrimToGizmo(moved).offsetTranslation, moved.offsetTranslation);
+});
 
 test("Source USD cache keeps original provenance and changes preview identity on refresh", () => {
   const original = node("source");
@@ -46,6 +60,18 @@ test("Marvelous Designer unifies the linked OBJ material only on output", () => 
   assert.equal(JSON.parse(graphPreview(enabled, "md", true)).nodes[0].mdUnifyMaterial, undefined);
   const disabled = editNodeData(enabled, "md", { mdUnifyMaterial: false });
   assert.equal(graphPreview(disabled, "md"), graphPreview(project, "md"));
+});
+
+test("Hair post-effect settings stay saved and reach the preview graph", () => {
+  const hair = node("hair");
+  hair.data.operation = "hair";
+  const effect = {preset:"dreads", strandsPerGuide:16, guideStep:1, radius:0.004, width:0.0015, turns:3, seed:0};
+  hair.data.hair = {simEnabled:true, postEffect:effect};
+  const project = storeProject([hair], [], [], () => "hair");
+  assert.deepEqual(project.nodes[0].data.hair.postEffect, effect);
+  const preview = JSON.parse(graphPreview(project, "hair"));
+  assert.equal(preview.nodes[0].hair.simEnabled, true);
+  assert.deepEqual(preview.nodes[0].hair.postEffect, effect);
 });
 
 test("Source prim replacements survive saving and reach the preview graph", () => {
