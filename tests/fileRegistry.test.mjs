@@ -90,6 +90,24 @@ test("Source prim replacements survive saving and reach the preview graph", () =
   assert.equal(project.nodes[0].data.sourceReplacements, undefined);
 });
 
+test("Marvelous Designer handoff paths stay scoped to the node in project JSON", () => {
+  const mdA = node("md-a");
+  mdA.data.operation = "marvelous_designer";
+  const mdB = node("md-b");
+  mdB.data.operation = "marvelous_designer";
+  const project = storeProject([mdA, mdB], [], [], () => "dep");
+  const updated = editNodeData(project, "md-a", {
+    mdHandoffAbcPath: "I:/ProjectA/Hero_avatar_pose.abc",
+    mdHandoffObjPath: "I:/ProjectA/Hero_avatar.obj",
+  });
+  const expanded = expandProject(JSON.parse(JSON.stringify(updated)));
+  assert.equal(expanded.nodes[0].data.mdHandoffAbcPath, "I:/ProjectA/Hero_avatar_pose.abc");
+  assert.equal(expanded.nodes[0].data.mdHandoffObjPath, "I:/ProjectA/Hero_avatar.obj");
+  assert.equal(expanded.nodes[1].data.mdHandoffAbcPath, undefined);
+  assert.equal(expanded.nodes[1].data.mdHandoffObjPath, undefined);
+  assert.equal(graphPreview(updated, "md-a"), graphPreview(project, "md-a"));
+});
+
 test("Marvelous Designer solidify settings affect the garment output only", () => {
   const entry = node("md");
   entry.data.operation = "marvelous_designer";

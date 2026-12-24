@@ -195,28 +195,19 @@ def _author_sp_material(
             tex.CreateOutput("rgb", Sdf.ValueTypeNames.Float3)
         )
 
-    if channels.get("opacity"):
+    if channels.get("opacity") and _should_wire_opacity(channels["opacity"]):
         p = channels["opacity"]
-        # Guard against SP exporting an all-black opacity map when no opacity channel was painted
-        wire_opacity = True
-        try:
-            import os
-            if "<UDIM>" not in p and os.path.isfile(p):
-                from PIL import Image
-                with Image.open(p) as im:
-                    extrema = im.convert("L").getextrema()
-                    if extrema == (0, 0):
-                        wire_opacity = False
-        except Exception:
-            pass
-        if wire_opacity:
-            mtlx.CreateInput("opacity", Sdf.ValueTypeNames.Color3f).ConnectToSource(
-                _mtlx_image("MtlxOpacity", p, True, "raw")
-            )
-            tex = _preview_image("PreviewOpacity", p, "raw")
-            preview.CreateInput("opacity", Sdf.ValueTypeNames.Float).ConnectToSource(
-                tex.CreateOutput("r", Sdf.ValueTypeNames.Float)
-            )
+        op_img_out = _mtlx_image("MtlxOpacity", p, False, "raw")
+        op_c3 = UsdShade.Shader.Define(stage, mat_path.AppendChild("MtlxOpacityColor3"))
+        op_c3.CreateIdAttr("ND_convert_float_color3")
+        op_c3.CreateInput("in", Sdf.ValueTypeNames.Float).ConnectToSource(op_img_out)
+        mtlx.CreateInput("opacity", Sdf.ValueTypeNames.Color3f).ConnectToSource(
+            op_c3.CreateOutput("out", Sdf.ValueTypeNames.Color3f)
+        )
+        tex = _preview_image("PreviewOpacity", p, "raw")
+        preview.CreateInput("opacity", Sdf.ValueTypeNames.Float).ConnectToSource(
+            tex.CreateOutput("r", Sdf.ValueTypeNames.Float)
+        )
 
     if channels.get("emissive"):
         p = channels["emissive"]
@@ -235,15 +226,28 @@ def _author_sp_material(
 def _should_wire_opacity(path: str) -> bool:
     """Guard against SP exporting an all-black opacity map when no opacity channel was painted."""
     try:
+        import glob
         import os
-        if "<UDIM>" not in path and os.path.isfile(path):
-            from PIL import Image
-            with Image.open(path) as im:
-                if im.convert("L").getextrema() == (0, 0):
-                    return False
+
+        if "<UDIM>" in path:
+            parts = path.split("<UDIM>")
+            pattern = "1[0-9][0-9][0-9]".join(glob.escape(part) for part in parts)
+            candidates = sorted(p for p in glob.glob(pattern) if os.path.isfile(p))
+        else:
+            candidates = [path] if os.path.isfile(path) else []
+
+        if not candidates:
+            return True
+
+        from PIL import Image
+
+        for candidate in candidates:
+            with Image.open(candidate) as im:
+                if im.convert("L").getextrema() != (0, 0):
+                    return True
+        return False
     except Exception:
-        pass
-    return True
+        return True
 
 
 def _override_sp_material_textures(
@@ -395,8 +399,12 @@ def _override_sp_material_textures(
     if channels.get("opacity") and _should_wire_opacity(channels["opacity"]):
         p = channels["opacity"]
         if mtlx_over is not None:
+            op_img_out = _mtlx_img("SP_MtlxOpacity", p, False, "raw")
+            op_c3 = UsdShade.Shader.Define(out_stage, handoff_mat_path.AppendChild("SP_MtlxOpacityColor3"))
+            op_c3.CreateIdAttr("ND_convert_float_color3")
+            op_c3.CreateInput("in", Sdf.ValueTypeNames.Float).ConnectToSource(op_img_out)
             mtlx_over.CreateInput("opacity", Sdf.ValueTypeNames.Color3f).ConnectToSource(
-                _mtlx_img("SP_MtlxOpacity", p, True, "raw")
+                op_c3.CreateOutput("out", Sdf.ValueTypeNames.Color3f)
             )
         if prev_over is not None:
             tex = _prev_img("SP_PreviewOpacity", p, "raw")

@@ -369,32 +369,32 @@ export function MarvelousDesignerInspector({
           <span
             className={
               "app-state " +
-              (mdBridge?.handoffAbcAvailable || mdBridge?.handoffAvailable ? "ready" : "")
+              (data.mdHandoffAbcPath || data.mdHandoffObjPath ? "ready" : "")
             }
           >
-            {mdBridge?.handoffAbcAvailable || mdBridge?.handoffAvailable
+            {data.mdHandoffAbcPath || data.mdHandoffObjPath
               ? "Prepared"
               : "Not sent"}
           </span>
         </div>
 
-        {mdBridge?.handoffAbcAvailable && mdBridge.handoffAbcPath && (
-          <div className="app-file" title={mdBridge.handoffAbcPath}>
+        {data.mdHandoffAbcPath && (
+          <div className="app-file" title={data.mdHandoffAbcPath}>
             <span className="app-file-kind">Pose ramp (0→30f)</span>
-            <strong>{mdBridge.handoffAbcPath.split(/[\\/]/).pop()}</strong>
+            <strong>{data.mdHandoffAbcPath.split(/[\\/]/).pop()}</strong>
             <button
               type="button"
               className="app-text-action"
-              onClick={() => void copyBridgeScript("abc", mdBridge.handoffAbcPath!)}
+              onClick={() => void copyBridgeScript("abc", data.mdHandoffAbcPath!)}
             >
               {copiedScript === "abc" ? "Copied ✓" : "Copy path"}
             </button>
           </div>
         )}
-        {mdBridge?.handoffAvailable && mdBridge.handoffPath && (
-          <div className="app-file" title={mdBridge.handoffPath}>
+        {data.mdHandoffObjPath && (
+          <div className="app-file" title={data.mdHandoffObjPath}>
             <span className="app-file-kind">Static avatar (.obj)</span>
-            <strong>{mdBridge.handoffPath.split(/[\\/]/).pop()}</strong>
+            <strong>{data.mdHandoffObjPath.split(/[\\/]/).pop()}</strong>
           </div>
         )}
 
@@ -426,6 +426,7 @@ export function MarvelousDesignerInspector({
                 rampFrames: 30,
                 projectDir: projectDir || null,
               });
+              onChange({ mdHandoffAbcPath: res.handoffAbcPath });
               await refreshMdBridge();
               const msg = `Exported ${res.handoffAbcPath.split(/[\\/]/).pop()} (${res.meshCount} mesh(es), 0→${res.rampFrames}f pose ramp). Import via File → Import → Alembic in MD.`;
               setBridgeFeedback(msg);
@@ -452,6 +453,7 @@ export function MarvelousDesignerInspector({
                 format: "obj",
                 projectDir: projectDir || null,
               });
+              onChange({ mdHandoffObjPath: res.handoffPath });
               await refreshMdBridge();
               const msg = `Sent ${res.handoffPath.split(/[\\/]/).pop()} (${res.meshCount} mesh(es)) to MD Bridge. Run sublayer_pull_avatar.py in MD to import it.`;
               setBridgeFeedback(msg);

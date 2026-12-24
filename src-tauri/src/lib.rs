@@ -1449,6 +1449,7 @@ async fn send_to_md_bridge(
             "format": format.unwrap_or_else(|| "obj".to_string()),
             "rampFrames": ramp_frames.unwrap_or(30),
             "outputDir": project_dir,
+            "nodeId": node_id,
         });
         let res = service.request(req)?;
         // Also stage into Pixologic GoZProjects\Default and trigger GoZBrushFromApp.exe

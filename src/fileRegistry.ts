@@ -1568,6 +1568,8 @@ export type Data = {
   appExecutable?: string;
   nativeProject: string;
   mdBridgePath?: string;
+  mdHandoffAbcPath?: string;
+  mdHandoffObjPath?: string;
   zbrushGozPath?: string;
   zbrushPrimMap?: Record<string, string>;
   zbrushImportUvs?: boolean;
@@ -1587,7 +1589,7 @@ export type Data = {
 export type StageNode = Node<Data, "stage">;
 export type StoredData = Omit<
   Data,
-  "path" | "metahumanBodyPath" | "metahumanHeadBasecolorPath" | "metahumanWarpPortraitPath" | "nativeProject" | "mdBridgePath" | "zbrushGozPath" | "mdGarmentCachePath" | "publishedPath" | "appExecutable" | "comfyWorkflowPath" | "comfyFirstFramePath" | "comfyLastFramePath" | "magiFirstFramePath" | "magiLastFramePath" | "magiVideoPath"
+  "path" | "metahumanBodyPath" | "metahumanHeadBasecolorPath" | "metahumanWarpPortraitPath" | "nativeProject" | "mdBridgePath" | "mdHandoffAbcPath" | "mdHandoffObjPath" | "zbrushGozPath" | "mdGarmentCachePath" | "publishedPath" | "appExecutable" | "comfyWorkflowPath" | "comfyFirstFramePath" | "comfyLastFramePath" | "magiFirstFramePath" | "magiLastFramePath" | "magiVideoPath"
 > & {
   comfyWorkflowDependencyId?: string | null;
   comfyFirstFrameDependencyId?: string | null;
@@ -1602,6 +1604,8 @@ export type StoredData = Omit<
   metahumanWarpPortraitDependencyId?: string | null;
   nativeProjectDependencyId: string | null;
   mdBridgeDependencyId?: string | null;
+  mdHandoffAbcDependencyId?: string | null;
+  mdHandoffObjDependencyId?: string | null;
   zbrushGozDependencyId?: string | null;
   mdGarmentCacheDependencyId?: string | null;
   publishedDependencyId: string | null;
@@ -1754,7 +1758,7 @@ export function storeProject(
     return result.ids[0] || null;
   }
   const stored = nodes.map((node) => {
-    const { path, metahumanBodyPath, metahumanHeadBasecolorPath, metahumanWarpPortraitPath, nativeProject, mdBridgePath, zbrushGozPath, mdGarmentCachePath, publishedPath, appExecutable, comfyWorkflowPath, comfyFirstFramePath, comfyLastFramePath, magiFirstFramePath, magiLastFramePath, magiVideoPath, ...data } = node.data;
+    const { path, metahumanBodyPath, metahumanHeadBasecolorPath, metahumanWarpPortraitPath, nativeProject, mdBridgePath, mdHandoffAbcPath, mdHandoffObjPath, zbrushGozPath, mdGarmentCachePath, publishedPath, appExecutable, comfyWorkflowPath, comfyFirstFramePath, comfyLastFramePath, magiFirstFramePath, magiLastFramePath, magiVideoPath, ...data } = node.data;
     return {
       ...node,
       data: {
@@ -1773,6 +1777,8 @@ export function storeProject(
         appExecutableDependencyId: register(appExecutable || "", "executable"),
         nativeProjectDependencyId: register(nativeProject, "nativeProject"),
         mdBridgeDependencyId: register(mdBridgePath || "", "asset"),
+        ...(mdHandoffAbcPath ? { mdHandoffAbcDependencyId: register(mdHandoffAbcPath, "asset") } : {}),
+        ...(mdHandoffObjPath ? { mdHandoffObjDependencyId: register(mdHandoffObjPath, "asset") } : {}),
         zbrushGozDependencyId: register(zbrushGozPath || "", "asset"),
         ...(mdGarmentCachePath ? { mdGarmentCacheDependencyId: register(mdGarmentCachePath, "asset") } : {}),
         publishedDependencyId: register(publishedPath, "usd"),
@@ -1803,6 +1809,8 @@ export function expandProject(project: StoredProject): {
         appExecutableDependencyId,
         nativeProjectDependencyId,
         mdBridgeDependencyId,
+        mdHandoffAbcDependencyId,
+        mdHandoffObjDependencyId,
         zbrushGozDependencyId,
         mdGarmentCacheDependencyId,
         publishedDependencyId,
@@ -1825,6 +1833,8 @@ export function expandProject(project: StoredProject): {
           appExecutable: path(appExecutableDependencyId),
           nativeProject: path(nativeProjectDependencyId),
           mdBridgePath: path(mdBridgeDependencyId),
+          ...(mdHandoffAbcDependencyId ? { mdHandoffAbcPath: path(mdHandoffAbcDependencyId) } : {}),
+          ...(mdHandoffObjDependencyId ? { mdHandoffObjPath: path(mdHandoffObjDependencyId) } : {}),
           zbrushGozPath: path(zbrushGozDependencyId),
           mdGarmentCachePath: path(mdGarmentCacheDependencyId),
           publishedPath: path(publishedDependencyId),
@@ -1861,6 +1871,8 @@ export function referencedBy(project: StoredProject, dependencyId: string) {
               n.data.metahumanHeadBasecolorDependencyId,
               n.data.metahumanWarpPortraitDependencyId,
           n.data.mdBridgeDependencyId,
+          n.data.mdHandoffAbcDependencyId,
+          n.data.mdHandoffObjDependencyId,
           n.data.zbrushGozDependencyId,
           n.data.mdGarmentCacheDependencyId,
           n.data.nativeProjectDependencyId,
@@ -2007,6 +2019,8 @@ export function relinkDependency(
         ...(n.data.magiLastFrameDependencyId === id ? { magiLastFrameDependencyId: target } : {}),
         ...(n.data.magiVideoDependencyId === id ? { magiVideoDependencyId: target } : {}),
         ...(n.data.mdBridgeDependencyId === id ? { mdBridgeDependencyId: target } : {}),
+        ...(n.data.mdHandoffAbcDependencyId === id ? { mdHandoffAbcDependencyId: target } : {}),
+        ...(n.data.mdHandoffObjDependencyId === id ? { mdHandoffObjDependencyId: target } : {}),
         ...(n.data.zbrushGozDependencyId === id ? { zbrushGozDependencyId: target } : {}),
         ...(n.data.mdGarmentCacheDependencyId === id ? { mdGarmentCacheDependencyId: target } : {}),
         ...(n.data.metahumanBodyDependencyId !== undefined
@@ -2129,6 +2143,8 @@ export function editNodeData(
     ["appExecutable", "appExecutableDependencyId", "executable"],
     ["nativeProject", "nativeProjectDependencyId", "nativeProject"],
     ["mdBridgePath", "mdBridgeDependencyId", "asset"],
+    ["mdHandoffAbcPath", "mdHandoffAbcDependencyId", "asset"],
+    ["mdHandoffObjPath", "mdHandoffObjDependencyId", "asset"],
     ["zbrushGozPath", "zbrushGozDependencyId", "asset"],
     ["mdGarmentCachePath", "mdGarmentCacheDependencyId", "asset"],
     ["publishedPath", "publishedDependencyId", "usd"],
@@ -2166,6 +2182,8 @@ export function editNodeData(
               n.data.metahumanWarpPortraitDependencyId,
               n.data.nativeProjectDependencyId,
               n.data.mdBridgeDependencyId,
+              n.data.mdHandoffAbcDependencyId,
+              n.data.mdHandoffObjDependencyId,
           n.data.zbrushGozDependencyId,
               n.data.mdGarmentCacheDependencyId,
           n.data.appExecutableDependencyId,
@@ -2219,6 +2237,8 @@ export function editNodeData(
     metahumanWarpPortraitPath: _warpPortraitPath,
     nativeProject: _native,
     mdBridgePath: _mdBridge,
+    mdHandoffAbcPath: _mdHandoffAbc,
+    mdHandoffObjPath: _mdHandoffObj,
     zbrushGozPath: _zbrushGoz,
     mdGarmentCachePath: _mdGarmentCache,
     publishedPath: _published,

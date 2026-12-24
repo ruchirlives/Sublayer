@@ -511,6 +511,14 @@ def _handle_export_textures(payload: dict[str, Any]) -> dict[str, Any]:
     if result.status != sp_export.ExportStatus.Success:
         raise RuntimeError(f"Substance Painter texture export failed: {result.message}")
 
+    ts_has_opacity: dict[str, bool] = {}
+    if sp_textureset is not None:
+        for ts in sp_textureset.all_texture_sets():
+            try:
+                ts_has_opacity[ts.name()] = bool(ts.get_stack().has_channel(sp_textureset.ChannelType.Opacity))
+            except Exception:
+                pass
+
     texture_sets: dict[str, dict[str, Any]] = {}
     all_files: list[str] = []
     for (ts_name, _stack_name), file_paths in result.textures.items():
@@ -519,6 +527,8 @@ def _handle_export_textures(payload: dict[str, Any]) -> dict[str, Any]:
             abs_fp = os.path.abspath(fp).replace("\\", "/")
             all_files.append(abs_fp)
             ch = _classify_channel(abs_fp)
+            if ch == "opacity" and ts_name in ts_has_opacity and not ts_has_opacity[ts_name]:
+                continue
             if ch:
                 grouped.setdefault(ch, []).append(abs_fp)
 

@@ -2892,7 +2892,6 @@ function Workspace() {
                         character: {
                           ...(n.character as Record<string, unknown>),
                           explodedPreview: true,
-                          explodedAxis: orthoViewRequest?.preset === "right" ? "Z" : "X",
                         },
                       };
                     }

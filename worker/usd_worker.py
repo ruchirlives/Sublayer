@@ -2170,7 +2170,6 @@ def dispatch(request):
         for n in eval_graph.get('nodes') or []:
             if n.get('id') == node_id:
                 n.pop('diskCachePath', None)
-        from usd_graph import compile_graph
         stage, keepalive, _stats = compile_graph(eval_graph, reload=False, frame=frame_val)
         flat_layer = stage.Flatten()
         tmp_path = os.path.join(cache_dir, f'.{safe_id}.{_uuid.uuid4().hex[:8]}.tmp.usdc')

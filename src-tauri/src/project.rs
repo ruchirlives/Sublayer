@@ -810,6 +810,10 @@ pub struct NodeData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub md_bridge_dependency_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub md_handoff_abc_dependency_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub md_handoff_obj_dependency_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub md_garment_cache_dependency_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub md_garment_cache: Option<GarmentCacheSettings>,
@@ -3759,6 +3763,12 @@ impl Project {
                 check(id, &DependencyKind::NativeProject)?;
             }
             if let Some(id) = &n.data.md_bridge_dependency_id {
+                check(id, &DependencyKind::Asset)?;
+            }
+            if let Some(id) = &n.data.md_handoff_abc_dependency_id {
+                check(id, &DependencyKind::Asset)?;
+            }
+            if let Some(id) = &n.data.md_handoff_obj_dependency_id {
                 check(id, &DependencyKind::Asset)?;
             }
             match (

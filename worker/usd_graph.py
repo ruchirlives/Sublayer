@@ -13298,10 +13298,15 @@ def export_md_bridge_handoff(request):
     tmp_manifest = f'{manifest_path}.{os.getpid()}.tmp'
 
     existing_manifest = {}
+    node_id_str = str(request.get('nodeId') or '').strip()
     if os.path.isfile(manifest_path):
         try:
             with open(manifest_path, 'r', encoding='utf-8') as ef:
-                existing_manifest = json.load(ef) or {}
+                loaded_manifest = json.load(ef) or {}
+            same_dir = os.path.normcase(os.path.abspath(str(loaded_manifest.get('outputDir') or ''))) == os.path.normcase(os.path.abspath(output_dir)) if loaded_manifest.get('outputDir') else False
+            same_node = (str(loaded_manifest.get('nodeId') or '').strip() == node_id_str) if node_id_str else True
+            if same_dir and same_node:
+                existing_manifest = loaded_manifest
         except Exception:
             existing_manifest = {}
 
@@ -13436,6 +13441,8 @@ def export_md_bridge_handoff(request):
             manifest = {
                 **existing_manifest,
                 'handoffAbcPath': abc_path,
+                'outputDir': output_dir,
+                'nodeId': node_id_str,
                 'baseName': slug,
                 'upAxis': up_axis,
                 'metersPerUnit': meters_per_unit,
@@ -13576,6 +13583,8 @@ def export_md_bridge_handoff(request):
         manifest = {
             **existing_manifest,
             'handoffPath': obj_path,
+            'outputDir': output_dir,
+            'nodeId': node_id_str,
             'baseName': slug,
             'upAxis': up_axis,
             'metersPerUnit': meters_per_unit,

@@ -215,6 +215,100 @@ class SubstancePainterMaterialsTest(unittest.TestCase):
         result = build_sp_material_layer(stage, manifest, selection=["/Scene/Garment"], node_id="paint")
         self.assertEqual(result["report"]["applied"][0]["boundPrims"], ["/Scene/Garment"])
 
+    def test_opacity_uses_float_to_color3_and_skips_all_black_udims(self):
+        import tempfile
+        from pathlib import Path
+        from sp_materials import _write_grayscale_png
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            fray_1001 = root / "Cloth_Opacity.1001.png"
+            fray_1002 = root / "Cloth_Opacity.1002.png"
+            _write_grayscale_png(fray_1001, 2, 2, bytes([0, 0, 0, 0]))
+            _write_grayscale_png(fray_1002, 2, 2, bytes([255, 128, 0, 255]))
+
+            black_1001 = root / "Body_Opacity.1001.png"
+            black_1002 = root / "Body_Opacity.1002.png"
+            _write_grayscale_png(black_1001, 2, 2, bytes([0, 0, 0, 0]))
+            _write_grayscale_png(black_1002, 2, 2, bytes([0, 0, 0, 0]))
+
+            # New material path: Cloth has painted UDIM opacity, Body has all-black UDIM opacity
+            stage = Usd.Stage.CreateInMemory()
+            UsdGeom.Xform.Define(stage, "/Scene")
+            for name in ("Cloth", "Body"):
+                mesh = UsdGeom.Mesh.Define(stage, f"/Scene/{name}")
+                mat = UsdShade.Material.Define(stage, f"/Scene/Looks/{name}")
+                UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim()).Bind(mat)
+
+            manifest = {
+                "textureSets": {
+                    "Cloth": {
+                        "channels": {
+                            "baseColor": (root / "Cloth_BaseColor.<UDIM>.png").as_posix(),
+                            "opacity": (root / "Cloth_Opacity.<UDIM>.png").as_posix(),
+                        },
+                        "udim": True,
+                    },
+                    "Body": {
+                        "channels": {
+                            "baseColor": (root / "Body_BaseColor.<UDIM>.png").as_posix(),
+                            "opacity": (root / "Body_Opacity.<UDIM>.png").as_posix(),
+                        },
+                        "udim": True,
+                    },
+                }
+            }
+
+            result = build_sp_material_layer(stage, manifest)
+            composed = self.compose_layer(stage, result)
+
+            cloth_mat = self.bound_material(composed, "/Handoff/Cloth")
+            cloth_mtlx, _, _ = cloth_mat.ComputeSurfaceSource("mtlx")
+            conv_api, _, _ = cloth_mtlx.GetInput("opacity").GetConnectedSource()
+            conv = UsdShade.Shader(conv_api.GetPrim())
+            self.assertEqual(conv.GetIdAttr().Get(), "ND_convert_float_color3")
+            op_img_api, _, _ = conv.GetInput("in").GetConnectedSource()
+            op_img = UsdShade.Shader(op_img_api.GetPrim())
+            self.assertEqual(op_img.GetIdAttr().Get(), "ND_image_float")
+            self.assertEqual(op_img.GetInput("file").Get().path, (root / "Cloth_Opacity.<UDIM>.png").as_posix())
+            cloth_prev, _, _ = cloth_mat.ComputeSurfaceSource()
+            prev_op_api, prev_out, _ = cloth_prev.GetInput("opacity").GetConnectedSource()
+            prev_op = UsdShade.Shader(prev_op_api.GetPrim())
+            self.assertEqual(prev_op.GetIdAttr().Get(), "UsdUVTexture")
+            self.assertEqual(prev_out, "r")
+
+            body_mat = self.bound_material(composed, "/Handoff/Body")
+            body_mtlx, _, _ = body_mat.ComputeSurfaceSource("mtlx")
+            body_mtlx_op = body_mtlx.GetInput("opacity")
+            self.assertFalse(body_mtlx_op and body_mtlx_op.HasConnectedSource())
+            body_prev, _, _ = body_mat.ComputeSurfaceSource()
+            body_prev_op = body_prev.GetInput("opacity")
+            self.assertFalse(body_prev_op and body_prev_op.HasConnectedSource())
+
+            # In-place override path also uses ND_image_float -> ND_convert_float_color3
+            textured = self.make_textured_stage(["Hero"])
+            override_result = build_sp_material_layer(textured, {
+                "textureSets": {
+                    "Armor": {
+                        "channels": {
+                            "baseColor": (root / "Cloth_BaseColor.<UDIM>.png").as_posix(),
+                            "opacity": (root / "Cloth_Opacity.<UDIM>.png").as_posix(),
+                        },
+                        "udim": True,
+                    }
+                }
+            })
+            self.assertEqual(override_result["report"]["applied"][0]["mode"], "override_textures")
+            over_composed = self.compose_layer(textured, override_result)
+            hero_mat = self.bound_material(over_composed, "/Handoff/Hero")
+            hero_mtlx, _, _ = hero_mat.ComputeSurfaceSource("mtlx")
+            over_conv_api, _, _ = hero_mtlx.GetInput("opacity").GetConnectedSource()
+            over_conv = UsdShade.Shader(over_conv_api.GetPrim())
+            self.assertEqual(over_conv.GetIdAttr().Get(), "ND_convert_float_color3")
+            over_img_api, _, _ = over_conv.GetInput("in").GetConnectedSource()
+            over_img = UsdShade.Shader(over_img_api.GetPrim())
+            self.assertEqual(over_img.GetIdAttr().Get(), "ND_image_float")
+
 
 if __name__ == "__main__":
     unittest.main()
