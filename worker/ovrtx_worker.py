@@ -4185,8 +4185,6 @@ class OvrtxViewport:
             from dataclasses import replace
             from ovstage_sync import _xform_tuple
             for prim_path, _ in prim_updates:
-                if sync_eng is not None and prim_path not in sync_eng.live_prims:
-                    return False
                 prim = self.current_usd_stage.GetPrimAtPath(prim_path)
                 if not prim or not prim.IsValid():
                     continue
@@ -4935,7 +4933,8 @@ class OvrtxViewport:
                 presented = self.native_popup.present_cuda(self._popup_draw_u8.ptr, aw, ah, cuda_stream=sp)
                 if cloth_popup and not presented:
                     raise RuntimeError("Popup stopped accepting cached frames")
-                return {
+                base_resp = dict(getattr(self, "_last_popup_response", None) or {})
+                base_resp.update({
                     "width": aw,
                     "height": ah,
                     "renderer": "OmniverseRTX",
@@ -4944,11 +4943,13 @@ class OvrtxViewport:
                     "targetSamples": 1,
                     "converged": True,
                     "dataUrl": "",
+                    "image": "",
                     **({"encoding": "popup"} if cloth_popup else {}),
                     "nativePopupOpen": self.native_popup.is_open(),
                     "reused": True,
                     "elapsedMs": round((time.time() - t_total_start) * 1000, 1),
-                }
+                })
+                return base_resp
             except Exception as hover_err:
                 sys.stderr.write(f"Native CUDA pop-up hover reblit failed: {hover_err}\n")
 
@@ -7376,7 +7377,13 @@ class OvrtxViewport:
                         if not native_popup_open:
                             self._native_popup_active = False
             except Exception as popup_err:
-                sys.stderr.write(f"Native CUDA pop-up present failed: {popup_err}\n")
+                import traceback
+                tb = traceback.format_exc()
+                sys.stderr.write(f"Native CUDA pop-up present failed: {popup_err}\n{tb}\n")
+                try:
+                    _log_worker_error("ovrtx_worker", "native_popup", popup_err, tb)
+                except Exception:
+                    pass
                 self._popup_clean_key = None
                 presented_popup = False
                 native_popup_open = False
@@ -7629,6 +7636,11 @@ class OvrtxViewport:
                 {key: value for key, value in response.items()
                  if key not in ("hairGroomDeltas", "hairGroomNodeId", "hairGroomGraphHandle")},
             )
+        if presented_popup:
+            self._last_popup_response = {
+                k: v for k, v in response.items()
+                if k not in ("_binary_bytes", "image", "dataUrl", "cacheEditDeltas", "hairGroomDeltas")
+            }
         return response
 
 

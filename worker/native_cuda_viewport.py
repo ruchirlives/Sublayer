@@ -936,9 +936,9 @@ class NativeCudaViewport:
             # (click-and-drag up/down adjusts value live; normal click still types)
             self._num_scrub_procs = []
             self._num_scrub_state = {}
-            user32.SetWindowLongPtrW.argtypes = [wt.HWND, ctypes.c_int, ctypes.c_ssize_t]
-            user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
-            user32.CallWindowProcW.argtypes = [ctypes.c_ssize_t, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+            user32.SetWindowLongPtrW.argtypes = [wt.HWND, ctypes.c_int, ctypes.c_void_p]
+            user32.SetWindowLongPtrW.restype = ctypes.c_void_p
+            user32.CallWindowProcW.argtypes = [ctypes.c_void_p, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
             user32.CallWindowProcW.restype = ctypes.c_ssize_t
             _scrub_specs = [
                 (self._grav_hwnd, 0.02, 0.0, 10.0, False),
@@ -952,52 +952,57 @@ class NativeCudaViewport:
                 if not e_hwnd:
                     continue
                 key = int(e_hwnd)
-                self._num_scrub_state[key] = {"down": False, "drag": False, "y0": 0, "v0": vmin}
+                self._num_scrub_state[key] = {"down": False, "drag": False, "y0": 0, "v0": vmin, "orig": None}
 
                 def _make_scrub_proc(k, step_val, lo, hi, as_int):
                     def _proc(ch, msg, wp, lp):
-                        st = self._num_scrub_state[k]
-                        orig = st["orig"]
-                        if msg == WM_LBUTTONDOWN:
-                            y = ctypes.c_short((lp >> 16) & 0xFFFF).value
-                            tbuf = ctypes.create_unicode_buffer(32)
-                            user32.GetWindowTextW(ch, tbuf, 32)
-                            try:
-                                v0 = float(tbuf.value.strip())
-                            except ValueError:
-                                v0 = lo
-                            st["down"] = True
-                            st["drag"] = False
-                            st["y0"] = y
-                            st["v0"] = v0
-                            return user32.CallWindowProcW(orig, ch, msg, wp, lp)
-                        if msg == WM_MOUSEMOVE and st["down"] and (int(wp) & 0x0001):
-                            y = ctypes.c_short((lp >> 16) & 0xFFFF).value
-                            dy = st["y0"] - y
-                            if not st["drag"] and abs(dy) >= 4:
-                                st["drag"] = True
-                                user32.SetCapture(ch)
-                            if st["drag"]:
-                                user32.SetCursor(user32.LoadCursorW(None, ctypes.cast(32645, wt.LPCWSTR)))
-                                nv = max(lo, min(hi, st["v0"] + dy * step_val))
-                                txt = str(int(round(nv))) if as_int else f"{nv:.2f}"
-                                user32.SetWindowTextW(ch, txt)
-                                return 0
-                        if msg == WM_LBUTTONUP and st["down"]:
-                            was_drag = st["drag"]
-                            st["down"] = False
-                            st["drag"] = False
-                            if was_drag:
-                                user32.ReleaseCapture()
-                                if self._canvas_hwnd:
-                                    user32.SetFocus(self._canvas_hwnd)
-                                return 0
+                        st = self._num_scrub_state.get(k)
+                        orig = st.get("orig") if st else None
+                        if not orig:
+                            return user32.DefWindowProcW(ch, msg, wp, lp)
+                        try:
+                            if msg == WM_LBUTTONDOWN:
+                                y = ctypes.c_short((lp >> 16) & 0xFFFF).value
+                                tbuf = ctypes.create_unicode_buffer(32)
+                                user32.GetWindowTextW(ch, tbuf, 32)
+                                try:
+                                    v0 = float(tbuf.value.strip())
+                                except ValueError:
+                                    v0 = lo
+                                st["down"] = True
+                                st["drag"] = False
+                                st["y0"] = y
+                                st["v0"] = v0
+                                return user32.CallWindowProcW(orig, ch, msg, wp, lp)
+                            if msg == WM_MOUSEMOVE and st["down"] and (int(wp) & 0x0001):
+                                y = ctypes.c_short((lp >> 16) & 0xFFFF).value
+                                dy = st["y0"] - y
+                                if not st["drag"] and abs(dy) >= 4:
+                                    st["drag"] = True
+                                    user32.SetCapture(ch)
+                                if st["drag"]:
+                                    user32.SetCursor(user32.LoadCursorW(None, ctypes.cast(32645, wt.LPCWSTR)))
+                                    nv = max(lo, min(hi, st["v0"] + dy * step_val))
+                                    txt = str(int(round(nv))) if as_int else f"{nv:.2f}"
+                                    user32.SetWindowTextW(ch, txt)
+                                    return 0
+                            if msg == WM_LBUTTONUP and st["down"]:
+                                was_drag = st["drag"]
+                                st["down"] = False
+                                st["drag"] = False
+                                if was_drag:
+                                    user32.ReleaseCapture()
+                                    if self._canvas_hwnd:
+                                        user32.SetFocus(self._canvas_hwnd)
+                                    return 0
+                        except Exception:
+                            pass
                         return user32.CallWindowProcW(orig, ch, msg, wp, lp)
                     return WNDPROC(_proc)
 
                 cb = _make_scrub_proc(key, step_v, vmin, vmax, is_int)
                 self._num_scrub_procs.append(cb)
-                cb_addr = ctypes.cast(cb, ctypes.c_void_p).value
+                cb_addr = ctypes.cast(cb, ctypes.c_void_p)
                 orig_proc = user32.SetWindowLongPtrW(e_hwnd, -4, cb_addr)
                 self._num_scrub_state[key]["orig"] = orig_proc
             self._cloth_status_x = r2x + 194
