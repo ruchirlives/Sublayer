@@ -929,3 +929,125 @@ class RestructureNodeTests(unittest.TestCase):
         self.assertEqual(str(b1.GetPath()), '/Scene/Materials/RockMat')
         self.assertEqual(str(b2.GetPath()), '/Scene/Megascans/Mega_Mat')
 
+
+class GroupNodeMergeAndReparentTests(unittest.TestCase):
+    def _make_asset(self, folder, filename, root_name, *, meters_per_unit=1.0, offset_x=0.0):
+        path = str(pathlib.Path(folder) / filename)
+        st = Usd.Stage.CreateNew(path)
+        UsdGeom.SetStageUpAxis(st, UsdGeom.Tokens.y)
+        UsdGeom.SetStageMetersPerUnit(st, meters_per_unit)
+        root = UsdGeom.Xform.Define(st, f'/{root_name}')
+        st.SetDefaultPrim(root.GetPrim())
+        mesh = UsdGeom.Cube.Define(st, f'/{root_name}/Mesh')
+        if offset_x != 0.0:
+            UsdGeom.XformCommonAPI(mesh).SetTranslate((offset_x, 0.0, 0.0))
+        mat = UsdShade.Material.Define(st, f'/{root_name}/Mat')
+        UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim()).Bind(mat)
+        st.GetRootLayer().Save()
+        return path
+
+    def test_single_input_reparent_drops_input_wrapper_and_merge_preserves_paths(self):
+        with tempfile.TemporaryDirectory() as folder:
+            rock = self._make_asset(folder, 'rock.usda', 'Rock', meters_per_unit=0.01, offset_x=100.0)
+            base_graph = {
+                'targetNodeId': 'grp',
+                'dependencies': [{'id': 'd1', 'path': rock}],
+                'nodes': [
+                    {'id': 's1', 'operation': 'source', 'inputDependencyId': 'd1', 'instanced': False},
+                    {
+                        'id': 'grp',
+                        'operation': 'group',
+                        'groupName': 'Props',
+                        'groupMode': 'reparent',
+                        'transform': {'translation': [2.0, 0.0, 0.0], 'rotation': [0.0, 0.0, 0.0], 'scale': [1.0, 1.0, 1.0]},
+                    },
+                ],
+                'edges': [{'id': 'e1', 'source': 's1', 'target': 'grp'}],
+            }
+            rep_stage, *_ = compile_graph(base_graph)
+            mesh = rep_stage.GetPrimAtPath('/Scene/Props/Rock/Mesh')
+            self.assertTrue(mesh.IsValid())
+            self.assertFalse(rep_stage.GetPrimAtPath('/Scene/Props/Input').IsValid())
+            # 100 cm -> 1.0 m, plus Group translation +2.0 m => 3.0 m
+            world = UsdGeom.XformCache().GetLocalToWorldTransform(mesh).ExtractTranslation()
+            self.assertAlmostEqual(world[0], 3.0, places=4)
+
+            merge_graph = {
+                **base_graph,
+                'nodes': [base_graph['nodes'][0], {**base_graph['nodes'][1], 'groupMode': 'merge'}],
+            }
+            merge_stage, *_ = compile_graph(merge_graph)
+            mesh_m = merge_stage.GetPrimAtPath('/Scene/Rock/Mesh')
+            self.assertTrue(mesh_m.IsValid())
+            world_m = UsdGeom.XformCache().GetLocalToWorldTransform(mesh_m).ExtractTranslation()
+            self.assertAlmostEqual(world_m[0], 3.0, places=4)
+
+    def test_multi_input_merge_and_reparent_only_use_branch_on_collision(self):
+        with tempfile.TemporaryDirectory() as folder:
+            rock_cm = self._make_asset(folder, 'rock_cm.usda', 'Rock', meters_per_unit=0.01, offset_x=200.0)
+            moss_m = self._make_asset(folder, 'moss_m.usda', 'Moss', meters_per_unit=1.0, offset_x=5.0)
+            rock_dup = self._make_asset(folder, 'rock_dup.usda', 'Rock', meters_per_unit=1.0, offset_x=9.0)
+
+            # Non-colliding merge: Rock (cm) + Moss (m) -> /Scene/Rock and /Scene/Moss, no Branch_*
+            g_merge = {
+                'targetNodeId': 'grp',
+                'dependencies': [{'id': 'd1', 'path': rock_cm}, {'id': 'd2', 'path': moss_m}],
+                'nodes': [
+                    {'id': 's1', 'operation': 'source', 'inputDependencyId': 'd1', 'instanced': False},
+                    {'id': 's2', 'operation': 'source', 'inputDependencyId': 'd2', 'instanced': False},
+                    {'id': 'grp', 'operation': 'group', 'groupName': 'Cluster', 'groupMode': 'merge'},
+                ],
+                'edges': [
+                    {'id': 'e1', 'source': 's1', 'target': 'grp'},
+                    {'id': 'e2', 'source': 's2', 'target': 'grp'},
+                ],
+            }
+            st_merge, *_ = compile_graph(g_merge)
+            self.assertFalse(any('Branch_' in str(p.GetPath()) for p in st_merge.Traverse()))
+            rock_p = st_merge.GetPrimAtPath('/Scene/Rock/Mesh')
+            moss_p = st_merge.GetPrimAtPath('/Scene/Moss/Mesh')
+            self.assertTrue(rock_p.IsValid() and moss_p.IsValid())
+            self.assertAlmostEqual(UsdGeom.XformCache().GetLocalToWorldTransform(rock_p).ExtractTranslation()[0], 2.0, places=4)
+            self.assertAlmostEqual(UsdGeom.XformCache().GetLocalToWorldTransform(moss_p).ExtractTranslation()[0], 5.0, places=4)
+            bound_rock, _ = UsdShade.MaterialBindingAPI(rock_p).ComputeBoundMaterial()
+            self.assertEqual(str(bound_rock.GetPath()), '/Scene/Rock/Mat')
+
+            # Non-colliding reparent: /Scene/Cluster/Rock and /Scene/Cluster/Moss, no Branch_*
+            g_rep = {
+                **g_merge,
+                'nodes': [*g_merge['nodes'][:2], {'id': 'grp', 'operation': 'group', 'groupName': 'Cluster', 'groupMode': 'reparent'}],
+            }
+            st_rep, *_ = compile_graph(g_rep)
+            self.assertFalse(any('Branch_' in str(p.GetPath()) for p in st_rep.Traverse()))
+            self.assertTrue(st_rep.GetPrimAtPath('/Scene/Cluster/Rock/Mesh').IsValid())
+            self.assertTrue(st_rep.GetPrimAtPath('/Scene/Cluster/Moss/Mesh').IsValid())
+
+            # Colliding merge: Rock + Rock + Moss -> only the two colliding Rocks get Branch_*, Moss stays /Scene/Moss
+            g_col = {
+                'targetNodeId': 'grp',
+                'dependencies': [
+                    {'id': 'd1', 'path': rock_cm},
+                    {'id': 'd2', 'path': rock_dup},
+                    {'id': 'd3', 'path': moss_m},
+                ],
+                'nodes': [
+                    {'id': 's1', 'operation': 'source', 'inputDependencyId': 'd1', 'instanced': False},
+                    {'id': 's2', 'operation': 'source', 'inputDependencyId': 'd2', 'instanced': False},
+                    {'id': 's3', 'operation': 'source', 'inputDependencyId': 'd3', 'instanced': False},
+                    {'id': 'grp', 'operation': 'group', 'groupName': 'Cluster', 'groupMode': 'merge'},
+                ],
+                'edges': [
+                    {'id': 'e1', 'source': 's1', 'target': 'grp'},
+                    {'id': 'e2', 'source': 's2', 'target': 'grp'},
+                    {'id': 'e3', 'source': 's3', 'target': 'grp'},
+                ],
+            }
+            st_col, *_ = compile_graph(g_col)
+            import hashlib
+            b1 = 'Branch_' + hashlib.sha256(b'e1').hexdigest()[:16]
+            b2 = 'Branch_' + hashlib.sha256(b'e2').hexdigest()[:16]
+            self.assertTrue(st_col.GetPrimAtPath(f'/Scene/{b1}/Rock/Mesh').IsValid())
+            self.assertTrue(st_col.GetPrimAtPath(f'/Scene/{b2}/Rock/Mesh').IsValid())
+            self.assertTrue(st_col.GetPrimAtPath('/Scene/Moss/Mesh').IsValid())
+
+

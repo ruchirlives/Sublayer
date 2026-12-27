@@ -125,6 +125,10 @@ CLOTH_TOOLBAR_ITEMS = [
     ("tool:bone", "Bone", True, 48, 0),
     ("tool:cartilage", "Cartilage", True, 68, 0),
     ("tool:skinStretch", "Skin", True, 44, 0),
+    ("toggle:dotScale", "Scale", True, 48, 0),
+    ("action:dotFacePreset", "FaceDots", False, 66, 0),
+    ("action:dotClear", "ClrDots", False, 58, 0),
+    ("toggle:dotAnatLock", "AnatLock", True, 68, 0),
     # Row 1: Finishing brushes & stroke controls
     ("tool:pinch", "Pinch", True, 48, 1),
     ("tool:flatten", "Flat", True, 44, 1),
@@ -137,6 +141,7 @@ CLOTH_TOOLBAR_ITEMS = [
     ("toggle:showEcorcheMuscle", "vMusc", True, 50, 1),
     ("toggle:showEcorcheFat", "vFat", True, 40, 1),
     ("toggle:showEcorcheCart", "vCart", True, 44, 1),
+    ("toggle:showEcorcheSkin", "vSkin", True, 48, 1),
     ("action:radiusDown", "Rad-", False, 44, 1),
     ("action:radiusUp", "Rad+", False, 44, 1),
     ("action:strengthDown", "Str-", False, 42, 1),
@@ -405,6 +410,9 @@ class NativeCudaViewport:
                 "showEcorcheMuscle": False,
                 "showEcorcheFat": False,
                 "showEcorcheCart": False,
+                "showEcorcheSkin": True,
+                "dotScale": False,
+                "dotAnatLock": True,
                 "realtime": True,
             }
             if self.mode == "cloth"
@@ -546,6 +554,9 @@ class NativeCudaViewport:
             self._ready.set()
 
     def _sync_button_states(self):
+        label = getattr(self, "_amt_label_hwnd", None)
+        if label and self.mode == "cloth":
+            user32.SetWindowTextW(label, "%" if self._active_tool in ("fat", "muscle") else "Amt")
         for idx, item in enumerate(self._toolbar_items, start=100):
             cmd_id, _, is_toggle = item[0], item[1], item[2]
             bh = self._btn_hwnds.get(idx)
@@ -657,8 +668,19 @@ class NativeCudaViewport:
                     return 0
                 if ctrl_id == 213:  # Apply All button
                     self._apply_busy_ui(True, "Applying anatomy edit...")
+                    payload = {"type": "toolbar", "command": "action:anatomyApplyAll"}
+                    ehwnd = getattr(self, "_amt_hwnd", None)
+                    if ehwnd:
+                        tbuf = ctypes.create_unicode_buffer(32)
+                        user32.GetWindowTextW(ehwnd, tbuf, 32)
+                        try:
+                            fval = float(tbuf.value.strip())
+                            if fval >= 0.0:
+                                payload["anatomyGlobalAmount"] = min(10000.0, fval)
+                        except ValueError:
+                            pass
                     if self.on_input is not None:
-                        self.on_input({"type": "toolbar", "command": "action:anatomyApplyAll"})
+                        self.on_input(payload)
                     if self._canvas_hwnd:
                         user32.SetFocus(self._canvas_hwnd)
                     return 0
@@ -681,8 +703,8 @@ class NativeCudaViewport:
                                 self.on_input({"type": "toolbar", "command": "set:anatomyGravity", "anatomyGravity": fval})
                             elif ctrl_id == 211 and 0.1 <= fval <= 100.0 and self.on_input is not None:
                                 self.on_input({"type": "toolbar", "command": "set:anatomyIntensity", "anatomyIntensity": fval})
-                            elif ctrl_id == 212 and -100.0 <= fval <= 100.0 and self.on_input is not None:
-                                self.on_input({"type": "toolbar", "command": "set:anatomyGlobalAmount", "anatomyGlobalAmount": fval})
+                            elif ctrl_id == 212 and fval >= 0.0 and self.on_input is not None:
+                                self.on_input({"type": "toolbar", "command": "set:anatomyGlobalAmount", "anatomyGlobalAmount": min(10000.0, fval)})
                             elif ctrl_id == 214 and 1 <= int(fval) <= 32 and self.on_input is not None:
                                 self.on_input({"type": "toolbar", "command": "set:simSubsteps", "simSubsteps": int(fval)})
                             elif ctrl_id == 215 and 1 <= int(fval) <= 32 and self.on_input is not None:
@@ -876,13 +898,14 @@ class NativeCudaViewport:
             if self._int_hwnd:
                 user32.SendMessageW(self._int_hwnd, WM_SETFONT, gui_font, 1)
             albl = user32.CreateWindowExW(
-                0, "STATIC", "Amt", WS_CHILD | WS_VISIBLE,
+                0, "STATIC", "%", WS_CHILD | WS_VISIBLE,
                 r1x + 144, r1y + 5, 24, 18, hwnd, None, hinst, None,
             )
+            self._amt_label_hwnd = albl
             if albl:
                 user32.SendMessageW(albl, WM_SETFONT, gui_font, 1)
             self._amt_hwnd = user32.CreateWindowExW(
-                0x00000200, "EDIT", "5.00", WS_CHILD | WS_VISIBLE | 0x0080,
+                0x00000200, "EDIT", "150", WS_CHILD | WS_VISIBLE | 0x0080,
                 r1x + 170, r1y + 2, 40, 22, hwnd, ctypes.c_void_p(212), hinst, None,
             )
             if self._amt_hwnd:
@@ -943,7 +966,7 @@ class NativeCudaViewport:
             _scrub_specs = [
                 (self._grav_hwnd, 0.02, 0.0, 10.0, False),
                 (self._int_hwnd, 0.25, 0.1, 100.0, False),
-                (self._amt_hwnd, 0.10, -100.0, 100.0, False),
+                (self._amt_hwnd, 1.0, 0.0, 10000.0, False),
                 (self._sub_hwnd, 0.25, 1.0, 32.0, True),
                 (self._iter_hwnd, 0.25, 1.0, 32.0, True),
                 (self._tens_hwnd, 0.05, 0.1, 10.0, False),

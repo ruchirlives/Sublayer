@@ -23,6 +23,8 @@ pub struct Catalog {
     pub applications: Vec<Profile>,
     #[serde(default)]
     pub megascans_library: crate::megascans::MegascansConfig,
+    #[serde(default)]
+    pub default_ecorche_path: String,
 }
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -64,6 +66,20 @@ impl Catalog {
             return Err("Invalid application catalog version or count".into());
         }
         self.megascans_library.validate()?;
+        if !self.default_ecorche_path.is_empty() {
+            let p = Path::new(&self.default_ecorche_path);
+            let ext_ok = p.extension().and_then(|x| x.to_str()).is_some_and(|x| {
+                ["usd", "usda", "usdc", "obj", "blend"]
+                    .iter()
+                    .any(|e| x.eq_ignore_ascii_case(e))
+            });
+            if !p.is_absolute() || !ext_ok {
+                return Err(
+                    "Default écorché asset must be an absolute .usd/.usda/.usdc/.obj/.blend path or empty"
+                        .into(),
+                );
+            }
+        }
         let mut ids = std::collections::HashSet::new();
         for p in &self.applications {
             if p.id.trim().is_empty()
@@ -159,9 +175,13 @@ pub fn save(path: &Path, catalog: &Catalog) -> Result<(), String> {
         revision: 1,
         applications: vec![],
         megascans_library: Default::default(),
+        default_ecorche_path: String::new(),
     });
-    if catalog.megascans_library != old.megascans_library && catalog.revision <= old.revision {
-        return Err("Increase catalog revision when changing library settings".into());
+    if (catalog.megascans_library != old.megascans_library
+        || catalog.default_ecorche_path != old.default_ecorche_path)
+        && catalog.revision <= old.revision
+    {
+        return Err("Increase catalog revision when changing library or anatomy settings".into());
     }
     for p in &catalog.applications {
         if let Some(previous) = old.applications.iter().find(|x| x.id == p.id) {
@@ -224,6 +244,7 @@ impl PolicySnapshot {
             revision: 1,
             applications: vec![self.profile.clone()],
             megascans_library: Default::default(),
+            default_ecorche_path: String::new(),
         }
         .validate()?;
         let mut seen = std::collections::HashSet::new();
@@ -349,5 +370,37 @@ mod tests {
             .reason
             .clear();
         assert!(c.validate().is_err());
+    }
+    #[test]
+    fn default_ecorche_path_is_validated_and_revisioned() {
+        let root = std::env::temp_dir().join(format!(
+            "orchflow-ecorche-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = root.join("applications.json");
+        let mut catalog = load(&path).unwrap();
+        save(&path, &catalog).unwrap();
+        // Relative or unsupported extension rejected
+        catalog.default_ecorche_path = "relative/z_anatomy.usdc".into();
+        catalog.revision += 1;
+        assert!(save(&path, &catalog).is_err());
+        catalog.default_ecorche_path = r"I:\AI\Sublayer\assets\ecorche\bad.txt".into();
+        assert!(save(&path, &catalog).is_err());
+        // Valid absolute path requires revision increase
+        catalog.default_ecorche_path =
+            r"I:\AI\Sublayer\assets\ecorche\z-anatomy\z_anatomy_full.usdc".into();
+        catalog.revision = 1;
+        assert!(save(&path, &catalog).is_err());
+        catalog.revision = 2;
+        save(&path, &catalog).unwrap();
+        assert_eq!(
+            load(&path).unwrap().default_ecorche_path,
+            r"I:\AI\Sublayer\assets\ecorche\z-anatomy\z_anatomy_full.usdc"
+        );
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(root).unwrap();
     }
 }

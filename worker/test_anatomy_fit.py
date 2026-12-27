@@ -149,6 +149,81 @@ class AnatomyFitTests(unittest.TestCase):
             self.assertEqual(hashlib.sha256(path.read_bytes()).digest(), digest)
         print(f"Samurai: {len(solver.ecorche_bodies)} fitted meshes, {solver.n_tets} tissue tetrahedra, actual bone BVH ready")
 
+    @unittest.skipUnless(os.environ.get("SUBLAYER_TEST_SAMURAI_GROWTH"), "real linked Samurai growth opt-in")
+    def test_samurai_fat_regrowth_and_muscle_contact_growth(self):
+        from cache_edit import prepared_anatomy_sessions, step_cache_brush
+        from usd_graph import _load_sublayer_project_graph, compile_graph
+
+        graph = _load_sublayer_project_graph(r"I:/CGPROJECTS/Samurai/Anatomy Sculptor.sublayer", follow_pin=True)
+        cfg = next(n["cacheEdit"] for n in graph["nodes"] if n.get("operation") == "cache_edit")
+        cfg.update(simEnabled=False, layers=[], activeLayerId="", targetQuery="/Scene/MetaHuman/Body/body_lod0_mesh_0",
+                   ecorchePath=r"I:/AI/Sublayer/assets/ecorche/z-anatomy/z_anatomy_full.usdc")
+        stage, _, _ = compile_graph(graph, frame=1.)
+        camera = {"origin": (0., .9, 3.), "forward": (0., 0., -1.), "right": (1., 0., 0.), "up": (0., 1., 0.), "aspect": 1., "tan_half_fov": .414}
+        step_cache_brush(stage, cfg, {"tool": "fat", "anatomyPrepare": True}, camera, frame=1., write_usd=False)
+        solver = prepared_anatomy_sessions(stage, cfg, 1.)[0].newton_tissue
+        self.assertTrue(solver.cage.get("is_conforming"))
+        before = solver._fat_target_depth.copy()
+        n = len(before)
+        used = np.zeros(n, dtype=bool)
+        used[solver.cage_tets.ravel() % n] = True
+        abdomen_ids = [i for i, name in enumerate(solver.atlas.fat_pad_names)
+                       if "epigastric" in name or "infraumbilical" in name]
+        abdomen = np.max(solver.atlas.fat_pads[:, abdomen_ids], axis=1)[solver.nearest_skin[:n]] > .2
+        skin = solver.apply_global_and_solve("fat", -30., substeps=3)
+        self.assertTrue(np.isfinite(skin).all())
+        self.assertTrue(np.any(solver._fat_target_depth < before - .0001))
+        lean = (solver._fat_target_depth < .0005) & abdomen & used & ~solver.pinned[:n]
+        self.assertTrue(np.any(lean))
+        before = solver._fat_target_depth.copy()
+        skin = solver.apply_global_and_solve("fat", 5., substeps=3)
+        self.assertTrue(np.isfinite(skin).all())
+        self.assertTrue(np.any(lean & (solver._fat_target_depth > before + .0001)))
+        fat = solver.conforming_fat_preview()
+        self.assertIsNotNone(fat)
+        self.assertTrue(np.isfinite(fat.verts).all())
+        self.assertGreater(len(fat.tris), 0)
+        # The live UI path must advance more than one frame and preserve
+        # momentum; a frozen cage previously passed a finite-geometry check.
+        displayed = fat.verts.copy()
+        motions = []
+        for _ in range(4):
+            previous = solver.state_0.particle_q.numpy().copy()
+            step_cache_brush(stage, cfg, {"tool": "fat", "anatomyRelax": True,
+                                         "anatomyGravity": 1.0, "simSubsteps": 6}, camera, frame=1., write_usd=False)
+            current = solver.state_0.particle_q.numpy()
+            motions.append(float(np.linalg.norm(current - previous, axis=1).max()))
+        self.assertGreater(max(motions[1:]), .0001)
+        self.assertGreater(np.linalg.norm(solver.conforming_fat_preview().verts - displayed, axis=1).max(), .0001)
+        solver.reset_to_rest()
+        muscles = [b for b in solver.ecorche_bodies if b.kind == "muscle"]
+        original = [b.verts.copy() for b in muscles]
+        biceps = next(b for b in muscles if "biceps_brachii" in b.name)
+        hit = solver.atlas.rest[np.argmin(np.linalg.norm(solver.atlas.rest - biceps.center, axis=1))]
+        skin = solver.paint_muscle_and_solve(hit, .12, .5, substeps=3)
+        self.assertTrue(np.isfinite(skin).all())
+        self.assertTrue(any(np.max(np.linalg.norm(b.verts - old, axis=1)) > 1e-5 for b, old in zip(muscles, original)))
+        solver.reset_to_rest()
+        progress = []
+        fat_before = solver.conforming_fat_preview().verts.copy()
+        depth_before = solver._fat_target_depth.copy()
+        skin = solver.apply_global_and_solve("muscle", .3, substeps=3, progress=progress.append)
+        self.assertTrue(np.isfinite(skin).all())
+        self.assertTrue(any(np.max(np.linalg.norm(b.verts - old, axis=1)) > 1e-5 for b, old in zip(muscles, original)))
+        self.assertTrue(any("1/" in message for message in progress))
+        self.assertEqual(progress[-1], "Solving skin and tissue deformation")
+        self.assertGreater(np.linalg.norm(solver.conforming_fat_preview().verts - fat_before, axis=1).max(), .0001)
+        np.testing.assert_allclose(solver._fat_target_depth, depth_before, atol=1e-6, rtol=0)
+        solver.reset_to_rest()
+        solver.apply_global_and_solve("fat", -30., substeps=3)
+        zero = solver._fat_target_depth < .0005
+        fine_zero = np.sum(zero[solver.skin_tet_v] * solver.skin_bary, axis=1) > .99
+        before_skin = solver.evaluate_skin()
+        before_depth = solver._fat_target_depth.copy()
+        skin = solver.apply_global_and_solve("muscle", .3, substeps=3)
+        self.assertTrue(np.any(fine_zero & (np.linalg.norm(skin - before_skin, axis=1) > .0001)))
+        np.testing.assert_allclose(solver._fat_target_depth, before_depth, atol=1e-6, rtol=0)
+
     @unittest.skipUnless(os.environ.get("SUBLAYER_TEST_SAMURAI_ANATOMY"), "real local assets opt-in")
     def test_samurai_head_fitting_from_full_template(self):
         from pxr import Gf, UsdGeom

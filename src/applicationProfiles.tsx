@@ -8,7 +8,7 @@ import defaults from "../src-tauri/application-defaults.json";
 export type Capability={status:"supported"|"unsupported"|"unverified";reason:string};
 export type ApplicationProfile={id:string;revision:number;app:string;applicationVersion:string;adapterVersion:number;upAxis:"Y"|"Z";metersPerUnit:number;scale:number;executable:string;importBehavior:string;exportBehavior:string;capabilities:Record<string,Capability>};
 export type MegascansLibrarySettings={libraryRoot:string;downloadsDirs:string[];socketEnabled:boolean;socketPort:number};
-export type ApplicationCatalog={version:number;revision?:number;applications:ApplicationProfile[];megascansLibrary?:MegascansLibrarySettings};
+export type ApplicationCatalog={version:number;revision?:number;applications:ApplicationProfile[];megascansLibrary?:MegascansLibrarySettings;defaultEcorchePath?:string};
 export type PolicySnapshot={profile:ApplicationProfile;editScope:string[]};
 export function findProfile(catalog:ApplicationCatalog,data:Pick<Data,"app"|"applicationProfileId">){return catalog.applications.find(p=>p.id===data.applicationProfileId);}
 const Context=createContext<{catalog:ApplicationCatalog;path:string;error:string;reload:()=>Promise<void>;save:(value:ApplicationCatalog)=>Promise<void>}>({catalog:{version:1,applications:[]},path:"",error:"",reload:async()=>{},save:async()=>{}});
@@ -32,9 +32,10 @@ export function ApplicationSettings({focusProfileId,focusVisit}:{focusProfileId?
  useEffect(()=>{if(focusProfileId)setSelected(focusProfileId);},[focusProfileId,focusVisit]);
  const activeSelection=selected || draft?.applications[0]?.id || "megascans-library";
  const isMegascans=activeSelection==="megascans-library";
+ const isAnatomy=activeSelection==="anatomy-ecorche";
  const isRawJson=activeSelection==="raw-json";
- const profileIndex=!isMegascans && !isRawJson && draft ? draft.applications.findIndex(p=>p.id===activeSelection) : -1;
- const profile=profileIndex>=0 && draft ? draft.applications[profileIndex] : (!isMegascans && !isRawJson ? draft?.applications[0] : undefined);
+ const profileIndex=!isMegascans && !isAnatomy && !isRawJson && draft ? draft.applications.findIndex(p=>p.id===activeSelection) : -1;
+ const profile=profileIndex>=0 && draft ? draft.applications[profileIndex] : (!isMegascans && !isAnatomy && !isRawJson ? draft?.applications[0] : undefined);
  const resolvedProfileIndex=profile && draft ? draft.applications.indexOf(profile) : -1;
 
  async function handleSave(successMsg="Saved shared application settings. Existing handoff/native snapshots are unchanged."){
@@ -107,7 +108,7 @@ export function ApplicationSettings({focusProfileId,focusVisit}:{focusProfileId?
     <div className="apps-sidebar-group">
      <div className="apps-sidebar-label">Application profiles</div>
      {draft?.applications.map(p=>{
-      const active=!isMegascans && !isRawJson && profile?.id===p.id;
+      const active=!isMegascans && !isAnatomy && !isRawJson && profile?.id===p.id;
       const hasExe=Boolean(p.executable?.trim());
       return <button
        key={p.id}
@@ -135,6 +136,17 @@ export function ApplicationSettings({focusProfileId,focusVisit}:{focusProfileId?
       <span className="apps-nav-meta">
        <span className={"apps-status-dot "+(draft?.megascansLibrary?.libraryRoot?"is-ready":"is-missing")}/>
        <span>{draft?.megascansLibrary?.libraryRoot ? "Library set" : "Not configured"}</span>
+      </span>
+     </button>
+     <button
+      type="button"
+      className={"apps-nav-item"+(isAnatomy?" is-active":"")}
+      onClick={()=>setSelected("anatomy-ecorche")}
+     >
+      <span className="apps-nav-name">Anatomy / Écorché</span>
+      <span className="apps-nav-meta">
+       <span className={"apps-status-dot "+(draft?.defaultEcorchePath?.trim()?"is-ready":"is-missing")}/>
+       <span>{draft?.defaultEcorchePath?.trim() ? "Asset set" : "Built-in procedural"}</span>
       </span>
      </button>
     </div>
@@ -209,6 +221,40 @@ export function ApplicationSettings({focusProfileId,focusVisit}:{focusProfileId?
      </section>
     )}
 
+    {isAnatomy && draft && (
+     <section id="anatomy-ecorche" className="apps-card">
+      <div className="apps-card-head">
+       <div>
+        <h2>Anatomy / Écorché asset</h2>
+        <p className="apps-card-sub">Default external écorché (such as Z-Anatomy <code>z_anatomy_full.usdc</code>) used automatically by Cache Sculptor nodes unless overridden on an individual node.</p>
+       </div>
+      </div>
+
+      <div className="apps-form-grid">
+       <label className="apps-field apps-field-full">
+        <span>Default écorché file (USD / OBJ / Blend)</span>
+        <div className="apps-input-row">
+         <input
+          value={draft.defaultEcorchePath || ""}
+          placeholder="Leave empty for built-in procedural écorché, or browse for z_anatomy_full.usdc…"
+          onChange={e=>edit(v=>{v.defaultEcorchePath=e.target.value;})}
+         />
+         <button type="button" disabled={!isTauri()} onClick={async()=>{try{const {open}=await import("@tauri-apps/plugin-dialog");const picked=await open({multiple:false,filters:[{name:"Écorché (USD / OBJ / Blend)",extensions:["usd","usda","usdc","obj","blend"]}]});if(typeof picked==="string" && picked)edit(v=>{v.defaultEcorchePath=picked;});}catch(e){setMessage(String(e));}}}>Browse…</button>
+         {draft.defaultEcorchePath && (
+          <button type="button" className="apps-btn-ghost" onClick={()=>edit(v=>{v.defaultEcorchePath="";})}>Clear</button>
+         )}
+        </div>
+       </label>
+      </div>
+
+      <div className="apps-card-footer">
+       <button type="button" className="apps-btn-primary" disabled={busy||!isTauri()} onClick={()=>void handleSave("Saved default anatomy / écorché setting.")}>
+        Save
+       </button>
+      </div>
+     </section>
+    )}
+
     {isRawJson && (
      <section className="apps-card">
       <div className="apps-card-head">
@@ -225,7 +271,7 @@ export function ApplicationSettings({focusProfileId,focusVisit}:{focusProfileId?
      </section>
     )}
 
-    {!isMegascans && !isRawJson && profile && draft && (
+    {!isMegascans && !isAnatomy && !isRawJson && profile && draft && (
      <>
       <section className="apps-card">
        <div className="apps-card-head">

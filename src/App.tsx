@@ -106,6 +106,7 @@ import { CharacterExplodedOverlay } from "./CharacterExplodedOverlay";
 const BlenderInspector = lazy(() => import("./BlenderInspector").then((m) => ({ default: m.BlenderInspector })));
 import { TransformInspector } from "./TransformInspector";
 import { GroupInspector } from "./GroupInspector";
+import { applyDownstreamPathRemap, planDownstreamPathRemap } from "./downstreamPathRemap";
 import { RestructureInspector } from "./RestructureInspector";
 import { InstancerInspector } from "./InstancerInspector";
 import { defaultInstancer, type InstancerSettings } from "./fileRegistry";
@@ -529,7 +530,7 @@ const Card = memo(function Card({ id, data, selected }: NodeProps<StageNode>) {
           : data.operation === "transform"
           ? `XYZ scale ${(data.transform || identityTransform).scale.join(", ")}`
           : data.operation === "group"
-          ? `/${(data.groupName || "Group").trim() || "Group"} · scale ${(data.transform || identityTransform).scale.join(", ")}`
+          ? `${data.groupMode === "merge" ? "Merge /Scene" : `/${(data.groupName || "Group").trim() || "Group"}`} · scale ${(data.transform || identityTransform).scale.join(", ")}`
           : data.operation === "instancer"
           ? `${data.instancer?.instances.length || 0} manual instances`
           : data.operation === "scatter"
@@ -2879,7 +2880,8 @@ function Workspace() {
               selectedNodeId={node?.id ?? null}
               path={target.path}
               graph={(() => {
-                if (!target.graph || !explodedCharacterNodeId) return target.graph;
+                const defaultEcorche = catalog.defaultEcorchePath?.trim() || "";
+                if (!target.graph || (!explodedCharacterNodeId && !defaultEcorche)) return target.graph;
                 try {
                   const parsed = JSON.parse(target.graph) as { nodes?: Array<Record<string, unknown>> };
                   if (!Array.isArray(parsed.nodes)) return target.graph;
@@ -2894,6 +2896,18 @@ function Workspace() {
                           explodedPreview: true,
                         },
                       };
+                    }
+                    if (n && n.operation === "cache_edit" && n.cacheEdit && typeof n.cacheEdit === "object") {
+                      const ce = n.cacheEdit as Record<string, unknown>;
+                      if (ce.ecorchePath === "__procedural__") {
+                        touched = true;
+                        const { ecorchePath: _drop, ...rest } = ce;
+                        return { ...n, cacheEdit: rest };
+                      }
+                      if (!ce.ecorchePath && defaultEcorche) {
+                        touched = true;
+                        return { ...n, cacheEdit: { ...ce, ecorchePath: defaultEcorche } };
+                      }
                     }
                     return n;
                   });
@@ -3087,6 +3101,20 @@ function Workspace() {
                 applyProject(
                   editNodeData(projectRef.current, nodeId, { hair: nextHair }),
                   Object.keys(groomDeltas).length > 0 ? "Hair groom" : "Reset hair groom",
+                );
+              }}
+              onCommitAnatomyFit={(nodeId, fits) => {
+                const target = projectRef.current.nodes.find((n) => n.id === nodeId);
+                if (!target || target.data.operation !== "cache_edit") return;
+                const current = target.data.cacheEdit ?? structuredClone(defaultCacheEditSettings);
+                const existing = current.anatomyFits ?? {};
+                if (Object.entries(fits).every(([path, fit]) => existing[path]?.fingerprint === fit.fingerprint &&
+                    existing[path]?.payload === fit.payload)) return;
+                applyProject(
+                  editNodeData(projectRef.current, nodeId, {
+                    cacheEdit: { ...current, anatomyFits: { ...existing, ...fits } },
+                  }),
+                  "Fit anatomy",
                 );
               }}
               onCommitCacheEdit={(nodeId, layerId, deltas, masks) => {
@@ -3960,10 +3988,26 @@ function Workspace() {
                 )}
                 {node.data.operation === "group" && (
                   <GroupInspector
+                    nodeId={node.id}
                     groupName={node.data.groupName}
+                    groupMode={node.data.groupMode}
                     transform={node.data.transform}
                     onGroupNameChange={(groupName) => update({ groupName })}
+                    onGroupModeChange={(groupMode) => update({ groupMode })}
                     onTransformChange={(transform) => update({ transform })}
+                    previewRemap={(fromPrefix, toPrefix) =>
+                      planDownstreamPathRemap(projectRef.current, node.id, fromPrefix, toPrefix)
+                    }
+                    onRemapDownstream={(fromPrefix, toPrefix) => {
+                      const result = applyDownstreamPathRemap(projectRef.current, node.id, fromPrefix, toPrefix);
+                      if (result.plan.totalUpdatedPaths > 0) {
+                        applyProject(result.project, "Remap downstream paths");
+                        setStatus(
+                          `Remapped ${result.plan.totalUpdatedPaths} downstream path${result.plan.totalUpdatedPaths === 1 ? "" : "s"} across ${result.plan.updatedNodes.length} node${result.plan.updatedNodes.length === 1 ? "" : "s"}.`,
+                        );
+                      }
+                      return result.plan;
+                    }}
                   />
                 )}
                 {node.data.operation === "restructure" && (

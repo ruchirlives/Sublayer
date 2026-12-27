@@ -20,7 +20,7 @@ import { HybridDotOverlay } from "./HybridDotOverlay";
 import { hairGuideGraph, viewportGraphContext } from "./viewportGraph";
 import { NumberInput } from "./NumberInput";
 import { strandPresets, type HairPostEffect } from "./fileRegistry";
-import type { CacheEditDelta, CacheEditMask, HairGroomDelta, Transform, ViewportCamera, ViewportSettings } from "./fileRegistry";
+import type { AnatomyFitRecord, CacheEditDelta, CacheEditMask, HairGroomDelta, Transform, ViewportCamera, ViewportSettings } from "./fileRegistry";
 import { alignTransformToWorldPose, TransformGizmo } from "./TransformGizmo";
 import { LightViewportOverlay, type LightOverlayConfig } from "./LightViewportOverlay";
 import { EyebrowViewportOverlay, type EyebrowOverlayConfig, type SplineMirrorFrame } from "./EyebrowViewportOverlay";
@@ -45,6 +45,20 @@ type Capabilities = {
   renderers: Delegate[];
   gpu?: string;
   viewportError?: string;
+};
+type SurfaceDotProjected = {
+  id: string;
+  mirrorId?: string | null;
+  nx: number;
+  ny: number;
+  depth: number;
+  visible: boolean;
+  pinned: boolean;
+  label?: string;
+  tissue?: "bone" | "cartilage" | "muscle" | "soft";
+  active?: boolean;
+  constrained?: boolean;
+  hudLabel?: string;
 };
 type Frame = {
   instancerHandles?: InstancerHandle[];
@@ -114,11 +128,14 @@ type Frame = {
   hairGroomNodeId?: string;
   hairGroomGraphHandle?: string | null;
   hairPinnedCount?: number;
+  anatomyFitNodeId?: string;
+  anatomyFits?: Record<string, AnatomyFitRecord>;
   cacheEditNodeId?: string;
   cacheEditLayerId?: string;
   cacheEditDeltas?: Record<string, CacheEditDelta>;
   cacheEditMasks?: Record<string, CacheEditMask>;
   cacheSimMs?: number;
+  surfaceDots?: SurfaceDotProjected[];
   cameraSync?: { panX: number; panY: number; zoom: number } | null;
   cameraTransform?: { translate: [number, number, number]; rotate: [number, number, number] } | null;
   sentCamera?: { panX: number; panY: number; zoom: number; frameFit: number; orbitPivotSeq?: number };
@@ -238,6 +255,7 @@ export function NativeViewport({
   onCommitHairGroom,
   onCommitHairFx,
   onCommitCacheEdit,
+  onCommitAnatomyFit,
   onTimeChange,
   onPlaybackRangeChange,
   motionPluginRevision,
@@ -307,6 +325,7 @@ export function NativeViewport({
   onNodeTimings?: (timings: Record<string, { ms: number; cached?: boolean }>) => void;
   onCommitHairFx?: (nodeId: string, effect: HairPostEffect | undefined) => void;
   onCommitHairGroom?: (nodeId: string, groomDeltas: Record<string, HairGroomDelta>) => void;
+  onCommitAnatomyFit?: (nodeId: string, fits: Record<string, AnatomyFitRecord>) => void;
   onCommitCacheEdit?: (
     nodeId: string,
     layerId: string,
@@ -373,6 +392,8 @@ export function NativeViewport({
   onCommitHairGroomRef.current = onCommitHairGroom;
   const onCommitCacheEditRef = useRef(onCommitCacheEdit);
   onCommitCacheEditRef.current = onCommitCacheEdit;
+  const onCommitAnatomyFitRef = useRef(onCommitAnatomyFit);
+  onCommitAnatomyFitRef.current = onCommitAnatomyFit;
   const graphTargetNodeIdRef = useRef<string | null>(null);
   try {
     graphTargetNodeIdRef.current = graph ? (JSON.parse(graph) as { targetNodeId?: string }).targetNodeId ?? null : null;
@@ -495,12 +516,18 @@ export function NativeViewport({
   const [cacheBrushTool, setCacheBrushTool] = useState<
     "clothDrag" | "clothRelax" | "clothInflate" | "grab" | "smooth" | "inflate" | "muscle" | "fat" | "bone" | "cartilage" | "skinStretch" | "pinch" | "flatten" | "mask" | "unmask"
   >("clothDrag");
+  const isAnatomyDotTool = (t: string) =>
+    t === "muscle" || t === "fat" || t === "bone" || t === "cartilage" || t === "skinStretch";
+  const [dotEditMode, setDotEditMode] = useState<"transform" | "scale">("transform");
+  const [dotAnatomyConstrain, setDotAnatomyConstrain] = useState(true);
+  const [hoveredDotId, setHoveredDotId] = useState<string | null>(null);
+  const dotDragRef = useRef<{ dotId: string; strokeId: number; nx: number; ny: number; moved: boolean } | null>(null);
   const [cacheBrushRadius, setCacheBrushRadius] = useState(0.08);
   const [cacheBrushRadiusText, setCacheBrushRadiusText] = useState("0.08");
   const [cacheBrushStrength, setCacheBrushStrength] = useState(0.75);
   const [anatomyGravity, setAnatomyGravity] = useState(0.65);
   const [anatomyIntensity, setAnatomyIntensity] = useState(1.0);
-  const [anatomyGlobalAmount, setAnatomyGlobalAmount] = useState(5.0);
+  const [anatomyGlobalAmount, setAnatomyGlobalAmount] = useState(150.0);
   const [anatomySimSubsteps, setAnatomySimSubsteps] = useState(10);
   const [anatomySimIterations, setAnatomySimIterations] = useState(8);
   const [anatomySkinTension, setAnatomySkinTension] = useState(1.0);
@@ -509,6 +536,7 @@ export function NativeViewport({
   const [showEcorcheMuscle, setShowEcorcheMuscle] = useState(false);
   const [showEcorcheFat, setShowEcorcheFat] = useState(false);
   const [showEcorcheCart, setShowEcorcheCart] = useState(false);
+  const [showEcorcheSkin, setShowEcorcheSkin] = useState(true);
   const [anatomyBusyMsg, setAnatomyBusyMsg] = useState<string | null>(null);
   const anatomyInitializedRef = useRef(false);
   const applyAllTimerRef = useRef<number | null>(null);
@@ -534,6 +562,11 @@ export function NativeViewport({
     undoStroke?: boolean;
     clearMask?: boolean;
     invertMask?: boolean;
+    dotAction?: "add" | "remove" | "clear" | "facePreset" | "dragStart" | "dragMove" | "dragEnd" | "togglePin";
+    dotMode?: "transform" | "scale";
+    dotId?: string;
+    alongNormal?: boolean;
+    anatomyConstrain?: boolean;
     strokeId?: number;
     seq: number;
   } | null>(null);
@@ -557,8 +590,11 @@ export function NativeViewport({
     "orbit" | "pull" | "clothDrag" | "clothRelax" | "clothInflate" | "grab" | "smooth" | "inflate" | "muscle" | "fat" | "bone" | "cartilage" | "skinStretch" | "pinch" | "flatten" | "mask" | "unmask"
   >("pull");
   const popupCacheBrushRef = useRef<{ nx: number; ny: number; strokeId: number; moved: boolean } | null>(null);
+  const popupDotDragRef = useRef<{ dotId: string; strokeId: number; nx: number; ny: number; moved: boolean } | null>(null);
   const cacheSculptDirtyRef = useRef(false);
   const [popupCamera, setPopupCamera] = useState<ViewportCamera>(home);
+  const [popupFrameFit, setPopupFrameFit] = useState(0);
+  const [popupFrameCacheEdit, setPopupFrameCacheEdit] = useState(false);
   const [popupSize, setPopupSize] = useState<{ width: number; height: number }>({ width: 1480, height: 780 });
   const popupNavRef = useRef<{ mode: "orbit" | "pan" | "dolly"; x: number; y: number; cam: ViewportCamera } | null>(null);
   const popupBrushRef = useRef<{ nx: number; ny: number } | null>(null);
@@ -1478,14 +1514,17 @@ export function NativeViewport({
             onCommitHairGroomRef.current?.(hb.nodeId, result.hairGroomDeltas);
           }
         }
+        if (result.anatomyFitNodeId && result.anatomyFits) {
+          onCommitAnatomyFitRef.current?.(result.anatomyFitNodeId, result.anatomyFits);
+          delete result.anatomyFits;
+        }
         if (
           result.cacheEditNodeId &&
-          result.cacheEditLayerId &&
           result.cacheEditDeltas !== undefined
         ) {
           onCommitCacheEditRef.current?.(
             result.cacheEditNodeId,
-            result.cacheEditLayerId,
+            result.cacheEditLayerId || "",
             result.cacheEditDeltas,
             result.cacheEditMasks || {},
           );
@@ -1874,6 +1913,10 @@ export function NativeViewport({
     showEcorcheMuscle,
     showEcorcheFat,
     showEcorcheCart,
+    showEcorcheSkin,
+    dotEditMode,
+    dotAnatomyConstrain,
+    surfaceDots: frame?.surfaceDots ?? [],
     cacheBrushInvert,
     cacheBrushMirror,
     showCacheMask,
@@ -1914,6 +1957,10 @@ export function NativeViewport({
     showEcorcheMuscle,
     showEcorcheFat,
     showEcorcheCart,
+    showEcorcheSkin,
+    dotEditMode,
+    dotAnatomyConstrain,
+    surfaceDots: frame?.surfaceDots ?? [],
     cacheBrushInvert,
     cacheBrushMirror,
     showCacheMask,
@@ -1968,6 +2015,7 @@ export function NativeViewport({
             clothMousePullRef.current = null;
             setSimSingleStepFrame(null);
             popupCacheBrushRef.current = null;
+            popupDotDragRef.current = null;
             if (cacheSculptDirtyRef.current) {
               cacheSculptDirtyRef.current = false;
               commitCacheBrush({
@@ -2036,8 +2084,37 @@ export function NativeViewport({
             setShowEcorcheMuscle((v) => !v);
           } else if (cmd === "toggle:showEcorcheFat") {
             setShowEcorcheFat((v) => !v);
+          } else if (cmd === "toggle:showEcorcheSkin") {
+            setShowEcorcheSkin((v) => !v);
           } else if (cmd === "toggle:showEcorcheCart") {
             setShowEcorcheCart((v) => !v);
+          } else if (cmd === "toggle:dotScale") {
+            setDotEditMode((m) => (m === "scale" ? "transform" : "scale"));
+          } else if (cmd === "toggle:dotAnatLock") {
+            setDotAnatomyConstrain((v) => !v);
+          } else if (cmd === "action:dotFacePreset") {
+            const activeTool = isAnatomyDotTool(st.clothPopupTool) ? st.clothPopupTool : "muscle";
+            if (!isAnatomyDotTool(st.clothPopupTool)) {
+              setClothPopupTool(activeTool);
+              setCacheBrushTool(activeTool);
+              setCacheSculptMode(true);
+            }
+            commitCacheBrush({
+              nx: 0.5, ny: 0.5, prevNx: 0.5, prevNy: 0.5,
+              radius: st.cacheBrushRadius, strength: st.cacheBrushStrength,
+              tool: activeTool, dotAction: "facePreset", dotMode: st.dotEditMode,
+              mirror: st.cacheBrushMirror, anatomyConstrain: st.dotAnatomyConstrain,
+              commitUsd: false, seq: ++cacheSeqRef.current,
+            });
+          } else if (cmd === "action:dotClear") {
+            const activeTool = isAnatomyDotTool(st.clothPopupTool) ? st.clothPopupTool : "muscle";
+            commitCacheBrush({
+              nx: 0.5, ny: 0.5, prevNx: 0.5, prevNy: 0.5,
+              radius: st.cacheBrushRadius, strength: st.cacheBrushStrength,
+              tool: activeTool, dotAction: "clear", dotMode: st.dotEditMode,
+              mirror: st.cacheBrushMirror, anatomyConstrain: st.dotAnatomyConstrain,
+              commitUsd: false, seq: ++cacheSeqRef.current,
+            });
           } else if (cmd === "action:radiusDown" || cmd === "action:radiusUp") {
             setCacheBrushRadius((prev) => {
               const next = Math.min(100, Math.max(0.002, Number((prev * (cmd === "action:radiusDown" ? 0.85 : 1.18)).toFixed(3))));
@@ -2063,7 +2140,7 @@ export function NativeViewport({
               Math.min(5.0, Math.max(0.1, Number((prev + (cmd === "action:intDown" ? -0.25 : 0.25)).toFixed(2)))),
             );
           } else if (cmd === "set:anatomyGlobalAmount" && typeof (e as Record<string, unknown>).anatomyGlobalAmount === "number" && Number.isFinite((e as Record<string, unknown>).anatomyGlobalAmount as number)) {
-            setAnatomyGlobalAmount(Math.min(100.0, Math.max(-100.0, Number(((e as Record<string, unknown>).anatomyGlobalAmount as number).toFixed(2)))));
+            setAnatomyGlobalAmount(Math.min(10000.0, Math.max(0.0, Number(((e as Record<string, unknown>).anatomyGlobalAmount as number).toFixed(2)))));
           } else if (cmd === "set:simSubsteps" && typeof (e as Record<string, unknown>).simSubsteps === "number") {
             setAnatomySimSubsteps(Math.min(32, Math.max(1, Math.round((e as Record<string, unknown>).simSubsteps as number))));
           } else if (cmd === "set:simIterations" && typeof (e as Record<string, unknown>).simIterations === "number") {
@@ -2071,6 +2148,14 @@ export function NativeViewport({
           } else if (cmd === "set:skinTension" && typeof (e as Record<string, unknown>).skinTension === "number" && Number.isFinite((e as Record<string, unknown>).skinTension as number)) {
             setAnatomySkinTension(Math.min(10.0, Math.max(0.1, Number(((e as Record<string, unknown>).skinTension as number).toFixed(2)))));
           } else if (cmd === "action:anatomyApplyAll") {
+            const directAmt = (e as Record<string, unknown>).anatomyGlobalAmount;
+            const chosenAmt =
+              typeof directAmt === "number" && Number.isFinite(directAmt)
+                ? Math.min(10000.0, Math.max(0.0, Number(directAmt.toFixed(2))))
+                : st.anatomyGlobalAmount;
+            if (typeof directAmt === "number" && Number.isFinite(directAmt)) {
+              setAnatomyGlobalAmount(chosenAmt);
+            }
             const gTool = ["fat", "muscle", "skinStretch"].includes(st.cacheBrushTool) ? st.cacheBrushTool : "fat";
             const acc = applyAllAccumRef.current;
             if (acc.tool !== gTool) {
@@ -2078,9 +2163,9 @@ export function NativeViewport({
               acc.clicks = 0;
               acc.tool = gTool;
             }
-            acc.amount += st.anatomyGlobalAmount;
+            acc.amount = chosenAmt;
             acc.clicks += 1;
-            setAnatomyBusyMsg(`Queued ${acc.clicks}× ${gTool} (Amt ${acc.amount.toFixed(2)})...`);
+            setAnatomyBusyMsg(`Applying ${gTool} (${acc.amount.toFixed(0)}%)...`);
             if (applyAllTimerRef.current !== null) window.clearTimeout(applyAllTimerRef.current);
             applyAllTimerRef.current = window.setTimeout(() => {
               applyAllTimerRef.current = null;
@@ -2210,7 +2295,9 @@ export function NativeViewport({
           } else if (cmd === "toggle:realtime") {
             onViewportSettingsChange?.({ ovrtxMode: st.ovrtxMode === "realtime" ? "pathTracing" : "realtime" });
           } else if (cmd === "action:frame") {
-            setPopupCamera({ ...st.camera });
+            setPopupCamera({ ...home, yaw: 0, pitch: 0, projection: "orthographic" });
+            setPopupFrameCacheEdit(true);
+            setPopupFrameFit((value) => value + 1);
           }
           return;
         }
@@ -2300,6 +2387,7 @@ export function NativeViewport({
             clothMousePullRef.current = null;
             setSimSingleStepFrame(null);
             popupCacheBrushRef.current = null;
+            popupDotDragRef.current = null;
             if (cacheSculptDirtyRef.current) {
               cacheSculptDirtyRef.current = false;
               commitCacheBrush({
@@ -2364,7 +2452,78 @@ export function NativeViewport({
             setClothLiveTick((t) => t + 1);
             return;
           }
-          const sculpting = st.clothPopupTool !== "orbit" && st.clothPopupTool !== "pull" && btn === 0 && !e.altKey;
+          const isDotTool = isAnatomyDotTool(st.clothPopupTool);
+          if (isDotTool && !e.altKey && (btn === 0 || btn === 2)) {
+            const dots = st.surfaceDots || [];
+            let hitDot: SurfaceDotProjected | null = null;
+            let bestD2 = 16 * 16;
+            const px = nx * w;
+            const py = ny * h;
+            for (const d of dots) {
+              if (!d.visible) continue;
+              const dx = d.nx * w - px;
+              const dy = d.ny * h - py;
+              const d2 = dx * dx + dy * dy;
+              if (d2 < bestD2) {
+                bestD2 = d2;
+                hitDot = d;
+              }
+            }
+            if (btn === 2 && hitDot) {
+              commitCacheBrush({
+                nx: hitDot.nx, ny: hitDot.ny, prevNx: hitDot.nx, prevNy: hitDot.ny,
+                radius: st.cacheBrushRadius, strength: st.cacheBrushStrength,
+                tool: st.clothPopupTool,
+                dotAction: e.shiftKey ? "togglePin" : "remove",
+                dotMode: st.dotEditMode,
+                dotId: hitDot.id,
+                mirror: st.cacheBrushMirror,
+                anatomyConstrain: st.dotAnatomyConstrain,
+                commitUsd: false,
+                seq: ++cacheSeqRef.current,
+              });
+              return;
+            }
+            if (btn === 0) {
+              setSimulating(false);
+              setPlaying(false);
+              if (hitDot) {
+                const sid = ++cacheStrokeIdRef.current;
+                popupDotDragRef.current = { dotId: hitDot.id, strokeId: sid, nx, ny, moved: false };
+                cacheSculptDirtyRef.current = true;
+                startCacheBrush({
+                  nx, ny, prevNx: nx, prevNy: ny,
+                  radius: st.cacheBrushRadius, strength: st.cacheBrushStrength,
+                  tool: st.clothPopupTool,
+                  dotAction: "dragStart",
+                  dotMode: st.dotEditMode,
+                  dotId: hitDot.id,
+                  mirror: st.cacheBrushMirror,
+                  alongNormal: Boolean(e.shiftKey),
+                  anatomyConstrain: st.dotAnatomyConstrain,
+                  newStroke: true,
+                  strokeId: sid,
+                  seq: ++cacheSeqRef.current,
+                });
+                return;
+              }
+              if (!e.shiftKey) {
+                commitCacheBrush({
+                  nx, ny, prevNx: nx, prevNy: ny,
+                  radius: st.cacheBrushRadius, strength: st.cacheBrushStrength,
+                  tool: st.clothPopupTool,
+                  dotAction: "add",
+                  dotMode: st.dotEditMode,
+                  mirror: st.cacheBrushMirror,
+                  anatomyConstrain: st.dotAnatomyConstrain,
+                  commitUsd: false,
+                  seq: ++cacheSeqRef.current,
+                });
+                return;
+              }
+            }
+          }
+          const sculpting = st.clothPopupTool !== "orbit" && st.clothPopupTool !== "pull" && !isDotTool && btn === 0 && !e.altKey;
           if (sculpting) {
             setSimulating(false);
             setPlaying(false);
@@ -2449,7 +2608,29 @@ export function NativeViewport({
             clothMousePullRef.current = { active: true, dragId: clothMousePullRef.current.dragId, nx, ny };
             return;
           }
-          if (popupCacheBrushRef.current) {
+          if (popupDotDragRef.current) {
+            const prev = popupDotDragRef.current;
+            popupDotDragRef.current = {
+              ...prev,
+              nx,
+              ny,
+              moved: prev.moved || Math.hypot(nx - prev.nx, ny - prev.ny) > 1e-4,
+            };
+            cacheSculptDirtyRef.current = true;
+            setCacheBrush({
+              nx, ny, prevNx: prev.nx, prevNy: prev.ny,
+              radius: st.cacheBrushRadius, strength: st.cacheBrushStrength,
+              tool: st.clothPopupTool,
+              dotAction: "dragMove",
+              dotMode: st.dotEditMode,
+              dotId: prev.dotId,
+              mirror: st.cacheBrushMirror,
+              alongNormal: Boolean(e.shiftKey),
+              anatomyConstrain: st.dotAnatomyConstrain,
+              strokeId: prev.strokeId,
+              seq: ++cacheSeqRef.current,
+            });
+          } else if (popupCacheBrushRef.current) {
             const prev = popupCacheBrushRef.current;
             popupCacheBrushRef.current = {
               nx, ny, strokeId: prev.strokeId, moved: prev.moved || nx !== prev.nx || ny !== prev.ny,
@@ -2508,6 +2689,27 @@ export function NativeViewport({
         if (st.clothPopupOpen) {
           if (clothMousePullRef.current?.active) {
             clothMousePullRef.current = null;
+            return;
+          }
+          if (popupDotDragRef.current) {
+            const prev = popupDotDragRef.current;
+            popupDotDragRef.current = null;
+            cacheSculptDirtyRef.current = false;
+            commitCacheBrush({
+              nx, ny, prevNx: prev.nx, prevNy: prev.ny,
+              radius: st.cacheBrushRadius, strength: st.cacheBrushStrength,
+              tool: st.clothPopupTool,
+              dotAction: "dragEnd",
+              dotMode: st.dotEditMode,
+              dotId: prev.dotId,
+              mirror: st.cacheBrushMirror,
+              alongNormal: Boolean(e.shiftKey),
+              anatomyConstrain: st.dotAnatomyConstrain,
+              commitUsd: true,
+              commitOnly: !prev.moved && Math.hypot(nx - prev.nx, ny - prev.ny) < 1e-4,
+              strokeId: prev.strokeId,
+              seq: ++cacheSeqRef.current,
+            });
             return;
           }
           if (popupCacheBrushRef.current) {
@@ -2631,8 +2833,8 @@ export function NativeViewport({
       popupHoverOnly,
       comparison,
       cameraSession,
-      frameFit,
-      frameTarget,
+      frameFit: clothPopupOpen && popupFrameCacheEdit ? -popupFrameFit : frameFit,
+      frameTarget: clothPopupOpen && popupFrameCacheEdit ? "__cache_edit_target__" : frameTarget,
       orbitPivotTarget: orbitPivot?.target,
       orbitPivotPoint: orbitPivot?.point ?? undefined,
       orbitPivotSeq: orbitPivot?.seq,
@@ -2648,12 +2850,13 @@ export function NativeViewport({
       graphKey,
       renderer,
       ovrtxMode: renderer === "OmniverseRTX" ? ovrtxMode : undefined,
+      anatomyLivePreview: (clothPopupOpen || cacheSculptMode) && anatomyLivePhysics,
       ...((hairPopupOpen || clothPopupOpen)
         ? { width: popupSize.width, height: popupSize.height }
         : previewSize(size.width, size.height, renderer === "OmniverseRTX" ? false : interacting,
             (combMode || livePhysics) && Boolean(activeHairNodeId))),
       ...((hairPopupOpen || clothPopupOpen) ? popupCamera : camera),
-      interactive: interacting || playing || simulating || livePhysics || hairPopupOpen || clothPopupOpen || Boolean(cacheBrush),
+      interactive: interacting || playing || simulating || livePhysics || anatomyLivePhysics || hairPopupOpen || clothPopupOpen || Boolean(cacheBrush),
       transformGizmoNodeId: gizmoNodeId,
       transformEdit: transformGizmo?.scope,
       frame: time,
@@ -2682,15 +2885,18 @@ export function NativeViewport({
             showEcorcheMuscle,
             showEcorcheFat,
             showEcorcheCart,
+            showEcorcheSkin,
+            dotScale: dotEditMode === "scale",
+            dotAnatLock: dotAnatomyConstrain,
             realtime: ovrtxMode === "realtime",
           }
         : hairPopupOpen ? { hasHairFx, previewHairFx: viewingHairFx, livePhysics, showPins, realtime: ovrtxMode === "realtime" } : undefined,
       popupHairFx: hairPopupOpen ? popupHairFx ?? null : undefined,
-      ecorcheVis: clothPopupOpen && (showEcorcheBone || showEcorcheMuscle || showEcorcheFat || showEcorcheCart)
-        ? { bone: showEcorcheBone, muscle: showEcorcheMuscle, fat: showEcorcheFat, cartilage: showEcorcheCart }
+      ecorcheVis: (clothPopupOpen || cacheSculptMode)
+        ? { bone: showEcorcheBone, muscle: showEcorcheMuscle, fat: showEcorcheFat, cartilage: showEcorcheCart, skin: showEcorcheSkin }
         : undefined,
       popupStatus: clothPopupOpen
-        ? `F ${time}/${playEnd} | ${anatomyLivePhysics ? "AnatomyPhys (Live)" : clothLivePhysics ? "ClothPhys (LMB Pull)" : simulating ? "Sim" : playing ? "Play" : clothPopupTool === "orbit" ? "Nav" : clothPopupTool === "pull" ? "Pull" : clothPopupTool}${["muscle", "fat", "bone", "cartilage", "skinStretch"].includes(clothPopupTool) ? ` | Grav ${anatomyGravity.toFixed(2)} | Int ${anatomyIntensity.toFixed(2)}${anatomyBusyMsg ? ` | ${anatomyBusyMsg}` : ""}` : ` | Rad ${cacheBrushRadius.toFixed(3)}`}`
+        ? `F ${time}/${playEnd} | ${anatomyLivePhysics ? "AnatomyPhys (Live)" : clothLivePhysics ? "ClothPhys (LMB Pull)" : simulating ? "Sim" : playing ? "Play" : clothPopupTool === "orbit" ? "Nav" : clothPopupTool === "pull" ? "Pull" : clothPopupTool}${isAnatomyDotTool(clothPopupTool) ? ` (${dotEditMode === "scale" ? "Scale" : "Transform"}${dotAnatomyConstrain ? " · AnatLock" : ""}${(frame?.surfaceDots?.length ?? 0) > 0 ? ` · ${frame!.surfaceDots!.length} dots` : ""}) | Grav ${anatomyGravity.toFixed(2)} | Int ${anatomyIntensity.toFixed(2)}${anatomyBusyMsg ? ` | ${anatomyBusyMsg}` : ""}` : ` | Rad ${cacheBrushRadius.toFixed(3)}`}`
         : hairPopupOpen
           ? viewingHairFx ? "Preview FX | Comb guides" : `Rad: ${brushRadius.toFixed(3)} | Str: ${brushStrength.toFixed(2)} | Tip: ${drawTipPct}% | Den: ${drawDensity} | ${brushTool}`
           : undefined,
@@ -2721,7 +2927,15 @@ export function NativeViewport({
         ? { ...hairBrush, vertexPct: brushVertexPct, nodeId: activeHairNodeId || undefined }
         : undefined,
       cacheBrush: cacheBrush
-        ? { ...cacheBrush, nodeId: activeCacheEditNodeId || undefined, anatomyGravity, anatomyIntensity }
+        ? {
+            ...cacheBrush,
+            nodeId: activeCacheEditNodeId || undefined,
+            anatomyGravity,
+            anatomyIntensity,
+            simSubsteps: anatomySimSubsteps,
+            simIterations: anatomySimIterations,
+            skinTension: anatomySkinTension,
+          }
         : undefined,
       clothSimStep:
         (simulating || simSingleStepFrame === time) && simSession
@@ -2804,8 +3018,13 @@ export function NativeViewport({
     showEcorcheMuscle,
     showEcorcheFat,
     showEcorcheCart,
+    showEcorcheSkin,
+    dotEditMode,
+    dotAnatomyConstrain,
       playEnd,
       popupCamera,
+      popupFrameFit,
+      popupFrameCacheEdit,
       popupSize,
       popupHoverSeq,
       brushRadius,
@@ -2927,7 +3146,15 @@ export function NativeViewport({
     queue.current.enqueueRequired(source.context, {
       ...source.request,
       interactive: true,
-      cacheBrush: { ...brush, nodeId },
+      cacheBrush: {
+        ...brush,
+        nodeId,
+        anatomyGravity: popupStateRef.current.anatomyGravity,
+        anatomyIntensity: popupStateRef.current.anatomyIntensity,
+        simSubsteps: popupStateRef.current.anatomySimSubsteps,
+        simIterations: popupStateRef.current.anatomySimIterations,
+        skinTension: popupStateRef.current.anatomySkinTension,
+      },
     });
   }
 
@@ -2947,16 +3174,25 @@ export function NativeViewport({
         return pendingBrush?.strokeId === brush.strokeId ? { ...pending, cacheBrush: undefined } : pending;
       });
     }
-    if ((brush.tool === "fat" || brush.tool === "muscle" || brush.tool === "skinStretch") && !brush.undoStroke && !(brush as Record<string, unknown>).anatomyRelax) {
+    const isLightDotAction = Boolean(
+      brush.dotAction &&
+      brush.dotAction !== "dragEnd"
+    );
+    if ((brush.tool === "fat" || brush.tool === "muscle" || brush.tool === "skinStretch") && !brush.undoStroke && !isLightDotAction && !(brush as Record<string, unknown>).anatomyRelax) {
       setAnatomyBusyMsg(
         anatomyInitializedRef.current
           ? "Solving soft-body tissue..."
           : "Building soft-body tissue cage & GPU solver (first time)...",
       );
     }
-    queue.current.enqueueRequired(source.context, {
+    const anatomyRelax = Boolean((brush as Record<string, unknown>).anatomyRelax);
+    const liveAnatomyTick = anatomyRelax && !brush.commitUsd;
+    const reqPayload = {
       ...source.request,
       popupHoverOnly: false,
+      anatomyLivePreview: anatomyRelax ? liveAnatomyTick : source.request.anatomyLivePreview,
+      ovrtxMode: source.request.ovrtxMode,
+      interactive: liveAnatomyTick ? true : source.request.interactive,
       popupSkipImage: popupStateRef.current.clothPopupOpen ? true : source.request.popupSkipImage,
       cacheBrush: {
         ...brush,
@@ -2968,7 +3204,21 @@ export function NativeViewport({
         skinTension: popupStateRef.current.anatomySkinTension,
         commitUsd: brush.commitUsd !== undefined ? brush.commitUsd : true,
       },
-    });
+    };
+    if (liveAnatomyTick) {
+      // Live AnatomyPhys ticks use the replaceable pending slot so ticks never pile up
+      // in the required FIFO queue when toggling AnatomyPhys off.
+      queue.current.enqueue(source.context, reqPayload);
+    } else {
+      if (anatomyRelax && brush.commitUsd) {
+        // Drop any stale unstarted live AnatomyPhys tick immediately on stop
+        queue.current.updatePending((pending) => {
+          const pb = pending.cacheBrush as Record<string, unknown> | undefined;
+          return pb?.anatomyRelax && !pb?.commitUsd ? { ...pending, cacheBrush: undefined } : pending;
+        });
+      }
+      queue.current.enqueueRequired(source.context, reqPayload);
+    }
     setCacheBrush(null);
     setInteracting(false);
   }
@@ -2992,7 +3242,7 @@ export function NativeViewport({
     busy && !gizmoDragging && !hairBrush && !playing && !simulating && (!frame || presentedContext !== currentContextKey || activeStatus !== null);
   const [busyElapsedSec, setBusyElapsedSec] = useState(0);
   useEffect(() => {
-    if (!anatomyLivePhysics || !clothPopupOpen) return;
+    if (!anatomyLivePhysics || (!clothPopupOpen && !cacheSculptMode)) return;
     const id = window.setInterval(() => {
       if (busyRef.current) return;
       const st = popupStateRef.current;
@@ -3003,9 +3253,9 @@ export function NativeViewport({
         mirror: st.cacheBrushMirror,
         seq: ++cacheSeqRef.current,
       } as unknown as NonNullable<typeof cacheBrush>);
-    }, 120);
+    }, 33);
     return () => window.clearInterval(id);
-  }, [anatomyLivePhysics, clothPopupOpen]);
+  }, [anatomyLivePhysics, clothPopupOpen, cacheSculptMode]);
 
   useEffect(() => {
     anatomyInitializedRef.current = false;
@@ -3391,6 +3641,25 @@ export function NativeViewport({
       if (rect && rect.width > 0 && rect.height > 0) {
         const nx = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
         const ny = Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height));
+        if (isAnatomyDotTool(cacheBrushTool)) {
+          // Clicking on the mesh surface places a new surface dot (and mirror partner if Mirror is ON)
+          commitCacheBrush({
+            nx,
+            ny,
+            prevNx: nx,
+            prevNy: ny,
+            radius: cacheBrushRadius,
+            strength: cacheBrushStrength,
+            tool: cacheBrushTool,
+            dotAction: "add",
+            dotMode: dotEditMode,
+            mirror: cacheBrushMirror,
+            anatomyConstrain: dotAnatomyConstrain,
+            commitUsd: false,
+            seq: ++cacheSeqRef.current,
+          });
+          return;
+        }
         const strokeId = ++cacheStrokeIdRef.current;
         cacheDragRef.current = { nx, ny, strokeId, moved: false };
         lastCacheCursor.current = { strokeId, nx, ny };
@@ -4268,7 +4537,7 @@ export function NativeViewport({
         )}
         <div
           className={"scene-input " + (sceneMode ? "enabled" : "")}
-          style={dofPickActive || onCanvasReferencePick || onSurfacePick ? { cursor: "crosshair" } : undefined}
+          style={dofPickActive || onCanvasReferencePick || onSurfacePick || (cacheSculptMode && hasCacheEdit && isAnatomyDotTool(cacheBrushTool)) ? { cursor: "crosshair" } : undefined}
           onContextMenu={(e) => e.preventDefault()}
           onMouseDown={(e) => {
             if (e.detail > 1) e.preventDefault();
@@ -4437,7 +4706,256 @@ export function NativeViewport({
             </>
           );
         })()}
-        {sceneMode && cacheSculptMode && hasCacheEdit && brushCursor && (() => {
+        {sceneMode && cacheSculptMode && hasCacheEdit && isAnatomyDotTool(cacheBrushTool) && Array.isArray(frame?.surfaceDots) && frame.surfaceDots.length > 0 && (() => {
+          const dots = frame.surfaceDots;
+          const hoveredDot = hoveredDotId ? dots.find((d) => d.id === hoveredDotId) : null;
+          const tissueRing: Record<string, string> = {
+            bone: "#f8fafc",
+            cartilage: "#22d3ee",
+            muscle: "#fb7185",
+            soft: "#fbbf24",
+          };
+          const tissueLabel: Record<string, string> = {
+            bone: "Bone",
+            cartilage: "Cartilage",
+            muscle: "Muscle",
+            soft: "Soft",
+          };
+          const activeElemLabel: Record<string, string> = {
+            muscle: "Muscle",
+            fat: "Fat",
+            bone: "Bone",
+            cartilage: "Cartilage",
+            skinStretch: "Skin",
+          };
+          const modeLabel = dotEditMode === "scale" ? "Scale" : "Transform";
+          return (
+            <div
+              style={{
+                position: "absolute",
+                inset: 0,
+                pointerEvents: "none",
+                zIndex: 11,
+                overflow: "hidden",
+              }}
+            >
+              {dots.map((dot) => {
+                if (!dot.visible || dot.nx < 0 || dot.nx > 1 || dot.ny < 0 || dot.ny > 1) return null;
+                const isHovered = hoveredDotId === dot.id;
+                const isMirrorHighlight = Boolean(
+                  cacheBrushMirror && hoveredDot && hoveredDot.mirrorId === dot.id,
+                );
+                const isActive = Boolean(dot.active || dotDragRef.current?.dotId === dot.id);
+                const ringColor = dot.constrained
+                  ? "#f59e0b"
+                  : isActive
+                    ? "#38bdf8"
+                    : tissueRing[dot.tissue || "soft"] || "#f8fafc";
+                const scale = isActive ? 1.4 : isHovered || isMirrorHighlight ? 1.3 : 1.0;
+                const tipText = dot.hudLabel
+                  ? dot.hudLabel
+                  : [
+                      dot.label || "Dot",
+                      dot.tissue ? tissueLabel[dot.tissue] : null,
+                      `${activeElemLabel[cacheBrushTool] || cacheBrushTool} (${modeLabel})`,
+                      dot.constrained ? "Anat. Limit" : null,
+                      !dot.pinned ? "Unpinned" : null,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ");
+                return (
+                  <div
+                    key={dot.id}
+                    title={`${tipText} — Drag to ${dotEditMode === "scale" ? "scale (outward/up = grow, inward/down = shrink)" : "transform (Shift+Drag: normal)"} · Right-click: remove · Shift+Right-click: toggle pin`}
+                    onPointerEnter={() => setHoveredDotId(dot.id)}
+                    onPointerLeave={() => setHoveredDotId((cur) => (cur === dot.id ? null : cur))}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      commitCacheBrush({
+                        nx: dot.nx,
+                        ny: dot.ny,
+                        prevNx: dot.nx,
+                        prevNy: dot.ny,
+                        radius: cacheBrushRadius,
+                        strength: cacheBrushStrength,
+                        tool: cacheBrushTool,
+                        dotAction: e.shiftKey ? "togglePin" : "remove",
+                        dotMode: dotEditMode,
+                        dotId: dot.id,
+                        mirror: cacheBrushMirror,
+                        anatomyConstrain: dotAnatomyConstrain,
+                        commitUsd: false,
+                        seq: ++cacheSeqRef.current,
+                      });
+                    }}
+                    onPointerDown={(e) => {
+                      if (e.button !== 0 || e.altKey) return;
+                      e.stopPropagation();
+                      e.preventDefault();
+                      const rect = host.current?.getBoundingClientRect();
+                      if (!rect || rect.width <= 0 || rect.height <= 0) return;
+                      const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+                      const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+                      const strokeId = ++cacheStrokeIdRef.current;
+                      dotDragRef.current = { dotId: dot.id, strokeId, nx, ny, moved: false };
+                      setInteracting(true);
+                      startCacheBrush({
+                        nx,
+                        ny,
+                        prevNx: nx,
+                        prevNy: ny,
+                        radius: cacheBrushRadius,
+                        strength: cacheBrushStrength,
+                        tool: cacheBrushTool,
+                        dotAction: "dragStart",
+                        dotMode: dotEditMode,
+                        dotId: dot.id,
+                        mirror: cacheBrushMirror,
+                        alongNormal: e.shiftKey,
+                        anatomyConstrain: dotAnatomyConstrain,
+                        newStroke: true,
+                        strokeId,
+                        seq: ++cacheSeqRef.current,
+                      });
+                      e.currentTarget.setPointerCapture(e.pointerId);
+                    }}
+                    onPointerMove={(e) => {
+                      const d = dotDragRef.current;
+                      if (!d || d.dotId !== dot.id) return;
+                      e.stopPropagation();
+                      const rect = host.current?.getBoundingClientRect();
+                      if (!rect || rect.width <= 0 || rect.height <= 0) return;
+                      const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+                      const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+                      const prevNx = d.nx;
+                      const prevNy = d.ny;
+                      dotDragRef.current = {
+                        ...d,
+                        nx,
+                        ny,
+                        moved: d.moved || Math.hypot(nx - prevNx, ny - prevNy) > 1e-4,
+                      };
+                      setCacheBrush({
+                        nx,
+                        ny,
+                        prevNx,
+                        prevNy,
+                        radius: cacheBrushRadius,
+                        strength: cacheBrushStrength,
+                        tool: cacheBrushTool,
+                        dotAction: "dragMove",
+                        dotMode: dotEditMode,
+                        dotId: dot.id,
+                        mirror: cacheBrushMirror,
+                        alongNormal: e.shiftKey,
+                        anatomyConstrain: dotAnatomyConstrain,
+                        strokeId: d.strokeId,
+                        seq: ++cacheSeqRef.current,
+                      });
+                    }}
+                    onPointerUp={(e) => {
+                      const d = dotDragRef.current;
+                      if (!d || d.dotId !== dot.id) return;
+                      e.stopPropagation();
+                      dotDragRef.current = null;
+                      const rect = host.current?.getBoundingClientRect();
+                      const nx = rect && rect.width > 0 ? Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)) : d.nx;
+                      const ny = rect && rect.height > 0 ? Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height)) : d.ny;
+                      commitCacheBrush({
+                        nx,
+                        ny,
+                        prevNx: d.nx,
+                        prevNy: d.ny,
+                        radius: cacheBrushRadius,
+                        strength: cacheBrushStrength,
+                        tool: cacheBrushTool,
+                        dotAction: "dragEnd",
+                        dotMode: dotEditMode,
+                        dotId: dot.id,
+                        mirror: cacheBrushMirror,
+                        alongNormal: e.shiftKey,
+                        anatomyConstrain: dotAnatomyConstrain,
+                        commitUsd: true,
+                        commitOnly: !d.moved,
+                        strokeId: d.strokeId,
+                        seq: ++cacheSeqRef.current,
+                      });
+                    }}
+                    onPointerCancel={() => {
+                      const d = dotDragRef.current;
+                      if (!d || d.dotId !== dot.id) return;
+                      dotDragRef.current = null;
+                      commitCacheBrush({
+                        nx: d.nx,
+                        ny: d.ny,
+                        prevNx: d.nx,
+                        prevNy: d.ny,
+                        radius: cacheBrushRadius,
+                        strength: cacheBrushStrength,
+                        tool: cacheBrushTool,
+                        dotAction: "dragEnd",
+                        dotMode: dotEditMode,
+                        dotId: dot.id,
+                        mirror: cacheBrushMirror,
+                        anatomyConstrain: dotAnatomyConstrain,
+                        commitUsd: true,
+                        commitOnly: true,
+                        strokeId: d.strokeId,
+                        seq: ++cacheSeqRef.current,
+                      });
+                    }}
+                    style={{
+                      position: "absolute",
+                      left: `${dot.nx * 100}%`,
+                      top: `${dot.ny * 100}%`,
+                      width: 11,
+                      height: 11,
+                      marginLeft: -5.5,
+                      marginTop: -5.5,
+                      borderRadius: "50%",
+                      background: dot.pinned ? "rgba(255, 255, 255, 0.94)" : "rgba(15, 23, 42, 0.45)",
+                      border: `2px solid ${ringColor}`,
+                      boxShadow: isActive
+                        ? `0 0 0 3px ${dot.constrained ? "rgba(245, 158, 11, 0.45)" : "rgba(56, 189, 248, 0.45)"}, 0 1px 4px rgba(0, 0, 0, 0.85)`
+                        : isHovered || isMirrorHighlight
+                          ? `0 0 0 2.5px rgba(56, 189, 248, 0.4), 0 1px 4px rgba(0, 0, 0, 0.85)`
+                          : "0 0 0 1.2px rgba(0, 0, 0, 0.78), 0 1px 3px rgba(0, 0, 0, 0.65)",
+                      transform: `scale(${scale})`,
+                      transition: isActive ? "none" : "transform 80ms ease-out",
+                      cursor: isActive ? "grabbing" : "grab",
+                      pointerEvents: "auto",
+                    }}
+                  >
+                    {(isHovered || isActive) && (
+                      <div
+                        style={{
+                          position: "absolute",
+                          left: "50%",
+                          bottom: 14,
+                          transform: "translateX(-50%)",
+                          whiteSpace: "nowrap",
+                          padding: "2px 6px",
+                          borderRadius: 4,
+                          background: "rgba(15, 23, 42, 0.88)",
+                          border: `1px solid ${ringColor}`,
+                          color: "#f8fafc",
+                          fontSize: 10,
+                          lineHeight: 1.2,
+                          pointerEvents: "none",
+                          boxShadow: "0 2px 8px rgba(0, 0, 0, 0.5)",
+                        }}
+                      >
+                        {tipText}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          );
+        })()}
+        {sceneMode && cacheSculptMode && hasCacheEdit && brushCursor && !isAnatomyDotTool(cacheBrushTool) && (() => {
           let patchFalloff = 1.4;
           if (graph && activeCacheEditNodeId) {
             try {
@@ -5087,8 +5605,20 @@ export function NativeViewport({
                 className={cacheSculptMode ? "chosen" : ""}
                 title="Toggle Cache Sculptor Mesh Sculpting & Cloth Physics Brushes on the main viewport"
                 onClick={() => {
-                  if (!cacheSculptMode) switchToSceneMode();
-                  setCacheSculptMode(!cacheSculptMode);
+                  const next = !cacheSculptMode;
+                  if (next) {
+                    switchToSceneMode();
+                  } else if (anatomyLivePhysics && !clothPopupOpen) {
+                    commitCacheBrush({
+                      nx: 0.5, ny: 0.5, prevNx: 0.5, prevNy: 0.5,
+                      radius: cacheBrushRadius, strength: cacheBrushStrength,
+                      tool: "fat", anatomyRelax: true, commitUsd: true,
+                      mirror: cacheBrushMirror,
+                      seq: ++cacheSeqRef.current,
+                    } as unknown as NonNullable<typeof cacheBrush>);
+                    setAnatomyLivePhysics(false);
+                  }
+                  setCacheSculptMode(next);
                 }}
               >
                 {cacheSculptMode ? "Sculpt / Cloth (Active)" : "Sculpt / Cloth"}
@@ -5105,7 +5635,8 @@ export function NativeViewport({
                       setSimulating(false);
                       setPlaying(false);
                       setPopupCamera({ ...camera });
-                      setClothPopupTool(cacheSculptMode ? cacheBrushTool : "grab");
+                      setPopupFrameCacheEdit(false);
+                    setClothPopupTool(cacheSculptMode ? cacheBrushTool : "grab");
                     } else {
                       setClothLivePhysics(false);
                       clothMousePullRef.current = null;
@@ -5128,11 +5659,11 @@ export function NativeViewport({
                     ["grab", "Grab", "Screen-plane sculpt grab brush"],
                     ["smooth", "Smooth", "Volume-preserving Taubin surface smooth brush"],
                     ["inflate", "Inflate", "Displace along surface normals (Shift to push in)"],
-                    ["muscle", "Muscle", "Shape the resting muscle beneath the skin. Shift or Invert narrows its cross-section."],
-                    ["fat", "Fat", "Add soft tissue volume. On the neck, volume gathers below the stroke and sags downward. Shift or Invert reduces volume."],
-                    ["bone", "Bone", "Project a face or joint contour. Shift or Invert recesses it."],
-                    ["cartilage", "Cartilage", "Shape a supported nose or joint contour. Shift or Invert recesses it."],
-                    ["skinStretch", "Skin Stretch", "Drag right to loosen/stretch skin between pinned areas; drag left to tighten/retract sagged skin."],
+                    ["muscle", "Muscle", "Surface dots on Muscle: click surface to place dots, drag to Transform or Scale the underlying muscle."],
+                    ["fat", "Fat", "Surface dots on Fat: click surface to place dots, drag to Transform or Scale subcutaneous fat."],
+                    ["bone", "Bone", "Surface dots on Bone: click surface to place dots, drag to Transform or Scale underlying bone contours."],
+                    ["cartilage", "Cartilage", "Surface dots on Cartilage: click surface to place dots, drag to Transform or Scale nose/ear cartilage."],
+                    ["skinStretch", "Skin", "Surface dots on Skin: click surface to place dots, drag to Transform (slide) or Scale (tighten/loosen) skin over anatomy."],
                     ["pinch", "Pinch", "Sharpen folds and creases toward cursor"],
                     ["flatten", "Flatten", "Flatten surface toward local average plane"],
                     ["mask", "Mask", "Paint vertex mask / pin weights to lock cloth or mesh regions"],
@@ -5209,23 +5740,108 @@ export function NativeViewport({
                       style={{ width: "42px" }}
                     />
                   </label>
+                  {isAnatomyDotTool(cacheBrushTool) && (
+                    <>
+                      <button
+                        type="button"
+                        className={dotEditMode === "transform" ? "chosen" : ""}
+                        onClick={() => setDotEditMode("transform")}
+                        title="Transform mode: drag dots in 3D to reposition/reshape the selected anatomical element (Shift+Drag: normal)"
+                      >
+                        Transform
+                      </button>
+                      <button
+                        type="button"
+                        className={dotEditMode === "scale" ? "chosen" : ""}
+                        onClick={() => setDotEditMode("scale")}
+                        title="Scale mode: drag dots outward/up to grow or inward/down to shrink the selected anatomical element"
+                      >
+                        Scale
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          commitCacheBrush({
+                            nx: 0.5,
+                            ny: 0.5,
+                            prevNx: 0.5,
+                            prevNy: 0.5,
+                            radius: cacheBrushRadius,
+                            strength: cacheBrushStrength,
+                            tool: cacheBrushTool,
+                            dotAction: "facePreset",
+                            dotMode: dotEditMode,
+                            mirror: cacheBrushMirror,
+                            anatomyConstrain: dotAnatomyConstrain,
+                            commitUsd: false,
+                            seq: ++cacheSeqRef.current,
+                          });
+                        }}
+                        title="Auto-place classic MetaHuman facial landmark dots on the face"
+                      >
+                        Face Preset
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          commitCacheBrush({
+                            nx: 0.5,
+                            ny: 0.5,
+                            prevNx: 0.5,
+                            prevNy: 0.5,
+                            radius: cacheBrushRadius,
+                            strength: cacheBrushStrength,
+                            tool: cacheBrushTool,
+                            dotAction: "clear",
+                            dotMode: dotEditMode,
+                            commitUsd: false,
+                            seq: ++cacheSeqRef.current,
+                          });
+                        }}
+                        title="Remove all placed surface dots (preserves sculpted mesh)"
+                      >
+                        Clear Dots
+                      </button>
+                      <button
+                        type="button"
+                        className={dotAnatomyConstrain ? "chosen" : ""}
+                        onClick={() => setDotAnatomyConstrain((v) => !v)}
+                        title="Constrain dot movement by underlying bone, cartilage, and muscle limits"
+                      >
+                        AnatLock
+                      </button>
+                      <span
+                        style={{
+                          fontSize: "11px",
+                          color: "rgba(226, 232, 240, 0.78)",
+                          padding: "0 4px",
+                          whiteSpace: "nowrap",
+                        }}
+                        title="Bone = white · Cartilage = cyan · Muscle = coral · Soft = gold"
+                      >
+                        {(frame?.surfaceDots?.length ?? 0) > 0
+                          ? `${frame!.surfaceDots!.length} dots`
+                          : "Click surface to place dots"}
+                      </span>
+                    </>
+                  )}
                   {["muscle", "fat", "bone", "cartilage", "skinStretch"].includes(cacheBrushTool) && (
                     <>
-                      <label title="Anatomy sag gravity (drag dot or type 0–2)">
+                      <label title="Anatomy sag gravity (0–10)">
                         Grav
                         <NumberInput
                           value={anatomyGravity}
                           min={0}
-                          max={2}
+                          max={10}
                           step={0.05}
                           onChange={(e) => {
                             const v = Number(e.target.value);
-                            if (Number.isFinite(v)) setAnatomyGravity(Math.min(2, Math.max(0, v)));
+                            if (Number.isFinite(v)) setAnatomyGravity(Math.min(10, Math.max(0, v)));
                           }}
                           style={{ width: "48px" }}
                         />
                       </label>
-                      <label title="Anatomy intensity multiplier (drag dot or type 0.1–100)">
+                      <label title="Anatomy intensity multiplier (0.1–100)">
                         Int
                         <NumberInput
                           value={anatomyIntensity}
@@ -5239,18 +5855,18 @@ export function NativeViewport({
                           style={{ width: "48px" }}
                         />
                       </label>
-                      <label title="Global amount to apply to all anatomical groups (-5 to 5)">
-                        Amt
+                      <label title={cacheBrushTool === "fat" || cacheBrushTool === "muscle" ? "Target percentage of base size (100% = rest, 150% = 1.5× base, 0% = depleted)" : "Global amount to apply to all anatomical groups"}>
+                        {cacheBrushTool === "fat" || cacheBrushTool === "muscle" ? "%" : "Amt"}
                         <NumberInput
                           value={anatomyGlobalAmount}
-                          min={-5}
-                          max={5}
-                          step={0.1}
+                          min={0}
+                          max={10000}
+                          step={5}
                           onChange={(e) => {
                             const v = Number(e.target.value);
-                            if (Number.isFinite(v)) setAnatomyGlobalAmount(Math.min(5, Math.max(-5, v)));
+                            if (Number.isFinite(v)) setAnatomyGlobalAmount(Math.min(10000, Math.max(0, v)));
                           }}
-                          style={{ width: "48px" }}
+                          style={{ width: "54px" }}
                         />
                       </label>
                       <button
@@ -5270,7 +5886,144 @@ export function NativeViewport({
                       >
                         Apply All
                       </button>
+                      <label title="Anatomy soft-body substeps (1–32)">
+                        Sub
+                        <NumberInput
+                          value={anatomySimSubsteps}
+                          min={1}
+                          max={32}
+                          step={1}
+                          onChange={(e) => {
+                            const v = Number(e.target.value);
+                            if (Number.isFinite(v)) setAnatomySimSubsteps(Math.min(32, Math.max(1, Math.round(v))));
+                          }}
+                          style={{ width: "38px" }}
+                        />
+                      </label>
+                      <label title="Anatomy soft-body solver iterations (1–32)">
+                        Iter
+                        <NumberInput
+                          value={anatomySimIterations}
+                          min={1}
+                          max={32}
+                          step={1}
+                          onChange={(e) => {
+                            const v = Number(e.target.value);
+                            if (Number.isFinite(v)) setAnatomySimIterations(Math.min(32, Math.max(1, Math.round(v))));
+                          }}
+                          style={{ width: "38px" }}
+                        />
+                      </label>
+                      <label title="Skin membrane tension (0.1–10.0)">
+                        Tens
+                        <NumberInput
+                          value={anatomySkinTension}
+                          min={0.1}
+                          max={10}
+                          step={0.1}
+                          onChange={(e) => {
+                            const v = Number(e.target.value);
+                            if (Number.isFinite(v)) setAnatomySkinTension(Math.min(10, Math.max(0.1, Number(v.toFixed(2)))));
+                          }}
+                          style={{ width: "42px" }}
+                        />
+                      </label>
                     </>
+                  )}
+                  <button
+                    type="button"
+                    className={anatomyLivePhysics ? "chosen" : ""}
+                    aria-pressed={anatomyLivePhysics}
+                    onClick={() => {
+                      const nextAnat = !anatomyLivePhysics;
+                      if (nextAnat && !anatomyInitializedRef.current) {
+                        setAnatomyBusyMsg("Initializing soft-body anatomy solver...");
+                      }
+                      if (nextAnat && clothLivePhysics) {
+                        clothLiveCommitRef.current = true;
+                        setClothLivePhysics(false);
+                        clothMousePullRef.current = null;
+                      }
+                      if (!nextAnat && anatomyLivePhysics) {
+                        commitCacheBrush({
+                          nx: 0.5, ny: 0.5, prevNx: 0.5, prevNy: 0.5,
+                          radius: cacheBrushRadius, strength: cacheBrushStrength,
+                          tool: "fat", anatomyRelax: true, commitUsd: true,
+                          mirror: cacheBrushMirror,
+                          seq: ++cacheSeqRef.current,
+                        } as unknown as NonNullable<typeof cacheBrush>);
+                      }
+                      setAnatomyLivePhysics(nextAnat);
+                    }}
+                    title="Toggle live soft-body anatomy gravity relaxation on the main canvas"
+                  >
+                    {anatomyLivePhysics ? "AnatomyPhys (Live)" : "AnatomyPhys"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAnatomyBusyMsg("Fitting anatomy and preparing solver...");
+                      commitCacheBrush({
+                        nx: 0.5, ny: 0.5, prevNx: 0.5, prevNy: 0.5,
+                        radius: cacheBrushRadius, strength: cacheBrushStrength,
+                        tool: "fat", anatomyPrepare: true, commitUsd: false,
+                        seq: ++cacheSeqRef.current,
+                      } as unknown as NonNullable<typeof cacheBrush>);
+                    }}
+                    title="Fit Z-Anatomy écorché and prepare the soft-body tissue solver"
+                  >
+                    Fit
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (anatomyLivePhysics) setAnatomyLivePhysics(false);
+                      commitCacheBrush({
+                        nx: 0.5, ny: 0.5, prevNx: 0.5, prevNy: 0.5,
+                        radius: cacheBrushRadius, strength: cacheBrushStrength,
+                        tool: "fat", anatomyReset: true, commitUsd: true,
+                        seq: ++cacheSeqRef.current,
+                      } as unknown as NonNullable<typeof cacheBrush>);
+                    }}
+                    title="Reset anatomy fat, muscle, and tissue deformation to fitted rest"
+                  >
+                    AnatRst
+                  </button>
+                  {renderer === "OmniverseRTX" && (
+                    <>
+                      {([
+                        ["vBone", showEcorcheBone, () => setShowEcorcheBone((v) => !v), "Toggle fitted skeleton visibility"],
+                        ["vMusc", showEcorcheMuscle, () => setShowEcorcheMuscle((v) => !v), "Toggle fitted muscle visibility"],
+                        ["vFat", showEcorcheFat, () => setShowEcorcheFat((v) => !v), "Toggle live subcutaneous fat visibility"],
+                        ["vCart", showEcorcheCart, () => setShowEcorcheCart((v) => !v), "Toggle fitted cartilage visibility"],
+                        ["vSkin", showEcorcheSkin, () => setShowEcorcheSkin((v) => !v), "Toggle outer skin mesh visibility"],
+                      ] as const).map(([lbl, active, toggle, tip]) => (
+                        <button
+                          key={lbl}
+                          type="button"
+                          className={active ? "chosen" : ""}
+                          aria-pressed={active}
+                          onClick={toggle}
+                          title={tip}
+                        >
+                          {lbl}
+                        </button>
+                      ))}
+                    </>
+                  )}
+                  {anatomyBusyMsg && (
+                    <span
+                      style={{
+                        fontSize: "11px",
+                        padding: "2px 6px",
+                        borderRadius: "4px",
+                        background: "#1c2a30",
+                        color: "#b7e4c7",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      {anatomyBusyMsg}
+                    </span>
                   )}
                   <button
                     type="button"

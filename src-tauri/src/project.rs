@@ -755,6 +755,8 @@ pub struct NodeData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restructure_rules: Option<Vec<RestructureRule>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_replacements: Option<Vec<SourceReplacementRule>>,
@@ -2272,11 +2274,21 @@ pub struct CacheEditLayer {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AnatomyFitRecord {
+    pub version: u32,
+    pub fingerprint: String,
+    pub payload: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CacheEditSettings {
     #[serde(default)]
     pub target_query: String,
     #[serde(default = "default_hair_collider_query")]
     pub collider_query: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anatomy_collider_query: Option<String>,
     #[serde(default)]
     pub active_layer_id: String,
     #[serde(default)]
@@ -2311,6 +2323,8 @@ pub struct CacheEditSettings {
     pub ecorche_offset: [f64; 3],
     #[serde(default = "default_ecorche_scale")]
     pub ecorche_scale: [f64; 3],
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub anatomy_fits: BTreeMap<String, AnatomyFitRecord>,
     #[serde(default = "default_cache_sim_scale")]
     pub cloth_sim_scale: f64,
     #[serde(default = "default_cache_cloth_solver")]
@@ -3994,6 +4008,11 @@ impl Project {
                     return Err("Group name must be 128 characters or fewer".into());
                 }
             }
+            if let Some(group_mode) = &n.data.group_mode {
+                if !matches!(group_mode.as_str(), "reparent" | "merge") {
+                    return Err("Group mode must be 'reparent' or 'merge'".into());
+                }
+            }
             if matches!(
                 n.data.operation.as_str(),
                 "application" | "substance_painter" | "marvelous_designer"
@@ -4729,6 +4748,16 @@ impl Project {
             }
             if n.data.operation == "cache_edit" {
                 if let Some(ce) = &n.data.cache_edit {
+                    if ce.anatomy_fits.iter().any(|(path, fit)| {
+                        !path.starts_with('/')
+                            || fit.version == 0
+                            || fit.fingerprint.len() != 64
+                            || !fit.fingerprint.bytes().all(|c| c.is_ascii_hexdigit())
+                            || fit.payload.is_empty()
+                            || fit.payload.len() > 256 * 1024 * 1024
+                    }) {
+                        return Err("Invalid saved anatomy fit record".into());
+                    }
                     if ce.temporal_smooth_frames > 30
                         || !ce.temporal_smooth_strength.is_finite()
                         || ce.temporal_smooth_strength < 0.0
@@ -5454,6 +5483,30 @@ pub fn load(path: &str) -> Result<Project, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anatomy_fit_record_survives_project_and_evaluation_graph() {
+        let mut p = project();
+        p.nodes[0].data.operation = "cache_edit".into();
+        let mut settings: CacheEditSettings =
+            serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(settings.anatomy_fits.is_empty());
+        settings.anatomy_fits.insert(
+            "/Scene/Body".into(),
+            AnatomyFitRecord {
+                version: 1,
+                fingerprint: "a".repeat(64),
+                payload: "YW5hdG9teQ==".into(),
+            },
+        );
+        p.nodes[0].data.cache_edit = Some(settings);
+        let restored = Project::from_value(serde_json::to_value(&p).unwrap()).unwrap();
+        let graph = crate::application::evaluation_graph(&restored, &p.nodes[0].id, false).unwrap();
+        assert_eq!(
+            graph["nodes"][0]["cacheEdit"]["anatomyFits"]["/Scene/Body"]["payload"],
+            "YW5hdG9teQ=="
+        );
+    }
 
     #[test]
     fn cloth_proxy_target_defaults_validates_and_reaches_evaluation() {
@@ -6659,5 +6712,20 @@ mod tests {
             "v2"
         );
         assert!(!dir.path().join("scene.4.sublayer.bak").exists());
+    }
+
+    #[test]
+    fn group_mode_validation_accepts_reparent_and_merge_and_rejects_invalid() {
+        let mut p = project();
+        p.nodes[0].data.operation = "group".into();
+        p.nodes[0].data.group_name = Some("Props".into());
+        p.nodes[0].data.group_mode = Some("reparent".into());
+        assert!(p.validate().is_ok());
+        p.nodes[0].data.group_mode = Some("merge".into());
+        assert!(p.validate().is_ok());
+        let graph = crate::application::evaluation_graph(&p, &p.nodes[0].id, false).unwrap();
+        assert_eq!(graph["nodes"][0]["groupMode"], "merge");
+        p.nodes[0].data.group_mode = Some("invalid".into());
+        assert!(p.validate().is_err());
     }
 }

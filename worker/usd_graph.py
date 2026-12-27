@@ -597,19 +597,31 @@ def _node_has_own_source_input(node):
     return False
 
 
-def _step_edge_prefix(dst_node, edge_id, total_inputs):
+def _sanitize_group_name(raw_name):
     import re
+    cleaned = str(raw_name or '').strip()
+    sanitized = re.sub(r'[^A-Za-z0-9_]', '_', cleaned) if cleaned else 'Group'
+    if not sanitized or not (sanitized[0].isalpha() or sanitized[0] == '_'):
+        sanitized = '_' + sanitized
+    return sanitized
+
+
+def _step_edge_prefixes(dst_node, edge_id, total_inputs):
     op = dst_node.get('operation')
     if op == 'group':
-        raw_name = str(dst_node.get('groupName') or '').strip()
-        sanitized = re.sub(r'[^A-Za-z0-9_]', '_', raw_name) if raw_name else 'Group'
-        if not sanitized or not (sanitized[0].isalpha() or sanitized[0] == '_'):
-            sanitized = '_' + sanitized
-        child_name = 'Input' if total_inputs == 1 else 'Branch_' + hashlib.sha256(str(edge_id).encode()).hexdigest()[:16]
-        return f'/Scene/{sanitized}/{child_name}'
+        group_mode = str(dst_node.get('groupMode') or 'reparent').strip().lower()
+        base = '/Scene' if group_mode == 'merge' else f'/Scene/{_sanitize_group_name(dst_node.get("groupName"))}'
+        if total_inputs <= 1:
+            return [base]
+        branch = 'Branch_' + hashlib.sha256(str(edge_id).encode()).hexdigest()[:16]
+        return [base, f'{base}/{branch}']
     if total_inputs <= 1:
-        return '/Scene'
-    return '/Scene/Branch_' + hashlib.sha256(str(edge_id).encode()).hexdigest()[:16]
+        return ['/Scene']
+    return ['/Scene/Branch_' + hashlib.sha256(str(edge_id).encode()).hexdigest()[:16]]
+
+
+def _step_edge_prefix(dst_node, edge_id, total_inputs):
+    return _step_edge_prefixes(dst_node, edge_id, total_inputs)[0]
 
 
 def composed_transform_prefixes(graph, node_id, target_id=None):
@@ -662,9 +674,9 @@ def composed_transform_prefixes(graph, node_id, target_id=None):
                 continue
             dst_node = lookup[dst_id]
             total_in = len(incoming[dst_id]) + (1 if _node_has_own_source_input(dst_node) else 0)
-            step_pfx = _step_edge_prefix(dst_node, e.get('id', ''), total_in)
             suffix = cur_pfx[len('/Scene'):] if cur_pfx.startswith('/Scene') else ''
-            fwd_stack.append((dst_id, step_pfx + suffix))
+            for step_pfx in _step_edge_prefixes(dst_node, e.get('id', ''), total_in):
+                fwd_stack.append((dst_id, step_pfx + suffix))
     return prefixes or ['/Scene']
 
 
@@ -698,9 +710,9 @@ def all_downstream_transform_prefixes(graph, node_id):
             dst_id = e['target']
             dst_node = lookup[dst_id]
             total_in = len(incoming[dst_id]) + (1 if _node_has_own_source_input(dst_node) else 0)
-            step_pfx = _step_edge_prefix(dst_node, e.get('id', ''), total_in)
             suffix = cur_pfx[len('/Scene'):] if cur_pfx.startswith('/Scene') else ''
-            stack.append((dst_id, step_pfx + suffix))
+            for step_pfx in _step_edge_prefixes(dst_node, e.get('id', ''), total_in):
+                stack.append((dst_id, step_pfx + suffix))
     return prefixes
 
 
@@ -5668,27 +5680,118 @@ def compile_graph(graph, reload=False, *, frame=0.0, live_transforms=None, live_
             results[id] = stage
             return
         if operation == 'group':
-            import re
-            raw_name = str(node.get('groupName') or '').strip()
-            sanitized = re.sub(r'[^A-Za-z0-9_]', '_', raw_name) if raw_name else 'Group'
-            if not sanitized or not (sanitized[0].isalpha() or sanitized[0] == '_'):
-                sanitized = '_' + sanitized
+            from collections import Counter
+            group_mode = str(node.get('groupMode') or 'reparent').strip().lower()
+            if group_mode not in ('reparent', 'merge'):
+                raise ValueError(f'Unsupported group mode: {group_mode}')
+            sanitized = _sanitize_group_name(node.get('groupName'))
+
+            if len(inputs) == 1:
+                upstream = inputs[0][1]
+                default_prim = upstream.GetDefaultPrim()
+                target_path = default_prim.GetPath() if (default_prim and default_prim.IsValid()) else Sdf.Path('/Scene')
+                if group_mode == 'merge':
+                    overlay = Sdf.Layer.CreateAnonymous('group_merge.usda')
+                    overlay.subLayerPaths = [upstream.GetRootLayer().identifier]
+                    stage = Usd.Stage.Open(overlay)
+                    inherit_stage_metrics(stage, upstream)
+                    stage.SetDefaultPrim(stage.GetPrimAtPath(target_path))
+                    apply_transform(stage, node, stage.GetDefaultPrim(), None)
+                    keepalive.extend([upstream, overlay, stage])
+                    results[id] = stage
+                    return
+                stage, root = empty_stage()
+                stage.SetStartTimeCode(upstream.GetStartTimeCode())
+                stage.SetEndTimeCode(upstream.GetEndTimeCode())
+                group_path = f'/Scene/{sanitized}'
+                group_xform = UsdGeom.Xform.Define(stage, group_path)
+                group_prim = group_xform.GetPrim()
+                group_prim.GetReferences().AddReference(upstream.GetRootLayer().identifier, target_path)
+                if default_prim and default_prim.IsValid() and default_prim.GetTypeName() == 'SkelRoot':
+                    group_prim.SetTypeName('SkelRoot')
+                apply_transform(stage, node, group_prim, None)
+                keepalive.extend([stage, upstream])
+                results[id] = stage
+                return
+
+            def _prepare_direct_merge_layer(up_stage, up_default):
+                """Return (layer, target_path) for collision-free direct referencing, or (None, None) to fall back to Branch_<hash>."""
+                xformable = UsdGeom.Xformable(up_default)
+                ops = xformable.GetOrderedXformOps()
+                if not ops:
+                    return up_stage.GetRootLayer(), up_default.GetPath()
+                if any(op.GetNumTimeSamples() > 0 for op in ops):
+                    return None, None
+                root_mat = xformable.GetLocalTransformation(Usd.TimeCode.Default())
+                if Gf.IsClose(root_mat, Gf.Matrix4d(1), 1e-9):
+                    return up_stage.GetRootLayer(), up_default.GetPath()
+                children = list(up_default.GetChildren())
+                for child in children:
+                    if child.IsA(UsdGeom.Xformable):
+                        if UsdGeom.Xformable(child).GetResetXformStack():
+                            return None, None
+                    else:
+                        # Non-Xformable child (e.g. Scope) containing Xformable descendants would lose root_mat.
+                        for desc in Usd.PrimRange(child):
+                            if desc != child and desc.IsA(UsdGeom.Xformable):
+                                return None, None
+                pushed_layer = Sdf.Layer.CreateAnonymous('group_merge_input.usda')
+                pushed_layer.subLayerPaths = [up_stage.GetRootLayer().identifier]
+                pushed_stage = Usd.Stage.Open(pushed_layer)
+                inherit_stage_metrics(pushed_stage, up_stage)
+                pushed_root = pushed_stage.GetPrimAtPath(up_default.GetPath())
+                UsdGeom.Xformable(pushed_root).SetXformOpOrder([])
+                for child in pushed_root.GetChildren():
+                    if child.IsA(UsdGeom.Xformable):
+                        prepend_root_transform(child, root_mat, 'groupMergeUnits')
+                keepalive.extend([pushed_layer, pushed_stage])
+                return pushed_layer, up_default.GetPath()
+
             stage, root = empty_stage()
             stage.SetStartTimeCode(min(value.GetStartTimeCode() for _, value in inputs))
             stage.SetEndTimeCode(max(value.GetEndTimeCode() for _, value in inputs))
-            group_path = f'/Scene/{sanitized}'
-            group_xform = UsdGeom.Xform.Define(stage, group_path)
+            if group_mode == 'merge':
+                container_path = '/Scene'
+                container_prim = root.GetPrim() if hasattr(root, 'GetPrim') else root
+            else:
+                container_path = f'/Scene/{sanitized}'
+                container_prim = UsdGeom.Xform.Define(stage, container_path).GetPrim()
             edge_src_map = {e['id']: e['source'] for e in incoming[id]}
-            for idx, (edge_id, upstream) in enumerate(inputs):
-                child_name = 'Input' if len(inputs) == 1 else 'Branch_' + hashlib.sha256(edge_id.encode()).hexdigest()[:16]
-                child_prim = stage.OverridePrim(f'{group_path}/{child_name}')
+
+            per_input_info = []
+            name_counts = Counter()
+            skel_root_count = 0
+            for edge_id, upstream in inputs:
                 default_prim = upstream.GetDefaultPrim()
-                target_path = default_prim.GetPath() if (default_prim and default_prim.IsValid()) else Sdf.Path('/Scene')
-                child_prim.GetReferences().AddReference(upstream.GetRootLayer().identifier, target_path)
-                has_instances = stage_has_instances(upstream)
-                carries_live = edge_src_map.get(edge_id) in live_carrier_nodes
-                mark_reference_instanceable(child_prim, upstream, enable=(not carries_live) and node.get('instanced', True) and has_instances)
-            apply_transform(stage, node, group_xform.GetPrim(), None)
+                valid = bool(default_prim and default_prim.IsValid())
+                names = {c.GetName() for c in default_prim.GetChildren()} if valid else set()
+                is_skel = valid and default_prim.GetTypeName() == 'SkelRoot'
+                if is_skel:
+                    skel_root_count += 1
+                for name in names:
+                    name_counts[name] += 1
+                per_input_info.append((edge_id, upstream, default_prim, valid, names, is_skel))
+
+            colliding_names = {name for name, cnt in name_counts.items() if cnt > 1}
+            for edge_id, upstream, default_prim, valid, names, is_skel in per_input_info:
+                target_path = default_prim.GetPath() if valid else Sdf.Path('/Scene')
+                has_collision = bool(names & colliding_names) or (is_skel and skel_root_count > 1)
+                direct_layer, direct_target = (None, None)
+                if valid and not has_collision:
+                    direct_layer, direct_target = _prepare_direct_merge_layer(upstream, default_prim)
+                if direct_layer is not None:
+                    container_prim.GetReferences().AddReference(direct_layer.identifier, direct_target)
+                    if is_skel and container_prim.GetTypeName() != 'SkelRoot':
+                        container_prim.SetTypeName('SkelRoot')
+                else:
+                    child_name = 'Branch_' + hashlib.sha256(edge_id.encode()).hexdigest()[:16]
+                    child_prim = stage.OverridePrim(f'{container_path}/{child_name}')
+                    child_prim.GetReferences().AddReference(upstream.GetRootLayer().identifier, target_path)
+                    has_instances = stage_has_instances(upstream)
+                    carries_live = edge_src_map.get(edge_id) in live_carrier_nodes
+                    mark_reference_instanceable(child_prim, upstream, enable=(not carries_live) and node.get('instanced', True) and has_instances)
+
+            apply_transform(stage, node, container_prim, None)
             keepalive.append(stage)
             keepalive.extend(u for _, u in inputs)
             results[id] = stage

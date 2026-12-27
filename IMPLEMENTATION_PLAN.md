@@ -30,6 +30,10 @@ A Windows Rust desktop application with a React Flow graph over a USD scene view
 
 ## Milestones
 
+- Group nodes now support **Reparent** (`/Scene/<Name>`) and **Merge** (`/Scene`, preserving paths) hierarchy modes (`groupMode`), dropping the legacy single-input `/Input` wrapper and only creating `Branch_<hash>` containers on actual root-prim collisions, multi-`SkelRoot` conflicts, or non-pushable animated/reset-stack root transforms (static root transforms like `sourceUnits` are pushed onto direct `Xformable` children in a private anonymous overlay layer). Added an explicit, undoable **Remap downstream paths** helper (`src/downstreamPathRemap.ts`) in `GroupInspector` that rewrites deterministic exact prim paths on reachable downstream nodes and lists skipped regex/wildcard rules and frozen USD layers (`liveAdjustment`, `publication`, `cacheEdit` sculpt/fit deltas). Verified with OpenUSD `worker/test_graph.py` (`GroupNodeMergeAndReparentTests`), `worker/test_worker.py` (`test_group_node_xform_and_scatter`), `tests/downstreamPathRemap.test.mjs`, Rust `group_mode_validation`, `cargo fmt --check`, and `npm run build`. Interactive desktop Group mode switching and remap preview remain manual checks.
+
+- Added a shared geometry acceptance safeguard (`worker/deformation_guard.py`) across the common muscle-growth and fat-simulation deformation pipeline (`NewtonTissueSession`, conforming and coarse tissue cages, live fat simulation, skin embedding/wrapping, and `MuscleGrowthLimits`). The guard checks maximum vertex travel relative to body size, extreme edge stretching, inverted tetrahedra and surface triangles, invalid skin bindings, and non-finite coordinates, subdividing failed steps or rolling back only the affected region. Verified with 30 Python tests (`test_deformation_guard.py`, `test_newton_tissue.py`, `test_anatomy_fit.py`, `test_ecorche_tissue.py`; 3 opt-in local-asset tests skipped), `npm run build`, and `cargo fmt --check`. Interactive desktop sculpting and live fat playback visual checks remain manual.
+
 - Character exploded-view preview copies now use stable attachment/source identities, world-space placement and explicit separation from live joint attachments. The gizmo rotation indicator projects its wireframe through the current camera and parent rotation, including orthographic side views. Verified with 32 Character and RTX stage-sync tests, the frontend production build and Rust formatting. The broader frontend suite has 130 passes and one existing worktree failure in `moveAttachmentPrimToGizmo` idempotence. The intermittent duplication and rotation direction in the live Dogon RTX viewport remain manual checks.
 
 - Fixed Character joint-attachment caching, RTX live-sync, and gizmo placement bugs: `_try_fast_groom_delta` in `ovrtx_worker.py` now writes composed local transforms directly to `ovstage` in memory (`_write_ovstage_xforms`) and updates `OvstageSyncEngine.live_prims` instead of polluting `self.overlay_path` (which previously left unattached garments stuck at stale attachment transforms); `update_rigid_character_attachments` refreshes `live_grooms` across downstream `Pose` nodes and overwrites upstream timeSamples; unmatched/empty `targetQuery` rules still populate `live_grooms` `joint_world_samples` so the gizmo tracks the selected joint instead of falling back to the pelvis; and `CharacterInspector`/`App` flush pending debounced edits on unmount, preserve negative scales, and clear `activeJointGizmo` when deleted. Verified with 23 Character tests, 8 `ovstage_sync` tests, and `npm run build`. Desktop RTX gizmo interaction remains a manual check.
@@ -2689,3 +2693,154 @@ Runtime note: rebuilt `I:/AI/Sublayer/build/debug/Sublayer.exe` without launchin
 - [ ] Confirm the combined native toolbar and brushing workflow interactively on Dogon.
 
 - [x] Add native RTX Hair FX preset and numeric controls, updating node settings and generated curves. Keep combing available in both preview modes and regenerate derived points after guide strokes. Headless RTX toggle/comb regression and focused worker tests passed (46 passed, three skipped). Native desktop interaction remains to be verified.
+
+
+## RTX anatomy mesh visualization — 2026-12-24
+
+- [x] Populate private shaded bone, muscle, cartilage and fat geometry in the RTX sculpt preview. The v buttons independently control tissue visibility and vSkin controls the original target skin. Where the fitted template has no fat meshes, display procedural fat pads. Source stage and saved project remain intact.
+- [x] Verify actual USD triangle geometry, material bindings, toggle removal and source preservation. Standalone RTX 3090 rendering of a synthetic shaded tissue mesh changed 2,373 pixels relative to its skin preview. Frontend build, Rust formatting and cargo check passed.
+- [ ] Verify the native popup on the Samurai character, including interactive performance and anatomical fat-pad appearance.
+
+
+## Targeted anatomical tissue refinements — 2026-12-24
+
+- [x] Use measured inward skin-to-muscle/bone clearance to construct a conforming prism-tetrahedral tissue cage. Display its actual exterior boundary in RTX rather than procedural ellipsoids. Preserve fine skin embedding offsets, smooth mesh normals, expose the evolving local fat thickness field and apply radius-weighted growth within anatomical compartments.
+- [x] Give latissimus a dedicated torso-to-humerus attachment field with medial spinal and inferior iliac anchors and a lateral tendon transition. Regularize displacement and edge-length distortion before the existing contact relaxation. Other named muscle fitting paths are retained.
+- [ ] User-requested manual validation: inspect fat compartment shape, local thickness brush response, latissimus attachment and area, and simulation behavior on Samurai. No automated anatomical validation or tests run for this change.
+
+
+## Fat volume inversion correction — 2026-12-24
+
+- [x] Use signed nearest-surface and front-face inward ray checks. Remove fat where skin starts within underlying anatomy or an inward ray exits the tissue. Reserve only measured positive clearance and exclude entire invalid or ill-conditioned prisms. Pin disconnected nodes and mask their local fat growth.
+- [x] Bound live conforming cage columns to their local thickness and fascia, reject inverted/excessively stretched tetrahedra using local rollback and global backtracking, and reduce the conforming solver timestep. Preserve the dedicated latissimus fit.
+- [ ] Manual Samurai validation requested by the user: refit, check fat layer containment before and after negative fat sculpting, and inspect adjacent tissue at the axilla and feet. No anatomical or interactive tests run.
+
+
+## Contact-constrained muscle hypertrophy — 2026-12-24
+
+- [x] Retain template bone-contact and latissimus origin/insertion weights in fitted anatomical bodies. Apply small muscle growth increments against current neighbouring muscle, bone and cartilage surfaces, with bounded skin-envelope expansion. Use cached GPU triangle BVHs, forward and reverse penetration sampling, baseline contact allowances, smooth contact projection, and bounded redistribution toward nearby contact-free belly vertices. Reject face flips, excessive edge strain and worsened penetration; backtrack or limit growth where space is unavailable.
+- [x] Route both muscle brush and Apply All through the contact solver. Select brush targets by fitted surface proximity; propagate accepted local deformation into the Newton cage and skin response and refit muscle collision geometry. Reset clears live contact caches.
+- [ ] User manual validation: progressive and mirrored muscle growth, Apply All, constrained neighbouring muscles, tendon anchors, outward skin response, and frame time on Samurai. Exact anatomical fascia and complete continuous triangle-triangle collision guarantees remain outside the sampled surface solver. No automated anatomical or interactive tests run.
+
+
+## Additive fat-pad thickness — 2026-12-24
+
+- [x] Separate signed fascia clearance, anatomical fat thickness and numerical tetrahedral seed thickness. Construct stable seed prisms in initially lean anatomical compartments and keep their seed invisible until fat grows. Where skin starts inside anatomy, use the outward tissue exit to locate the deep fascia.
+- [x] Apply All adds signed millimetres at intensity one, weighted by anatomical fat-pad eligibility, independent of initial fat depth. The local fat brush adds or removes thickness with compartment and radius weighting. Rebuild FEM rest matrices from the metric target geometry in bounded increments, update the fascia to follow accepted muscle growth, check outward bone/muscle intersections, and reject folded prisms. The skin follows the live exterior, with no fixed initial skin-volume limit.
+- [x] Reconstruct approximate metric thickness from saved skin displacement and restore original thickness on reset. Exclude invisible seed thickness from RTX fat mesh visualization.
+- [ ] Manual Samurai validation: grow initially lean abdomen, repeated positive and negative Apply All, brush, head/body boundary, contact stability and interactive timing. No automated anatomical or interactive tests run.
+
+
+## Samurai growth regression check — 2026-12-24
+
+- [x] Reproduced the muscle-edit regression: all eight sampled shoulder, back, arm and abdominal muscle bodies initially rejected all growth. Limit contact corrections to requested travel, roll back local violating edges/faces and forward/reverse contact samples, and accept remaining clear muscle regions. Retain baseline contact allowance and attachment constraints.
+- [x] Verified the linked Samurai project in memory on RTX 3090. Fat Apply All +5 mm changed 8,548 proxy locations and generated fat at 306 initially lean locations; after depletion all 131 sampled lean abdomen columns regrew. Eight representative muscle meshes accepted growth (0.15–4.01 mm maximum vertex motion); the local brush changed biceps and skin, and full-body Apply All changed 224 of 262 muscle meshes in 89.55 seconds with finite skin.
+- [x] Report global muscle progress and renew the RTX phase watchdog. Allow healthy RTX global anatomy work to exceed the backend fixed receive timeout. Add an opt-in linked Samurai regression for depletion/regrowth, local muscle brush and full-body growth. Thirteen focused tests passed (three real-asset opt-ins skipped in the standard run).
+- [ ] Verify the native desktop popup and performance for large Apply All amounts. The focused solver check uses a small global muscle increment; full-size edits can be substantially slower.
+
+
+## Muscle-edit acceleration and live fat-pad collision - 2026-12-24
+
+- [x] Replace repeated dense CPU muscle-to-skin/cage mappings with GPU nearest-triangle BVH queries, reuse rest collision meshes and topology data, cull point queries by current neighbour bounds and reverse samples by swept bounds, avoid duplicate accepted-step queries, and choose global subdivisions by actual surface travel. Maintain the forward/reverse contact and shape-acceptance constraints.
+- [x] Split conforming fat prisms by anatomical pad, duplicating complete columns at interfaces and opening a sub-millimetre contact gap. Keep the continuous epidermis bound across the split and anchor deep fascia. Give each pad its own tetrahedral contact boundary with retaining ligament support.
+- [x] AnatomyPhys uses a live Newton solver with pad self-contact, preserves particle momentum, advances physical gravity and allows bounded tangential sag. Continue bone/muscle contact and inversion checks; stop commits the current settled shape.
+- [ ] User manual validation: measure muscle Apply All time versus 89.55 seconds, confirm muscle deformation, grow abdomen and neighbouring pads, then toggle AnatomyPhys and observe fascia-anchored gravity and pad contact. No simulation performance or desktop tests run for this revision at the user's request.
+
+
+## Fast muscle growth, direct skin contact and realtime fat dynamics - 2026-12-25
+
+- [x] Replace iterative per-edit muscle contact relaxation with cached directional clearance from fitted muscle, bone and cartilage triangles. Reserve half of adjacent muscle clearance for each body, limit displacement at attachment/shape constraints, and apply a single bounded cross-section edit. This is a sampled directional envelope approximation, not continuous deforming-surface collision.
+- [x] Map accepted muscle motion at the deep fascia, translate both sides of the overlying fat column and retain its metric thickness. Carry direct muscle motion to skin at zero fat thickness, including unnamed/background regions and regions without valid fat prisms. Keep skin response from double-counting the transferred motion.
+- [x] Real linked Samurai headless check: full-body .3 muscle Apply All 6.93 s (prior 89.55 s), full-size amount 5 took 4.95 s and changed 260/262 meshes. Fat moved by up to 28.56 mm with target thickness change below 0.0001 mm. 6,777 zero-fat skinned locations moved after muscle growth while the lean columns retained zero thickness.
+- [x] Fix live cage freeze by local inversion rollback. Implement GPU position-based live integration with momentum, tetrahedral volume and surface edge constraints, independent pad boundary BVHs, bone/muscle collision, fixed fascia, bounded per-step travel and pad-local invalid-volume rollback. Bind live skin by GPU displacement and avoid unnecessary bone/muscle uploads. Request interactive RTX frames at 33 ms intervals.
+- [ ] Full native RTX popup frame rate and subjective fat sag/contact appearance require desktop testing. Headless timing excludes RTX image rendering and GPU presentation.
+
+- [x] Live fat rendering uses persistent GPU position/normal buffers, caps only the live native RTX preview to 960 by 540 with the aspect ratio preserved, and temporarily requests the realtime render mode. The full sculpt preview returns when AnatomyPhys stops. Skip repeated host synchronization during continuous live ticks and bypass reflected sculpt deltas for global anatomy and physical simulation.
+- [x] Samurai GPU-display check: live fat continued to move over eight ticks, with zero inverted tetrahedra and minimum signed volume ratio 0.1504. GPU preview vertices agreed with the CPU exterior surface within 0.01 mm; vertex normals were finite. Warm headless steps before the last host-sync optimization took 38.7–47.1 ms, excluding the renderer.
+
+- [x] Final host-sync regression on the same Samurai project: 19 pad components, 56,466 tetrahedra, eight successive live ticks with ongoing motion and zero inverted tetrahedra. Warm Cache Sculptor simulation updates measured 36.9–44.6 ms on RTX 3090; this excludes RTX rendering and native presentation. The GPU surface/normal upload buffers matched the CPU fat mesh within 0.01 mm. Desktop frame-rate acceptance remains pending.
+
+## Muscle atrophy and Cache Edit framing - 2026-12-25
+
+- [x] Replace imported muscle inward normal offsets with cached cross-sectional contraction, longitudinal taper and attachment retention. Reduce the nominal lower scale from 25% to 2.5%; retain bone/cartilage clearance, and retain the outward-growth bounds.
+- [x] RTX Sculpt Frame resolves the active Cache Edit target query and frames its mesh bounds from the front in orthographic projection.
+- [x] Frontend production build, Rust formatting and check, Python compilation, synthetic 2.5% cross-section contraction/restoration and multi-mesh bounds checks passed. Built a separate debug executable for manual testing. The isolated RTX framer integration test was skipped because ovrtx was unavailable in the imaging test environment.
+- [ ] Samurai desktop validation of severe atrophy, anatomical contact and front-view framing remains with the user.
+
+## Local muscle thickness and lean skin envelope - 2026-12-25
+
+- [x] Measure opposing muscle surfaces on the GPU and blend local thickness contraction with longitudinal cross-section contraction based on relative thickness and surface orientation. Preserve deep-wall support, attachment taper and skeletal ray clearance across the anatomy.
+- [x] Refit skin contact clearance against the current muscle and skeletal surfaces after muscle edits, retaining fine envelope contours as fat approaches zero. Preserve an epidermal offset and feather the boundaries.
+- [x] Extend additive fat depletion to the full editable range, preserve numerical seed columns, retain regrowth from zero, and avoid repeated skin solves during global depletion.
+- [x] Python syntax compilation, frontend production build, Rust formatting/check and separate debug executable build completed.
+- [ ] User manual Samurai validation of curved muscle atrophy, depletion/regrowth and visible ribs with skin enabled. No runtime or desktop simulation test performed for this revision at the user's request.
+
+## Skeletal settling and fat-pad shear - 2026-12-25
+
+- [x] Add a cached skeletal support field to the local muscle atrophy deformation. Query along the inward body normal, interpolate short unsupported gaps, retain full-weight attachments and longitudinal taper, and bound motion against bone/cartilage intersections. Use local geometry and support distance for all muscles.
+- [x] Increase permissible live fat tangential shear and sag, soften free-tissue tangential restoring force, and expand pad collision search bounds. Preserve fixed fascia, retaining ligament force, inter-pad contact, and tetrahedral inversion rollback.
+- [x] Python compilation, Rust formatting/check and frontend production build passed.
+- [ ] User manual Samurai validation of rib-cage and abdominal atrophy, skin contours, and gravity-driven fat-pad overhang/contact. Full flap folding remains limited by anchored prism topology and volume validity; actual overhang/contact behavior has not been visually verified.
+
+## Coupled skin membrane and live adipose tissue - 2026-12-25
+
+- [x] Retain original skin-proxy coordinates and topology through fat-pad splitting; connect neighbouring skin vertices across independent pad interfaces using original metric lengths.
+- [x] Add tension-only GPU membrane edge projections to the existing two live fat constraint passes. Evaluate the physical exterior excluding numerical seed depth, vary slack and stiffness with the live Tension setting, leave compression free, and retain pad collision/volume constraints.
+- [x] Python compilation, Rust formatting/check and frontend production build passed.
+- [ ] Manual Samurai validation of low/high tension, sag and pad overhang; GPU runtime and frame-time impact remain unmeasured for this revision.
+
+## Compliant fascia and supported muscle-sheet atrophy - 2026-12-25
+
+- [x] Free the deep fascia for live tangential sliding under substantial fat, while retaining protected, strongly attached, and nearly fat-free columns. Use anatomical ligament weights independently of the static pad seam stabilization. Increase outer shear/sag allowance and retain volume rollback, pad contact, skeletal collision and skin membrane constraints.
+- [x] Trace muscle-wall thickness along the local skin normal where surface orientation permits, accept opposite walls with inconsistent winding, distinguish proximity-derived weights from full attachment constraints, and strengthen local skeletal settling with a bounded nearest-support fallback between normal-ray hits.
+- [x] Increase responsiveness of the lean skin envelope to muscle clearance changes even where fat was initially thin; retain local rib contours.
+- [x] Python syntax compilation, Rust formatting/check and frontend production build passed.
+- [ ] User manual Samurai validation of abdominal overhang, inter-pad contact, rib contours and live GPU performance. The anchored two-layer prism topology still limits extreme folds.
+
+## Zero muscle thickness and collision-aware epidermal wrap - 2026-12-25
+
+- [x] Permit imported muscle scale to reach zero, interpret negative global amounts as additive percentages of original thickness, and exclude fully depleted muscles from collision BVHs and RTX preview while retaining their fitted rest geometry for regrowth and reset.
+- [x] Use the current anatomical bone, nonzero muscle and physical fat exterior BVHs for unilateral skin contact. Reduce the original membrane edge shrinkage and prevent inward elastic target penetration.
+- [x] Repair locally inverted/degenerate skin triangles using connected tangential displacement redistribution, collision re-projection, and conservative rollback to a valid skin state where the constraints conflict. Live updates use the existing GPU fat surface buffers and a limited repair pass.
+- [x] Python syntax compilation, Rust formatting/check and frontend production build passed.
+- [ ] User manual validation of zero-fat/zero-muscle rib contours, regrowth, skin stretch, collision quality and live frame time. GPU kernel execution and visual checks remain pending; local rollback can preserve an earlier skin configuration where simultaneous contact and orientation constraints cannot be satisfied.
+
+## Reversible muscle restoration and smooth hypertrophy - 2026-12-25
+
+- [x] Interpret imported-muscle global amounts symmetrically as additive percentages of fitted thickness. Positive global edits first restore atrophied muscles and stop at their exact stored fitted geometry; later positive edits can grow past rest.
+- [x] Cache a rest-relative bounded hypertrophy displacement field, attenuate locally constrained vertices smoothly across adjacent triangles, and check intermediate shapes before using it. Track nominal thickness independently of contact-limited movement so growth and shrinkage follow the same geometry path.
+- [x] Retain local selection of atrophied muscles via their fitted rest surfaces for regrowth, and continue feeding actual muscle deformation into fat and skin.
+- [x] Python syntax compilation, Rust formatting/check and frontend build passed.
+- [ ] Manual Samurai validation of restoration, subsequent hypertrophy, tissue following and performance.
+
+## Reversible reference fat thickness - 2026-12-25
+
+- [x] Treat fitted per-column adipose depth as its restoration reference over the current muscle-driven fascia. Positive edits restore depleted selected columns up to reachable reference thickness before additional growth; negative edits above reference return excess thickness to reference before subsequent depletion.
+- [x] Preserve millimetre-based increments and additive growth from originally zero-fat regions. Retain anatomical contact caps, valid prism constraints, and compliant fat/skin simulation.
+- [x] Reinitialize only recovered outer particles at their accepted reference-relative geometry, avoiding amplification of residual distortion from near-zero fat. Use incremental valid rest updates with a single settle for restoration.
+- [x] Python syntax compilation, Rust formatting/check and frontend build passed.
+- [ ] Manual Samurai validation of restoration with altered musculature, originally lean regions, contact-limited reference depth and live sag.
+
+## Persistent anatomy fitting - 2026-12-25
+
+- [x] Store compressed numeric fitted rest meshes, attachment metadata, fat clearance, conforming cage and skin bindings inside the Cache Edit settings of the single project JSON. Decode with object deserialization disabled, range/shape checks and a bounded archive size.
+- [x] Match the source file/layer revisions, rig pose, topology, alignment and numeric atlas inputs before reuse. Automatically hydrate valid saved fits on opening the RTX Sculpt popup and rebuild only the runtime solver structures. Preserve the normal Fit path for missing or invalid cache records.
+- [x] Return Fit results through the worker render response and project history; show the number of saved fitted meshes in the Cache Edit inspector. Fitting inputs invalidate stale node records.
+- [x] Synthetic numeric fit cache round-trip and changed-geometry/fingerprint rejection passed. Rust project serialization/evaluation graph regression, Rust formatting/check, Python compilation and frontend production build passed.
+- [ ] Samurai desktop Fit, save, close, reopen and restore timing/visual validation assigned to the user. The cache stores the fitted rest anatomy, not live simulation momentum or independent muscle sculpt state.
+
+## Smooth anatomical hypertrophy above fitted muscle size - 2026-12-25
+
+- [x] Replace the noisy per-vertex normal growth field with a spatially and topologically smoothed body-envelope direction. Bound local growth amplitude by skeletal/muscle clearance and geodesic distance, limiting sharp changes across adjacent vertices.
+- [x] Repair remaining poor-quality regions locally and retain growth in unconstrained regions, avoiding whole-muscle attenuation to zero. Retain exact fitted geometry at 100% and reversible cached growth above it.
+- [x] Real linked Samurai headless growth check of revised field: +100 from rest reached nominal 200%; 256/262 imported muscles moved more than 0.1 mm, median peak displacement 4.27 mm, largest 26.00 mm, finite skin. Apply All took 18.18 s including first-time kernel compilation; visual spike assessment remains manual.
+- [x] Final local shape guard synthetic check: zero-to-rest restored exact geometry, subsequent growth reached 150%, and a noisy synthetic surface retained positive face orientation and bounded adjacent displacement. Python compilation, frontend build and Rust format/check passed.
+- [ ] Manual Samurai RTX verification of smooth growth and restored skin appearance.
+
+## Gravity-free muscle growth relaxation - 2026-12-25
+
+- [x] Replace per-vertex normal offsets for hypertrophy with a coherent fibre-preserving cross-section target, broad-sheet thickness bias and attachment taper. Retain exact fitted restoration and zero-thickness atrophy.
+- [x] Run three temporary GPU contact/shape-matching iterations after positive hypertrophy edits. Coarse sampled contacts against neighbouring muscle and skeletal triangles preserve fitted baseline overlap, redistribute corrections smoothly in the transverse plane, and reject orientation-invalid contact steps. Freeze the resulting geometry and transfer it to fat/skin. This is a coarse surface constraint solve; no gravity, persistent momentum or full tetrahedral muscle simulation is used.
+- [x] Cache coarse interpolation controls and current collision meshes across repeated growth edits.
+- [x] Samurai headless regression before control-cache optimization: two +25.3% edits changed all 262 imported muscles on both clicks; median peak changes 2.06 mm and 1.88 mm, finite skin, nominal scales 125.3% and 150.6%. First/second solves took 24.83/16.10 s including first-use kernel compilation. Final cached-control synthetic GPU repetition, Python compilation, Rust format/check and frontend build passed.
+- [ ] Manual RTX verification of growth symmetry, visual smoothness, contact appearance and final warm edit time.

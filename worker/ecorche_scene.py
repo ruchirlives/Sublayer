@@ -32,6 +32,7 @@ class EcorcheBody:
     muscle_scale: float = 1.0
     is_external: bool = False
     is_registered: bool = False
+    attachment_weights: np.ndarray | None = None
 
 
 def _make_octa_tet_ellipsoid(center: np.ndarray, radii: np.ndarray, subdivisions: int = 1):
@@ -273,7 +274,7 @@ def _constrain_registered_tissue(fitted, originals, atlas, scale, *, head=False)
 
     soft_indices = [i for i, item in enumerate(fitted) if item[3] in ("muscle", "fat")]
     if not soft_indices:
-        return
+        return {}
     counts = [len(fitted[i][1]) for i in soft_indices]
     bone_pairs = [(originals[i], points, faces)
                   for i, (_, points, faces, kind) in enumerate(fitted) if kind == "bone"]
@@ -283,18 +284,36 @@ def _constrain_registered_tissue(fitted, originals, atlas, scale, *, head=False)
         source, base, bone_pairs, scale,
         radius=.006 if head else .014,
     )
+    # Keep the broad latissimus origin and humeral tendon on their dedicated
+    # attachment field during contact relaxation. Other muscles keep their
+    # original proximity-derived constraints.
+    cursor = 0
+    for i, count in zip(soft_indices, counts):
+        if "latissimus" in fitted[i][0].lower():
+            original = originals[i]
+            lateral = np.abs(original[:, 0])
+            height = original[:, 1]
+            origin = (lateral <= np.percentile(lateral, 20)) | (height <= np.percentile(height, 18))
+            insertion = (lateral >= np.percentile(lateral, 90)) & (height >= np.percentile(height, 65))
+            anchors = np.flatnonzero(origin | insertion) + cursor
+            soft_points[anchors] = base[anchors]
+            attachments[anchors] = 1.0
+        cursor += count
     if getattr(atlas, "triangles", None) is not None:
         soft_points, _ = relax_tissue(source, base, soft_points, attachments,
                                      [fitted[i][2] for i in soft_indices], counts, scale,
                                      np.asarray(atlas.rest, dtype=np.float32), atlas.triangles, head=head)
     else:
         soft_points, _ = constrain_soft_tissue(soft_points, np.asarray(atlas.rest, dtype=np.float32), None, scale, attachments)
+    contact_weights = {}
     cursor = 0
     for i, count in zip(soft_indices, counts):
         name, _, faces, kind = fitted[i]
+        contact_weights[name] = attachments[cursor:cursor+count].copy()
         fitted[i] = (name, soft_points[cursor:cursor+count], faces, kind)
         cursor += count
     print(f"Z-Anatomy fitted {len(fitted)} meshes; {np.count_nonzero(attachments > .1)} bone contacts.", file=sys.stderr)
+    return contact_weights
 
 
 def load_external_ecorche(
@@ -432,6 +451,7 @@ def load_external_ecorche(
     if z_head and not is_body and (not is_head or dst_ext.max() < .12 or not np.any(atlas.regions[:, 1:] > .05)):
         raise ValueError("Select the complete MetaHuman head skin to fit the Z-Anatomy head.")
     fitted = None
+    contact_weights = {}
     if z_anatomy and is_body:
         registration = AnatomyFit(raw_meshes, atlas.joint_frames or {})
         required = np.stack([registration.target[joint] for joint in (
@@ -445,6 +465,26 @@ def load_external_ecorche(
         torso = TorsoEnvelope(registration, raw_meshes, target, getattr(atlas, "triangles", None))
         feet = {side: FootEnvelope(registration, side, raw_meshes, target) for side in ("l", "r")
                 if f"ball_{side}" in registration.source and f"ball_{side}" in registration.target}
+        head_reg = None
+        head_sub = getattr(atlas, "head_sub_atlas", None)
+        if head_sub is not None:
+            try:
+                from anatomy_head_fit import HeadAnatomyFit
+                # Anchor the base of the cervical spine (C7) directly onto the
+                # fitted thoracic envelope so C7 meets T1 seamlessly with zero gap.
+                neck_base = None
+                src_c7 = next((v for nm, v, _ in raw_meshes if anatomical_name(nm) == "vertebra_c7"), None)
+                if src_c7 is not None and len(src_c7):
+                    c7_pt = src_c7.mean(axis=0) + np.array([0.0, 0.0, 0.012], dtype=np.float64)
+                    neck_base = torso.deform(c7_pt[None, :])[0]
+                head_reg = HeadAnatomyFit(raw_meshes, head_sub, neck_base=neck_base)
+            except Exception as exc:
+                import sys
+                print(f"Whole-human craniofacial head fit unavailable ({exc}); using body lattice for head.", file=sys.stderr)
+        y_neck_lo = float(registration.source.get("neck_01", np.array([0.0, 1.38, 0.0]))[1])
+        y_neck_hi = float(registration.source.get("head", registration.source.get("neck_02", np.array([0.0, 1.50, 0.0])))[1])
+        if y_neck_hi <= y_neck_lo + 0.03:
+            y_neck_hi = y_neck_lo + 0.10
         fitted = []
         originals = []
         for name, vertices, faces in raw_meshes:
@@ -453,21 +493,73 @@ def load_external_ecorche(
                 continue
             source_name = anatomical_name(name)
             side = source_name[-1] if source_name.endswith(("_l", "_r")) else ""
-            if _is_trunk_structure(name):
-                points = torso.deform(vertices)
-            elif kind == "bone" and source_name.startswith("scapula_"):
-                points = torso.fit_scapula(name, vertices)
-            elif kind == "bone" and is_foot_bone(name) and side in feet:
-                points = feet[side].deform(vertices)
-            elif kind == "bone":
-                points = registration.fit_bone(name, vertices)
+            is_body_only_bone = (
+                source_name.startswith(("humerus", "radius", "ulna", "femur", "tibia", "fibula", "vertebra_t", "vertebra_l", "scapula", "clavicle", "hip_bone", "sacrum"))
+                or any(part in source_name for part in ("_rib", "sternum", "intercostal", "thoracis", "pectoralis", "deltoid", "latissimus", "lumborum"))
+            )
+            is_craniofacial_rigid = (
+                kind in ("bone", "cartilage")
+                and (
+                    source_name in ("mandible", "vomer", "frontal_bone", "occipital_bone", "sphenoid_bone", "ethmoid_bone", "nasal_septal_cartilage")
+                    or source_name.startswith((
+                        "maxilla", "parietal_bone", "temporal_bone", "zygomatic_bone",
+                        "nasal_bone", "lacrimal_bone", "palatine_bone", "inferior_nasal_concha",
+                        "lateral_process_of_nasal_septal_cartilage", "major_alar_cartilage",
+                        "minor_alar_cartilage", "upper_", "lower_",
+                    ))
+                )
+            )
+            src_y_min = float(vertices[:, 1].min())
+            src_y_max = float(vertices[:, 1].max())
+            src_y_mid = float(vertices[:, 1].mean())
+            if head_reg is not None and not is_body_only_bone and (is_craniofacial_rigid or src_y_min >= y_neck_hi - 0.035):
+                # Pure craniofacial bone, nasal cartilage, or facial muscle: use eye/mouth/jaw-exact HeadAnatomyFit directly
+                points = head_reg.deform(name, vertices, kind)
             else:
-                points = torso.blend(vertices, registration.fit_muscle(name, vertices))
-                if side in feet:
-                    fraction = np.clip((registration.source[f"foot_{side}"][1] + .025 - vertices[:, 1]) / .05, 0., 1.)
-                    active = fraction > 0.
-                    if active.any():
-                        points[active] += (feet[side].deform(vertices[active]) - points[active]) * fraction[active, None]
+                if _is_trunk_structure(name):
+                    points = torso.deform(vertices)
+                elif kind == "bone" and source_name.startswith("scapula_"):
+                    points = torso.fit_scapula(name, vertices)
+                elif kind == "bone" and source_name.startswith("clavicle_"):
+                    points = torso.fit_clavicle(name, vertices)
+                elif kind == "bone" and is_foot_bone(name) and side in feet:
+                    points = feet[side].deform(vertices)
+                elif kind == "bone":
+                    points = registration.fit_bone(name, vertices)
+                elif kind == "muscle" and "latissimus" in source_name:
+                    points = torso.fit_latissimus(name, vertices, faces)
+                elif kind == "muscle" and "trapezius" in source_name:
+                    points = torso.fit_trapezius(name, vertices, head_reg=head_reg)
+                elif kind == "muscle" and "gluteus" in source_name:
+                    points = torso.fit_gluteus(name, vertices)
+                elif kind == "muscle" and any(
+                    nk in source_name for nk in (
+                        "sternocleidomastoid", "platysma", "omohyoid", "sternohyoid",
+                        "sternothyroid", "thyrohyoid", "scalene", "longus_colli",
+                        "longus_capitis", "splenius", "levator_scapulae", "semispinalis_capitis",
+                    )
+                ):
+                    # Route bilateral cervical/neck muscles symmetrically via torso + head_reg
+                    # instead of the asymmetric Delaunay body lattice (fixes L/R SCM offset).
+                    points = torso.deform(vertices)
+                else:
+                    points = torso.blend(vertices, registration.fit_muscle(name, vertices))
+                    if side in feet:
+                        fraction = np.clip((registration.source[f"foot_{side}"][1] + .025 - vertices[:, 1]) / .05, 0., 1.)
+                        active = fraction > 0.
+                        if active.any():
+                            points[active] += (feet[side].deform(vertices[active]) - points[active]) * fraction[active, None]
+                # Smoothly blend neck-spanning muscles/vertebrae (SCM, platysma, C-spine)
+                # between body registration at C7 and exact craniofacial fit at C1/skull base.
+                # (trapezius already incorporates head_reg directly inside fit_trapezius.)
+                if head_reg is not None and not is_body_only_bone and "trapezius" not in source_name and src_y_max > y_neck_lo - 0.01:
+                    h_pts = head_reg.deform(name, vertices, kind)
+                    if kind == "bone" and src_y_mid >= y_neck_hi - 0.02:
+                        points = h_pts
+                    else:
+                        t_n = np.clip((vertices[:, 1] - y_neck_lo) / (y_neck_hi - y_neck_lo), 0.0, 1.0)
+                        w_h = (t_n * t_n * (3.0 - 2.0 * t_n)).astype(np.float32)[:, None]
+                        points = ((1.0 - w_h) * points + w_h * h_pts).astype(np.float32)
             # Body and head are separate MetaHuman skins. Scope the anatomy to
             # this skin while retaining complete anatomical mesh topology.
             center_height = points.mean(axis=0) @ registration.target_up
@@ -475,7 +567,7 @@ def load_external_ecorche(
                 continue
             fitted.append((name, points, faces, kind))
             originals.append(vertices)
-        _constrain_registered_tissue(fitted, originals, atlas, registration.scale)
+        contact_weights = _constrain_registered_tissue(fitted, originals, atlas, registration.scale)
         dst_anchor = registration.target["pelvis"]
     elif z_head and is_head:
         from anatomy_head_fit import HeadAnatomyFit
@@ -502,7 +594,7 @@ def load_external_ecorche(
                     continue
                 fitted.append((name, points, faces, kind))
                 originals.append(vertices)
-            _constrain_registered_tissue(fitted, originals, atlas, registration.scale, head=True)
+            contact_weights = _constrain_registered_tissue(fitted, originals, atlas, registration.scale, head=True)
             dst_anchor = registration.target_eye
 
     # Auto-fit external écorché to target MetaHuman using UNIFORM scale (never
@@ -560,7 +652,7 @@ def load_external_ecorche(
                     points = (points + displacement * np.minimum(1., limit / np.maximum(magnitude, 1e-8))[:, None]).astype(np.float32)
                 fitted.append((name, points, faces, kind))
                 originals.append(vertices)
-            _constrain_registered_tissue(fitted, originals, atlas, u_scale, head=True)
+            contact_weights = _constrain_registered_tissue(fitted, originals, atlas, u_scale, head=True)
     elif fitted is None:
         all_src = np.vstack([m[1] for m in raw_meshes])
         s_min, s_max = all_src.min(axis=0), all_src.max(axis=0)
@@ -631,6 +723,7 @@ def load_external_ecorche(
             muscle_scale=1.0,
             is_external=True,
             is_registered=fitted_kind is not None,
+            attachment_weights=contact_weights.get(name),
         ))
     return bodies
 
@@ -640,13 +733,19 @@ def compute_skin_to_ecorche_fat_depth(
     bodies: list[EcorcheBody],
     *,
     max_depth: float = 0.035,
+    skin_normals: np.ndarray | None = None,
+    signed: bool = False,
 ) -> np.ndarray | None:
     """Estimate subcutaneous fat thickness at every skin vertex as the distance
     from the outer skin to the nearest imported bone, cartilage, or muscle surface.
     """
     inner_bodies = [b for b in bodies if b.kind in ("bone", "cartilage", "muscle") and len(b.verts) > 0]
     if inner_bodies and all(getattr(b, "is_registered", False) for b in inner_bodies):
-        from anatomy_fit import tissue_surface_distance
+        from anatomy_fit import tissue_surface_distance, signed_inward_tissue_clearance
+        if skin_normals is not None:
+            depth = signed_inward_tissue_clearance(skin_rest, skin_normals, inner_bodies, max_depth)
+            if depth is not None:
+                return np.clip(depth, -float(max_depth) if signed else 0.0, float(max_depth)).astype(np.float32)
         distance = tissue_surface_distance(np.asarray(skin_rest, dtype=np.float32), inner_bodies, max_depth)
         if distance is not None:
             return np.clip(distance, .002, float(max_depth)).astype(np.float32)

@@ -533,7 +533,7 @@ if n.data.operation=="camera"{if let Some(cam)=&n.data.camera{value["camera"]=se
         }
         if n.data.operation=="instancer" {value["instancer"]=serde_json::to_value(&n.data.instancer).unwrap();}
         if n.data.operation=="delete" {value["deletePaths"]=serde_json::to_value(&n.data.delete_paths).unwrap();}
-        if n.data.operation=="group"{if let Some(gn)=&n.data.group_name {value["groupName"]=serde_json::to_value(gn).unwrap();}}
+        if n.data.operation=="group"{if let Some(gn)=&n.data.group_name {value["groupName"]=serde_json::to_value(gn).unwrap();}if let Some(gm)=&n.data.group_mode {value["groupMode"]=serde_json::to_value(gm).unwrap();}}
         if n.data.operation=="restructure"{if let Some(rr)=&n.data.restructure_rules {value["restructureRules"]=serde_json::to_value(rr).unwrap();}}
         if n.data.operation=="source"{if let Some(rules)=&n.data.source_replacements {value["sourceReplacements"]=serde_json::to_value(rules).unwrap();}}
         if operation == "source" && n.data.source_pass_through == Some(false) {

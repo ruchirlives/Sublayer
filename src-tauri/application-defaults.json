@@ -2,6 +2,7 @@
   "version": 1,
   "revision": 1,
   "megascansLibrary": {"libraryRoot":"","downloadsDirs":[],"socketEnabled":true,"socketPort":24981},
+  "defaultEcorchePath": "",
   "applications": [
     {
       "id": "blender",

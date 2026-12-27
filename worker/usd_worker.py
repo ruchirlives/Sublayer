@@ -1366,6 +1366,22 @@ class Viewport:
                     expected_graph = graph_after_groom_commit(self.current_graph, tid, committed_groom_deltas)
                     if expected_graph is not None:
                         self.pending_groom_graph = (expected_graph, request.get('cameraSession'), request.get('frame'))
+        inv_vc = view_conversion.GetInverse()
+        s_eye = inv_vc.Transform(eye)
+        s_fwd = inv_vc.TransformDir(-forward).GetNormalized()
+        s_right = inv_vc.TransformDir(right).GetNormalized()
+        s_up = inv_vc.TransformDir(camera_up).GetNormalized()
+        s_ortho_hh = float(inv_vc.TransformDir(camera_up * ortho_half_height).GetLength())
+        storm_cam_basis = {
+            'origin': (float(s_eye[0]), float(s_eye[1]), float(s_eye[2])),
+            'forward': (float(s_fwd[0]), float(s_fwd[1]), float(s_fwd[2])),
+            'right': (float(s_right[0]), float(s_right[1]), float(s_right[2])),
+            'up': (float(s_up[0]), float(s_up[1]), float(s_up[2])),
+            'tan_half_fov': float(math.tan(math.radians(fov * 0.5))),
+            'aspect': float(aspect),
+            'orthographic': is_ortho,
+            'ortho_half_height': s_ortho_hh,
+        }
         cache_brush = request.get('cacheBrush')
         committed_cache_deltas = None
         committed_cache_masks = None
@@ -1391,22 +1407,7 @@ class Viewport:
                         sys.path.insert(0, _cand)
                         break
                 import cache_edit as _cache_edit
-                inv_vc = view_conversion.GetInverse()
-                s_eye = inv_vc.Transform(eye)
-                s_fwd = inv_vc.TransformDir(-forward).GetNormalized()
-                s_right = inv_vc.TransformDir(right).GetNormalized()
-                s_up = inv_vc.TransformDir(camera_up).GetNormalized()
-                s_ortho_hh = float(inv_vc.TransformDir(camera_up * ortho_half_height).GetLength())
-                cam_basis = {
-                    'origin': (float(s_eye[0]), float(s_eye[1]), float(s_eye[2])),
-                    'forward': (float(s_fwd[0]), float(s_fwd[1]), float(s_fwd[2])),
-                    'right': (float(s_right[0]), float(s_right[1]), float(s_right[2])),
-                    'up': (float(s_up[0]), float(s_up[1]), float(s_up[2])),
-                    'tan_half_fov': float(math.tan(math.radians(fov * 0.5))),
-                    'aspect': float(aspect),
-                    'orthographic': is_ortho,
-                    'ortho_half_height': s_ortho_hh,
-                }
+                cam_basis = storm_cam_basis
                 c_started = time.perf_counter()
                 with Usd.EditContext(stage, stage.GetSessionLayer()):
                     c_updates = _cache_edit.step_cache_brush(
@@ -2003,6 +2004,10 @@ class Viewport:
                 'cacheEditDeltas': committed_cache_deltas,
                 'cacheEditMasks': committed_cache_masks,
                 'cacheSimMs': cache_sim_ms,
+                'surfaceDots': (
+                    __import__('cache_edit').project_session_dots(stage, storm_cam_basis, frame=frame)
+                    if 'cache_edit' in sys.modules else []
+                ),
                 'updateKind': 'groom-commit' if groom_committed else None,
                 'invalidShaderInputs':shader_issues,
                 'missingAssets': missing_assets,

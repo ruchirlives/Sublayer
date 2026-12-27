@@ -17,6 +17,7 @@ import {
   type StoredProject,
 } from "./fileRegistry";
 import { NumberInput } from "./NumberInput";
+import { useApplicationCatalog } from "./applicationProfiles";
 
 const FABRIC_PRESETS: Record<
   Exclude<CacheEditFabricPreset, "custom">,
@@ -147,7 +148,12 @@ export function CacheEditInspector({
   }, [nodeId]);
 
   const patch = (partial: Partial<CacheEditSettings>) => {
-    onChange({ ...settings, ...partial });
+    const next = { ...settings, ...partial };
+    const fitInputs = ["targetQuery", "ecorchePath", "ecorcheOffset", "ecorcheScale"] as const;
+    if (fitInputs.some((key) => JSON.stringify(next[key]) !== JSON.stringify(settings[key]))) {
+      delete next.anatomyFits;
+    }
+    onChange(next);
   };
 
   const updateLayer = (layerId: string, partial: Partial<CacheEditLayer>) => {
@@ -196,6 +202,11 @@ export function CacheEditInspector({
   const frame = Math.round(currentFrame);
   const wind = settings.simWind ?? [0, 0, 0];
 
+  const { catalog } = useApplicationCatalog();
+  const globalEcorche = catalog.defaultEcorchePath?.trim() || "";
+  const isProceduralOverride = settings.ecorchePath === "__procedural__";
+  const effectiveEcorche = isProceduralOverride ? "" : (settings.ecorchePath || globalEcorche);
+  const usingGlobalEcorche = !settings.ecorchePath && Boolean(globalEcorche);
   return (
     <div className="cache-edit-inspector inspector-stack">
       <section className="inspector-section inspector-stack" aria-label="Sculpt target">
@@ -211,26 +222,40 @@ export function CacheEditInspector({
           {stageRange && ` Stage range ${stageRange[0]}–${stageRange[1]}.`}
         </p>
         <SettingsTable name="Sculpt target">
-          <Setting label="Target mesh" description="Choose which upstream mesh receives strokes and cloth simulation.">
-            <select
-              aria-label="Target mesh"
-              value={meshes.some((mesh) => mesh.path === settings.targetQuery)
-                ? settings.targetQuery : settings.targetQuery ? "__custom__" : ""}
-              onChange={(e) => {
-                if (e.target.value !== "__custom__") patch({ targetQuery: e.target.value });
-              }}
-            >
-              <option value="">All editable meshes</option>
-              {meshes.map((mesh) => (
-                <option key={mesh.path} value={mesh.path}>
-                  {mesh.name} ({mesh.vertexCount.toLocaleString()} verts
-                  {mesh.timeSampleCount ? `, ${mesh.timeSampleCount} samples` : ", static"})
-                </option>
-              ))}
-              {settings.targetQuery && !meshes.some((mesh) => mesh.path === settings.targetQuery) && (
-                <option value="__custom__">Custom query</option>
-              )}
-            </select>
+          <Setting label="Target mesh" description="Choose which upstream mesh (or welded Body + Head character) receives strokes and simulation.">
+            {(() => {
+              const bodyMesh = meshes.find((m) => m.name.toLowerCase().startsWith("body_lod0"));
+              const headMesh = meshes.find((m) => m.name.toLowerCase().startsWith("head_lod0"));
+              const wholeQuery = bodyMesh && headMesh ? `${bodyMesh.path}, ${headMesh.path}` : "";
+              const knownMatch =
+                (wholeQuery && settings.targetQuery === wholeQuery) ||
+                meshes.some((mesh) => mesh.path === settings.targetQuery);
+              return (
+                <select
+                  aria-label="Target mesh"
+                  value={knownMatch ? settings.targetQuery : settings.targetQuery ? "__custom__" : ""}
+                  onChange={(e) => {
+                    if (e.target.value !== "__custom__") patch({ targetQuery: e.target.value });
+                  }}
+                >
+                  <option value="">All editable meshes</option>
+                  {wholeQuery && bodyMesh && headMesh && (
+                    <option value={wholeQuery}>
+                      Whole Character (Body + Head, {(bodyMesh.vertexCount + headMesh.vertexCount).toLocaleString()} verts)
+                    </option>
+                  )}
+                  {meshes.map((mesh) => (
+                    <option key={mesh.path} value={mesh.path}>
+                      {mesh.name} ({mesh.vertexCount.toLocaleString()} verts
+                      {mesh.timeSampleCount ? `, ${mesh.timeSampleCount} samples` : ", static"})
+                    </option>
+                  ))}
+                  {settings.targetQuery && !knownMatch && (
+                    <option value="__custom__">Custom query</option>
+                  )}
+                </select>
+              );
+            })()}
           </Setting>
           <Setting label="Prim path or query" description="Enter USD prim paths or a pattern. Use * for all editable meshes.">
             <CanvasReferenceInput multiplePrims
@@ -440,10 +465,41 @@ export function CacheEditInspector({
               <Numeric label="Anatomy intensity" value={settings.anatomyIntensity ?? 1.0} min={0.1} max={100} step={0.5}
                 onValue={(v) => patch({ anatomyIntensity: clamp(v, 0.1, 100) })} />
             </Setting>
-            <Setting label="Écorché asset (USD / OBJ / Blend)" description="Select the external anatomy, then use Fit in the sculpt viewport. Full Z-Anatomy automatically fits to supported MetaHuman joints and skin.">
+            <Setting label="Anatomy collider" description="External scene meshes (e.g. belts, straps, armor) that compress and constrain soft-body fat during Apply All and AnatomyPhys. Auto detects any overlapping non-character mesh.">
+              <CanvasReferenceSelect aria-label="Anatomy collider"
+                value={
+                  (settings.anatomyColliderQuery ?? "__auto__") === "__auto__" ||
+                  (settings.anatomyColliderQuery ?? "__auto__") === "__none__" ||
+                  meshes.some((mesh) => mesh.path === settings.anatomyColliderQuery)
+                    ? (settings.anatomyColliderQuery ?? "__auto__")
+                    : "__custom__"
+                }
+                title={settings.anatomyColliderQuery ?? "__auto__"}
+                onValueChange={(path) => { if (path !== "__custom__") patch({ anatomyColliderQuery: path }); }}>
+                <option value="__auto__">Auto (overlapping meshes)</option>
+                <option value="__none__">None</option>
+                {meshes.map((mesh) => (
+                  <option key={mesh.path} value={mesh.path}>{mesh.name} ({mesh.vertexCount.toLocaleString()} verts)</option>
+                ))}
+                {settings.anatomyColliderQuery &&
+                  settings.anatomyColliderQuery !== "__auto__" &&
+                  settings.anatomyColliderQuery !== "__none__" &&
+                  !meshes.some((mesh) => mesh.path === settings.anatomyColliderQuery) && (
+                    <option value="__custom__">Custom: {settings.anatomyColliderQuery}</option>
+                  )}
+              </CanvasReferenceSelect>
+            </Setting>
+            <Setting label="Écorché asset (USD / OBJ / Blend)" description="Uses the global Applications → Anatomy / Écorché default when unset. Override per node or switch to Built-in procedural here.">
               <div style={{ display: "flex", gap: 6, alignItems: "center", width: "100%" }}>
-                <span style={{ flex: 1, fontSize: 11, opacity: 0.85, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={settings.ecorchePath || "Built-in procedural écorché"}>
-                  {settings.ecorchePath ? settings.ecorchePath.split(/[\\/]/).pop() : "Built-in procedural"}
+                <span
+                  style={{ flex: 1, fontSize: 11, opacity: 0.85, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                  title={isProceduralOverride ? "Built-in procedural écorché (node override)" : (effectiveEcorche || "Built-in procedural écorché")}
+                >
+                  {isProceduralOverride
+                    ? "Built-in procedural (override)"
+                    : effectiveEcorche
+                      ? `${effectiveEcorche.split(/[\\/]/).pop()}${usingGlobalEcorche ? " (Global default)" : ""}`
+                      : "Built-in procedural"}
                 </span>
                 <button
                   type="button"
@@ -459,13 +515,22 @@ export function CacheEditInspector({
                 >
                   Browse
                 </button>
-                {settings.ecorchePath && (
-                  <button type="button" onClick={() => patch({ ecorchePath: undefined })}>
-                    Clear
+                {settings.ecorchePath ? (
+                  <button type="button" onClick={() => patch({ ecorchePath: undefined })} title={globalEcorche ? "Revert to global Applications default" : "Revert to built-in procedural"}>
+                    {globalEcorche ? "Default" : "Clear"}
                   </button>
-                )}
+                ) : globalEcorche ? (
+                  <button type="button" onClick={() => patch({ ecorchePath: "__procedural__" })} title="Override this node to use the built-in procedural écorché instead of the global default">
+                    Procedural
+                  </button>
+                ) : null}
               </div>
             </Setting>
+            {Boolean(Object.keys(settings.anatomyFits ?? {}).length) && (
+              <Setting label="Saved anatomy fit" description="The fitted anatomy is stored in this project and reused when its target geometry and alignment still match.">
+                <span>{Object.keys(settings.anatomyFits ?? {}).length} fitted mesh(es)</span>
+              </Setting>
+            )}
             <Setting label="Écorché offset (X, Y, Z)" description="Fine-tune écorché position (meters) relative to the character while inspecting with vBone/vMusc.">
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 4 }}>
                 {(["X", "Y", "Z"] as const).map((axis, idx) => {

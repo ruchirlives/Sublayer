@@ -2390,6 +2390,7 @@ def step_cloth_live_physics(
                 pts_attr.Set(Vt.Vec3fArray.FromNumpy(np.ascontiguousarray(local_pts, dtype=np.float32)), tc)
                 # Also sync into live CacheMeshSession so subsequent brush edits start from the live-draped pose
                 _CACHE_SESSIONS.clear()
+                _WHOLE_HUMAN_SESSIONS.clear()
             updates.append((prim_path, local_pts))
 
     return updates
@@ -2789,12 +2790,14 @@ def apply_cache_edit(stage, cfg: dict | None, skip_deleted_paths=None):
 
 
 _CACHE_SESSIONS: OrderedDict[tuple, "CacheMeshSession"] = OrderedDict()
+_WHOLE_HUMAN_SESSIONS: OrderedDict[tuple, "CacheMeshSession"] = OrderedDict()
 _MAX_CACHE_SESSIONS = 12
 
 
 def reset_cache_sessions():
     """Clear all live cache-edit GPU/CPU brush sessions and cloth simulation cache."""
     _CACHE_SESSIONS.clear()
+    _WHOLE_HUMAN_SESSIONS.clear()
     _CLOTH_SIM_CACHE.clear()
 
 
@@ -3111,9 +3114,34 @@ class CacheMeshSession:
 
     def _ecorche_settings(self, cfg):
         """Invalidate fitted anatomy for any source revision or alignment edit."""
+        import json as _json
         import os
         cfg = cfg if isinstance(cfg, dict) else {}
-        path = cfg.get("ecorchePath") or None
+        raw_path = cfg.get("ecorchePath")
+        if raw_path == "__procedural__":
+            path = None
+        elif raw_path:
+            path = raw_path
+        else:
+            # Fall back to global Applications -> Anatomy / Écorché default in applications.json
+            path = None
+            appdata = os.environ.get("APPDATA")
+            if appdata:
+                apps_json = os.path.join(appdata, "com.orchflow.desktop", "applications.json")
+                try:
+                    st = os.stat(apps_json)
+                    cache_sig = (apps_json, st.st_mtime_ns, st.st_size)
+                    cached = getattr(CacheMeshSession, "_global_ecorche_cache", None)
+                    if cached and cached[0] == cache_sig:
+                        path = cached[1]
+                    else:
+                        with open(apps_json, "r", encoding="utf-8") as fh:
+                            data = _json.load(fh)
+                        cand = str(data.get("defaultEcorchePath") or "").strip()
+                        path = cand if cand else None
+                        CacheMeshSession._global_ecorche_cache = (cache_sig, path)
+                except Exception:
+                    path = None
         offset = tuple(cfg.get("ecorcheOffset") or (0., 0., 0.))
         scale = tuple(cfg.get("ecorcheScale") or (1., 1., 1.))
         revision = None
@@ -3130,6 +3158,49 @@ class CacheMeshSession:
             self._ecorche_path, self._ecorche_offset, self._ecorche_scale = path, offset, scale
             self._ecorche_sig = signature
         return path, offset, scale
+
+    def _ensure_anatomy_atlas(self, stage):
+        if not hasattr(self, "anatomy_atlas"):
+            import anatomy_brush
+            rest = _points_to_world_np(self.base_local_pts, self.world_mat, np)
+            self.anatomy_atlas = anatomy_brush.build_atlas(
+                stage.GetPrimAtPath(self.prim_path), rest, _recompute_normals_cpu(rest, self.tris),
+                self.anatomy_joint_frames,
+            )
+            if self.anatomy_atlas is not None:
+                self.anatomy_atlas.triangles = self.tris.reshape(-1, 3)
+        return self.anatomy_atlas
+
+    def _prepare_anatomy_solver(self, cfg, stage, gravity, sag_gravity, *, cached_only=False, force_refit=False):
+        from anatomy_fit_cache import fingerprint, decode
+        from newton_tissue import NewtonTissueSession
+        path, offset, scale = self._ecorche_settings(cfg)
+        if not force_refit and getattr(self, "newton_tissue", None) is not None:
+            return self.newton_tissue
+        atlas = self._ensure_anatomy_atlas(stage)
+        if atlas is None:
+            return None
+        key = None
+        fitted = None
+        records = cfg.get("anatomyFits") or {}
+        record = records.get(self.prim_path)
+        try:
+            key = fingerprint(atlas, path, offset, scale)
+            if not force_refit:
+                fitted = decode(record, key, atlas)
+        except (OSError, RuntimeError, ValueError) as exc:
+            sys.stderr.write(f"Anatomy fit invalidated: {exc}\n")
+        if cached_only and fitted is None:
+            return None
+        self.sync_pos_from_gpu()
+        self.newton_tissue = NewtonTissueSession(
+            atlas, tris=self.tris, initial_skin=self.pos_world,
+            ecorche_path=path, ecorche_offset=offset, ecorche_scale=scale,
+            fitted_anatomy=fitted, gravity=gravity, gravity_strength=sag_gravity,
+        )
+        self._anatomy_fit_key = key
+        self._loaded_anatomy_fit = record if fitted is not None else None
+        return self.newton_tissue
 
     def _ensure_fine_adj(self):
         """Lazily build fine-mesh 1-ring CSR adjacency for sculpt brushes."""
@@ -3229,9 +3300,111 @@ class CacheMeshSession:
         self._wp_collider_mesh = wp.Mesh(points=self._wp_collider_pts, indices=self._wp_collider_tris)
         self._collider_key = key
 
+    def ensure_anatomy_collider(self, stage, cfg: dict | None):
+        """Build (or reuse) a GPU Warp BVH for external scene meshes intersecting the character (e.g. belts, armor).
+
+        Supports Option 3 selection:
+          - Explicit `anatomyColliderQuery` (or non-target `colliderQuery` fallback)
+          - `"__auto__"` (default): automatically discovers visible overlapping scene meshes while
+            excluding target character meshes, anatomy previews, and MetaHuman eyes/teeth/hair sub-meshes.
+          - `"__none__"`: disables external scene collisions cleanly.
+        """
+        if not self._gpu_ready or stage is None:
+            return None
+        cfg = cfg if isinstance(cfg, dict) else {}
+        excluded_paths = {self.prim_path}
+        for pp in getattr(self, "_part_paths", ()):
+            excluded_paths.add(pp)
+        raw_q = str(cfg.get("anatomyColliderQuery") or "").strip()
+        if not raw_q:
+            cq = str(cfg.get("colliderQuery") or "").strip()
+            if cq and cq != "__none__" and cq not in excluded_paths:
+                raw_q = cq
+            else:
+                raw_q = "__auto__"
+        if raw_q == "__none__":
+            self._wp_anatomy_collider_mesh = None
+            self._anatomy_collider_key = (id(stage), "__none__", round(self.frame, 4))
+            return None
+
+        key = (id(stage), raw_q, round(self.frame, 4))
+        if getattr(self, "_anatomy_collider_key", None) == key:
+            return getattr(self, "_wp_anatomy_collider_mesh", None)
+
+        from pxr import Usd, UsdGeom
+
+        p_min = self.pos_world.min(axis=0) - 0.12
+        p_max = self.pos_world.max(axis=0) + 0.12
+        tc = Usd.TimeCode(self.frame) if self.is_animated else Usd.TimeCode.Default()
+        xform_cache = UsdGeom.XformCache(tc)
+        bbox_cache = UsdGeom.BBoxCache(tc, [UsdGeom.Tokens.default_, UsdGeom.Tokens.render])
+
+        _AUTO_SKIP_SUBSTRS = (
+            "eye", "teeth", "saliva", "cartilage", "eyelash", "eyebrow",
+            "beard", "mustache", "peachfuzz", "hair", "scalp", "lash",
+            "brow", "cornea", "lacrimal", "tongue", "gum",
+        )
+        collider_prims = []
+        for prim in stage.Traverse(Usd.TraverseInstanceProxies()):
+            if not prim.IsA(UsdGeom.Mesh):
+                continue
+            pp = str(prim.GetPath())
+            if pp in excluded_paths or pp.startswith("/__Sublayer"):
+                continue
+            img = UsdGeom.Imageable(prim)
+            if img.ComputeVisibility(tc) == UsdGeom.Tokens.invisible:
+                continue
+            purpose = img.ComputePurpose()
+            if purpose in (UsdGeom.Tokens.guide, UsdGeom.Tokens.proxy):
+                continue
+            if raw_q == "__auto__":
+                low = prim.GetName().lower()
+                if any(tok in low for tok in _AUTO_SKIP_SUBSTRS):
+                    continue
+                try:
+                    rng = bbox_cache.ComputeWorldBound(prim).ComputeAlignedRange()
+                    if rng.IsEmpty():
+                        continue
+                    bmin = np.array(rng.GetMin(), dtype=np.float64)
+                    bmax = np.array(rng.GetMax(), dtype=np.float64)
+                    if np.any(bmax < p_min) or np.any(bmin > p_max):
+                        continue
+                except Exception:
+                    continue
+                collider_prims.append(prim)
+            else:
+                if _mesh_query_matches(pp, raw_q):
+                    collider_prims.append(prim)
+
+        if not collider_prims:
+            self._wp_anatomy_collider_mesh = None
+            self._anatomy_collider_key = key
+            return None
+
+        skel_ctx = _build_skel_context(stage)
+        c_pts, c_tris, _ = _build_merged_collider_mesh(
+            collider_prims, tc, xform_cache, p_min, p_max, np, skel_ctx=skel_ctx
+        )
+        if c_pts is None or c_tris is None or c_pts.shape[0] == 0 or c_tris.size == 0:
+            self._wp_anatomy_collider_mesh = None
+            self._anatomy_collider_key = key
+            return None
+        wp = self._wp
+        self._wp_anat_col_pts = wp.array(np.ascontiguousarray(c_pts, dtype=np.float32), dtype=wp.vec3, device=self._dev)
+        self._wp_anat_col_tris = wp.array(np.ascontiguousarray(c_tris.ravel(), dtype=np.int32), dtype=int, device=self._dev)
+        self._wp_anatomy_collider_mesh = wp.Mesh(points=self._wp_anat_col_pts, indices=self._wp_anat_col_tris)
+        self._anatomy_collider_key = key
+        return self._wp_anatomy_collider_mesh
+
     def sync_pos_from_gpu(self):
         if self._gpu_ready:
             self.pos_world = self._wp_pos.numpy()
+
+    def sync_pos_to_gpu(self):
+        if self._gpu_ready:
+            self._wp_pos.assign(np.ascontiguousarray(self.pos_world, dtype=np.float32))
+            self._wp_vel.zero_()
+            self._recompute_normals_gpu()
 
     def sync_mask_from_gpu(self):
         if self._gpu_ready:
@@ -3433,16 +3606,7 @@ class CacheMeshSession:
         radius = fallback_radius
         if tool in ("muscle", "fat", "bone", "cartilage", "skinStretch") or brush.get("anatomyRelax") or brush.get("anatomyGlobal") or brush.get("anatomyPrepare") or brush.get("anatomyReset"):
             import anatomy_brush
-
-            if not hasattr(self, "anatomy_atlas"):
-                rest = _points_to_world_np(self.base_local_pts, self.world_mat, np)
-                self.anatomy_atlas = anatomy_brush.build_atlas(
-                    stage.GetPrimAtPath(self.prim_path), rest, _recompute_normals_cpu(rest, self.tris),
-                    self.anatomy_joint_frames,
-                )
-                if self.anatomy_atlas is not None:
-                    self.anatomy_atlas.triangles = self.tris.reshape(-1, 3)
-            if self.anatomy_atlas is None:
+            if self._ensure_anatomy_atlas(stage) is None:
                 return False
         if brush.get("anatomyReset"):
             self.push_undo()
@@ -3463,20 +3627,27 @@ class CacheMeshSession:
                 else (cfg.get("anatomyGravity", 0.65) if isinstance(cfg, dict) else 0.65)
             )
             try:
-                ecorche_p, ecorche_off, ecorche_scl = self._ecorche_settings(cfg)
-                if not hasattr(self, "newton_tissue") or self.newton_tissue is None:
-                    self.sync_pos_from_gpu()
-                    from newton_tissue import NewtonTissueSession
-                    self.newton_tissue = NewtonTissueSession(
-                        self.anatomy_atlas,
-                        tris=self.tris,
-                        initial_skin=self.pos_world,
-                        ecorche_path=ecorche_p,
-                        ecorche_offset=ecorche_off,
-                        ecorche_scale=ecorche_scl,
-                        gravity=gravity,
-                        gravity_strength=sag_gravity,
-                    )
+                # Explicitly clicking Fit refits anatomy to the LIVE sculpted mesh surface
+                # (so skull, jaw, zygoma, and body scale cleanly to any sculpted changes!)
+                self.sync_pos_from_gpu()
+                if self.anatomy_atlas is not None and len(self.pos_world) == len(self.anatomy_atlas.rest):
+                    delta_max = float(np.max(np.linalg.norm(self.pos_world - self.anatomy_atlas.rest, axis=1)))
+                    if delta_max > 1.0e-4:
+                        live_rest = self.pos_world.astype(np.float32).copy()
+                        live_norms = _recompute_normals_cpu(live_rest, self.tris)
+                        self.anatomy_atlas.rest = live_rest
+                        self.anatomy_atlas.normals = live_norms
+                        head_sub = getattr(self.anatomy_atlas, "head_sub_atlas", None)
+                        weld = getattr(self, "_weld_map", None)
+                        if head_sub is not None and weld is not None:
+                            _b_pts, h_pts = weld.split(live_rest)
+                            head_sub.rest = h_pts.astype(np.float32).copy()
+                            if getattr(head_sub, "triangles", None) is not None:
+                                head_sub.normals = _recompute_normals_cpu(head_sub.rest, head_sub.triangles)
+                        # Force fresh fit against the updated sculpted skin
+                        self.newton_tissue = None
+                        self._cached_ecorche_bodies = None
+                self._prepare_anatomy_solver(cfg, stage, gravity, sag_gravity, force_refit=True)
                 if brush.get("skinTension") is not None:
                     self.newton_tissue.set_skin_tension(float(brush["skinTension"]))
                 # Warm up the CUDA VBD kernel with 1 zero-gravity step without modifying skin
@@ -3484,14 +3655,17 @@ class CacheMeshSession:
                 self.newton_tissue.relax_and_solve(substeps=1)
                 self.newton_tissue.set_gravity_strength(sag_gravity)
             except Exception as exc:
+                self._anatomy_prepare_failed = True
                 sys.stderr.write(f"Anatomy solver prepare failed: {exc}\n")
             return False
         if brush.get("anatomyRelax") or brush.get("anatomyGlobal"):
             if brush.get("anatomyGlobal") or brush.get("commitUsd"):
                 self.push_undo()
-            self.sync_pos_from_gpu()
-            self.sync_mask_from_gpu()
-            self._ensure_fine_adj()
+            continuous = bool(brush.get("anatomyRelax") and not brush.get("commitUsd"))
+            if not continuous or not getattr(self, "_anatomy_live_synced", False):
+                self.sync_pos_from_gpu()
+                self.sync_mask_from_gpu()
+            self._anatomy_live_synced = continuous
             gravity = (0, 0, -1) if UsdGeom.GetStageUpAxis(stage) == UsdGeom.Tokens.z else (0, -1, 0)
             sag_gravity = float(
                 brush.get("anatomyGravity")
@@ -3504,21 +3678,15 @@ class CacheMeshSession:
                 else (cfg.get("anatomyIntensity", 1.0) if isinstance(cfg, dict) else 1.0)
             )
             try:
-                ecorche_p, ecorche_off, ecorche_scl = self._ecorche_settings(cfg)
-                if not hasattr(self, "newton_tissue") or self.newton_tissue is None:
-                    from newton_tissue import NewtonTissueSession
-                    self.newton_tissue = NewtonTissueSession(
-                        self.anatomy_atlas,
-                        tris=self.tris,
-                        initial_skin=self.pos_world,
-                        ecorche_path=ecorche_p,
-                        ecorche_offset=ecorche_off,
-                        ecorche_scale=ecorche_scl,
-                        gravity=gravity,
-                        gravity_strength=sag_gravity,
-                    )
+                # Reuse the already-fitted solver (or cached anatomyFits); only explicit
+                # Fit (anatomyPrepare) should force a full 642-mesh Z-Anatomy refit!
+                self._prepare_anatomy_solver(cfg, stage, gravity, sag_gravity, force_refit=False)
                 if self.newton_tissue is None:
                     return False
+                if hasattr(self.newton_tissue, "set_external_collider"):
+                    ext_col = self.ensure_anatomy_collider(stage, cfg)
+                    col_margin = float(cfg.get("clothCollisionMargin", 0.002) if isinstance(cfg, dict) else 0.002)
+                    self.newton_tissue.set_external_collider(ext_col, margin=min(max(col_margin, 0.001), 0.015))
                 self.newton_tissue.set_gravity_strength(sag_gravity)
                 if brush.get("skinTension") is not None:
                     self.newton_tissue.set_skin_tension(float(brush["skinTension"]))
@@ -3526,16 +3694,18 @@ class CacheMeshSession:
                     self.newton_tissue.solver.iterations = max(1, min(32, int(brush["simIterations"])))
                 n_sub = max(1, min(32, int(brush.get("simSubsteps") or (10 if brush.get("anatomyGlobal") else 16))))
                 if brush.get("anatomyGlobal"):
-                    global_amt = float(brush.get("anatomyGlobalAmount", 5.0))
-                    if invert:
-                        global_amt = -global_amt
                     g_tool = tool if tool in ("fat", "muscle", "skinStretch") else "fat"
+                    global_amt = float(brush.get("anatomyGlobalAmount", 150.0))
+                    if invert and g_tool == "skinStretch":
+                        global_amt = -global_amt
                     new_skin = self.newton_tissue.apply_global_and_solve(
-                        g_tool, global_amt, intensity=anatomy_intensity, substeps=n_sub
+                        g_tool, global_amt, intensity=anatomy_intensity, substeps=n_sub,
+                        progress=brush.get("_anatomyProgress"),
                     )
                 else:
-                    relax_sub = 2 if not brush.get("commitUsd") else min(n_sub, 6)
-                    new_skin = self.newton_tissue.relax_and_solve(substeps=relax_sub)
+                    live_step = not brush.get("commitUsd")
+                    relax_sub = 1 if live_step else 0
+                    new_skin = self.newton_tissue.relax_and_solve(substeps=relax_sub, dt=1.0/30.0, live=live_step)
                 mobility = np.clip(1.0 - self.mask, 0.0, 1.0)
                 if getattr(self.newton_tissue, "boundary_pin", None) is not None:
                     mobility = np.where(self.newton_tissue.boundary_pin, 0.0, mobility)
@@ -3550,13 +3720,20 @@ class CacheMeshSession:
                 if self.anatomy_atlas.protection is not None:
                     hard_pin |= self.anatomy_atlas.protection > 0.85
                 hard_pin |= self.mask > 0.95
+                is_conforming_anat = bool(getattr(self.newton_tissue, "cage", {}).get("is_conforming"))
+                n_smooth = (
+                    0
+                    if (brush.get("anatomyRelax") and not brush.get("commitUsd")) or is_conforming_anat
+                    else (6 if getattr(self.newton_tissue, "_anatomical_muscle_mesh", None) is not None else 12)
+                )
+                if n_smooth:
+                    self._ensure_fine_adj()
                 offsets_a = self.adj_offsets
                 neighbors_a = self.adj_neighbors
-                if offsets_a is not None and neighbors_a is not None and len(neighbors_a) > 0:
+                if n_smooth and offsets_a is not None and neighbors_a is not None and len(neighbors_a) > 0:
                     counts_a = offsets_a[1:] - offsets_a[:-1]
                     rows_a = np.repeat(np.arange(len(delta), dtype=np.int32), counts_a)
                     deg_a = np.maximum(counts_a, 1).astype(np.float32)
-                    n_smooth = 6 if getattr(self.newton_tissue, "_anatomical_muscle_mesh", None) is not None else 12
                     for _ in range(n_smooth):
                         avg = np.column_stack([
                             np.bincount(rows_a, weights=delta[neighbors_a, c], minlength=len(delta)) / deg_a
@@ -3564,7 +3741,12 @@ class CacheMeshSession:
                         ]).astype(np.float32)
                         delta = 0.35 * delta + 0.65 * avg
                         delta[hard_pin] = 0.0
+                delta[hard_pin] = 0.0
                 if not delta.any():
+                    # On AnatomyPhys stop (commitUsd=True), the last live tick already
+                    # updated pos_world; still return True if dirty so USD & deltas commit.
+                    if brush.get("anatomyRelax") and brush.get("commitUsd") and self.dirty:
+                        return True
                     return False
                 self.pos_world += delta
                 if self._gpu_ready:
@@ -3753,20 +3935,12 @@ class CacheMeshSession:
             )
             if tool in ("fat", "muscle", "skinStretch"):
                 try:
-                    ecorche_p, ecorche_off, ecorche_scl = self._ecorche_settings(cfg)
-                    if not hasattr(self, "newton_tissue") or self.newton_tissue is None:
-                        from newton_tissue import NewtonTissueSession
-                        self.newton_tissue = NewtonTissueSession(
-                            self.anatomy_atlas,
-                            tris=self.tris,
-                            initial_skin=self.pos_world,
-                            ecorche_path=ecorche_p,
-                            ecorche_offset=ecorche_off,
-                            ecorche_scale=ecorche_scl,
-                            gravity=gravity,
-                            gravity_strength=sag_gravity,
-                        )
+                    self._prepare_anatomy_solver(cfg, stage, gravity, sag_gravity, force_refit=False)
                     if self.newton_tissue is not None:
+                        if hasattr(self.newton_tissue, "set_external_collider"):
+                            ext_col = self.ensure_anatomy_collider(stage, cfg)
+                            col_margin = float(cfg.get("clothCollisionMargin", 0.002) if isinstance(cfg, dict) else 0.002)
+                            self.newton_tissue.set_external_collider(ext_col, margin=min(max(col_margin, 0.001), 0.015))
                         self.newton_tissue.set_gravity_strength(sag_gravity)
                         if brush.get("skinTension") is not None:
                             self.newton_tissue.set_skin_tension(float(brush["skinTension"]))
@@ -4626,6 +4800,180 @@ def _get_or_create_sessions(stage, cfg: dict, frame: float):
     return sessions
 
 
+_ANATOMY_ACCESSORY_TOKENS = (
+    "teeth",
+    "saliva",
+    "eyeleft",
+    "eyeright",
+    "eyeshell",
+    "eyelash",
+    "eyeedge",
+    "cartilage_lod",
+    "eyeball",
+    "cornea",
+    "lacrimal",
+    "caruncle",
+    "tongue",
+)
+
+
+def _is_anatomy_accessory_mesh(prim_path: str) -> bool:
+    """Return True for MetaHuman ocular/dental accessory sub-meshes that are never
+    skin envelopes for whole-body/head Z-Anatomy fitting or Surface Dots.
+    """
+    low = str(prim_path or "").lower()
+    leaf = low.rsplit("/", 1)[-1]
+    return any(tok in leaf for tok in _ANATOMY_ACCESSORY_TOKENS)
+
+
+def _get_or_create_whole_human_session(stage, sessions, cfg: dict, frame: float):
+    """Detect a coincident body + head MetaHuman pair in `sessions` and return a
+    shared virtually-welded `CacheMeshSession` that solves across the neck seam
+    and splits results cleanly back to both source USD prims.
+    """
+    if stage is None or len(sessions) < 2:
+        return None
+    layers = cfg.get("layers") if isinstance(cfg.get("layers"), list) else []
+    active_layer_id = str(cfg.get("activeLayerId") or "")
+    if layers and not any(isinstance(layer, dict) and layer.get("id") == active_layer_id for layer in layers):
+        active_layer_id = str(layers[0].get("id") or "")
+    proxy_target = _cloth_proxy_target(cfg)
+
+    paths_set = {sess.prim_path for _, sess in sessions}
+    sess_by_path = {sess.prim_path: (prim, sess) for prim, sess in sessions}
+    req_frame = round(frame, 4)
+    for (sid, b_path, h_path, cached_frame, lid), host in reversed(_WHOLE_HUMAN_SESSIONS.items()):
+        if sid == id(stage) and lid == active_layer_id and b_path in paths_set and h_path in paths_set:
+            if cached_frame is None or cached_frame == req_frame:
+                if host.proxy_target == proxy_target:
+                    host._part_pairs = [sess_by_path[b_path], sess_by_path[h_path]]
+                    return host
+
+    # Rebind an existing fitted whole-human session when ovrtx_worker compiles a fresh
+    # stage object for the exact same character (e.g. RT/PT switch, light/material edit,
+    # or fast delta refresh) so we never discard the fitted NewtonTissueSession or wipe
+    # Apply All muscle/fat edits and incur a ~30s Z-Anatomy refit!
+    for old_key, host in list(reversed(_WHOLE_HUMAN_SESSIONS.items())):
+        _old_sid, b_path, h_path, cached_frame, lid = old_key
+        if lid != active_layer_id or b_path not in paths_set or h_path not in paths_set:
+            continue
+        if cached_frame is not None and cached_frame != req_frame:
+            continue
+        if host.proxy_target != proxy_target or getattr(host, "newton_tissue", None) is None:
+            continue
+        b_prim_new, b_sess_new = sess_by_path[b_path]
+        h_prim_new, h_sess_new = sess_by_path[h_path]
+        old_sig = getattr(host, "_part_rest_sig", None)
+        new_sig = (
+            len(b_sess_new.base_local_pts),
+            len(h_sess_new.base_local_pts),
+            tuple(np.round(b_sess_new.base_local_pts.min(axis=0), 4)),
+            tuple(np.round(b_sess_new.base_local_pts.max(axis=0), 4)),
+            tuple(np.round(h_sess_new.base_local_pts.min(axis=0), 4)),
+            tuple(np.round(h_sess_new.base_local_pts.max(axis=0), 4)),
+        )
+        if old_sig == new_sig:
+            _WHOLE_HUMAN_SESSIONS.pop(old_key, None)
+            host._part_pairs = [(b_prim_new, b_sess_new), (h_prim_new, h_sess_new)]
+            new_key = (id(stage), b_path, h_path, cached_frame, lid)
+            _WHOLE_HUMAN_SESSIONS[new_key] = host
+            return host
+
+    body_pair = None
+    head_pair = None
+    # Sort largest vertex count first and skip MetaHuman ocular/dental accessories so
+    # body_lod0_mesh_0 + head_lod0_mesh_0 are paired without polluting teeth/eyes with atlases.
+    candidates = [
+        (prim, sess)
+        for prim, sess in sessions
+        if not _is_anatomy_accessory_mesh(sess.prim_path) and len(sess.base_local_pts) >= 1000
+    ]
+    candidates.sort(key=lambda ps: len(ps[1].base_local_pts), reverse=True)
+    for prim, sess in candidates:
+        if body_pair is not None and head_pair is not None:
+            break
+        atlas = sess._ensure_anatomy_atlas(stage)
+        if atlas is None:
+            continue
+        if getattr(atlas, "is_body", False) and body_pair is None:
+            body_pair = (prim, sess, atlas)
+        elif not getattr(atlas, "is_body", False) and head_pair is None:
+            head_pair = (prim, sess, atlas)
+    if body_pair is None or head_pair is None:
+        return None
+
+    b_prim, b_sess, b_atlas = body_pair
+    h_prim, h_sess, h_atlas = head_pair
+    from whole_human_weld import build_welded_mesh_map, build_whole_human_atlas
+
+    weld = build_welded_mesh_map(b_atlas.rest, b_sess.tris, h_atlas.rest, h_sess.tris)
+    if weld is None:
+        return None
+
+    whole_atlas = build_whole_human_atlas(weld, b_atlas, h_atlas)
+    b_sess.sync_pos_from_gpu()
+    h_sess.sync_pos_from_gpu()
+    b_sess.sync_mask_from_gpu()
+    h_sess.sync_mask_from_gpu()
+    cur_world = weld.merge(b_sess.pos_world, h_sess.pos_world).astype(np.float32)
+    cur_mask = weld.merge(b_sess.mask, h_sess.mask).astype(np.float32)
+    eye4 = np.eye(4, dtype=np.float32)
+    composite_path = f"{b_sess.prim_path}+{h_sess.prim_path}"
+    host = CacheMeshSession(
+        prim_path=composite_path,
+        base_local_pts=weld.welded_rest.copy(),
+        cur_local_pts=cur_world,
+        tris=weld.welded_tris.ravel().astype(np.int32),
+        world_mat=eye4,
+        inv_world_mat=eye4,
+        mask=cur_mask,
+        frame=frame,
+        is_animated=bool(b_sess.is_animated or h_sess.is_animated),
+        active_layer_id=active_layer_id,
+        effective_layer_scale=b_sess.effective_layer_scale,
+        proxy_target=proxy_target,
+    )
+    host.anatomy_atlas = whole_atlas
+    host.anatomy_joint_frames = whole_atlas.joint_frames
+    host._weld_map = weld
+    host._part_pairs = [(b_prim, b_sess), (h_prim, h_sess)]
+    host._part_paths = (b_sess.prim_path, h_sess.prim_path)
+    host._part_rest_sig = (
+        len(b_sess.base_local_pts),
+        len(h_sess.base_local_pts),
+        tuple(np.round(b_sess.base_local_pts.min(axis=0), 4)),
+        tuple(np.round(b_sess.base_local_pts.max(axis=0), 4)),
+        tuple(np.round(h_sess.base_local_pts.min(axis=0), 4)),
+        tuple(np.round(h_sess.base_local_pts.max(axis=0), 4)),
+    )
+    frame_key = round(frame, 4) if (host.is_animated or getattr(b_sess, "mirror_skin_binding", None) is not None) else None
+    key = (id(stage), b_sess.prim_path, h_sess.prim_path, frame_key, active_layer_id)
+    _WHOLE_HUMAN_SESSIONS[key] = host
+    while len(_WHOLE_HUMAN_SESSIONS) > _MAX_CACHE_SESSIONS:
+        _WHOLE_HUMAN_SESSIONS.popitem(last=False)
+    return host
+
+
+def _sync_whole_human_to_parts(host) -> None:
+    """Split welded whole-human world positions (and wrinkle strain) back to body & head sessions."""
+    host.sync_pos_from_gpu()
+    weld = host._weld_map
+    body_w, head_w = weld.split(host.pos_world)
+    (_, b_sess), (_, h_sess) = host._part_pairs
+    b_sess.pos_world[:] = body_w.astype(np.float32)
+    b_sess.sync_pos_to_gpu()
+    b_sess.dirty = True
+    h_sess.pos_world[:] = head_w.astype(np.float32)
+    h_sess.sync_pos_to_gpu()
+    h_sess.dirty = True
+    nt = getattr(host, "newton_tissue", None)
+    strain = getattr(nt, "skin_compression_strain", None) if nt is not None else None
+    if strain is not None and len(strain) == weld.n_welded:
+        b_st, h_st = weld.split(strain)
+        b_sess._welded_strain = b_st.astype(np.float32)
+        h_sess._welded_strain = h_st.astype(np.float32)
+
+
 def prepared_anatomy_sessions(stage, cfg: dict, frame: float):
     """Return only anatomy prepared for the active sculpt target and frame."""
     if stage is None or not isinstance(cfg, dict):
@@ -4637,11 +4985,95 @@ def prepared_anatomy_sessions(stage, cfg: dict, frame: float):
     target = str(cfg.get("targetQuery") or "")
     frame_key = round(frame, 4)
     proxy_target = _cloth_proxy_target(cfg)
-    return [session for (stage_id, path, cached_frame, layer_id), session in reversed(_CACHE_SESSIONS.items())
-            if stage_id == id(stage) and layer_id == active_layer_id
+    result = []
+    covered_paths = set()
+    for (stage_id, b_path, h_path, cached_frame, layer_id), host in reversed(_WHOLE_HUMAN_SESSIONS.items()):
+        if (
+            stage_id == id(stage)
+            and layer_id == active_layer_id
             and (cached_frame is None or cached_frame == frame_key)
-            and _mesh_query_matches(path, target) and session.proxy_target == proxy_target
-            and getattr(session, "anatomy_atlas", None) is not None]
+            and _mesh_query_matches(b_path, target)
+            and _mesh_query_matches(h_path, target)
+            and host.proxy_target == proxy_target
+            and getattr(host, "anatomy_atlas", None) is not None
+        ):
+            result.append(host)
+            covered_paths.add(b_path)
+            covered_paths.add(h_path)
+    for (stage_id, path, cached_frame, layer_id), session in reversed(_CACHE_SESSIONS.items()):
+        if (
+            path not in covered_paths
+            and not _is_anatomy_accessory_mesh(path)
+            and not getattr(session, "_anatomy_prepare_failed", False)
+            and stage_id == id(stage)
+            and layer_id == active_layer_id
+            and (cached_frame is None or cached_frame == frame_key)
+            and _mesh_query_matches(path, target)
+            and session.proxy_target == proxy_target
+            and getattr(session, "anatomy_atlas", None) is not None
+        ):
+            result.append(session)
+    # If at least one session has a fitted newton_tissue solver, prefer only fitted
+    # sessions so unfitted background/garment meshes don't trigger fallback errors.
+    fitted_only = [s for s in result if getattr(s, "newton_tissue", None) is not None]
+    return fitted_only if fitted_only else result
+
+
+def export_anatomy_fits(stage, cfg, frame):
+    from anatomy_fit_cache import encode
+    result = {}
+    for session in prepared_anatomy_sessions(stage, cfg, frame):
+        tissue = getattr(session, "newton_tissue", None)
+        key = getattr(session, "_anatomy_fit_key", None)
+        if tissue is None or key is None or (cfg.get("ecorchePath") and not tissue._has_external_ecorche):
+            continue
+        record = getattr(session, "_loaded_anatomy_fit", None)
+        if record is None:
+            record = encode(tissue, key)
+            session._loaded_anatomy_fit = record
+        result[session.prim_path] = record
+    return result
+
+
+def restore_anatomy_fits(stage, cfg, frame):
+    """Hydrate matching saved fits once per viewport mesh session."""
+    from pxr import UsdGeom
+    records = cfg.get("anatomyFits") or {}
+    if not records:
+        return
+    gravity = (0, 0, -1) if UsdGeom.GetStageUpAxis(stage) == UsdGeom.Tokens.z else (0, -1, 0)
+    sessions = _get_or_create_sessions(stage, cfg, frame)
+    restored_paths = set()
+    if len(sessions) >= 2:
+        whole = _get_or_create_whole_human_session(stage, sessions, cfg, frame)
+        if whole is not None and isinstance(records.get(whole.prim_path), dict):
+            record = records.get(whole.prim_path)
+            signature = (record.get("fingerprint"), cfg.get("ecorchePath"),
+                         tuple(cfg.get("ecorcheOffset") or (0., 0., 0.)),
+                         tuple(cfg.get("ecorcheScale") or (1., 1., 1.)))
+            if getattr(whole, "_anatomy_restore_attempt", None) != signature:
+                whole._anatomy_restore_attempt = signature
+                try:
+                    whole._prepare_anatomy_solver(cfg, stage, gravity, float(cfg.get("anatomyGravity", .65)), cached_only=True)
+                except Exception as exc:
+                    sys.stderr.write(f"Saved whole-human anatomy fit unavailable: {exc}\n")
+            restored_paths.update(getattr(whole, "_part_paths", ()))
+    for _, session in sessions:
+        if session.prim_path in restored_paths:
+            continue
+        record = records.get(session.prim_path)
+        if not isinstance(record, dict):
+            continue
+        signature = (record.get("fingerprint"), cfg.get("ecorchePath"),
+                     tuple(cfg.get("ecorcheOffset") or (0., 0., 0.)),
+                     tuple(cfg.get("ecorcheScale") or (1., 1., 1.)))
+        if getattr(session, "_anatomy_restore_attempt", None) == signature:
+            continue
+        session._anatomy_restore_attempt = signature
+        try:
+            session._prepare_anatomy_solver(cfg, stage, gravity, float(cfg.get("anatomyGravity", .65)), cached_only=True)
+        except Exception as exc:
+            sys.stderr.write(f"Saved anatomy fit unavailable: {exc}\n")
 
 
 def step_cache_brush(
@@ -4657,6 +5089,11 @@ def step_cache_brush(
     from pxr import Sdf, Usd, UsdGeom, Vt
 
     sessions = _get_or_create_sessions(stage, cfg, frame)
+    if not (brush.get("anatomyRelax") and not brush.get("commitUsd")):
+        for _, session in sessions:
+            session._anatomy_live_synced = False
+        for host in _WHOLE_HUMAN_SESSIONS.values():
+            host._anatomy_live_synced = False
     if not sessions:
         return []
 
@@ -4711,26 +5148,287 @@ def step_cache_brush(
                 updates.append((sess.prim_path, pts_out))
         return updates
 
+    def _emit_session_update(prim, sess):
+        pts_out = sess.get_local_points(return_gpu=return_gpu)
+        if write_usd:
+            local_np = pts_out.numpy() if hasattr(pts_out, "numpy") else pts_out
+            tc = Usd.TimeCode(sess.frame) if sess.is_animated else Usd.TimeCode.Default()
+            UsdGeom.Mesh(prim).GetPointsAttr().Set(Vt.Vec3fArray.FromNumpy(local_np), tc)
+            strain = getattr(sess, "_welded_strain", None)
+            if strain is None:
+                nt = getattr(sess, "newton_tissue", None)
+                strain = getattr(nt, "skin_compression_strain", None) if nt is not None else None
+            if strain is not None and len(strain) == len(local_np):
+                pv = UsdGeom.PrimvarsAPI(prim).CreatePrimvar(
+                    "sublayerWrinkleStrain",
+                    Sdf.ValueTypeNames.FloatArray,
+                    UsdGeom.Tokens.vertex,
+                )
+                pv.Set(Vt.FloatArray.FromNumpy(np.asarray(strain, dtype=np.float32)), tc)
+        updates.append((sess.prim_path, pts_out))
+
+    dot_action = brush.get("dotAction")
+    if dot_action or str(brush.get("tool", "")) == "dots":
+        from surface_dots import SurfaceDotManager, ray_from_screen, raycast_surface_bary
+
+        action = str(dot_action or "")
+        # Route through whole-human welded session when body + head MetaHuman pair exists
+        whole = _get_or_create_whole_human_session(stage, sessions, cfg, frame) if len(sessions) >= 2 else None
+        dot_targets = []  # list of (is_whole, prim_or_None, sess)
+        handled_dot_paths = set()
+        if whole is not None:
+            dot_targets.append((True, None, whole))
+            handled_dot_paths.update(getattr(whole, "_part_paths", ()))
+        for prim, sess in sessions:
+            if sess.prim_path not in handled_dot_paths and not _is_anatomy_accessory_mesh(sess.prim_path):
+                dot_targets.append((False, prim, sess))
+
+        def _get_mgr(sess):
+            mgr = getattr(sess, "dot_manager", None)
+            if mgr is None:
+                mgr = SurfaceDotManager()
+                sess.dot_manager = mgr
+            return mgr
+
+        def _sync_target_from_parts(is_whole, sess):
+            if is_whole:
+                (_, b_s), (_, h_s) = sess._part_pairs
+                b_s.sync_pos_from_gpu(); h_s.sync_pos_from_gpu()
+                b_s.sync_mask_from_gpu(); h_s.sync_mask_from_gpu()
+                sess.pos_world[:] = sess._weld_map.merge(b_s.pos_world, h_s.pos_world).astype(np.float32)
+                sess.mask[:] = sess._weld_map.merge(b_s.mask, h_s.mask).astype(np.float32)
+            else:
+                sess.sync_pos_from_gpu()
+                sess.sync_mask_from_gpu()
+
+        def _emit_target(is_whole, prim, sess):
+            sess.sync_pos_to_gpu()
+            sess.dirty = True
+            if is_whole:
+                _sync_whole_human_to_parts(sess)
+                for part_prim, part_sess in sess._part_pairs:
+                    _emit_session_update(part_prim, part_sess)
+            else:
+                _emit_session_update(prim, sess)
+
+        if action == "clear":
+            for _is_w, _p, s in dot_targets:
+                mgr = getattr(s, "dot_manager", None)
+                if mgr is not None:
+                    mgr.clear_dots()
+            return updates
+
+        if action == "remove":
+            dot_id = str(brush.get("dotId") or "")
+            mirror_d = bool(brush.get("mirror", True))
+            if dot_id:
+                for _is_w, _p, s in dot_targets:
+                    mgr = getattr(s, "dot_manager", None)
+                    if mgr is not None and dot_id in mgr.dots:
+                        mgr.remove_dot(dot_id, mirror=mirror_d)
+                        break
+            return updates
+
+        if action == "togglePin":
+            dot_id = str(brush.get("dotId") or "")
+            mirror_d = bool(brush.get("mirror", True))
+            if dot_id:
+                for _is_w, _p, s in dot_targets:
+                    mgr = getattr(s, "dot_manager", None)
+                    if mgr is not None and dot_id in mgr.dots:
+                        mgr.toggle_pin(dot_id, mirror=mirror_d)
+                        break
+            return updates
+
+        if action == "facePreset":
+            restore_anatomy_fits(stage, cfg, frame)
+            # Prefer whole-human session, otherwise session with facial joints or highest-up mesh
+            chosen = None
+            up_axis = str(UsdGeom.GetStageUpAxis(stage) or "Y").upper()
+            for item in dot_targets:
+                is_w, _p, s = item
+                if is_w:
+                    chosen = item
+                    break
+                jf = getattr(s, "anatomy_joint_frames", None) or {}
+                if any("facial_" in str(k).lower() for k in jf.keys()):
+                    chosen = item
+                    break
+            if chosen is None and dot_targets:
+                chosen = dot_targets[0]
+            if chosen is not None:
+                is_w, _p, s = chosen
+                _sync_target_from_parts(is_w, s)
+                s._ensure_anatomy_atlas(stage)
+                mgr = _get_mgr(s)
+                jf = getattr(s, "anatomy_joint_frames", None) or {}
+                mgr.seed_face_preset(s.pos_world, s.tris, jf, up_axis=up_axis, anatomy_atlas=s.anatomy_atlas)
+            return updates
+
+        if action == "add":
+            restore_anatomy_fits(stage, cfg, frame)
+            nx = float(brush.get("nx", 0.5))
+            ny = float(brush.get("ny", 0.5))
+            mirror_d = bool(brush.get("mirror", False))
+            label_d = str(brush.get("label") or "")
+            origin, ray_dir = ray_from_screen(nx, ny, cam_basis)
+            best_hit = None
+            best_target = None
+            best_dist = float("inf")
+            for item in dot_targets:
+                is_w, _p, s = item
+                _sync_target_from_parts(is_w, s)
+                tris_2d = np.asarray(s.tris, dtype=np.int32).reshape(-1, 3)
+                hit = raycast_surface_bary(origin, ray_dir, s.pos_world, tris_2d)
+                if hit is not None and hit[3] < best_dist:
+                    best_dist = hit[3]
+                    best_hit = hit
+                    best_target = item
+            if best_hit is not None and best_target is not None:
+                _is_w, _p, s = best_target
+                s._ensure_anatomy_atlas(stage)
+                mgr = _get_mgr(s)
+                tris_2d = np.asarray(s.tris, dtype=np.int32).reshape(-1, 3)
+                x_mid = mgr.estimate_x_mid(s.pos_world)
+                mgr.add_dot_bary(
+                    best_hit[0],
+                    best_hit[1],
+                    s.pos_world,
+                    tris_2d,
+                    mirror=mirror_d,
+                    x_mid=x_mid,
+                    label=label_d,
+                )
+            return updates
+
+        if action == "dragStart":
+            restore_anatomy_fits(stage, cfg, frame)
+            dot_id = str(brush.get("dotId") or "")
+            sim_scale = max(1.0e-4, min(10000.0, float(cfg.get("clothSimScale", 1.0) or 1.0)))
+            gravity = (0.0, 0.0, -1.0) if UsdGeom.GetStageUpAxis(stage) == UsdGeom.Tokens.z else (0.0, -1.0, 0.0)
+            elem = str(brush.get("tool") or "skinStretch")
+            d_mode = str(brush.get("dotMode") or "transform")
+            anat_intensity = float(
+                brush.get("anatomyIntensity")
+                if brush.get("anatomyIntensity") is not None
+                else (cfg.get("anatomyIntensity", 1.0) if isinstance(cfg, dict) else 1.0)
+            )
+            n_sub = max(1, min(32, int(brush.get("simSubsteps") or 8)))
+            for is_w, _p, s in dot_targets:
+                mgr = getattr(s, "dot_manager", None)
+                if mgr is not None and dot_id in mgr.dots:
+                    _sync_target_from_parts(is_w, s)
+                    # Push Undo on both welded host and underlying source parts
+                    s.push_undo()
+                    if is_w:
+                        for _pp, ps in s._part_pairs:
+                            ps.push_undo()
+                    unit_scale = _effective_cloth_unit_scale(stage, s.world_mat, sim_scale)
+                    rad_w = max(1.0e-4, float(brush.get("radius", 0.08)) * unit_scale)
+                    anat_constrain = bool(brush.get("anatomyConstrain", True))
+                    atlas = s._ensure_anatomy_atlas(stage)
+                    nt = getattr(s, "newton_tissue", None)
+                    if nt is not None:
+                        if brush.get("anatomyGravity") is not None:
+                            nt.set_gravity_strength(float(brush["anatomyGravity"]))
+                        if brush.get("skinTension") is not None:
+                            nt.set_skin_tension(float(brush["skinTension"]))
+                    ecorche_bodies = getattr(nt, "ecorche_bodies", None) if nt is not None else None
+                    mgr.begin_drag(
+                        dot_id,
+                        s.pos_world,
+                        s.tris,
+                        cam_basis,
+                        radius=rad_w,
+                        mirror=bool(brush.get("mirror", False)),
+                        strength=float(brush.get("strength", 1.0)),
+                        mask=s.mask,
+                        boundary_pin=getattr(s, "boundary_pin", None),
+                        anatomy_atlas=atlas,
+                        ecorche_bodies=ecorche_bodies,
+                        anatomy_constrain=anat_constrain,
+                        element=elem,
+                        mode=d_mode,
+                        intensity=anat_intensity,
+                        start_nx=float(brush.get("nx", 0.5)),
+                        start_ny=float(brush.get("ny", 0.5)),
+                        newton_tissue=nt,
+                        gravity_dir=gravity,
+                        sim_substeps=n_sub,
+                    )
+                    break
+            return updates
+
+        if action == "dragMove":
+            dot_id = str(brush.get("dotId") or "")
+            nx = float(brush.get("nx", 0.5))
+            ny = float(brush.get("ny", 0.5))
+            along_normal = bool(brush.get("alongNormal") or brush.get("invert"))
+            for is_w, prim, s in dot_targets:
+                mgr = getattr(s, "dot_manager", None)
+                if mgr is not None and mgr._active_drag is not None and (not dot_id or mgr._active_drag.dot_id == dot_id):
+                    if mgr.update_drag_screen(nx, ny, cam_basis, s.pos_world, along_normal=along_normal, final=False):
+                        _emit_target(is_w, prim, s)
+                    break
+            return updates
+
+        if action == "dragEnd":
+            dot_id = str(brush.get("dotId") or "")
+            for is_w, prim, s in dot_targets:
+                mgr = getattr(s, "dot_manager", None)
+                if mgr is not None and mgr._active_drag is not None and (not dot_id or mgr._active_drag.dot_id == dot_id):
+                    if not brush.get("commitOnly") and brush.get("nx") is not None and brush.get("ny") is not None:
+                        along_normal = bool(brush.get("alongNormal") or brush.get("invert"))
+                        mgr.update_drag_screen(
+                            float(brush["nx"]),
+                            float(brush["ny"]),
+                            cam_basis,
+                            s.pos_world,
+                            along_normal=along_normal,
+                            final=True,
+                        )
+                    mgr.end_drag()
+                    _emit_target(is_w, prim, s)
+                    break
+            return updates
+
+        return updates
+
+    anatomy_all = any(brush.get(flag) for flag in ("anatomyRelax", "anatomyGlobal", "anatomyPrepare", "anatomyReset"))
+    is_anatomy_op = anatomy_all or (str(brush.get("tool", "")) in ("muscle", "fat", "bone", "cartilage", "skinStretch"))
+    handled_paths = set()
+    if is_anatomy_op and len(sessions) >= 2:
+        whole = _get_or_create_whole_human_session(stage, sessions, cfg, frame)
+        if whole is not None:
+            handled_paths.update(getattr(whole, "_part_paths", ()))
+            continuous_live = bool(brush.get("anatomyRelax") and not brush.get("commitUsd"))
+            if not continuous_live or not getattr(whole, "_anatomy_live_synced", False):
+                (_, b_s), (_, h_s) = whole._part_pairs
+                b_s.sync_pos_from_gpu(); h_s.sync_pos_from_gpu()
+                b_s.sync_mask_from_gpu(); h_s.sync_mask_from_gpu()
+                whole.pos_world[:] = whole._weld_map.merge(b_s.pos_world, h_s.pos_world).astype(np.float32)
+                whole.mask[:] = whole._weld_map.merge(b_s.mask, h_s.mask).astype(np.float32)
+                whole.sync_pos_to_gpu()
+                if whole._gpu_ready and whole._wp_mask is not None:
+                    whole._wp_mask.assign(whole.mask)
+            mirror_w = brush.get("mirror") and not anatomy_all and not str(brush.get("tool", "")).startswith("cloth")
+            apply_w = whole.apply_mirrored_brush if mirror_w else whole.apply_brush
+            changed_w = apply_w(brush, cam_basis, cfg, stage)
+            if changed_w and not str(brush.get("tool", "")).endswith("mask"):
+                _sync_whole_human_to_parts(whole)
+                for part_prim, part_sess in whole._part_pairs:
+                    _emit_session_update(part_prim, part_sess)
+
     for prim, sess in sessions:
-        mirror = brush.get("mirror") and not str(brush.get("tool", "")).startswith("cloth")
+        if sess.prim_path in handled_paths:
+            continue
+        if is_anatomy_op and _is_anatomy_accessory_mesh(sess.prim_path):
+            continue
+        mirror = brush.get("mirror") and not anatomy_all and not str(brush.get("tool", "")).startswith("cloth")
         apply = sess.apply_mirrored_brush if mirror else sess.apply_brush
         changed = apply(brush, cam_basis, cfg, stage)
         if changed and not str(brush.get("tool", "")).endswith("mask"):
-            pts_out = sess.get_local_points(return_gpu=return_gpu)
-            if write_usd:
-                local_np = pts_out.numpy() if hasattr(pts_out, "numpy") else pts_out
-                tc = Usd.TimeCode(sess.frame) if sess.is_animated else Usd.TimeCode.Default()
-                UsdGeom.Mesh(prim).GetPointsAttr().Set(Vt.Vec3fArray.FromNumpy(local_np), tc)
-                nt = getattr(sess, "newton_tissue", None)
-                strain = getattr(nt, "skin_compression_strain", None) if nt is not None else None
-                if strain is not None and len(strain) == len(local_np):
-                    pv = UsdGeom.PrimvarsAPI(prim).CreatePrimvar(
-                        "sublayerWrinkleStrain",
-                        Sdf.ValueTypeNames.FloatArray,
-                        UsdGeom.Tokens.vertex,
-                    )
-                    pv.Set(Vt.FloatArray.FromNumpy(np.asarray(strain, dtype=np.float32)), tc)
-            updates.append((sess.prim_path, pts_out))
+            _emit_session_update(prim, sess)
     return updates
 
 
@@ -4755,7 +5453,65 @@ def export_session_cache_deltas(stage, cfg: dict, frame: float = 0.0):
             masks_out[sess.prim_path] = m_enc
         sess.dirty = False
         sess.mask_dirty = False
+    if not active_layer_id:
+        layers = cfg.get("layers") if isinstance(cfg, dict) and isinstance(cfg.get("layers"), list) else []
+        active_layer_id = str(layers[0].get("id") or "layer-1") if layers and isinstance(layers[0], dict) else "layer-1"
     return active_layer_id, deltas_out, masks_out
+
+
+def project_session_dots(stage, cam_basis: dict | None, frame: float = 0.0) -> list[dict]:
+    """Project any placed surface dots on active sessions for ``stage`` to viewport coords."""
+    if stage is None or not isinstance(cam_basis, dict):
+        return []
+    stage_id = id(stage)
+    frame_key = round(float(frame), 4)
+    projected: list[dict] = []
+    handled_paths: set[str] = set()
+
+    for (sid, b_path, h_path, cached_frame, _lid), host in reversed(_WHOLE_HUMAN_SESSIONS.items()):
+        if sid != stage_id:
+            continue
+        if cached_frame is not None and cached_frame != frame_key:
+            continue
+        mgr = getattr(host, "dot_manager", None)
+        if mgr is not None and mgr.dots:
+            if mgr._active_drag is None and hasattr(host, "_part_pairs") and hasattr(host, "_weld_map"):
+                (_, b_s), (_, h_s) = host._part_pairs
+                if b_s.dirty or h_s.dirty or not getattr(host, "_dots_pos_synced", False):
+                    b_s.sync_pos_from_gpu(); h_s.sync_pos_from_gpu()
+                    host.pos_world[:] = host._weld_map.merge(b_s.pos_world, h_s.pos_world).astype(np.float32)
+                    host._dots_pos_synced = True
+            projected.extend(
+                mgr.project_dots(
+                    host.pos_world,
+                    host.tris,
+                    cam_basis,
+                    anatomy_atlas=getattr(host, "anatomy_atlas", None),
+                )
+            )
+            handled_paths.add(b_path)
+            handled_paths.add(h_path)
+
+    for (sid, prim_path, cached_frame, _lid), sess in reversed(_CACHE_SESSIONS.items()):
+        if sid != stage_id or prim_path in handled_paths:
+            continue
+        if cached_frame is not None and cached_frame != frame_key:
+            continue
+        mgr = getattr(sess, "dot_manager", None)
+        if mgr is not None and mgr.dots:
+            if mgr._active_drag is None and sess.dirty:
+                sess.sync_pos_from_gpu()
+            projected.extend(
+                mgr.project_dots(
+                    sess.pos_world,
+                    sess.tris,
+                    cam_basis,
+                    anatomy_atlas=getattr(sess, "anatomy_atlas", None),
+                )
+            )
+            handled_paths.add(prim_path)
+
+    return projected
 
 
 def get_cache_mask_vertex_colors(stage, cfg: dict | None, frame: float = 0.0):

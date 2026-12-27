@@ -424,10 +424,19 @@ impl Worker {
             .and_then(|_| self.input.flush())
             .map_err(|e| e.to_string())?;
         // RTX output jobs may accumulate thousands of samples across a frame
-        // sequence. The RTX worker has a per-phase watchdog; let it report a
-        // stalled render without imposing a five-minute limit on healthy jobs.
-        let response = if request.get("operation").and_then(Value::as_str) == Some("render_output")
-            && request.get("renderer").and_then(Value::as_str) == Some("OmniverseRTX")
+        // sequence, and global anatomy edits may contact many muscle surfaces.
+        // Let the RTX per-phase watchdog report stalls without imposing a
+        // five-minute limit on healthy jobs with continuing progress.
+        let rtx = request.get("renderer").and_then(Value::as_str) == Some("OmniverseRTX");
+        let operation = request.get("operation").and_then(Value::as_str);
+        let anatomy_global = request
+            .get("cacheBrush")
+            .and_then(|brush| brush.get("anatomyGlobal"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let response = if rtx
+            && (operation == Some("render_output")
+                || (operation == Some("render") && anatomy_global))
         {
             self.responses.recv().map_err(|e| e.to_string())
         } else {

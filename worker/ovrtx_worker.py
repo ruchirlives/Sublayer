@@ -942,7 +942,39 @@ class OvrtxViewport:
             old_stage.destroy()
         return retained is not None
 
+    def _clear_anatomy_preview(self, *, remove_from_stage: bool = False):
+        """Release all cached per-kind anatomy preview USD references and visibility overlay."""
+        refs = getattr(self, "_anatomy_kind_refs", None) or {}
+        for entry in refs.values():
+            handle, path = entry.get("handle"), entry.get("path")
+            if remove_from_stage and handle is not None and self.stage is not None:
+                try:
+                    ovstage.population.remove_usd(self.stage, handle)
+                except Exception:
+                    pass
+            if path:
+                self._delete_snapshot(path)
+        self._anatomy_kind_refs = {}
+        vis = getattr(self, "_anatomy_vis_overlay", None)
+        if vis:
+            if remove_from_stage and vis[1] is not None and self.stage is not None:
+                try:
+                    ovstage.population.remove_usd(self.stage, vis[1])
+                except Exception:
+                    pass
+            if vis[2]:
+                self._delete_snapshot(vis[2])
+        self._anatomy_vis_overlay = None
+        self._anatomy_target_paths_cache = None
+        anatomy = getattr(self, "_anatomy_preview", None)
+        if anatomy:
+            self._delete_snapshot(anatomy[2])
+            self._anatomy_preview = None
+
     def _populate_prepared_preview(self, new_usd_path, stage, request, size_changed, *, retain=False, resolution_override=None, reset_renderer=False):
+        if getattr(self, "_anatomy_kind_refs", None) or getattr(self, "_anatomy_vis_overlay", None) or getattr(self, "_anatomy_preview", None):
+            retain = False
+            self._clear_anatomy_preview(remove_from_stage=False)
         if not retain:
             self._discard_retained_population()
         retained = retain and self._switch_retained_population(new_usd_path, request, size_changed)
@@ -1046,6 +1078,7 @@ class OvrtxViewport:
         return retained
 
     def clear_scene(self):
+        self._clear_anatomy_preview(remove_from_stage=False)
         self._flush_stage_pool()
         self.pending_groom_graph = None
         self.pending_groom_frame = None
@@ -1181,6 +1214,7 @@ class OvrtxViewport:
 
     def close(self):
         self._flush_stage_pool()
+        self._clear_anatomy_preview(remove_from_stage=False)
         if self.stage is not None:
             try:
                 self.stage.destroy()
@@ -1661,7 +1695,19 @@ class OvrtxViewport:
             fitted = None
             if self.current_usd_stage and (target_prim or fit_key[1]):
                 time_code = Usd.TimeCode(float(request.get("frame", 0)))
-                fitted = ViewportFramer.compute_camera_bounds(self.current_usd_stage, target_prim, time_code)
+                if target_prim == "__cache_edit_target__":
+                    import cache_edit
+                    graph = self._current_render_graph or {}
+                    node_id = request.get("activeCacheEditNodeId") or graph.get("targetNodeId")
+                    cfg = next((node.get("cacheEdit") for node in graph.get("nodes", [])
+                                if node.get("id") == node_id and node.get("operation") == "cache_edit"), None)
+                    if isinstance(cfg, dict):
+                        paths = [str(prim.GetPath()) for prim in cache_edit._collect_target_meshes(
+                            self.current_usd_stage, cfg.get("targetQuery", ""), make_editable=False)]
+                        if paths:
+                            fitted = ViewportFramer.compute_camera_bounds(self.current_usd_stage, paths, time_code)
+                else:
+                    fitted = ViewportFramer.compute_camera_bounds(self.current_usd_stage, target_prim, time_code)
             self.camera_anchor = fitted if fitted is not None else self.scene_camera_anchor
             if (fitted is None and not target_prim and isinstance(anchor, dict) and fit_key[0]
                     and (anchor.get("session"), anchor.get("fit")) == fit_key):
@@ -2291,7 +2337,8 @@ class OvrtxViewport:
             for item in updates:
                 prim_path, pts_buf = item[0], item[1]
                 nrm_buf = item[2] if len(item) > 2 else None
-                pts_np = np.ascontiguousarray(pts_buf, dtype=np.float32) if not isinstance(pts_buf, np.ndarray) else pts_buf
+                pts_np = pts_buf if hasattr(pts_buf, "__dlpack_device__") else np.ascontiguousarray(pts_buf, dtype=np.float32)
+                pts_placement = ovstage.Placement.from_dlpack_device(pts_np) if not isinstance(pts_np, np.ndarray) and hasattr(pts_np, "__dlpack_device__") else None
                 pl = paths.create_path_list_from_strings([prim_path])
                 try:
                     q = self.stage.query_from_path_list(pl)
@@ -2303,9 +2350,11 @@ class OvrtxViewport:
                         [dt_p],
                         is_array=True,
                         semantic=ovstage.AttributeSemantic.POINT,
+                        placement=pts_placement,
                     ).wait()
                     if nrm_buf is not None and len(nrm_buf) == len(pts_np):
-                        nrm_np = np.ascontiguousarray(nrm_buf, dtype=np.float32) if not isinstance(nrm_buf, np.ndarray) else nrm_buf
+                        nrm_np = nrm_buf if hasattr(nrm_buf, "__dlpack_device__") else np.ascontiguousarray(nrm_buf, dtype=np.float32)
+                        nrm_placement = ovstage.Placement.from_dlpack_device(nrm_np) if not isinstance(nrm_np, np.ndarray) and hasattr(nrm_np, "__dlpack_device__") else None
                         dt_n = ovstage.make_dltensor(nrm_np, dtype=dl_vec3, shape=[len(nrm_np)])
                         try:
                             self.stage.write_attribute(
@@ -2315,6 +2364,7 @@ class OvrtxViewport:
                                 [dt_n],
                                 is_array=True,
                                 semantic=ovstage.AttributeSemantic.NORMAL,
+                                placement=nrm_placement,
                             ).wait()
                         except Exception:
                             pass
@@ -2593,8 +2643,227 @@ class OvrtxViewport:
                     if node.get("id") == node_id and node.get("operation") == "cache_edit"), None)
         if not isinstance(cfg, dict):
             return [], None
-        sessions = cache_edit.prepared_anatomy_sessions(self.current_usd_stage, cfg, float(request.get("frame", 0.0)))
+        frame = float(request.get("frame", 0.0))
+        wants_restore = (
+            (request.get("nativePopup") and request.get("popupMode") == "cloth")
+            or isinstance(request.get("ecorcheVis"), dict)
+            or bool(request.get("cacheBrush"))
+        )
+        if wants_restore and cfg.get("anatomyFits"):
+            fits = cfg["anatomyFits"]
+            restore_key = (id(self.current_usd_stage), frame, node_id, cfg.get("targetQuery"),
+                           cfg.get("activeLayerId"), cfg.get("ecorchePath"),
+                           tuple(cfg.get("ecorcheOffset") or (0., 0., 0.)),
+                           tuple(cfg.get("ecorcheScale") or (1., 1., 1.)),
+                           tuple(sorted((path, record.get("fingerprint")) for path, record in fits.items())))
+            if getattr(self, "_anatomy_restore_key", None) != restore_key:
+                self._anatomy_restore_key = restore_key
+                cache_edit.restore_anatomy_fits(self.current_usd_stage, cfg, frame)
+        sessions = cache_edit.prepared_anatomy_sessions(self.current_usd_stage, cfg, frame)
         return sessions, cfg
+
+    def _sync_anatomy_mesh_preview(self, request, graph):
+        """Populate private shaded anatomical meshes in RTX with per-kind caching and fast visibility toggles.
+
+        Each anatomy kind (bone, muscle, fat, cartilage) is exported into its own USD reference
+        once and kept alive on ovstage. Toggling vBone/vMusc/vFat/vCart/vSkin simply updates a
+        tiny ~500-byte visibility overlay instead of recomputing 600k CPU normals and rewriting a
+        25 MB .usdc file to disk on every toggle!
+        """
+        from pxr import UsdShade
+        from ecorche_scene import build_procedural_ecorche, load_external_ecorche
+        import cache_edit
+
+        vis = request.get("ecorcheVis") if isinstance(request.get("ecorcheVis"), dict) else None
+        if not isinstance(vis, dict):
+            return False
+
+        brush = request.get("cacheBrush") or {}
+        if not isinstance(brush, dict):
+            brush = {}
+        hide_skin = not vis.get("skin", True)
+        enabled = tuple(kind for kind in ("bone", "muscle", "fat", "cartilage") if vis.get(kind))
+
+        refs = getattr(self, "_anatomy_kind_refs", None)
+        if refs is None:
+            refs = {}
+            self._anatomy_kind_refs = refs
+        vis_overlay = getattr(self, "_anatomy_vis_overlay", None)
+        if not enabled and not hide_skin and not refs and vis_overlay is None:
+            return False
+
+        sessions, cfg = self._active_anatomy_sessions(request, graph)
+        target_paths = ()
+        if hide_skin and cfg:
+            tp_key = (id(self.current_usd_stage), str(cfg.get("targetQuery", "")))
+            tp_cache = getattr(self, "_anatomy_target_paths_cache", None)
+            if tp_cache and tp_cache[0] == tp_key:
+                target_paths = tp_cache[1]
+            else:
+                target_paths = tuple(str(p.GetPath()) for p in cache_edit._collect_target_meshes(
+                    self.current_usd_stage, cfg.get("targetQuery", ""), make_editable=False))
+                self._anatomy_target_paths_cache = (tp_key, target_paths)
+
+        stage_key = (id(self.stage), self.temp_usd_path)
+        if refs and any(entry.get("stage_key") != stage_key for entry in refs.values()):
+            self._clear_anatomy_preview(remove_from_stage=False)
+            refs = self._anatomy_kind_refs
+            vis_overlay = None
+
+        live_fat = bool(brush.get("anatomyRelax") and not brush.get("commitUsd"))
+        has_brush_edit = bool(brush) and not (
+            brush.get("dotAction") in ("add", "remove", "togglePin", "clear", "facePreset")
+        )
+        bodies_by_kind = {k: [] for k in enabled}
+        fast_fat = []
+        for session in (sessions if enabled else []):
+            path, offset, scale = session._ecorche_settings(cfg)
+            fitted = getattr(getattr(session, "newton_tissue", None), "ecorche_bodies", None)
+            if not fitted:
+                fitted = getattr(session, "_cached_ecorche_bodies", None)
+                if not fitted:
+                    try:
+                        fitted = load_external_ecorche(path, session.anatomy_atlas, offset=offset, scale_xyz=scale) if path else build_procedural_ecorche(session.anatomy_atlas)
+                        session._cached_ecorche_bodies = fitted
+                    except ValueError as exc:
+                        sys.stderr.write(f"Skipping anatomy preview for {getattr(session, 'prim_path', '?')}: {exc}\n")
+                        continue
+            for b in fitted:
+                if b.kind in bodies_by_kind and b.kind != "fat" and (b.kind != "muscle" or b.muscle_scale > 1e-6):
+                    if len(b.tris):
+                        bodies_by_kind[b.kind].append(b)
+            if "fat" in bodies_by_kind:
+                tissue = getattr(session, "newton_tissue", None)
+                cached = getattr(tissue, "_conforming_fat_body", None) if tissue is not None else None
+                fast_solver = getattr(tissue, "_live_fast_solver", None) if tissue is not None else None
+                if live_fat and fast_solver is not None and cached is not None and len(cached.tris):
+                    fat = cached
+                    fast_fat.append((fat, fast_solver))
+                elif not has_brush_edit and cached is not None and len(cached.tris) and "fat" in refs:
+                    # Reuse cached fat mesh during pure camera orbit / v-view toggle (0 ms!)
+                    fat = cached
+                else:
+                    fat = tissue.conforming_fat_preview() if tissue is not None else None
+                if fat is not None and len(fat.tris):
+                    bodies_by_kind["fat"].append(fat)
+
+        colors = {
+            "bone": (0.78, 0.71, 0.56),
+            "muscle": (0.48, 0.055, 0.045),
+            "fat": (0.86, 0.59, 0.16),
+            "cartilage": (0.15, 0.55, 0.59),
+        }
+        root = "/__SublayerAnatomyPreview"
+        pop_changed = False
+        in_place_updates = []
+
+        # 1. Populate or update only the enabled kinds whose geometry actually changed!
+        for kind in enabled:
+            group = bodies_by_kind.get(kind) or []
+            if not group:
+                continue
+            kind_sig = (stage_key, tuple((id(b), len(b.verts), len(b.tris)) for b in group))
+            existing = refs.get(kind)
+            if existing is not None and existing.get("sig") == kind_sig:
+                if has_brush_edit:
+                    moving_kinds = ("fat",) if brush.get("anatomyRelax") else enabled
+                    if kind in moving_kinds:
+                        if kind == "fat" and len(group) == 1 and len(fast_fat) == 1 and fast_fat[0][0] is group[0]:
+                            vertices, normals = fast_fat[0][1].preview_buffers(group[0].tris)
+                        else:
+                            for fat_body, fast_solver in fast_fat:
+                                if any(fat_body is b for b in group):
+                                    fat_body.verts = fast_solver.preview_buffers(fat_body.tris)[0].numpy()
+                            from cache_edit import _recompute_normals_cpu
+                            vertices = np.concatenate([b.verts for b in group])
+                            normals = np.concatenate([_recompute_normals_cpu(b.verts, b.tris.reshape(-1)) for b in group])
+                        in_place_updates.append((root + "/" + kind, vertices, normals))
+                continue
+
+            for fat_body, fast_solver in fast_fat:
+                if any(fat_body is b for b in group):
+                    fat_body.verts = fast_solver.preview_buffers(fat_body.tris)[0].numpy()
+            layer = Sdf.Layer.CreateAnonymous(f"anatomy_{kind}.usdc")
+            preview = Usd.Stage.Open(layer)
+            _copy_stage_metrics(preview, self.current_usd_stage)
+            material = UsdShade.Material.Define(preview, root + "/" + kind + "Material")
+            shader = UsdShade.Shader.Define(preview, str(material.GetPath()) + "/Surface")
+            shader.CreateIdAttr("UsdPreviewSurface")
+            shader.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(*colors[kind]))
+            shader.CreateInput("roughness", Sdf.ValueTypeNames.Float).Set(0.55)
+            material.CreateSurfaceOutput().ConnectToSource(shader.ConnectableAPI(), "surface")
+            points, indices, offset = [], [], 0
+            for body in group:
+                points.append(np.asarray(body.verts, dtype=np.float32))
+                indices.append(np.asarray(body.tris, dtype=np.int32).reshape(-1) + offset)
+                offset += len(body.verts)
+            mesh = UsdGeom.Mesh.Define(preview, root + "/" + kind)
+            from cache_edit import _recompute_normals_cpu
+            mesh.CreatePointsAttr(Vt.Vec3fArray.FromNumpy(np.concatenate(points)))
+            normals = np.concatenate([_recompute_normals_cpu(b.verts, b.tris.reshape(-1)) for b in group])
+            mesh.CreateNormalsAttr(Vt.Vec3fArray.FromNumpy(np.ascontiguousarray(normals, dtype=np.float32)))
+            mesh.SetNormalsInterpolation(UsdGeom.Tokens.vertex)
+            faces = np.concatenate(indices)
+            mesh.CreateFaceVertexIndicesAttr(Vt.IntArray.FromNumpy(faces))
+            mesh.CreateFaceVertexCountsAttr(Vt.IntArray.FromNumpy(np.full(len(faces) // 3, 3, dtype=np.int32)))
+            mesh.CreateSubdivisionSchemeAttr(UsdGeom.Tokens.none)
+            mesh.CreateDoubleSidedAttr(True)
+            UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim()).Bind(material)
+
+            fd, path = tempfile.mkstemp(prefix=f"sublayer-anatomy-{kind}-", suffix=".usdc")
+            os.close(fd)
+            layer.Export(path)
+            if existing is not None:
+                if existing.get("handle") is not None:
+                    ovstage.population.remove_usd(self.stage, existing["handle"])
+                if existing.get("path") and os.path.isfile(existing["path"]):
+                    self._delete_snapshot(existing["path"])
+            handle = ovstage.population.add_usd_reference(self.stage, path, "/")
+            refs[kind] = {"stage_key": stage_key, "sig": kind_sig, "handle": handle, "path": path}
+            pop_changed = True
+
+        # 2. Fast ~500-byte visibility overlay for toggled-off loaded kinds & hidden target skin!
+        hidden_kinds = tuple(sorted(k for k in refs.keys() if k not in enabled or not bodies_by_kind.get(k)))
+        vis_sig = (stage_key, hidden_kinds, target_paths)
+        old_vis = getattr(self, "_anatomy_vis_overlay", None)
+        if (old_vis is None and (hidden_kinds or target_paths)) or (old_vis is not None and old_vis[0] != vis_sig):
+            if old_vis is not None:
+                if old_vis[0][0] == stage_key and old_vis[1] is not None:
+                    ovstage.population.remove_usd(self.stage, old_vis[1])
+                if old_vis[2] and os.path.isfile(old_vis[2]):
+                    self._delete_snapshot(old_vis[2])
+            if hidden_kinds or target_paths:
+                v_layer = Sdf.Layer.CreateAnonymous("anatomy_vis.usdc")
+                v_stage = Usd.Stage.Open(v_layer)
+                _copy_stage_metrics(v_stage, self.current_usd_stage)
+                for hk in hidden_kinds:
+                    UsdGeom.Imageable(v_stage.OverridePrim(root + "/" + hk)).CreateVisibilityAttr().Set(UsdGeom.Tokens.invisible)
+                for tp in target_paths:
+                    UsdGeom.Imageable(v_stage.OverridePrim(tp)).CreateVisibilityAttr().Set(UsdGeom.Tokens.invisible)
+                fd, v_path = tempfile.mkstemp(prefix="sublayer-anatomy-vis-", suffix=".usdc")
+                os.close(fd)
+                v_layer.Export(v_path)
+                v_handle = ovstage.population.add_usd_reference(self.stage, v_path, "/")
+                self._anatomy_vis_overlay = (vis_sig, v_handle, v_path)
+            else:
+                self._anatomy_vis_overlay = None
+            pop_changed = True
+
+        if pop_changed:
+            self.ordinal += 1
+            ovstage.population.apply_usd_changes(self.stage, ordinal=self.ordinal)
+            self._viewport_camera_dirty = True
+            self._write_viewport_resolution()
+            self.stage.compute_hierarchy(self.ordinal, self.ordinal, model=ovstage.HierarchyComputationModel.CPU_INCREMENTAL)
+            self.stage.advance_write_floor(self.ordinal).wait()
+            if in_place_updates:
+                self._write_mesh_points_and_normals_to_ovstage(in_place_updates)
+            self._sync_live_points_to_ovstage(float(request.get("frame", 0)))
+            return True
+        if in_place_updates:
+            self._write_mesh_points_and_normals_to_ovstage(in_place_updates)
+            return True
+        return False
 
     def _composite_ecorche_overlay(self, pixels, ecorche_vis, width: int, height: int, request, graph=None):
         """Draw color-coded wireframe/point overlays for skull/bones, muscles, fat pads, and cartilage."""
@@ -2777,7 +3046,10 @@ class OvrtxViewport:
                     if getattr(sess, "mirror_geometry", None) is not None:
                         pairs = sess.mirror_geometry[0]
                     else:
-                        pairs = mirror_pairs(sess.anatomy_atlas.rest)
+                        pairs = getattr(sess, "_cached_mirror_pairs", None)
+                        if pairs is None or len(pairs) != len(sess.anatomy_atlas.rest):
+                            pairs = mirror_pairs(sess.anatomy_atlas.rest)
+                            sess._cached_mirror_pairs = pairs
                     weights = np.maximum(weights, weights[pairs])
                 except Exception:
                     pass
@@ -4845,7 +5117,7 @@ class OvrtxViewport:
         names = ("graphKey", "path", "frame", "cameraSession", "frameFit", "frameTarget",
                  "yaw", "pitch", "zoom", "panX", "panY", "projection", "fov", "upAxis",
                  "ovrtxMode", "materials", "isolatedPrim", "hiddenPrims", "popupMode",
-                 "activeCacheEditNodeId", "activeHairNodeId", "ecorcheVis", "showCacheMask")
+                 "activeCacheEditNodeId", "activeHairNodeId", "ecorcheVis", "showCacheMask", "anatomyLivePreview")
         return json.dumps([request.get(name) for name in names], sort_keys=True)
 
     def _can_reblit_cloth_popup(self, request):
@@ -4873,7 +5145,12 @@ class OvrtxViewport:
                 pw, ph = int(cs[0] or 0), int(cs[1] or 0)
                 if pw >= 64 and ph >= 64:
                     width, height = pw, ph
-        interactive = bool(request.get("interactive", False))
+        live_anatomy = bool(request.get("anatomyLivePreview"))
+        # Keep the existing popup resolution AND render mode during live AnatomyPhys
+        # rather than resizing or flipping pathTracing <-> realtime, which previously
+        # changed scene_suffix, rebuilt current_usd_stage, orphaned _WHOLE_HUMAN_SESSIONS,
+        # and caused a ~30s Z-Anatomy refit that reset Apply All muscle/fat edits!
+        interactive = bool(request.get("interactive", False)) or live_anatomy
         render_mode = request.get("ovrtxMode", "realtime")
         if not isinstance(render_mode, str) or render_mode not in _RENDER_MODES:
             raise ValueError("NVIDIA render mode must be Real-Time Path Tracing or Path Tracing")
@@ -4922,14 +5199,11 @@ class OvrtxViewport:
                     hnx, hny = self.native_popup.last_hover_norm()
                     draw_brush_circle_cuda(self._popup_draw_u8, ah, aw, hnx, hny, r_px)
                 elif cloth_popup and isinstance(popup_tool, str) and popup_tool in ("muscle", "fat", "bone", "cartilage", "skinStretch"):
+                    from hair_kernels import draw_surface_dots_cuda
                     hnx, hny = self.native_popup.last_hover_norm()
-                    mirror_on = bool((request.get("popupToggles") or {}).get("mirror", False))
-                    cpu_px = self._popup_draw_u8.numpy()
-                    comp_px = self._composite_anatomy_hover_overlay(
-                        cpu_px, popup_tool, hnx, hny, aw, ah, request=request, mirror=mirror_on
-                    )
-                    if comp_px is not cpu_px:
-                        self._popup_draw_u8.assign(comp_px)
+                    cached_dots = getattr(self, "_last_surface_dots", None)
+                    if cached_dots:
+                        draw_surface_dots_cuda(self._popup_draw_u8, ah, aw, cached_dots, hover_nx=hnx, hover_ny=hny)
                 presented = self.native_popup.present_cuda(self._popup_draw_u8.ptr, aw, ah, cuda_stream=sp)
                 if cloth_popup and not presented:
                     raise RuntimeError("Popup stopped accepting cached frames")
@@ -4945,6 +5219,7 @@ class OvrtxViewport:
                     "dataUrl": "",
                     "image": "",
                     **({"encoding": "popup"} if cloth_popup else {}),
+                    "surfaceDots": list(getattr(self, "_last_surface_dots", None) or []),
                     "nativePopupOpen": self.native_popup.is_open(),
                     "reused": True,
                     "elapsedMs": round((time.time() - t_total_start) * 1000, 1),
@@ -6812,7 +7087,10 @@ class OvrtxViewport:
         self._sync_hybrid_clay_overlay(req_mat_mode == "solid", render_mode=render_mode, target_spp=target_spp)
         pin_tool = isinstance(hair_brush, dict) and str(hair_brush.get("tool") or "").lower() in ("pin", "unpin")
         cache_brush = request.get("cacheBrush")
+        c_updates = []
         committed_cache_deltas = None
+        committed_anatomy_fits = None
+        committed_anatomy_node_id = None
         committed_cache_masks = None
         committed_cache_layer_id = None
         committed_cache_node_id = None
@@ -6865,6 +7143,17 @@ class OvrtxViewport:
                     elif cache_brush.get("anatomyGlobal"):
                         self.native_popup.set_busy(True, "Applying anatomy edit...")
                         _popup_busy_set = True
+                if cache_brush.get("anatomyPrepare"):
+                    phase("fitting anatomy and preparing solver", timeout=180)
+                elif cache_brush.get("anatomyGlobal"):
+                    phase("applying anatomy edit", timeout=180)
+                    def anatomy_progress(message):
+                        phase(message, timeout=180)
+                        if self.native_popup and self.native_popup.is_open():
+                            self.native_popup.set_busy(True, message)
+                    cache_brush = {**cache_brush, "_anatomyProgress": anatomy_progress}
+                elif cache_brush.get("anatomyRelax"):
+                    phase("relaxing anatomical tissue", timeout=180)
                 try:
                     with Usd.EditContext(self.current_usd_stage, self.current_usd_stage.GetSessionLayer()):
                         c_updates = _cache_edit.step_cache_brush(
@@ -6885,6 +7174,10 @@ class OvrtxViewport:
                         or commit_c
                     ):
                         self.native_popup.set_busy(False)
+                if cache_brush.get("anatomyPrepare"):
+                    phase("saving fitted anatomy", timeout=180)
+                    committed_anatomy_fits = _cache_edit.export_anatomy_fits(self.current_usd_stage, cache_cfg, c_frame)
+                    committed_anatomy_node_id = ctid
                 cache_sim_ms = (time.perf_counter() - c_started) * 1000
                 if c_updates:
                     self._write_hair_points_to_ovstage(c_updates)
@@ -6898,8 +7191,12 @@ class OvrtxViewport:
                 ):
                     self.last_update_kind = "cache-mask"
                     hair_brushed = True
+                elif cache_brush.get("dotAction") or str(cache_brush.get("tool", "")) == "dots":
+                    self.last_update_kind = "cache-dots"
+                    hair_brushed = True
                 if commit_c and (
                     c_updates
+                    or cache_brush.get("anatomyRelax")
                     or cache_brush.get("undoStroke")
                     or cache_brush.get("clearMask")
                     or cache_brush.get("invertMask")
@@ -7014,6 +7311,11 @@ class OvrtxViewport:
                     if pts_updates:
                         self._write_hair_points_to_ovstage(pts_updates)
                 hair_brushed = True
+
+        if self._sync_anatomy_mesh_preview(request, active_graph):
+            if isinstance(cache_brush, dict) and c_updates:
+                self._write_hair_points_to_ovstage(c_updates)
+            hair_brushed = True
 
         if self._viewport_camera_dirty:
             # Pin display can replay the snapshot after the normal camera update.
@@ -7274,6 +7576,19 @@ class OvrtxViewport:
         _wdir = os.path.dirname(os.path.abspath(__file__))
         if _wdir not in sys.path:
             sys.path.insert(0, _wdir)
+        # Project Surface Dots once per frame (fast GPU-occluded < 2 ms) so both
+        # the native CUDA popup overlay and the main canvas share the exact dot list!
+        projected_surface_dots = []
+        if self.current_usd_stage is not None and hasattr(self, "last_camera_basis"):
+            try:
+                import cache_edit as _cache_edit_dots
+                projected_surface_dots = _cache_edit_dots.project_session_dots(
+                    self.current_usd_stage, self.last_camera_basis, frame=float(request.get("frame", 0))
+                ) or []
+            except Exception:
+                projected_surface_dots = []
+        self._last_surface_dots = projected_surface_dots
+
         if use_native_popup:
             try:
                 from hair_kernels import draw_brush_circle_cuda, draw_polyline_cuda, render_var_to_cuda_u8
@@ -7337,14 +7652,6 @@ class OvrtxViewport:
                         import warp as wp
                         # Keep the anatomy in the cached popup background so
                         # cursor-only reblits cannot erase it on mouse movement.
-                        ecorche_vis = request.get("ecorcheVis") if cloth_popup else None
-                        if isinstance(ecorche_vis, dict) and any(ecorche_vis.values()):
-                            cpu_px2 = dev_u8.numpy()
-                            comp_px2 = self._composite_ecorche_overlay(
-                                cpu_px2, ecorche_vis, actual_width, actual_height, request, active_graph
-                            )
-                            if comp_px2 is not cpu_px2:
-                                dev_u8.assign(comp_px2)
                         if getattr(self, "_popup_clean_u8", None) is None or self._popup_clean_u8.shape != dev_u8.shape:
                             self._popup_clean_u8 = wp.clone(dev_u8)
                         else:
@@ -7358,16 +7665,10 @@ class OvrtxViewport:
                         if r_px > 1.0:
                             hnx, hny = self.native_popup.last_hover_norm()
                             draw_brush_circle_cuda(dev_u8, actual_height, actual_width, hnx, hny, r_px)
-                        elif isinstance(cache_brush, dict) and str(cache_brush.get("tool") or "") in ("muscle", "fat", "bone", "cartilage", "skinStretch") and not cache_brush.get("commitUsd"):
-                            anat_tool = str(cache_brush.get("tool"))
-                            mirror_on = bool(cache_brush.get("mirror", False))
-                            cpu_px = dev_u8.numpy()
-                            comp_px = self._composite_anatomy_hover_overlay(
-                                cpu_px, anat_tool, 0.5, 0.5, actual_width, actual_height,
-                                request=request, graph=active_graph, mirror=mirror_on, use_locked_hit=True,
-                            )
-                            if comp_px is not cpu_px:
-                                dev_u8.assign(comp_px)
+                        elif cloth_popup and projected_surface_dots and isinstance(popup_tool, str) and popup_tool in ("muscle", "fat", "bone", "cartilage", "skinStretch"):
+                            from hair_kernels import draw_surface_dots_cuda
+                            hnx, hny = self.native_popup.last_hover_norm()
+                            draw_surface_dots_cuda(dev_u8, actual_height, actual_width, projected_surface_dots, hover_nx=hnx, hover_ny=hny)
                         presented_popup = self.native_popup.present_cuda(
                             dev_u8.ptr, actual_width, actual_height, cuda_stream=stream_ptr
                         )
@@ -7608,6 +7909,9 @@ class OvrtxViewport:
                 response["hairGroomNodeId"] = committed_groom_node_id
             if committed_groom_handle:
                 response["hairGroomGraphHandle"] = committed_groom_handle
+        if committed_anatomy_fits:
+            response["anatomyFits"] = committed_anatomy_fits
+            response["anatomyFitNodeId"] = committed_anatomy_node_id
         if committed_cache_deltas is not None:
             response["cacheEditDeltas"] = committed_cache_deltas
             response["cacheEditMasks"] = committed_cache_masks
@@ -7617,6 +7921,7 @@ class OvrtxViewport:
                 response["cacheEditNodeId"] = committed_cache_node_id
         if cache_sim_ms is not None:
             response["cacheSimMs"] = cache_sim_ms
+        response["surfaceDots"] = projected_surface_dots
         self._pending_camera_sync = None
         self._last_interactive = interactive
         if hair_pinned_count is not None:
@@ -7639,7 +7944,7 @@ class OvrtxViewport:
         if presented_popup:
             self._last_popup_response = {
                 k: v for k, v in response.items()
-                if k not in ("_binary_bytes", "image", "dataUrl", "cacheEditDeltas", "hairGroomDeltas")
+                if k not in ("_binary_bytes", "image", "dataUrl", "cacheEditDeltas", "hairGroomDeltas", "anatomyFits")
             }
         return response
 

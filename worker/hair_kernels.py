@@ -1485,6 +1485,130 @@ def draw_brush_circle_cuda(dev_u8, h, w, nx, ny, radius_px):
     )
 
 
+def _build_surface_dots_kernel(wp):
+    cached = getattr(_build_surface_dots_kernel, "_kernel", None)
+    if cached is not None:
+        return cached
+
+    @wp.kernel
+    def surface_dots_kernel(
+        img: wp.array3d(dtype=wp.uint8),
+        h: int,
+        w: int,
+        dot_xy: wp.array(dtype=wp.vec2),
+        dot_rgb: wp.array(dtype=wp.vec3),
+        dot_r: wp.array(dtype=float),
+        n_dots: int,
+    ):
+        idx = wp.tid()
+        if idx >= n_dots:
+            return
+        cx = dot_xy[idx][0]
+        cy = dot_xy[idx][1]
+        rad = dot_r[idx]
+        ring_r = dot_rgb[idx][0]
+        ring_g = dot_rgb[idx][1]
+        ring_b = dot_rgb[idx][2]
+        pad = int(rad) + 4
+        x0 = wp.max(0, int(cx) - pad)
+        x1 = wp.min(w - 1, int(cx) + pad)
+        y0 = wp.max(0, int(cy) - pad)
+        y1 = wp.min(h - 1, int(cy) + pad)
+        for py in range(y0, y1 + 1):
+            dy = float(py) - cy
+            for px in range(x0, x1 + 1):
+                dx = float(px) - cx
+                dist = wp.sqrt(dx * dx + dy * dy)
+                if dist <= rad + 2.5:
+                    if dist <= rad - 2.2:
+                        # Crisp white center fill
+                        img[py, px, 0] = wp.uint8(248)
+                        img[py, px, 1] = wp.uint8(250)
+                        img[py, px, 2] = wp.uint8(252)
+                        img[py, px, 3] = wp.uint8(255)
+                    elif dist <= rad + 0.6:
+                        # Tissue-coded color ring
+                        img[py, px, 0] = wp.uint8(int(ring_r))
+                        img[py, px, 1] = wp.uint8(int(ring_g))
+                        img[py, px, 2] = wp.uint8(int(ring_b))
+                        img[py, px, 3] = wp.uint8(255)
+                    else:
+                        # Dark outer halo for contrast on bright skin/bone
+                        img[py, px, 0] = wp.uint8(14)
+                        img[py, px, 1] = wp.uint8(16)
+                        img[py, px, 2] = wp.uint8(22)
+                        img[py, px, 3] = wp.uint8(255)
+
+    _build_surface_dots_kernel._kernel = surface_dots_kernel
+    return surface_dots_kernel
+
+
+def draw_surface_dots_cuda(dev_u8, h, w, dots, hover_nx=-1.0, hover_ny=-1.0):
+    """Draw tissue-coded Surface Dots directly onto the CUDA popup buffer (< 0.1 ms, zero CPU copy)."""
+    if not dots:
+        return
+    wp, np, device = _ensure_warp()
+    ring_colors = {
+        "bone": (226.0, 232.0, 240.0),
+        "cartilage": (34.0, 211.0, 238.0),
+        "muscle": (251.0, 113.0, 133.0),
+        "soft": (251.0, 191.0, 36.0),
+    }
+    vis_dots = [d for d in dots if d.get("visible")]
+    if not vis_dots:
+        return
+    # Identify hovered dot & its mirror partner for live interactive highlight
+    hover_id = None
+    hover_mirror = None
+    if 0.0 <= hover_nx <= 1.0 and 0.0 <= hover_ny <= 1.0:
+        hx = hover_nx * float(w)
+        hy = hover_ny * float(h)
+        best_d2 = 16.0 * 16.0
+        for d in vis_dots:
+            dx = float(d["nx"]) * float(w) - hx
+            dy = float(d["ny"]) * float(h) - hy
+            d2 = dx * dx + dy * dy
+            if d2 < best_d2:
+                best_d2 = d2
+                hover_id = d.get("id")
+                hover_mirror = d.get("mirrorId")
+
+    xy = np.empty((len(vis_dots), 2), dtype=np.float32)
+    rgb = np.empty((len(vis_dots), 3), dtype=np.float32)
+    rad = np.empty((len(vis_dots),), dtype=np.float32)
+    for i, d in enumerate(vis_dots):
+        xy[i, 0] = float(d["nx"]) * float(w)
+        xy[i, 1] = float(d["ny"]) * float(h)
+        did = d.get("id")
+        is_act = bool(d.get("active"))
+        is_hov = (hover_id is not None) and (did == hover_id or did == hover_mirror)
+        if d.get("constrained"):
+            rgb[i] = (245.0, 158.0, 11.0)
+        elif is_act or is_hov:
+            rgb[i] = (56.0, 189.0, 248.0)
+        elif d.get("pinned") is False:
+            rgb[i] = (148.0, 163.0, 184.0)
+        else:
+            rgb[i] = ring_colors.get(str(d.get("tissue") or "soft"), (251.0, 191.0, 36.0))
+        rad[i] = 7.5 if (is_act or is_hov) else (4.5 if d.get("pinned") is False else 5.5)
+
+    kernel = _build_surface_dots_kernel(wp)
+    wp.launch(
+        kernel,
+        dim=len(vis_dots),
+        inputs=[
+            dev_u8,
+            int(h),
+            int(w),
+            wp.array(xy, dtype=wp.vec2, device=device),
+            wp.array(rgb, dtype=wp.vec3, device=device),
+            wp.array(rad, dtype=float, device=device),
+            len(vis_dots),
+        ],
+        device=device,
+    )
+
+
 def render_var_to_cuda_u8(render_var, ovrtx_mod, cache_dict):
     """Map an ovrtx RenderVar on CUDA and quantize to (H, W, 4) uint8 on GPU without host readback."""
     wp, _np, device = _ensure_warp()

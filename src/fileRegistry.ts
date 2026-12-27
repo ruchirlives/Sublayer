@@ -882,6 +882,8 @@ export type CacheEditFabricPreset = "custom" | "silk" | "cotton" | "denim" | "wo
 export type CacheEditClothSolver = "style3d" | "newton" | "xpbd";
 export type CacheEditClothProxyTarget = 4000 | 8000 | 16000;
 
+export type AnatomyFitRecord = { version: number; fingerprint: string; payload: string };
+
 export type CacheEditSettings = {
   targetQuery: string;
   colliderQuery: string;
@@ -899,9 +901,11 @@ export type CacheEditSettings = {
   clothDragPinFalloff: number;
   anatomyGravity?: number;
   anatomyIntensity?: number;
+  anatomyColliderQuery?: string;
   ecorchePath?: string;
   ecorcheOffset?: [number, number, number];
   ecorcheScale?: [number, number, number];
+  anatomyFits?: Record<string, AnatomyFitRecord>;
   clothSimScale?: number;
   clothSolver?: CacheEditClothSolver;
   clothProxyTarget?: CacheEditClothProxyTarget;
@@ -954,6 +958,7 @@ export const defaultCacheEditSettings: CacheEditSettings = {
   clothDragPinFalloff: 1.4,
   anatomyGravity: 0.65,
   anatomyIntensity: 1.0,
+  anatomyColliderQuery: "__auto__",
   clothSimScale: 1.0,
   clothSolver: "style3d",
   clothProxyTarget: 4000,
@@ -1547,6 +1552,7 @@ export type Data = {
   scatter?: ScatterSettings | null;
   instancer?: InstancerSettings | null;
   groupName?: string;
+  groupMode?: "reparent" | "merge";
   restructureRules?: RestructureRule[];
   sourceReplacements?: SourceReplacementRule[];
   sourcePassThrough?: boolean;
@@ -2406,6 +2412,7 @@ export function graphPreview(
       ...(n.data.operation==="scatter" ? {scatter: n.data.scatter || defaultScatter}:{}),
       ...(n.data.operation==="instancer" ? {instancer: n.data.instancer || defaultInstancer}:{}),
       ...(n.data.operation==="group" && n.data.groupName ? {groupName: n.data.groupName}:{}),
+      ...(n.data.operation==="group" && n.data.groupMode ? {groupMode: n.data.groupMode}:{}),
       ...(n.data.operation==="restructure" && n.data.restructureRules ? {restructureRules: n.data.restructureRules}:{}),
       ...(n.data.operation === "source" && n.data.sourceReplacements?.length
         ? { sourceReplacements: n.data.sourceReplacements } : {}),
