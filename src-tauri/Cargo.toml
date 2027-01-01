@@ -4,7 +4,7 @@ default-run = "tauri-app"
 version = "0.1.0"
 license = "GPL-3.0-or-later"
 description = "A Tauri App"
-authors = ["you"]
+authors = ["Ruchir Shah"]
 edition = "2024"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
